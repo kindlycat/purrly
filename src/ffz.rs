@@ -64,8 +64,9 @@ fn parse_emote(e: &FfzRawEmote) -> Option<Emote> {
 }
 
 pub async fn global_emotes(http: &Arc<dyn HttpClient>) -> Result<Vec<Emote>> {
-    emotes::load_set("ffz_global.json", async {
-        let root: FfzGlobal = emotes::get_json(http, API_GLOBAL).await?;
+    let http = http.clone();
+    emotes::load_set("ffz_global.json", move || async move {
+        let root: FfzGlobal = emotes::get_json(&http, API_GLOBAL).await?;
         let mut out = Vec::new();
         for id in &root.default_sets {
             if let Some(set) = root.sets.get(&id.to_string()) {
@@ -83,8 +84,10 @@ pub async fn channel_emotes(
 ) -> Result<Vec<Emote>> {
     let file = format!("ffz_room_{twitch_user_id}.json");
     let url = format!("{API_ROOM}{twitch_user_id}");
-    emotes::load_set(&file, async {
-        let room: FfzRoom = emotes::get_json(http, &url).await?;
+    let http = http.clone();
+    let twitch_user_id = twitch_user_id.to_string();
+    emotes::load_set(&file, move || async move {
+        let room: FfzRoom = emotes::get_json(&http, &url).await?;
         if room.sets.is_empty() {
             return Err(anyhow!("no FFZ emote set for {twitch_user_id}"));
         }

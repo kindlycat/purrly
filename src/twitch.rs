@@ -75,13 +75,13 @@ pub struct EmoteImages {
     pub url_2x: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct BadgeSet {
     pub set_id: String,
     pub versions: Vec<BadgeVersion>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct BadgeVersion {
     pub id: String,
     pub image_url_4x: String,
@@ -189,6 +189,7 @@ impl EmoteRegistry {
 /// hour lifetime refreshes and retries once instead of failing with 401.
 pub type TokenRefresher = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+#[derive(Clone)]
 pub struct Helix {
     client_id: String,
     token: String,

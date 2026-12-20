@@ -118,12 +118,13 @@ pub struct App {
     follows: FollowsState,
     /// Scroll position of the vertical tab strip (when the tabs are on a side).
     side_tab_scroll: gpui_kit::ScrollHandle,
-    /// AutoMod review (EventSub): the signed-in user's id, the current
-    /// EventSub WebSocket session id, and the generation of the running
-    /// EventSub listener (bumped to stop it on sign-out / re-sign-in).
-    automod_user_id: Option<String>,
+    /// EventSub subsystem (one WebSocket session for all topics: AutoMod
+    /// review, chat notifications, stream online/offline): the signed-in
+    /// user's id, the current session id, and the generation of the running
+    /// listener (bumped to stop it on sign-out / re-sign-in).
+    eventsub_user_id: Option<String>,
     eventsub_session: Option<String>,
-    automod_gen: u64,
+    eventsub_gen: u64,
     /// Channels (broadcaster ids) subscribed to the AutoMod topics in the
     /// current EventSub session.
     automod_subscribed: std::collections::HashSet<String>,
@@ -133,6 +134,11 @@ pub struct App {
     /// Channels (broadcaster ids) subscribed to `stream.online` /
     /// `stream.offline` in the current EventSub session.
     stream_subscribed: std::collections::HashSet<String>,
+
+    /// Open time and channel of the last second-click on a tab; a click
+    /// within 400 ms of it counts as a double click (opens the streamer in
+    /// the browser).
+    last_tab_click: Option<(std::time::Instant, String)>,
 }
 
 /// A tab's lines and user colours, converted for rendering.
@@ -743,12 +749,13 @@ impl App {
             follows_popover_open: false,
             follows: FollowsState::default(),
             side_tab_scroll: gpui_kit::ScrollHandle::new(),
-            automod_user_id: None,
+            eventsub_user_id: None,
             eventsub_session: None,
-            automod_gen: 0,
+            eventsub_gen: 0,
             automod_subscribed: std::collections::HashSet::new(),
             notification_subscribed: std::collections::HashSet::new(),
             stream_subscribed: std::collections::HashSet::new(),
+            last_tab_click: None,
         };
 
         let channels = app.config.channels.clone();
@@ -795,8 +802,11 @@ impl App {
             .detach();
         }
 
-        // AutoMod review: EventSub subscriptions for the open channels.
-        app.start_automod(cx);
+        // EventSub session (AutoMod review, chat notifications, stream
+        // online/offline): started at app startup in parallel with the IRC
+        // connections; per-channel topics are subscribed as each tab's
+        // broadcaster id becomes known.
+        app.start_eventsub(cx);
 
         // Start with keyboard focus in the message box so the user can type
         // right away.
@@ -804,14 +814,27 @@ impl App {
         app
     }
 
-    /// Starts the AutoMod EventSub listener (when signed in with a token that
-    /// has the needed scopes): resolves the user id and connects to EventSub;
-    /// the listener stops when superseded (`automod_gen` changes) or the app
-    /// is dropped.
-    fn start_automod(&mut self, cx: &mut Context<Self>) {
-        self.automod_gen = self.automod_gen.wrapping_add(1);
-        let generation = self.automod_gen;
-        self.automod_user_id = None;
+    /// Stops the EventSub listener (sign-out / token loss): bumps the
+    /// generation so the running listener exits, and clears the session.
+    /// `start_eventsub` opens a fresh session.
+    fn stop_eventsub(&mut self, cx: &mut Context<Self>) {
+        self.eventsub_gen = self.eventsub_gen.wrapping_add(1);
+        self.eventsub_user_id = None;
+        self.eventsub_session = None;
+        self.automod_subscribed.clear();
+        self.notification_subscribed.clear();
+        self.stream_subscribed.clear();
+        self.clear_live(cx);
+    }
+
+    /// Starts the EventSub listener (when signed in with a token that has
+    /// the needed scopes): resolves the user id and connects to EventSub;
+    /// the listener stops when superseded (`eventsub_gen` changes) or the
+    /// app is dropped. Covers all EventSub topics for the open tabs.
+    fn start_eventsub(&mut self, cx: &mut Context<Self>) {
+        self.eventsub_gen = self.eventsub_gen.wrapping_add(1);
+        let generation = self.eventsub_gen;
+        self.eventsub_user_id = None;
         self.eventsub_session = None;
         self.automod_subscribed.clear();
         self.notification_subscribed.clear();
@@ -841,10 +864,10 @@ impl App {
                     return false;
                 };
                 app.update(cx, |this, _| {
-                    if this.automod_gen != generation {
+                    if this.eventsub_gen != generation {
                         return;
                     }
-                    this.automod_user_id = Some(me.id.clone());
+                    this.eventsub_user_id = Some(me.id.clone());
                 });
                 true
             });
@@ -859,11 +882,11 @@ impl App {
                     };
                     let mut ours = false;
                     app.update(cx, |this, cx| {
-                        if this.automod_gen != generation {
+                        if this.eventsub_gen != generation {
                             return;
                         }
                         ours = true;
-                        this.handle_automod_event(event, cx);
+                        this.handle_eventsub_event(event, cx);
                     });
                     ours
                 });
@@ -875,8 +898,9 @@ impl App {
         .detach();
     }
 
-    /// Handles an AutoMod EventSub event (runs on the app's context).
-    fn handle_automod_event(&mut self, event: crate::eventsub::Event, cx: &mut Context<Self>) {
+    /// Handles any EventSub event (AutoMod holds/updates, chat notifications,
+    /// stream online/offline) on the app's context.
+    fn handle_eventsub_event(&mut self, event: crate::eventsub::Event, cx: &mut Context<Self>) {
         use crate::chat::AutoModStatus;
         use crate::eventsub::Event;
         match event {
@@ -1035,7 +1059,7 @@ impl App {
         if logins.is_empty() {
             return;
         }
-        let generation = self.automod_gen;
+        let generation = self.eventsub_gen;
         cx.spawn(async move |weak, cx| {
             let Ok(live) = helix.live_streams(&logins).await else {
                 return;
@@ -1045,7 +1069,7 @@ impl App {
                     return;
                 };
                 app.update(cx, |this, cx| {
-                    if this.automod_gen != generation {
+                    if this.eventsub_gen != generation {
                         return;
                     }
                     for tab in &this.tabs {
@@ -1071,7 +1095,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let (Some(tokens), Some(user_id)) =
-            (self.config.tokens.clone(), self.automod_user_id.clone())
+            (self.config.tokens.clone(), self.eventsub_user_id.clone())
         else {
             return;
         };
@@ -1126,7 +1150,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let (Some(tokens), Some(user_id)) =
-            (self.config.tokens.clone(), self.automod_user_id.clone())
+            (self.config.tokens.clone(), self.eventsub_user_id.clone())
         else {
             return;
         };
@@ -1216,7 +1240,7 @@ impl App {
         else {
             return;
         };
-        let (Some(helix), Some(user_id)) = (self.helix_authed(), self.automod_user_id.clone())
+        let (Some(helix), Some(user_id)) = (self.helix_authed(), self.eventsub_user_id.clone())
         else {
             tab.update(cx, |tab, cx| {
                 tab.add_notice(
@@ -1520,7 +1544,7 @@ impl App {
                     this.config.save();
                     crate::preview::set_helix_auth(oauth::CLIENT_ID, None);
                     this.auth_message = Some("Session expired — sign in again".into());
-                    this.start_automod(cx);
+                    this.stop_eventsub(cx);
                     this.reconnect_tabs(cx);
                 }
                 return;
@@ -1654,6 +1678,28 @@ impl App {
                     true
                 })
         });
+    }
+
+    /// A click on the tab at `idx`: selects it, or, when it is the second
+    /// click of a double click on that tab, opens the streamer's Twitch page
+    /// in the browser.
+    fn click_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let login = self.tabs[idx].read(cx).login.clone();
+        let now = std::time::Instant::now();
+        let double = self.last_tab_click.as_ref().is_some_and(|(t, l)| {
+            *l == login && now.duration_since(*t) < std::time::Duration::from_millis(400)
+        });
+        self.last_tab_click = if double { None } else { Some((now, login.clone())) };
+        if double {
+            cx.open_url(&format!("https://www.twitch.tv/{login}"));
+            return;
+        }
+        self.select_tab(idx, cx);
+        self.focus_message_input(window, cx);
+        cx.notify();
     }
 
     /// Returns keyboard focus to the message box after actions that take it
@@ -2517,7 +2563,7 @@ impl App {
             ..Default::default()
         };
         self.follows_popover_open = false;
-        self.start_automod(cx);
+        self.stop_eventsub(cx);
         self.reconnect_tabs(cx);
         cx.notify();
     }
@@ -2574,7 +2620,8 @@ impl App {
                                 this.pending_auth = None;
                                 // Reconnect open tabs with the new credentials
                                 // so sending works without reopening them.
-                                this.start_automod(cx);
+                                // EventSub starts in parallel with IRC.
+                                this.start_eventsub(cx);
                                 this.reconnect_tabs(cx);
                             }
                             Err(e) => {
@@ -2998,17 +3045,14 @@ impl App {
                                             )),
                                     )
                                     .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                                        // A double click on a tab selects it,
-                                        // it does not zoom the window.
+                                        // Double clicking a tab selects it and
+                                        // opens its Twitch page; it does not
+                                        // zoom the window.
                                         window.prevent_default();
                                         // The tab bar also reports clicks on a
                                         // tab's close button; the tab may
                                         // already be gone by now.
-                                        if *ix < this.tabs.len() {
-                                            this.select_tab(*ix, cx);
-                                        }
-                                        this.focus_message_input(window, cx);
-                                        cx.notify();
+                                        this.click_tab(*ix, window, cx);
                                     })),
                             ),
                         ),
@@ -3101,14 +3145,11 @@ impl App {
                             })
                             .when(!mentioned, |this| this.label(login))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                // A double click on a tab selects it, it does
-                                // not zoom the window.
+                                // Double clicking a tab selects it and opens
+                                // its Twitch page; it does not zoom the
+                                // window.
                                 window.prevent_default();
-                                if i < this.tabs.len() {
-                                    this.select_tab(i, cx);
-                                }
-                                this.focus_message_input(window, cx);
-                                cx.notify();
+                                this.click_tab(i, window, cx);
                             }))
                             .on_drag(
                                 DraggedTab {
@@ -3348,14 +3389,10 @@ impl App {
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        // A double click on a tab selects it, it does not
-                        // zoom the window.
+                        // Double clicking a tab selects it and opens its
+                        // Twitch page; it does not zoom the window.
                         window.prevent_default();
-                        if i < this.tabs.len() {
-                            this.select_tab(i, cx);
-                        }
-                        this.focus_message_input(window, cx);
-                        cx.notify();
+                        this.click_tab(i, window, cx);
                     }))
                     .on_drag(
                         DraggedTab {
@@ -3680,7 +3717,9 @@ impl App {
                     .replace("{width}", "320")
                     .replace("{height}", "180");
                 let url = format!("https://www.twitch.tv/{}", stream.user_login);
+                let login = stream.user_login.clone();
                 let tip = stream.title.clone();
+                let weak_app = cx.weak_entity();
                 list = list.child(
                     h_flex()
                         .id(("followed-stream", ix))
@@ -3706,7 +3745,19 @@ impl App {
                             .build(window, cx)
                         })
                         .tooltip_show_delay(std::time::Duration::from_millis(1000))
-                        .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url))
+                        .on_click(move |event: &ClickEvent, window, cx| {
+                            // Shift+click opens the streamer in a new tab instead
+                            // of in the browser.
+                            if event.modifiers().shift {
+                                if let Some(app) = weak_app.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.add_tab(login.clone(), window, cx);
+                                    });
+                                }
+                            } else {
+                                cx.open_url(&url);
+                            }
+                        })
                         .child(
                             gpui::img(crate::emotes::image_source(&thumb, cx))
                                 .w(px(128.0))
@@ -5614,7 +5665,7 @@ fn line_items(
     }
     for url in &row.badges {
         items.push(LineItem::Atom {
-            source: (url.clone()).into(),
+            source: crate::emotes::image_source(url, cx),
             width: px(18.0),
             height: px(18.0),
             overlay: false,

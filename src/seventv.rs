@@ -98,8 +98,9 @@ fn parse_emotes(set: SevenTvEmoteSet) -> Vec<Emote> {
 }
 
 pub async fn global_emotes(http: &Arc<dyn HttpClient>) -> Result<Vec<Emote>> {
-    emotes::load_set("7tv_global.json", async {
-        let set: SevenTvEmoteSet = emotes::get_json(http, API_GLOBAL).await?;
+    let http = http.clone();
+    emotes::load_set("7tv_global.json", move || async move {
+        let set: SevenTvEmoteSet = emotes::get_json(&http, API_GLOBAL).await?;
         Ok(parse_emotes(set))
     })
     .await
@@ -111,8 +112,10 @@ pub async fn channel_emotes(
 ) -> Result<Vec<Emote>> {
     let file = format!("7tv_user_{twitch_user_id}.json");
     let url = format!("{API_USER}{twitch_user_id}");
-    emotes::load_set(&file, async {
-        let user: SevenTvUser = emotes::get_json(http, &url).await?;
+    let http = http.clone();
+    let twitch_user_id = twitch_user_id.to_string();
+    emotes::load_set(&file, move || async move {
+        let user: SevenTvUser = emotes::get_json(&http, &url).await?;
         let set = user
             .emote_set
             .ok_or_else(|| anyhow!("no 7TV emote set for {twitch_user_id}"))?;

@@ -53,8 +53,9 @@ fn parse_emotes(raw: Vec<BttvRawEmote>) -> Vec<Emote> {
 }
 
 pub async fn global_emotes(http: &Arc<dyn HttpClient>) -> Result<Vec<Emote>> {
-    emotes::load_set("bttv_global.json", async {
-        let raw: Vec<BttvRawEmote> = emotes::get_json(http, API_GLOBAL).await?;
+    let http = http.clone();
+    emotes::load_set("bttv_global.json", move || async move {
+        let raw: Vec<BttvRawEmote> = emotes::get_json(&http, API_GLOBAL).await?;
         Ok(parse_emotes(raw))
     })
     .await
@@ -66,8 +67,9 @@ pub async fn channel_emotes(
 ) -> Result<Vec<Emote>> {
     let file = format!("bttv_user_{twitch_user_id}.json");
     let url = format!("{API_USER}{twitch_user_id}");
-    emotes::load_set(&file, async {
-        let user: BttvUser = emotes::get_json(http, &url).await?;
+    let http = http.clone();
+    emotes::load_set(&file, move || async move {
+        let user: BttvUser = emotes::get_json(&http, &url).await?;
         let mut raw = user.channel_emotes;
         raw.extend(user.shared_emotes);
         Ok(parse_emotes(raw))

@@ -201,10 +201,10 @@ fn default_scrollback() -> usize {
     1000
 }
 fn default_reply_shortcut() -> String {
-    "cmd-r".to_string()
+    "secondary-r".to_string()
 }
 fn default_mentions_shortcut() -> String {
-    "cmd-m".to_string()
+    "secondary-m".to_string()
 }
 fn default_pause_scroll_modifier() -> String {
     "option".to_string()
@@ -259,6 +259,35 @@ pub fn set_settings(settings: Settings) {
     }
 }
 
+fn channel_ids_cell() -> &'static std::sync::RwLock<std::collections::HashMap<String, String>> {
+    static IDS: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    IDS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// The remembered broadcaster id of a channel login, if known.
+pub fn channel_id(login: &str) -> Option<String> {
+    channel_ids_cell()
+        .read()
+        .ok()
+        .and_then(|m| m.get(&login.to_lowercase()).cloned())
+}
+
+/// Remembers a channel's broadcaster id (written into the config file on
+/// the next `Config::save`).
+pub fn remember_channel_id(login: &str, id: &str) {
+    if let Ok(mut map) = channel_ids_cell().write() {
+        map.insert(login.to_lowercase(), id.to_string());
+    }
+}
+
+/// Replaces the shared channel-id map (after loading the config).
+pub fn set_channel_ids(ids: std::collections::HashMap<String, String>) {
+    if let Ok(mut guard) = channel_ids_cell().write() {
+        *guard = ids;
+    }
+}
+
 /// Parses a `#rrggbb` (or `rrggbb`) colour; `None` when malformed.
 pub fn parse_hex_color(hex: &str) -> Option<gpui_kit::Hsla> {
     let hex = hex.trim().trim_start_matches('#');
@@ -288,6 +317,11 @@ pub struct Config {
     /// Appearance and behaviour settings.
     #[serde(default)]
     pub settings: Settings,
+    /// Channel login -> Twitch broadcaster id, remembered so the cached
+    /// per-channel emote/badge sets can be loaded at startup (before the
+    /// user-by-login API call returns).
+    #[serde(default)]
+    pub channel_ids: std::collections::HashMap<String, String>,
 }
 
 /// Moves data saved under the app's previous name (`poglet`) to the current
@@ -317,16 +351,28 @@ impl Config {
     pub fn load() -> Self {
         let config = Self::read_file();
         set_settings(config.settings.clone());
+        set_channel_ids(config.channel_ids.clone());
         config
     }
 
     /// Reads the config file without touching the shared settings.
     pub fn read_file() -> Self {
         let path = config_path();
-        match std::fs::read(&path) {
+        let mut config: Self = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
             Err(_) => Self::default(),
+        };
+        // Older configs stored the macOS-only `cmd-*` defaults: treat them as
+        // the portable `secondary-*` binding (Cmd on macOS, Ctrl elsewhere).
+        if cfg!(not(target_os = "macos")) {
+            if config.settings.shortcut_reply == "cmd-r" {
+                config.settings.shortcut_reply = default_reply_shortcut();
+            }
+            if config.settings.shortcut_mentions == "cmd-m" {
+                config.settings.shortcut_mentions = default_mentions_shortcut();
+            }
         }
+        config
     }
 
     pub fn save(&self) {

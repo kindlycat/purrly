@@ -91,6 +91,9 @@ impl AssetSource for AppAssets {
 
 fn main() {
     config::migrate_legacy_data();
+    // Scan the emote image cache in the background so the first chat frame
+    // does not stat the filesystem per emote (and decode them synchronously).
+    emotes::warm_image_cache();
     let http_client = http::new();
     gpui_kit::application()
         .with_assets(AppAssets)
@@ -101,23 +104,37 @@ fn main() {
             gpui_kit::init(cx);
             set_dock_icon();
 
-            // Cmd+Q and the app menu both dispatch `Quit`.
+            // `secondary` is Cmd on macOS and Ctrl on Windows/Linux. It must
+            // be resolved with the platform OS, so these are loaded with
+            // `KeyBinding::load` (unlike `new`, which rejects `secondary`).
             const TAB_KEYS: [&str; 9] = [
-                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+                "secondary-1", "secondary-2", "secondary-3", "secondary-4", "secondary-5",
+                "secondary-6", "secondary-7", "secondary-8", "secondary-9",
             ];
             // Ctrl+F5 re-downloads emote data and images.
             // Tab / Shift-Tab must not move focus between elements: the
             // Root-context binding shadows the base layer's focus traversal
             // (deeper contexts, like the message input's, still handle Tab).
             let mut bindings = vec![
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-o", OpenTabStream, None),
+                load_binding("secondary-o", Box::new(OpenTabStream), None, cx),
                 KeyBinding::new("ctrl-f5", ResyncEmotes, None),
                 KeyBinding::new("tab", IgnoreTab, Some("Root")),
                 KeyBinding::new("shift-tab", IgnoreTab, Some("Root")),
             ];
+            // Cmd+Q is the conventional quit shortcut on macOS only (Ctrl+Q
+            // is not standard on Windows/Linux, where closing the window
+            // quits). It also gives the app menu's "Quit Purrly" item its
+            // Cmd+Q key equivalent.
+            if cfg!(target_os = "macos") {
+                bindings.push(load_binding("secondary-q", Box::new(Quit), None, cx));
+            }
             for (i, key) in TAB_KEYS.iter().enumerate() {
-                bindings.push(KeyBinding::new(key, SelectTab { index: i + 1 }, None));
+                bindings.push(load_binding(
+                    key,
+                    Box::new(SelectTab { index: i + 1 }),
+                    None,
+                    cx,
+                ));
             }
             cx.bind_keys(bindings);
             // Reply / mentions shortcuts are configurable and rebound live.
@@ -204,6 +221,22 @@ fn main() {
             // (e.g. `cargo run`), so the window isn't opened behind it.
             cx.activate(true);
         });
+}
+
+/// Loads a key binding, resolving `secondary` against the host OS (Cmd on
+/// macOS, Ctrl elsewhere). Panics on a malformed keystroke, like
+/// `KeyBinding::new`.
+fn load_binding(
+    keystrokes: &str,
+    action: Box<dyn Action>,
+    context: Option<&str>,
+    cx: &gpui_kit::App,
+) -> KeyBinding {
+    let predicate = context.map(|c| {
+        std::rc::Rc::new(gpui_kit::KeyBindingContextPredicate::parse(c).unwrap())
+    });
+    KeyBinding::load(keystrokes, action, predicate, false, None, cx)
+        .unwrap_or_else(|e| panic!("invalid key binding {keystrokes:?}: {e:?}"))
 }
 
 /// Sets the Dock icon of the running app (the PNG embedded in the binary), so

@@ -11,6 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::link::Link;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::theme::ThemeColor;
 use gpui_kit::component::{h_flex, v_flex};
@@ -24,6 +25,7 @@ enum Section {
     Chat,
     Theme,
     Shortcuts,
+    About,
 }
 
 /// A shortcut that can be re-bound in the settings.
@@ -328,6 +330,7 @@ impl SettingsWindow {
             .child(item(Section::Chat, "Chat", IconName::MessageSquare))
             .child(item(Section::Theme, "Theme", IconName::SwatchBook))
             .child(item(Section::Shortcuts, "Shortcuts", IconName::Keyboard))
+            .child(item(Section::About, "About", IconName::Info))
             .into_any_element()
     }
 
@@ -696,8 +699,8 @@ impl SettingsWindow {
                     .child(
                         h_flex().gap_2().mt_1().children(
                             [
-                                ("option", "Option"),
-                                ("cmd", "Cmd"),
+                                ("option", pause_label("Option", "Alt")),
+                                ("cmd", pause_label("Cmd", "Ctrl")),
                                 ("control", "Ctrl"),
                                 ("shift", "Shift"),
                             ]
@@ -723,6 +726,36 @@ impl SettingsWindow {
                             }),
                         ),
                     ),
+            )
+            .into_any_element()
+    }
+
+    fn render_about(&self, _cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .w_full()
+            .gap_4()
+            .items_center()
+            .child(
+                gpui::img(gpui::ImageSource::from(
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("assets/icon.png"),
+                ))
+                .w(px(128.0))
+                .h(px(128.0)),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(concat!(
+                        "Purrly ",
+                        env!("CARGO_PKG_VERSION")
+                    )),
+            )
+            .child(
+                Link::new("about-github")
+                    .href("https://github.com/kindlycat/purrly")
+                    .child("GitHub"),
             )
             .into_any_element()
     }
@@ -755,7 +788,9 @@ impl SettingsWindow {
             parts.push("alt");
         }
         if m.platform {
-            parts.push("cmd");
+            // Record the portable `secondary` modifier (Cmd on macOS, Ctrl
+            // on Windows/Linux) instead of a platform-specific `cmd`.
+            parts.push("secondary");
         }
         if m.shift {
             parts.push("shift");
@@ -779,17 +814,45 @@ fn hex_string(color: Hsla) -> String {
     format!("#{:02x}{:02x}{:02x}", byte(rgb.r), byte(rgb.g), byte(rgb.b))
 }
 
-/// "cmd-r" -> "⌘ R" for display.
+/// A pause-scroll modifier label: the macOS name on macOS, the PC name
+/// elsewhere.
+fn pause_label(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
+
+/// "secondary-r" -> "⌘ R" on macOS, "Ctrl R" elsewhere; "cmd-r" -> "⌘ R".
 fn format_key_binding(binding: &str) -> String {
+    let mac = cfg!(target_os = "macos");
     binding
         .split('-')
-        .map(|part| match part {
-            "cmd" => "⌘".to_string(),
-            "ctrl" | "control" => "⌃".to_string(),
-            "alt" | "option" => "⌥".to_string(),
-            "shift" => "⇧".to_string(),
-            key if key.len() == 1 => key.to_uppercase(),
-            key => key.to_string(),
+        .map(|part| {
+            if mac {
+                match part {
+                    "cmd" | "secondary" => return "⌘".to_string(),
+                    "ctrl" | "control" => return "⌃".to_string(),
+                    "alt" | "option" => return "⌥".to_string(),
+                    "shift" => return "⇧".to_string(),
+                    _ => {}
+                }
+            } else {
+                match part {
+                    "cmd" | "secondary" | "ctrl" | "control" => {
+                        return "Ctrl".to_string();
+                    }
+                    "alt" | "option" => return "Alt".to_string(),
+                    "shift" => return "Shift".to_string(),
+                    _ => {}
+                }
+            }
+            if part.len() == 1 {
+                part.to_uppercase()
+            } else {
+                part.to_string()
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -812,6 +875,7 @@ impl Render for SettingsWindow {
             Section::Chat => self.render_chat(cx),
             Section::Theme => self.render_theme(cx),
             Section::Shortcuts => self.render_shortcuts(cx),
+            Section::About => self.render_about(cx),
         };
         let titlebar = h_flex()
             .w_full()

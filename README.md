@@ -13,8 +13,6 @@ cp .env.example .env
 # then edit .env and set PURRLY_CLIENT_ID=<your client id>
 ```
 
-The value is read at build time by `build.rs` and baked into the binary, so it is only needed on the machine doing the build. `PURRLY_CLIENT_ID` already set in the environment takes precedence over `.env` (useful for CI). `.env` is gitignored — never commit it.
-
 ## Building
 
 Run from source:

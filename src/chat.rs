@@ -207,6 +207,8 @@ pub struct ChatTab {
     irc: Option<IrcClient>,
     /// Task forwarding live 7TV emote-set updates into the tab.
     seventv_task: Option<gpui_kit::Task<()>>,
+    /// Task applying background emote/badge cache refreshes to the tab.
+    refresh_task: Option<gpui_kit::Task<()>>,
     /// A recent-messages fetch is in flight for the current connection.
     recent_loading: bool,
     /// The message the next sent message replies to, if any.
@@ -251,6 +253,7 @@ impl ChatTab {
             role_known: false,
             irc: None,
             seventv_task: None,
+            refresh_task: None,
             recent_loading: false,
             reply_target: None,
             scroller_stale: false,
@@ -343,6 +346,11 @@ impl ChatTab {
     /// with it (messages that arrived before it loaded only had plain text).
     pub fn set_registry(&mut self, registry: EmoteRegistry, cx: &mut Context<Self>) {
         self.registry = registry;
+        self.rerender_lines(cx);
+    }
+
+    /// Re-renders every line after the registry changed.
+    fn rerender_lines(&mut self, cx: &mut Context<Self>) {
         for line in &mut self.lines {
             let rendered = to_line(&line.source, &self.registry);
             line.badges = rendered.badges;
@@ -350,6 +358,16 @@ impl ChatTab {
         }
         self.version = self.version.wrapping_add(1);
         cx.notify();
+    }
+
+    /// Merges the cached third-party emote and badge sets into the registry
+    /// and re-renders (used when a background refresh updates them).
+    fn refresh_cached_sets(&mut self, broadcaster_id: Option<&str>, cx: &mut Context<Self>) {
+        let sets = cached_third_party(broadcaster_id);
+        insert_sets(&mut self.registry, &sets);
+        self.cached_third_party = sets;
+        insert_cached_badges(&mut self.registry, broadcaster_id);
+        self.rerender_lines(cx);
     }
 
     /// Applies a live 7TV emote-set update: adds, removes or renames the
@@ -1343,6 +1361,16 @@ fn registry_from_third_party(sets: &ThirdPartySets) -> EmoteRegistry {
     registry
 }
 
+/// Inserts the cached Twitch badge sets (global and, when known, the
+/// channel's) into `registry` so badges render before the badge API call
+/// finishes.
+fn insert_cached_badges(registry: &mut EmoteRegistry, broadcaster_id: Option<&str>) {
+    registry.insert_badges(crate::emotes::cached_badges("global"));
+    if let Some(id) = broadcaster_id {
+        registry.insert_badges(crate::emotes::cached_badges(id));
+    }
+}
+
 /// The third-party (7TV / BTTV / FFZ) emote sets for `channel` as far as they
 /// are cached on disk: the global sets always, and the channel-scoped sets when
 /// `broadcaster_id` is known. Order: lowest priority first (FFZ, BTTV, 7TV),
@@ -1381,15 +1409,77 @@ pub fn start(
         tab.irc = Some(irc);
         tab.status = "connecting…".into();
         tab.me = login.as_ref().map(|l| l.to_lowercase());
-        // Install the disk-cached third-party emote sets right away, so
-        // recent messages render with emotes and emote autocomplete works
-        // before any network call finishes. The channel-scoped sets are only
-        // usable once the broadcaster id is known.
-        if tab.cached_third_party.2.is_empty() {
-            tab.cached_third_party = cached_third_party(tab.broadcaster_id.as_deref());
+        // Install the disk-cached third-party emote sets and badges right
+        // away, so recent messages render with emotes and emote autocomplete
+        // works before any network call finishes. Reading the cached JSON
+        // sets is done on a background thread so it does not block the first
+        // frame (the sets can total several megabytes). The channel-scoped
+        // sets need the broadcaster id; it is remembered from the previous
+        // run so they load from cache before the user-by-login call returns.
+        if !tab.cached_third_party.2.is_empty() {
+            let mut cached = registry_from_third_party(&tab.cached_third_party);
+            insert_cached_badges(&mut cached, tab.broadcaster_id.as_deref());
+            tab.set_registry(cached, cx);
+        } else {
+            let broadcaster_id = tab
+                .broadcaster_id
+                .clone()
+                .or_else(|| crate::config::channel_id(&tab.login));
+            cx.spawn(async move |weak, cx| {
+                let sets = smol::unblock(move || {
+                    let sets = cached_third_party(broadcaster_id.as_deref());
+                    let mut registry = registry_from_third_party(&sets);
+                    insert_cached_badges(&mut registry, broadcaster_id.as_deref());
+                    (sets, registry)
+                })
+                .await;
+                cx.update(|cx| {
+                    if let Some(tab) = weak.upgrade() {
+                        tab.update(cx, |tab, cx| {
+                            if tab.cached_third_party.2.is_empty() {
+                                tab.cached_third_party = sets.0;
+                                tab.set_registry(sets.1, cx);
+                            }
+                        });
+                    }
+                });
+            })
+            .detach();
         }
-        let cached = registry_from_third_party(&tab.cached_third_party);
-        tab.set_registry(cached, cx);
+
+        // Re-install cached emote/badge sets when a background refresh lands
+        // (the startup check for new emotes), so they appear without a restart.
+        if tab.refresh_task.is_none() {
+            let refreshed = crate::emotes::on_cache_refreshed();
+            let task = cx.spawn(async move |weak, cx| {
+                while let Ok(file) = refreshed.recv().await {
+                    let Some(tab) = weak.upgrade() else { break };
+                    let broadcaster_id = tab.read_with(cx, |t, _| {
+                        t.broadcaster_id
+                            .clone()
+                            .or_else(|| crate::config::channel_id(&t.login))
+                    });
+                    // Only the sets relevant to this tab need re-applying.
+                    let relevant = matches!(
+                        file.as_str(),
+                        "ffz_global.json" | "bttv_global.json" | "7tv_global.json"
+                            | "global.badges.json"
+                    ) || broadcaster_id.as_deref().is_some_and(|id| {
+                        file == format!("ffz_room_{id}.json")
+                            || file == format!("bttv_user_{id}.json")
+                            || file == format!("7tv_user_{id}.json")
+                            || file == format!("{id}.badges.json")
+                    });
+                    if !relevant {
+                        continue;
+                    }
+                    tab.update(cx, |tab, cx| {
+                        tab.refresh_cached_sets(broadcaster_id.as_deref(), cx)
+                    });
+                }
+            });
+            tab.refresh_task = Some(task);
+        }
 
         // Load channel id, emotes and badges in the background once connected.
         if let Some(token) = token.clone()
@@ -1432,27 +1522,36 @@ pub fn start(
                         ]
                     },
                     async {
+                        let channel_id = broadcaster_id.clone();
+                        let helix_g = helix.clone();
+                        let helix_c = helix.clone();
+                        let bc = broadcaster_id.clone();
                         let (global, channel_b) = futures::join!(
-                            helix.global_badges(),
-                            helix.channel_badges(&broadcaster_id),
+                            crate::emotes::load_badges("global", move || async move {
+                                helix_g.global_badges().await
+                            }),
+                            crate::emotes::load_badges(&channel_id, move || async move {
+                                helix_c.channel_badges(&bc).await
+                            }),
                         );
                         [global.unwrap_or_default(), channel_b.unwrap_or_default()]
                     },
                 );
 
-                // Global and channel-scoped third-party fetches run
+                // Global and channel-scoped third-party fetches all run
                 // concurrently; fresh cache hits return at once.
-                let (ch_ffz, ch_bttv, ch_seven) = futures::join!(
+                let (ch_ffz, ch_bttv, ch_seven, g_ffz, g_bttv, g_seven) = futures::join!(
                     crate::ffz::channel_emotes(&http, &broadcaster_id),
                     crate::bttv::channel_emotes(&http, &broadcaster_id),
                     crate::seventv::channel_emotes(&http, &broadcaster_id),
+                    crate::ffz::global_emotes(&http),
+                    crate::bttv::global_emotes(&http),
+                    crate::seventv::global_emotes(&http),
                 );
                 let mut sets = (
-                    crate::ffz::global_emotes(&http).await.unwrap_or_default(),
-                    crate::bttv::global_emotes(&http).await.unwrap_or_default(),
-                    crate::seventv::global_emotes(&http)
-                        .await
-                        .unwrap_or_default(),
+                    g_ffz.unwrap_or_default(),
+                    g_bttv.unwrap_or_default(),
+                    g_seven.unwrap_or_default(),
                 );
                 sets.0.extend(ch_ffz.unwrap_or_default());
                 sets.1.extend(ch_bttv.unwrap_or_default());
@@ -1487,6 +1586,20 @@ pub fn start(
                             tab.set_registry(registry, cx);
                             tab.cached_third_party = sets;
                             tab.broadcaster_id = Some(broadcaster_id.clone());
+                            let changed =
+                                crate::config::channel_id(&tab.login).as_deref()
+                                    != Some(broadcaster_id.as_str());
+                            crate::config::remember_channel_id(&tab.login, &broadcaster_id);
+                            if changed {
+                                // Persist the remembered id (so the next start
+                                // can load the channel's cached sets offline).
+                                let mut config = crate::config::Config::read_file();
+                                config.channel_ids.insert(
+                                    tab.login.clone(),
+                                    broadcaster_id.clone(),
+                                );
+                                config.save();
+                            }
                             cx.emit(ChatTabEvent::ChannelLoaded);
                             if !seven_sets.is_empty() && tab.seventv_task.is_none() {
                                 let set_ids: Vec<String> =

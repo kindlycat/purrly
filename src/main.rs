@@ -108,8 +108,15 @@ fn main() {
             // be resolved with the platform OS, so these are loaded with
             // `KeyBinding::load` (unlike `new`, which rejects `secondary`).
             const TAB_KEYS: [&str; 9] = [
-                "secondary-1", "secondary-2", "secondary-3", "secondary-4", "secondary-5",
-                "secondary-6", "secondary-7", "secondary-8", "secondary-9",
+                "secondary-1",
+                "secondary-2",
+                "secondary-3",
+                "secondary-4",
+                "secondary-5",
+                "secondary-6",
+                "secondary-7",
+                "secondary-8",
+                "secondary-9",
             ];
             // Ctrl+F5 re-downloads emote data and images.
             // Tab / Shift-Tab must not move focus between elements: the
@@ -232,9 +239,8 @@ fn load_binding(
     context: Option<&str>,
     cx: &gpui_kit::App,
 ) -> KeyBinding {
-    let predicate = context.map(|c| {
-        std::rc::Rc::new(gpui_kit::KeyBindingContextPredicate::parse(c).unwrap())
-    });
+    let predicate =
+        context.map(|c| std::rc::Rc::new(gpui_kit::KeyBindingContextPredicate::parse(c).unwrap()));
     KeyBinding::load(keystrokes, action, predicate, false, None, cx)
         .unwrap_or_else(|e| panic!("invalid key binding {keystrokes:?}: {e:?}"))
 }

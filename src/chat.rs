@@ -1462,7 +1462,9 @@ pub fn start(
                     // Only the sets relevant to this tab need re-applying.
                     let relevant = matches!(
                         file.as_str(),
-                        "ffz_global.json" | "bttv_global.json" | "7tv_global.json"
+                        "ffz_global.json"
+                            | "bttv_global.json"
+                            | "7tv_global.json"
                             | "global.badges.json"
                     ) || broadcaster_id.as_deref().is_some_and(|id| {
                         file == format!("ffz_room_{id}.json")
@@ -1586,18 +1588,16 @@ pub fn start(
                             tab.set_registry(registry, cx);
                             tab.cached_third_party = sets;
                             tab.broadcaster_id = Some(broadcaster_id.clone());
-                            let changed =
-                                crate::config::channel_id(&tab.login).as_deref()
-                                    != Some(broadcaster_id.as_str());
+                            let changed = crate::config::channel_id(&tab.login).as_deref()
+                                != Some(broadcaster_id.as_str());
                             crate::config::remember_channel_id(&tab.login, &broadcaster_id);
                             if changed {
                                 // Persist the remembered id (so the next start
                                 // can load the channel's cached sets offline).
                                 let mut config = crate::config::Config::read_file();
-                                config.channel_ids.insert(
-                                    tab.login.clone(),
-                                    broadcaster_id.clone(),
-                                );
+                                config
+                                    .channel_ids
+                                    .insert(tab.login.clone(), broadcaster_id.clone());
                                 config.save();
                             }
                             cx.emit(ChatTabEvent::ChannelLoaded);

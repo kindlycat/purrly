@@ -1692,7 +1692,11 @@ impl App {
         let double = self.last_tab_click.as_ref().is_some_and(|(t, l)| {
             *l == login && now.duration_since(*t) < std::time::Duration::from_millis(400)
         });
-        self.last_tab_click = if double { None } else { Some((now, login.clone())) };
+        self.last_tab_click = if double {
+            None
+        } else {
+            Some((now, login.clone()))
+        };
         if double {
             cx.open_url(&format!("https://www.twitch.tv/{login}"));
             return;

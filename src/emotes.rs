@@ -215,10 +215,7 @@ pub fn write_badges(file_name: &str, sets: &[crate::twitch::BadgeSet]) {
 
 /// Returns the badge sets: the cached copy immediately when present,
 /// refreshing in the background when stale (same scheme as emote sets).
-pub async fn load_badges<F, Fut>(
-    file_name: &str,
-    fetch: F,
-) -> Result<Vec<crate::twitch::BadgeSet>>
+pub async fn load_badges<F, Fut>(file_name: &str, fetch: F) -> Result<Vec<crate::twitch::BadgeSet>>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<Vec<crate::twitch::BadgeSet>>> + Send + 'static,
@@ -362,16 +359,19 @@ fn resolved_images() -> &'static std::sync::Mutex<std::collections::HashMap<Stri
 /// Scanned once in the background: a single directory read instead of one
 /// `stat` per emote on the UI thread at first paint.
 fn cached_image_names() -> &'static std::sync::Mutex<Option<std::collections::HashSet<String>>> {
-    static NAMES: std::sync::OnceLock<
-        std::sync::Mutex<Option<std::collections::HashSet<String>>>,
-    > = std::sync::OnceLock::new();
+    static NAMES: std::sync::OnceLock<std::sync::Mutex<Option<std::collections::HashSet<String>>>> =
+        std::sync::OnceLock::new();
     NAMES.get_or_init(|| std::sync::Mutex::new(None))
 }
 
 /// Scans the emote image cache directory in the background so the first
 /// rendered frame does not touch the filesystem per emote.
 pub fn warm_image_cache() {
-    if cached_image_names().lock().map(|g| g.is_some()).unwrap_or(true) {
+    if cached_image_names()
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(true)
+    {
         return;
     }
     std::thread::spawn(|| {
@@ -408,9 +408,7 @@ pub fn image_source(url: &str, cx: &mut gpui_kit::App) -> gpui_kit::ImageSource 
     // the scan finishes. Look up by name under the lock (no big clone).
     let file_name = path.file_name().and_then(|n| n.to_str());
     let on_disk = match cached_image_names().lock().ok() {
-        Some(guard) if guard.is_some() => {
-            guard.as_ref().unwrap().contains(file_name.unwrap_or(""))
-        }
+        Some(guard) if guard.is_some() => guard.as_ref().unwrap().contains(file_name.unwrap_or("")),
         _ => path.exists(),
     };
     if on_disk {

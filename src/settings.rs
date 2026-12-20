@@ -737,8 +737,7 @@ impl SettingsWindow {
             .items_center()
             .child(
                 gpui::img(gpui::ImageSource::from(
-                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("assets/icon.png"),
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png"),
                 ))
                 .w(px(128.0))
                 .h(px(128.0)),
@@ -747,10 +746,7 @@ impl SettingsWindow {
                 div()
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(concat!(
-                        "Purrly ",
-                        env!("CARGO_PKG_VERSION")
-                    )),
+                    .child(concat!("Purrly ", env!("CARGO_PKG_VERSION"))),
             )
             .child(
                 Link::new("about-github")

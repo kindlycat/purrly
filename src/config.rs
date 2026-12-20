@@ -1,0 +1,358 @@
+//! Persistent app config stored in ~/Library/Application Support/Purrly.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::oauth::Tokens;
+
+/// Saved window position and size, in logical pixels (top-left origin).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// User-adjustable appearance and behaviour settings (the settings window).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    /// Chat message font family (`None`: the app's default).
+    #[serde(default)]
+    pub font_family: Option<String>,
+    /// Chat message font size, in logical pixels.
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    /// Alternate message row backgrounds.
+    #[serde(default = "default_true")]
+    pub alternating_rows: bool,
+    /// A thin separator between messages.
+    #[serde(default = "default_true")]
+    pub message_separators: bool,
+    /// Tint messages that mention the signed-in user, and with which colour.
+    #[serde(default = "default_highlight_mentions")]
+    pub highlight_mentions: bool,
+    #[serde(default = "default_mention_color")]
+    pub mention_color: String,
+    /// Tint the signed-in user's own messages, and with which colour.
+    #[serde(default = "default_highlight_own")]
+    pub highlight_own: bool,
+    #[serde(default = "default_own_color")]
+    pub own_color: String,
+    /// Show image previews below messages.
+    #[serde(default = "default_true")]
+    pub preview_images: bool,
+    /// Show clip cards below messages.
+    #[serde(default = "default_true")]
+    pub preview_clips: bool,
+    /// Chat lines kept per tab.
+    #[serde(default = "default_scrollback")]
+    pub scrollback_lines: usize,
+    /// Shortcut that opens the recent-mentions reply list.
+    #[serde(default = "default_reply_shortcut")]
+    pub shortcut_reply: String,
+    /// Shortcut that opens/closes the mentions archive.
+    #[serde(default = "default_mentions_shortcut")]
+    pub shortcut_mentions: String,
+    /// Modifier that pauses auto-scrolling while held: "option", "cmd",
+    /// "control" or "shift".
+    #[serde(default = "default_pause_scroll_modifier")]
+    pub pause_scroll_modifier: String,
+    /// Show @mentions in the mentioned user's chat colour (otherwise in the
+    /// ordinary message colour).
+    #[serde(default = "default_true")]
+    pub mention_username_colors: bool,
+    /// Show the time of day before each message.
+    #[serde(default = "default_true")]
+    pub show_timestamp: bool,
+    /// Where the channel tabs live: "top" (a single horizontal strip in the
+    /// title bar), "top_wrapped" (wrapping rows of tabs below a row of app
+    /// buttons), "left" or "right" (a vertical sidebar).
+    #[serde(default = "default_tab_bar_position")]
+    pub tab_bar_position: String,
+    /// Colour overrides for the app theme (`None`: the bundled palette).
+    #[serde(default)]
+    pub theme: ThemeOverrides,
+}
+
+/// Theme colour overrides (`#rrggbb` each; `None` keeps the bundled
+/// Catppuccin Frappé colour for that slot).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThemeOverrides {
+    pub background: Option<String>,
+    pub foreground: Option<String>,
+    pub muted_foreground: Option<String>,
+    pub border: Option<String>,
+    pub link: Option<String>,
+    pub tab_bar: Option<String>,
+    pub tab_active: Option<String>,
+    pub tab_active_foreground: Option<String>,
+    pub sidebar: Option<String>,
+    pub accent: Option<String>,
+    pub accent_foreground: Option<String>,
+    pub secondary: Option<String>,
+    pub input: Option<String>,
+    pub selection: Option<String>,
+    pub danger: Option<String>,
+    /// Tab text when the tab has unread mentions (defaults to `danger`).
+    pub tab_mention: Option<String>,
+}
+
+impl ThemeOverrides {
+    /// (label, override value, apply) for every configurable slot.
+    pub fn slots_mut(&mut self) -> Vec<(&'static str, &'static str, &mut Option<String>)> {
+        vec![
+            ("background", "Background", &mut self.background),
+            ("foreground", "Text (chat text)", &mut self.foreground),
+            ("muted_foreground", "Muted text", &mut self.muted_foreground),
+            ("border", "Border", &mut self.border),
+            ("link", "Link", &mut self.link),
+            ("tab_bar", "Tab bar background", &mut self.tab_bar),
+            ("tab_active", "Active tab background", &mut self.tab_active),
+            (
+                "tab_active_foreground",
+                "Active tab text",
+                &mut self.tab_active_foreground,
+            ),
+            ("sidebar", "Sidebar background", &mut self.sidebar),
+            ("accent", "Accent", &mut self.accent),
+            (
+                "accent_foreground",
+                "Accent text",
+                &mut self.accent_foreground,
+            ),
+            ("secondary", "Secondary", &mut self.secondary),
+            ("input", "Input background", &mut self.input),
+            ("selection", "Selection", &mut self.selection),
+            ("danger", "Danger", &mut self.danger),
+            ("tab_mention", "Tab with mention", &mut self.tab_mention),
+        ]
+    }
+
+    /// The override for a slot by name.
+    pub fn get(&self, slot: &str) -> Option<&str> {
+        let v = match slot {
+            "background" => &self.background,
+            "foreground" => &self.foreground,
+            "muted_foreground" => &self.muted_foreground,
+            "border" => &self.border,
+            "link" => &self.link,
+            "tab_bar" => &self.tab_bar,
+            "tab_active" => &self.tab_active,
+            "tab_active_foreground" => &self.tab_active_foreground,
+            "sidebar" => &self.sidebar,
+            "accent" => &self.accent,
+            "accent_foreground" => &self.accent_foreground,
+            "secondary" => &self.secondary,
+            "input" => &self.input,
+            "selection" => &self.selection,
+            "danger" => &self.danger,
+            "tab_mention" => &self.tab_mention,
+            _ => return None,
+        };
+        v.as_deref()
+    }
+
+    /// Sets the override for a slot by name (`None` clears it).
+    pub fn set(&mut self, slot: &str, value: Option<String>) {
+        let target = match slot {
+            "background" => &mut self.background,
+            "foreground" => &mut self.foreground,
+            "muted_foreground" => &mut self.muted_foreground,
+            "border" => &mut self.border,
+            "link" => &mut self.link,
+            "tab_bar" => &mut self.tab_bar,
+            "tab_active" => &mut self.tab_active,
+            "tab_active_foreground" => &mut self.tab_active_foreground,
+            "sidebar" => &mut self.sidebar,
+            "accent" => &mut self.accent,
+            "accent_foreground" => &mut self.accent_foreground,
+            "secondary" => &mut self.secondary,
+            "input" => &mut self.input,
+            "selection" => &mut self.selection,
+            "danger" => &mut self.danger,
+            "tab_mention" => &mut self.tab_mention,
+            _ => return,
+        };
+        *target = value;
+    }
+}
+
+fn default_font_size() -> f32 {
+    15.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_highlight_mentions() -> bool {
+    true
+}
+fn default_mention_color() -> String {
+    "#e78284".to_string()
+}
+fn default_highlight_own() -> bool {
+    true
+}
+fn default_own_color() -> String {
+    "#a6d189".to_string()
+}
+fn default_scrollback() -> usize {
+    1000
+}
+fn default_reply_shortcut() -> String {
+    "cmd-r".to_string()
+}
+fn default_mentions_shortcut() -> String {
+    "cmd-m".to_string()
+}
+fn default_pause_scroll_modifier() -> String {
+    "option".to_string()
+}
+fn default_tab_bar_position() -> String {
+    "top".to_string()
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            font_family: None,
+            font_size: default_font_size(),
+            alternating_rows: true,
+            message_separators: true,
+            highlight_mentions: default_highlight_mentions(),
+            mention_color: default_mention_color(),
+            highlight_own: default_highlight_own(),
+            own_color: default_own_color(),
+            preview_images: true,
+            preview_clips: true,
+            scrollback_lines: default_scrollback(),
+            shortcut_reply: default_reply_shortcut(),
+            shortcut_mentions: default_mentions_shortcut(),
+            pause_scroll_modifier: default_pause_scroll_modifier(),
+            mention_username_colors: true,
+            show_timestamp: true,
+            tab_bar_position: default_tab_bar_position(),
+            theme: ThemeOverrides::default(),
+        }
+    }
+}
+
+fn settings_cell() -> &'static std::sync::RwLock<Settings> {
+    static SETTINGS: std::sync::OnceLock<std::sync::RwLock<Settings>> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(|| std::sync::RwLock::new(Settings::default()))
+}
+
+/// The current settings, shared app-wide so rendering code can read them
+/// without threading the config through every call.
+pub fn settings() -> Settings {
+    settings_cell()
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
+
+/// Replaces the shared settings (after loading or changing them).
+pub fn set_settings(settings: Settings) {
+    if let Ok(mut guard) = settings_cell().write() {
+        *guard = settings;
+    }
+}
+
+/// Parses a `#rrggbb` (or `rrggbb`) colour; `None` when malformed.
+pub fn parse_hex_color(hex: &str) -> Option<gpui_kit::Hsla> {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some(gpui_kit::Hsla::from(gpui_kit::rgb(value | 0xff00_0000)))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub tokens: Option<Tokens>,
+    #[serde(default)]
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub last_channel: Option<String>,
+    #[serde(default)]
+    pub login: Option<String>,
+    /// The account's Twitch display name (for showing our own messages).
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Window position and size from the last run.
+    #[serde(default)]
+    pub window: Option<WindowGeometry>,
+    /// Appearance and behaviour settings.
+    #[serde(default)]
+    pub settings: Settings,
+}
+
+/// Moves data saved under the app's previous name (`poglet`) to the current
+/// location (`Purrly`), so login, channels, window geometry and emote caches
+/// carry over.
+pub fn migrate_legacy_data() {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library/Application Support");
+    let current = base.join("Purrly");
+    let legacy = base.join("poglet");
+    if !current.exists() && legacy.exists() {
+        let _ = std::fs::rename(&legacy, &current);
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    let dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library/Application Support/Purrly");
+    dir.join("config.json")
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let config = Self::read_file();
+        set_settings(config.settings.clone());
+        config
+    }
+
+    /// Reads the config file without touching the shared settings.
+    pub fn read_file() -> Self {
+        let path = config_path();
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let path = config_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Settings are owned by the settings window (it saves them straight
+        // to the file and updates the shared copy). A long-lived `Config`
+        // (the chat window's) would otherwise write back the settings it
+        // loaded at startup and undo changes made since.
+        let mut config = self.clone();
+        config.settings = settings();
+        if let Ok(json) = serde_json::to_vec_pretty(&config) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+
+    pub fn add_channel(&mut self, login: &str) {
+        let login = login.trim().trim_start_matches('#').to_lowercase();
+        if login.is_empty() {
+            return;
+        }
+        if !self.channels.contains(&login) {
+            self.channels.push(login.clone());
+        }
+        self.last_channel = Some(login);
+    }
+}

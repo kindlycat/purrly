@@ -1,0 +1,663 @@
+//! Autocomplete for the message input: typing `@` followed by the start of a
+//! nickname opens a popup listing matching names seen in the channel's chat
+//! messages; typing `:` followed by the start of an emote name lists matching
+//! emotes. Pressing Tab on a plain word being typed opens the emote popup for
+//! that word. Up/Down select, Enter or Tab completes, Esc closes.
+
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui_kit::component::input::{InlineToken, InputState};
+use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
+use gpui_kit::component::{IndexPath, h_flex};
+use gpui_kit::*;
+
+/// Height of a reply-to-mention list row (fits an emote atom).
+const MENTION_ROW_HEIGHT: f32 = 30.0;
+
+/// What kind of token the popup is completing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TokenKind {
+    /// `@nickname`
+    Mention,
+    /// `:emote`
+    Emote,
+    /// A bare word, matched against emote names (popup opened with Tab).
+    BareEmote,
+}
+
+/// The word being typed at the end of `text`, if it is a plain word (no
+/// `@`/`:` prefix and no trailing whitespace).
+pub fn bare_word(text: &str) -> Option<&str> {
+    if text.is_empty() || text.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let word_start = text
+        .rfind(|c: char| c.is_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let word = &text[word_start..];
+    if word.is_empty() || word.starts_with('@') || word.starts_with(':') {
+        None
+    } else {
+        Some(word)
+    }
+}
+
+/// The word just before a trailing run of whitespace, with its byte range:
+/// `"foo Kappa "` → `(Some(4..9), "Kappa")`. `None` when the text does not
+/// end in whitespace or has no word before it.
+pub fn word_before_trailing_space(text: &str) -> Option<(Range<usize>, &str)> {
+    let trimmed_len = text.trim_end().len();
+    if trimmed_len == text.len() {
+        return None;
+    }
+    let word_start = text[..trimmed_len]
+        .rfind(|c: char| c.is_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let word = &text[word_start..trimmed_len];
+    (!word.is_empty()).then_some((word_start..trimmed_len, word))
+}
+
+/// Every whitespace-delimited word in `text` that names an emote (per
+/// `is_emote`), with its byte range: `"hi Kappa there Kappa"` →
+/// `(4..9, "Kappa")`, `(16..21, "Kappa")`. Used to turn pasted words into
+/// emote tokens.
+pub fn emote_words<'a>(
+    text: &'a str,
+    is_emote: &impl Fn(&str) -> bool,
+) -> Vec<(Range<usize>, &'a str)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        if c.is_whitespace() {
+            if let Some(s) = start.take() {
+                let word = &text[s..i];
+                if is_emote(word) {
+                    out.push((s..i, word));
+                }
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        let word = &text[s..];
+        if is_emote(word) {
+            out.push((s..text.len(), word));
+        }
+    }
+    out
+}
+
+/// Every `@name` mention in `text` (a `@` followed by letters, digits or
+/// underscores), with the range of the `@name` part and the name without the
+/// `@`: `"hi @alice, @bob"` → `(3..9, "alice")`, `(11..15, "bob")`. Any
+/// punctuation after the name stays outside the range. Used to turn pasted
+/// mentions into mention tokens.
+pub fn mention_words(text: &str) -> Vec<(Range<usize>, &str)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(at) = text[i..].find('@') {
+        let start = i + at;
+        // Like chat, `@` starts a mention only at a word boundary (not in
+        // `foo@bar` or an email address).
+        if start > 0 && !text[..start].ends_with(char::is_whitespace) {
+            i = start + 1;
+            continue;
+        }
+        let rest = &text[start + 1..];
+        let len = rest
+            .char_indices()
+            .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        if len > 0 {
+            out.push((start..start + 1 + len, &rest[..len]));
+        }
+        i = start + 1 + len;
+    }
+    out
+}
+
+/// Extracts the token being typed at the end of `text`: if the text ends with
+/// `@word` or `:word` (word not containing whitespace), returns the kind and
+/// the prefix — possibly empty for a lone `@` / `:`.
+pub fn token_prefix(text: &str) -> Option<(TokenKind, &str)> {
+    let trimmed = text.trim_end();
+    let word_start = trimmed
+        .rfind(|c: char| c.is_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let word = &trimmed[word_start..];
+    if let Some(rest) = word.strip_prefix('@') {
+        if rest.contains('@') || rest.contains(char::is_whitespace) {
+            return None;
+        }
+        return Some((TokenKind::Mention, rest));
+    }
+    if let Some(rest) = word.strip_prefix(':') {
+        if rest.contains(':') || rest.contains(char::is_whitespace) {
+            return None;
+        }
+        return Some((TokenKind::Emote, rest));
+    }
+    None
+}
+
+/// The byte range of the trailing token in `text` that `kind` would replace:
+/// the `@prefix` word for a mention, the `:prefix` word for an emote, or the
+/// bare word for a bare emote. `None` when the trailing word is not of that
+/// kind.
+pub fn token_range(text: &str, kind: TokenKind) -> Option<Range<usize>> {
+    let trimmed_len = text.trim_end().len();
+    let word_start = text[..trimmed_len]
+        .rfind(|c: char| c.is_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let word = &text[word_start..trimmed_len];
+    let ok = match kind {
+        TokenKind::Emote => word.starts_with(':'),
+        TokenKind::BareEmote => {
+            !word.is_empty() && !word.starts_with('@') && !word.starts_with(':')
+        }
+        TokenKind::Mention => word.starts_with('@'),
+    };
+    (ok && !word.is_empty()).then_some(word_start..trimmed_len)
+}
+
+/// Applies a completion to the input. Emote completions become an atomic
+/// inline token whose text is the emote name (drawn as the emote image);
+/// mention completions become an atomic token `@name` (drawn in the user's
+/// chat colour). Everything is followed by a space. Returns whether the input
+/// changed.
+pub fn apply_completion(
+    input: &Entity<InputState>,
+    value: &str,
+    kind: TokenKind,
+    name: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some(range) = token_range(value, kind) else {
+        return false;
+    };
+    let token = match kind {
+        TokenKind::Emote | TokenKind::BareEmote => {
+            InlineToken::new(name.to_string(), name.to_string())
+        }
+        TokenKind::Mention => InlineToken::new(format!("mention:{name}"), format!("@{name}")),
+    };
+    let replaced = input.update(cx, |input, cx| {
+        input
+            .replace_range_with_token(range.clone(), token, window, cx)
+            .is_ok()
+    });
+    if replaced {
+        // A trailing space separates the token from the next word.
+        input.update(cx, |input, cx| input.insert(" ", window, cx));
+        return true;
+    }
+    // Fallback plain-text completion: replace only the trailing token, in
+    // place. `set_value` would drop the input's other inline tokens along
+    // with their ranges.
+    let replacement = match kind {
+        TokenKind::Mention => format!("@{name} "),
+        _ => format!("{name} "),
+    };
+    input.update(cx, |input, cx| {
+        input.set_selected_range(range, cx);
+        input.replace(replacement, window, cx);
+    });
+    true
+}
+
+/// Supplies the autocomplete candidates for the active tab.
+pub type CandidatesFn = Rc<dyn Fn(&App) -> Vec<String>>;
+
+/// A message mentioning the signed-in user, listed by the reply-to-mention
+/// autocomplete (opened with Cmd+R).
+#[derive(Clone, Debug)]
+pub struct MentionItem {
+    pub id: String,
+    pub display_name: String,
+    pub text: String,
+}
+
+/// Called when a mention is picked to reply to.
+pub type MentionPickedFn = Rc<dyn Fn(&mut App, MentionItem)>;
+
+/// Renders a mention list row as a full styled message (badges, colours,
+/// emotes).
+pub type MentionRowFn = Rc<dyn Fn(&mut App, &MentionItem) -> AnyElement>;
+
+/// Resolves an emote name to its image source and display size for the
+/// autocomplete rows.
+pub type EmoteImageFn = Rc<dyn Fn(&mut App, &str) -> Option<(ImageSource, Size<Pixels>)>>;
+
+/// Resolves a user's chat colour (ready to draw on the popup background) for
+/// the user autocomplete rows.
+pub type UserColorFn = Rc<dyn Fn(&App, &str) -> Option<Hsla>>;
+
+pub struct NickDelegate {
+    input: Entity<InputState>,
+    nicknames: CandidatesFn,
+    emotes: CandidatesFn,
+    emote_image: EmoteImageFn,
+    user_color: UserColorFn,
+    mention_row: MentionRowFn,
+    on_mention_picked: MentionPickedFn,
+    items: Vec<String>,
+    kind: Option<TokenKind>,
+    selected: Option<IndexPath>,
+    /// The plain word (as it was when Tab was pressed) the emote popup was
+    /// opened for; the trailing word keeps matching emote names while it is
+    /// still that same word being edited.
+    bare_seed: Option<String>,
+    /// The reply-to-mention list is showing (Cmd+R).
+    mentions_mode: bool,
+    mention_items: Vec<MentionItem>,
+    /// The input text when the mention list was opened; editing it closes
+    /// the list.
+    mentions_open_value: String,
+}
+
+impl NickDelegate {
+    pub fn new(
+        input: Entity<InputState>,
+        nicknames: CandidatesFn,
+        emotes: CandidatesFn,
+        emote_image: EmoteImageFn,
+        user_color: UserColorFn,
+        mention_row: MentionRowFn,
+        on_mention_picked: MentionPickedFn,
+    ) -> Self {
+        Self {
+            input,
+            nicknames,
+            emotes,
+            emote_image,
+            user_color,
+            mention_row,
+            on_mention_picked,
+            items: Vec::new(),
+            kind: None,
+            selected: None,
+            bare_seed: None,
+            mentions_mode: false,
+            mention_items: Vec::new(),
+            mentions_open_value: String::new(),
+        }
+    }
+
+    /// Completes the input's trailing token with the delegate's item at `ix`
+    /// (or the first item).
+    fn complete(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut App) {
+        let Some(kind) = self.kind else { return };
+        let ix = ix.or(if self.items.is_empty() { None } else { Some(0) });
+        let Some(name) = ix.and_then(|i| self.items.get(i)).cloned() else {
+            return;
+        };
+        let value = self.input.read(cx).value().to_string();
+        apply_completion(&self.input, &value, kind, &name, window, cx);
+    }
+
+    /// Number of current matches.
+    pub fn len(&self) -> usize {
+        if self.mentions_mode {
+            return self.mention_items.len();
+        }
+        self.items.len()
+    }
+
+    /// Whether the popup has anything to offer for the input's current text.
+    pub fn is_active(&self, value: &str) -> bool {
+        if self.mentions_mode {
+            return true;
+        }
+        if value.ends_with(char::is_whitespace) {
+            return false;
+        }
+        if token_prefix(value).is_some() {
+            return true;
+        }
+        self.bare_word_in(value).is_some()
+    }
+
+    /// The trailing plain word of `value`, when the bare-emote popup was
+    /// opened for it (or for a word it is still being edited from).
+    fn bare_word_in<'a>(&self, value: &'a str) -> Option<&'a str> {
+        let seed = self.bare_seed.as_deref()?;
+        let word = bare_word(value)?;
+        (word.starts_with(seed) || seed.starts_with(word)).then_some(word)
+    }
+
+    /// Opens the emote autocomplete for the plain word at the end of `value`
+    /// (Tab pressed on a word being typed).
+    pub fn begin_bare_emote(&mut self, value: &str, cx: &App) -> bool {
+        let Some(word) = bare_word(value) else {
+            return false;
+        };
+        self.bare_seed = Some(word.to_string());
+        self.kind = Some(TokenKind::BareEmote);
+        self.items = emote_matches(&self.emotes, word, cx);
+        self.selected = None;
+        !self.items.is_empty()
+    }
+
+    /// Ends any bare-word emote completion (e.g. after it was accepted).
+    pub fn clear_bare(&mut self) {
+        self.bare_seed = None;
+    }
+
+    /// Opens the reply-to-mention list with `items` (the latest messages
+    /// mentioning the signed-in user). Returns whether there is anything to
+    /// show.
+    pub fn begin_mentions(&mut self, items: Vec<MentionItem>, cx: &App) -> bool {
+        self.mention_items = items;
+        self.mentions_open_value = self.input.read(cx).value().to_string();
+        self.mentions_mode = !self.mention_items.is_empty();
+        self.items.clear();
+        self.kind = None;
+        self.bare_seed = None;
+        self.selected = None;
+        self.mentions_mode
+    }
+
+    fn clear_mentions(&mut self) {
+        self.mentions_mode = false;
+        self.mention_items.clear();
+        self.mentions_open_value.clear();
+    }
+
+    /// Rows the popup should show for the input's current text: none when the
+    /// popup is inactive or the input changed since the mentions were opened.
+    pub fn visible_count(&self, cx: &App) -> usize {
+        if self.mentions_mode {
+            if self.input.read(cx).value() != self.mentions_open_value {
+                return 0;
+            }
+            return self.mention_items.len();
+        }
+        // The popup searches with the trimmed input text, so a trailing space
+        // is invisible to `perform_search`. Hide the popup once the token is
+        // no longer being typed (e.g. "@ki " / ":Kap " finished).
+        let value = self.input.read(cx).value();
+        if !self.is_active(&value) {
+            return 0;
+        }
+        self.items.len()
+    }
+
+    /// The name the user would accept: the selected row, or the first match.
+    pub fn target(&self) -> Option<(TokenKind, String)> {
+        let kind = self.kind?;
+        let ix = self
+            .selected
+            .map(|ix| ix.row)
+            .filter(|row| *row < self.items.len())
+            .or(if self.items.is_empty() { None } else { Some(0) });
+        ix.and_then(|i| self.items.get(i).cloned())
+            .map(|name| (kind, name))
+    }
+}
+
+impl ListDelegate for NickDelegate {
+    type Item = ListItem;
+
+    fn perform_search(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Task<()> {
+        self.selected = None;
+        if self.mentions_mode {
+            // The mention list is fixed (the latest mentions); it only ends
+            // when the input text changes or a row is accepted.
+            if self.input.read(cx).value() == self.mentions_open_value {
+                cx.notify();
+                let has_items = !self.mention_items.is_empty();
+                return cx.spawn_in(window, async move |list, cx| {
+                    if !has_items {
+                        return;
+                    }
+                    let _ = list.update_in(cx, |list, window, cx| {
+                        list.set_selected_index(Some(IndexPath::default()), window, cx);
+                    });
+                });
+            }
+            self.clear_mentions();
+        }
+        let raw = self.input.read(cx).value().to_string();
+        let token = match token_prefix(query) {
+            Some((kind, prefix)) => {
+                // A prefixed token takes over from a bare-word completion.
+                self.bare_seed = None;
+                self.kind = Some(kind);
+                Some((kind, prefix.to_string()))
+            }
+            None => match self.bare_word_in(&raw) {
+                Some(word) => {
+                    self.kind = Some(TokenKind::BareEmote);
+                    Some((TokenKind::BareEmote, word.to_string()))
+                }
+                None => {
+                    // Typed past the word the bare-emote popup was for.
+                    self.bare_seed = None;
+                    self.kind = None;
+                    None
+                }
+            },
+        };
+        self.items = match token {
+            Some((TokenKind::Mention, prefix)) => {
+                let prefix = prefix.to_lowercase();
+                (self.nicknames)(cx)
+                    .into_iter()
+                    .filter(|name| name.to_lowercase().starts_with(&prefix))
+                    .collect()
+            }
+            Some((TokenKind::BareEmote, prefix)) => emote_matches(&self.emotes, &prefix, cx),
+            Some((TokenKind::Emote, prefix)) => emote_matches(&self.emotes, &prefix, cx),
+            None => Vec::new(),
+        };
+        cx.notify();
+
+        // The list clears the selection right after perform_search returns
+        // (the popup searches without highlighting). Highlight the first
+        // match afterwards so arrow-down starts from it and Tab can complete.
+        let has_items = !self.items.is_empty();
+        cx.spawn_in(window, async move |list, cx| {
+            if !has_items {
+                return;
+            }
+            let _ = list.update_in(cx, |list, window, cx| {
+                list.set_selected_index(Some(IndexPath::default()), window, cx);
+            });
+        })
+    }
+
+    fn items_count(&self, _section: usize, cx: &App) -> usize {
+        self.visible_count(cx)
+    }
+
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        if self.mentions_mode {
+            let item = self.mention_items.get(ix.row)?.clone();
+            let row = (self.mention_row)(cx, &item);
+            // A fixed height for every row: the list measures one row's
+            // height and uses it for all of them.
+            return Some(
+                ListItem::new(ix.row)
+                    .h(px(MENTION_ROW_HEIGHT))
+                    .overflow_hidden()
+                    .items_center()
+                    .child(div().min_w_0().child(row)),
+            );
+        }
+        let name = self.items.get(ix.row)?.clone();
+        match self.kind {
+            Some(TokenKind::Emote) | Some(TokenKind::BareEmote) => {
+                let mut row = h_flex().items_center().gap_2();
+                if let Some((source, sz)) = (self.emote_image)(cx, &name) {
+                    // An element id is needed for animated emotes: GPUI keeps
+                    // the current frame in the element's state across frames.
+                    row = row.child(
+                        gpui::img(source)
+                            .id("emote-autocomplete-img")
+                            .w(sz.width)
+                            .h(sz.height)
+                            .object_fit(ObjectFit::Contain),
+                    );
+                }
+                Some(ListItem::new(ix.row).child(row.child(name)))
+            }
+            _ => {
+                // A nickname is drawn in the user's chat colour, when known.
+                let color = (self.user_color)(cx, &name);
+                Some(
+                    ListItem::new(ix.row).child(
+                        div()
+                            .when_some(color, |el, c| el.text_color(c))
+                            .child(format!("@{name}")),
+                    ),
+                )
+            }
+        }
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {
+        self.selected = ix;
+    }
+
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        if self.mentions_mode {
+            // Enter replies to the chosen mention.
+            let ix = self
+                .selected
+                .map(|ix| ix.row)
+                .filter(|row| *row < self.mention_items.len())
+                .or(if self.mention_items.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                });
+            if let Some(item) = ix.and_then(|i| self.mention_items.get(i)).cloned() {
+                (self.on_mention_picked)(cx, item);
+            }
+            self.clear_mentions();
+            self.items.clear();
+            self.selected = None;
+            cx.notify();
+            return;
+        }
+        let row = self.selected.map(|ix| ix.row);
+        // A selected row should always exist; when the user presses Enter
+        // without moving, fall back to the first match.
+        let ix = row.or(if self.items.is_empty() { None } else { Some(0) });
+        self.complete(ix, window, cx);
+        self.items.clear();
+        self.selected = None;
+        self.bare_seed = None;
+        cx.notify();
+    }
+
+    fn cancel(&mut self, _window: &mut Window, cx: &mut Context<ListState<Self>>) {
+        self.clear_mentions();
+        self.items.clear();
+        self.selected = None;
+        self.bare_seed = None;
+        self.kind = None;
+        cx.notify();
+    }
+}
+
+/// Emotes matching `prefix` (substring, case-insensitive): names starting
+/// with the prefix rank above ones that only contain it, then alphabetically;
+/// capped so a short query stays cheap.
+fn emote_matches(emotes: &CandidatesFn, prefix: &str, cx: &App) -> Vec<String> {
+    let prefix = prefix.to_lowercase();
+    let mut names: Vec<String> = emotes(cx)
+        .into_iter()
+        .filter(|name| name.to_lowercase().contains(&prefix))
+        .collect();
+    names.sort_by(|a, b| {
+        let a_prefix = a.to_lowercase().starts_with(&prefix);
+        let b_prefix = b.to_lowercase().starts_with(&prefix);
+        b_prefix
+            .cmp(&a_prefix)
+            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+    });
+    names.truncate(50);
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{emote_words, mention_words, word_before_trailing_space};
+
+    #[test]
+    fn mention_words_finds_mentions_at_word_boundaries() {
+        assert_eq!(
+            mention_words("hi @alice, @bob"),
+            vec![(3..9, "alice"), (11..15, "bob")]
+        );
+        assert_eq!(mention_words("@start"), vec![(0..6, "start")]);
+        assert_eq!(
+            mention_words("foo@bar"),
+            Vec::<(std::ops::Range<usize>, &str)>::new()
+        );
+        assert_eq!(
+            mention_words("@"),
+            Vec::<(std::ops::Range<usize>, &str)>::new()
+        );
+    }
+
+    #[test]
+    fn emote_words_finds_emote_names_in_text() {
+        let is_emote = |w: &str| matches!(w, "Kappa" | "PogChamp");
+        assert_eq!(
+            emote_words("hi Kappa there PogChamp", &is_emote),
+            vec![(3..8, "Kappa"), (15..23, "PogChamp")]
+        );
+        assert_eq!(
+            emote_words("Kappa Kappa", &is_emote),
+            vec![(0..5, "Kappa"), (6..11, "Kappa")]
+        );
+        assert_eq!(
+            emote_words("nothing here", &is_emote),
+            Vec::<(std::ops::Range<usize>, &str)>::new()
+        );
+        assert!(emote_words("", &is_emote).is_empty());
+    }
+
+    #[test]
+    fn word_before_trailing_space_finds_the_word() {
+        assert_eq!(
+            word_before_trailing_space("foo Kappa "),
+            Some((4..9, "Kappa"))
+        );
+        assert_eq!(word_before_trailing_space("Kappa  "), Some((0..5, "Kappa")));
+        assert_eq!(word_before_trailing_space("Kappa"), None);
+        assert_eq!(word_before_trailing_space(" "), None);
+        assert_eq!(word_before_trailing_space(""), None);
+    }
+}

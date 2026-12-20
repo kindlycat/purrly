@@ -1,0 +1,890 @@
+//! The settings window: a sidebar with sections (Appearance, Chat, Shortcuts)
+//! and their controls. Every change is saved to the config file immediately
+//! and repaints the chat windows.
+
+use gpui::prelude::FluentBuilder as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Icon;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::theme::ThemeColor;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::*;
+
+use crate::config::{self, Settings};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Appearance,
+    Chat,
+    Theme,
+    Shortcuts,
+}
+
+/// A shortcut that can be re-bound in the settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shortcut {
+    Reply,
+    Mentions,
+}
+
+pub struct SettingsWindow {
+    focus: FocusHandle,
+    section: Section,
+    mention_picker: Entity<ColorPickerState>,
+    own_picker: Entity<ColorPickerState>,
+    scrollback_input: Entity<InputState>,
+    /// One colour picker per theme slot: (slot key, label, picker).
+    theme_pickers: Vec<(&'static str, &'static str, Entity<ColorPickerState>)>,
+    /// Which shortcut (if any) is waiting for a key combination to be pressed.
+    capturing: Option<Shortcut>,
+    /// Set on a header-bar press until the pointer moves: dragging the
+    /// custom title bar moves the window.
+    titlebar_should_move: bool,
+}
+
+/// Height of the custom title bar (matches the main window's tab strip).
+const TITLEBAR_HEIGHT: f32 = 34.0;
+
+/// Key context of the main chat window's root (where the configurable
+/// shortcuts are matched).
+pub const APP_KEY_CONTEXT: &str = "PurrlyApp";
+
+/// (Re)binds the configurable shortcuts from the current settings, replacing
+/// any previous shortcut bindings.
+pub fn bind_shortcuts(cx: &mut App) {
+    let settings = config::settings();
+    let keymap = cx.key_bindings();
+    let (mut kept, replaced): (Vec<KeyBinding>, bool) = {
+        let map = keymap.borrow();
+        let mut kept = Vec::new();
+        let mut replaced = false;
+        for binding in map.bindings() {
+            let name = binding.action().name();
+            if name == "ReplyMentions" || name == "ToggleMentions" {
+                replaced = true;
+            } else {
+                kept.push(binding.clone());
+            }
+        }
+        (kept, replaced)
+    };
+    let fresh = shortcut_bindings(cx, &settings);
+    if replaced {
+        // `Keymap` has no per-binding removal: rebuild without the old ones.
+        keymap.borrow_mut().clear();
+        kept.extend(fresh);
+        keymap.borrow_mut().add_bindings(kept);
+    } else {
+        keymap.borrow_mut().add_bindings(fresh);
+    }
+    cx.refresh_windows();
+}
+
+fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
+    let mut bindings = Vec::new();
+    for (keys, action_name) in [
+        (settings.shortcut_reply.as_str(), "reply"),
+        (settings.shortcut_mentions.as_str(), "mentions"),
+    ] {
+        let keys = keys.trim();
+        if keys.is_empty() {
+            continue;
+        }
+        let action: Box<dyn Action> = if action_name == "reply" {
+            Box::new(crate::ReplyMentions)
+        } else {
+            Box::new(crate::ToggleMentions)
+        };
+        let context = gpui_kit::KeyBindingContextPredicate::parse(APP_KEY_CONTEXT)
+            .ok()
+            .map(std::rc::Rc::new);
+        if let Ok(binding) = KeyBinding::load(keys, action, context, false, None, cx) {
+            bindings.push(binding);
+        }
+    }
+    bindings
+}
+
+thread_local! {
+    /// The handle of the open settings window, if any. Clicking the settings
+    /// button while it is open focuses that window instead of opening a
+    /// second one.
+    static SETTINGS_WINDOW: std::cell::RefCell<Option<AnyWindowHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Opens the settings window, or focuses the one that is already open.
+pub fn open(cx: &mut App) {
+    // An open settings window is activated (brought to the front) rather
+    // than opening another one. `update` fails once the window is closed.
+    if let Some(handle) = SETTINGS_WINDOW.with(|w| *w.borrow())
+        && handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    {
+        return;
+    }
+    let settings = config::settings();
+    let mention = config::parse_hex_color(&settings.mention_color).unwrap_or_default();
+    let own = config::parse_hex_color(&settings.own_color).unwrap_or_default();
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(760.0), px(520.0)),
+            cx,
+        ))),
+        // A transparent title bar: the window draws its own header bar in
+        // the tab bar colour, with the traffic lights floating over it.
+        titlebar: Some(TitlebarOptions {
+            title: Some("Settings".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.), px(10.0))),
+        }),
+        app_owns_titlebar_drag: true,
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+    let task = gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| SettingsWindow::new(window, cx, mention, own))
+    });
+    cx.spawn(async move |_| {
+        if let Ok((handle, _)) = task.await {
+            SETTINGS_WINDOW.with(|w| *w.borrow_mut() = Some(handle));
+        }
+    })
+    .detach();
+}
+
+impl SettingsWindow {
+    fn new(window: &mut Window, cx: &mut Context<Self>, mention: Hsla, own: Hsla) -> Self {
+        let mention_picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(mention));
+        let own_picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(own));
+        cx.subscribe(&mention_picker, |this, _, event: &ColorPickerEvent, cx| {
+            if let ColorPickerEvent::Change(Some(color)) = event {
+                this.update_settings(cx, |s| s.mention_color = hex_string(*color));
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&own_picker, |this, _, event: &ColorPickerEvent, cx| {
+            if let ColorPickerEvent::Change(Some(color)) = event {
+                this.update_settings(cx, |s| s.own_color = hex_string(*color));
+            }
+            cx.notify();
+        })
+        .detach();
+
+        let scrollback = config::settings().scrollback_lines.to_string();
+        let scrollback_input = cx.new(|cx| InputState::new(window, cx).placeholder("1000"));
+        scrollback_input.update(cx, |state, cx| {
+            state.set_value(scrollback, window, cx);
+        });
+        cx.subscribe_in(
+            &scrollback_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if let InputEvent::Change = event {
+                    let text = input.read(cx).value().to_string();
+                    this.set_scrollback(&text, cx);
+                }
+            },
+        )
+        .detach();
+
+        // Theme colour pickers: each starts at the override when set, else
+        // the theme's current colour.
+        let mut overrides = config::settings().theme;
+        let current_colors = cx.theme().colors;
+        let theme_pickers = overrides
+            .slots_mut()
+            .into_iter()
+            .map(|(slot, label, value)| {
+                let color = value
+                    .as_deref()
+                    .and_then(config::parse_hex_color)
+                    .unwrap_or_else(|| theme_slot_color(current_colors, slot));
+                let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(color));
+                let slot: &'static str = slot;
+                cx.subscribe(&picker, move |this, _, event: &ColorPickerEvent, cx| {
+                    if let ColorPickerEvent::Change(Some(color)) = event {
+                        this.update_settings(cx, |s| s.theme.set(slot, Some(hex_string(*color))));
+                    }
+                    cx.notify();
+                })
+                .detach();
+                (slot, label, picker)
+            })
+            .collect();
+
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        crate::theme::register_view(cx);
+        Self {
+            focus,
+            section: Section::Appearance,
+            mention_picker,
+            own_picker,
+            scrollback_input,
+            theme_pickers,
+            capturing: None,
+            titlebar_should_move: false,
+        }
+    }
+
+    /// Applies `f` to the persisted settings and repaints the chat windows.
+    fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
+        let mut settings = config::settings();
+        let before = (
+            settings.shortcut_reply.clone(),
+            settings.shortcut_mentions.clone(),
+        );
+        let theme_before = serde_json::to_string(&settings.theme).unwrap_or_default();
+        f(&mut settings);
+        let after = (
+            settings.shortcut_reply.clone(),
+            settings.shortcut_mentions.clone(),
+        );
+        let theme_after = serde_json::to_string(&settings.theme).unwrap_or_default();
+        // Publish the new settings first: `Config::save` writes the shared
+        // settings. The rest of the config is read without resetting the
+        // shared copy (as `Config::load` would).
+        config::set_settings(settings.clone());
+        let mut config = config::Config::read_file();
+        config.settings = settings;
+        config.save();
+        if before != after {
+            // Rebind the configurable shortcuts (deferred: the keymap cannot
+            // be borrowed while an element is dispatching this event).
+            let cx_app: &mut App = cx;
+            cx_app.defer(bind_shortcuts);
+        }
+        if theme_before != theme_after {
+            let cx_app: &mut App = cx;
+            cx_app.defer(crate::theme::apply);
+        }
+        // Re-render this window (controls are controlled: they show the
+        // values read back from the settings) and the chat windows.
+        cx.notify();
+        cx.refresh_windows();
+    }
+
+    fn set_scrollback(&mut self, text: &str, cx: &mut Context<Self>) {
+        match text.trim().parse::<usize>() {
+            Ok(n) if n >= 50 => self.update_settings(cx, |s| s.scrollback_lines = n),
+            _ => {}
+        }
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let item = |section: Section, label: &'static str, icon: IconName| {
+            let active = self.section == section;
+            h_flex()
+                .id(ElementId::Name(format!("settings-nav-{label}").into()))
+                .w_full()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .text_sm()
+                .when(active, |el| {
+                    el.bg(colors.accent).text_color(colors.accent_foreground)
+                })
+                .when(!active, |el| el.hover(|s| s.bg(colors.secondary)))
+                .child(Icon::new(icon))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.section = section;
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+        v_flex()
+            .w(px(180.0))
+            .h_full()
+            .p_3()
+            .gap_1()
+            .border_r_1()
+            .border_color(colors.border)
+            .bg(colors.sidebar)
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Settings"),
+            )
+            .child(item(Section::Appearance, "Appearance", IconName::Palette))
+            .child(item(Section::Chat, "Chat", IconName::MessageSquare))
+            .child(item(Section::Theme, "Theme", IconName::SwatchBook))
+            .child(item(Section::Shortcuts, "Shortcuts", IconName::Keyboard))
+            .into_any_element()
+    }
+
+    fn render_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let settings = config::settings();
+
+        // Font family dropdown: "Default" plus the installed font families.
+        let families = cx.text_system().all_font_names();
+        let current = settings
+            .font_family
+            .clone()
+            .unwrap_or_else(|| "Default".to_string());
+        let weak = cx.weak_entity();
+        let font_family = Button::new("font-family")
+            .ghost()
+            .xsmall()
+            .label(current)
+            .dropdown_menu(move |menu, _window, _cx| {
+                let weak_default = weak.clone();
+                let mut menu =
+                    menu.item(PopupMenuItem::new("Default").on_click(move |_, _, cx| {
+                        if let Some(app) = weak_default.upgrade() {
+                            app.update(cx, |this, cx| {
+                                this.update_settings(cx, |s| s.font_family = None);
+                                cx.notify();
+                            });
+                        }
+                    }));
+                for family in &families {
+                    let weak = weak.clone();
+                    let family = family.clone();
+                    menu = menu.item(PopupMenuItem::new(family.clone()).on_click(
+                        move |_, _, cx| {
+                            if let Some(app) = weak.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    this.update_settings(cx, |s| {
+                                        s.font_family = Some(family.clone())
+                                    });
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ));
+                }
+                menu
+            });
+
+        let size = settings.font_size;
+        let font_size = h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().text_sm().child("Font size"))
+            .child(
+                Button::new("font-smaller")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::component::Icon::new(
+                        gpui_kit::assets::IconName::Minus,
+                    ))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.update_settings(cx, |s| s.font_size = (s.font_size - 1.0).max(9.0));
+                    })),
+            )
+            .child(div().w(px(32.0)).text_center().child(format!("{size:.0}")))
+            .child(
+                Button::new("font-bigger")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::component::Icon::new(
+                        gpui_kit::assets::IconName::Plus,
+                    ))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.update_settings(cx, |s| s.font_size = (s.font_size + 1.0).min(32.0));
+                    })),
+            );
+
+        v_flex()
+            .gap_4()
+            .child(section_title("Appearance", &colors))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child("Font family"),
+                    )
+                    .child(font_family),
+            )
+            .child(font_size)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child("Tab bar"),
+                    )
+                    .child(
+                        h_flex().gap_2().children(
+                            [
+                                ("top", "Top compact"),
+                                ("top_wrapped", "Top"),
+                                ("left", "Left"),
+                                ("right", "Right"),
+                            ]
+                            .into_iter()
+                            .map(|(value, label)| {
+                                let active = settings.tab_bar_position == value;
+                                let weak = cx.weak_entity();
+                                Button::new(ElementId::Name(
+                                    format!("tabbar-position-{label}").into(),
+                                ))
+                                .xsmall()
+                                .when(active, |b| b.primary())
+                                .label(label)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(app) = weak.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.update_settings(cx, |s| {
+                                                s.tab_bar_position = value.to_string()
+                                            });
+                                        });
+                                    }
+                                })
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                Checkbox::new("alternating-rows")
+                    .label("Display messages with alternating background colors")
+                    .checked(settings.alternating_rows)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.alternating_rows = *checked);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_chat(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let settings = config::settings();
+
+        let highlight_row = |id: &'static str,
+                             label: &'static str,
+                             checked: bool,
+                             set: fn(&mut Settings, bool),
+                             picker: &Entity<ColorPickerState>| {
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(
+                    Checkbox::new(id)
+                        .label(label)
+                        .checked(checked)
+                        .on_click(cx.listener(move |this, checked: &bool, _window, cx| {
+                            this.update_settings(cx, |s| set(s, *checked));
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(div().size(px(8.0)))
+                        .child(ColorPicker::new(picker).xsmall()),
+                )
+                .into_any_element()
+        };
+
+        v_flex()
+            .gap_4()
+            .child(section_title("Chat", &colors))
+            .child(
+                Checkbox::new("message-separators")
+                    .label("Display messages with separator")
+                    .checked(settings.message_separators)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.message_separators = *checked);
+                    })),
+            )
+            .child(
+                Checkbox::new("mention-username-colors")
+                    .label("Display mentions in chat with username colors")
+                    .checked(settings.mention_username_colors)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.mention_username_colors = *checked);
+                    })),
+            )
+            .child(
+                Checkbox::new("show-timestamp")
+                    .label("Show message timestamp")
+                    .checked(settings.show_timestamp)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.show_timestamp = *checked);
+                    })),
+            )
+            .child(highlight_row(
+                "highlight-mentions",
+                "Highlight mentions",
+                settings.highlight_mentions,
+                |s, v| s.highlight_mentions = v,
+                &self.mention_picker,
+            ))
+            .child(highlight_row(
+                "highlight-own",
+                "Highlight my messages",
+                settings.highlight_own,
+                |s, v| s.highlight_own = v,
+                &self.own_picker,
+            ))
+            .child(
+                Checkbox::new("preview-images")
+                    .label("Preview images")
+                    .checked(settings.preview_images)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.preview_images = *checked);
+                    })),
+            )
+            .child(
+                Checkbox::new("preview-clips")
+                    .label("Preview clips")
+                    .checked(settings.preview_clips)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.preview_clips = *checked);
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().text_sm().child("Scrollback lines"))
+                    .child(
+                        div()
+                            .w(px(120.0))
+                            .child(Input::new(&self.scrollback_input).xsmall()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_theme(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let settings = config::settings();
+        let rows: Vec<AnyElement> = self
+            .theme_pickers
+            .iter()
+            .map(|(slot, label, picker)| {
+                let slot: &'static str = slot;
+                let mut picker_row = h_flex().gap_2().items_center();
+                if settings.theme.get(slot).is_some() {
+                    picker_row = picker_row.child(
+                        Button::new(ElementId::Name(format!("theme-reset-{slot}").into()))
+                            .ghost()
+                            .xsmall()
+                            .label("Reset")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                // Bring the picker back to the bundled
+                                // palette's colour (`cx.theme()` still holds
+                                // the override until `theme::apply` runs).
+                                if let Some(color) = crate::theme::default_slot_color(cx, slot)
+                                    && let Some((_, _, picker)) =
+                                        this.theme_pickers.iter().find(|(s, _, _)| *s == slot)
+                                {
+                                    picker.update(cx, |state, cx| {
+                                        state.set_value(color, window, cx);
+                                    });
+                                }
+                                this.update_settings(cx, |s| s.theme.set(slot, None));
+                                cx.notify();
+                            })),
+                    );
+                }
+                picker_row = picker_row.child(ColorPicker::new(picker).xsmall());
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_sm().child(*label))
+                    .child(picker_row)
+                    .into_any_element()
+            })
+            .collect();
+        v_flex()
+            .gap_3()
+            .child(section_title("Theme", &colors))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child("Colour overrides on top of the bundled Catppuccin Frappé palette"),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_shortcuts(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let settings = config::settings();
+
+        let shortcut_button =
+            |shortcut: Shortcut, binding: &str, default: &'static str| -> AnyElement {
+                let capturing = self.capturing == Some(shortcut);
+                let label = if capturing {
+                    "Press keys…".to_string()
+                } else {
+                    format_key_binding(binding)
+                };
+                Button::new(ElementId::Name(format!("shortcut-{default}").into()))
+                    .ghost()
+                    .xsmall()
+                    .when(capturing, |b| b.primary())
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.capturing = Some(shortcut);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            };
+
+        let shortcut_row = |label: &'static str, description: &'static str, button: AnyElement| {
+            h_flex()
+                .w_full()
+                .gap_4()
+                .items_center()
+                .justify_between()
+                .child(
+                    v_flex().child(div().text_sm().child(label)).child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(description),
+                    ),
+                )
+                .child(button)
+                .into_any_element()
+        };
+
+        v_flex()
+            .gap_4()
+            .child(section_title("Shortcuts", &colors))
+            .child(shortcut_row(
+                "Fast reply",
+                "Open the list of recent mentions to reply to",
+                shortcut_button(Shortcut::Reply, &settings.shortcut_reply, "reply"),
+            ))
+            .child(shortcut_row(
+                "Open mentions",
+                "Show or hide the mentions archive",
+                shortcut_button(Shortcut::Mentions, &settings.shortcut_mentions, "mentions"),
+            ))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child("Pause scrolling"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child("Modifier that pauses auto-scrolling while held"),
+                    )
+                    .child(
+                        h_flex().gap_2().mt_1().children(
+                            [
+                                ("option", "Option"),
+                                ("cmd", "Cmd"),
+                                ("control", "Ctrl"),
+                                ("shift", "Shift"),
+                            ]
+                            .into_iter()
+                            .map(|(value, label)| {
+                                let active = settings.pause_scroll_modifier == value;
+                                let weak = cx.weak_entity();
+                                Button::new(ElementId::Name(
+                                    format!("pause-modifier-{label}").into(),
+                                ))
+                                .xsmall()
+                                .when(active, |b| b.primary())
+                                .label(label)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(app) = weak.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.update_settings(cx, |s| {
+                                                s.pause_scroll_modifier = value.to_string()
+                                            });
+                                        });
+                                    }
+                                })
+                            }),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// A key press while capturing a shortcut: records the combination.
+    fn on_capture_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(shortcut) = self.capturing else {
+            return false;
+        };
+        let key = event.keystroke.key.to_ascii_lowercase();
+        // Escape cancels, plain modifiers are ignored (wait for the key).
+        if key == "escape" {
+            self.capturing = None;
+            cx.notify();
+            return true;
+        }
+        if [
+            "shift", "control", "alt", "platform", "cmd", "ctrl", "option",
+        ]
+        .contains(&key.as_str())
+        {
+            return true;
+        }
+        let m = &event.keystroke.modifiers;
+        let mut parts: Vec<&str> = Vec::new();
+        if m.control {
+            parts.push("ctrl");
+        }
+        if m.alt {
+            parts.push("alt");
+        }
+        if m.platform {
+            parts.push("cmd");
+        }
+        if m.shift {
+            parts.push("shift");
+        }
+        parts.push(&key);
+        let binding = parts.join("-");
+        match shortcut {
+            Shortcut::Reply => self.update_settings(cx, |s| s.shortcut_reply = binding),
+            Shortcut::Mentions => self.update_settings(cx, |s| s.shortcut_mentions = binding),
+        }
+        self.capturing = None;
+        cx.notify();
+        true
+    }
+}
+
+/// A colour as `#rrggbb`.
+fn hex_string(color: Hsla) -> String {
+    let rgb = color.to_rgb();
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", byte(rgb.r), byte(rgb.g), byte(rgb.b))
+}
+
+/// "cmd-r" -> "⌘ R" for display.
+fn format_key_binding(binding: &str) -> String {
+    binding
+        .split('-')
+        .map(|part| match part {
+            "cmd" => "⌘".to_string(),
+            "ctrl" | "control" => "⌃".to_string(),
+            "alt" | "option" => "⌥".to_string(),
+            "shift" => "⇧".to_string(),
+            key if key.len() == 1 => key.to_uppercase(),
+            key => key.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn section_title(title: &'static str, colors: &ThemeColor) -> AnyElement {
+    div()
+        .text_lg()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.foreground)
+        .child(title)
+        .into_any_element()
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
+        let content: AnyElement = match self.section {
+            Section::Appearance => self.render_appearance(cx),
+            Section::Chat => self.render_chat(cx),
+            Section::Theme => self.render_theme(cx),
+            Section::Shortcuts => self.render_shortcuts(cx),
+        };
+        let titlebar = h_flex()
+            .w_full()
+            .h(px(TITLEBAR_HEIGHT))
+            .items_center()
+            .gap_2()
+            .bg(colors.tab_bar)
+            .border_b_1()
+            .border_color(colors.border)
+            // Room for the macOS traffic lights, which float over the bar.
+            .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.foreground)
+                    .child("Settings"),
+            );
+        v_flex()
+            .id("settings-root")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if this.on_capture_key(event, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, _cx| {
+                    this.titlebar_should_move =
+                        event.position.y <= px(TITLEBAR_HEIGHT) && !window.default_prevented();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.titlebar_should_move = false),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.titlebar_should_move = false;
+                    return;
+                }
+                if this.titlebar_should_move {
+                    this.titlebar_should_move = false;
+                    cx.stop_active_drag(window);
+                    window.start_window_move();
+                }
+            }))
+            .size_full()
+            .bg(colors.background)
+            .text_color(colors.foreground)
+            .child(titlebar)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_sidebar(cx))
+                    .child(
+                        div()
+                            .id("settings-content")
+                            .flex_1()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .p_6()
+                            .child(content),
+                    ),
+            )
+    }
+}
+
+/// The current value of a theme colour slot on `colors` (for a picker's
+/// initial value when no override is set).
+fn theme_slot_color(c: gpui_kit::component::theme::ThemeColor, slot: &str) -> Hsla {
+    crate::theme::slot_color(c, slot).unwrap_or(c.background)
+}

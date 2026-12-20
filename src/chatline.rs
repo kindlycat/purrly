@@ -1,0 +1,1228 @@
+//! A chat line element: a paragraph of styled text runs and inline image
+//! atoms (emotes, badges) that wraps word-by-word across the available width,
+//! the way a chat message flows inline after its author's name.
+//!
+//! Text segments participate in the window text selection: they are registered
+//! as selection runs so text can be selected, copied and double-clicked like
+//! any other text.
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui_kit::base::{TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
+use gpui_kit::*;
+
+/// One piece of a chat line.
+#[derive(Clone)]
+pub enum LineItem {
+    Text {
+        text: SharedString,
+        color: Hsla,
+        bold: bool,
+        /// OpenType `tnum`: equal-width digits (for timestamps).
+        tabular: bool,
+        /// When set, the text is a link to this URL and is underlined.
+        link: Option<SharedString>,
+        /// When set, clicking the text calls the line's `on_tag_click`
+        /// callback with this tag (e.g. the nickname opens the moderator
+        /// popup).
+        tag: Option<SharedString>,
+    },
+    /// An inline image atom.
+    Atom {
+        source: ImageSource,
+        width: Pixels,
+        height: Pixels,
+        /// A 7TV zero-width emote: drawn over the preceding emote (same box)
+        /// instead of taking its own space.
+        overlay: bool,
+        /// The text the atom copies as when selected (an emote's name); `None`
+        /// for images that copy as nothing (badges, previews).
+        text: Option<SharedString>,
+        /// When set, clicking the image calls the line's `on_tag_click`
+        /// callback with this tag (e.g. a preview opens the image viewer).
+        tag: Option<SharedString>,
+    },
+}
+
+/// Called when a text item tagged with a tag is clicked: the tag, the click
+/// position and the window.
+pub type TagClickFn = Rc<dyn Fn(&str, Point<Pixels>, &mut Window, &mut App)>;
+
+pub struct ChatLine {
+    id: ElementId,
+    items: Vec<LineItem>,
+    nowrap: bool,
+    on_tag_click: Option<TagClickFn>,
+}
+
+impl ChatLine {
+    pub fn new(id: impl Into<ElementId>, items: Vec<LineItem>) -> Self {
+        Self {
+            id: id.into(),
+            items,
+            nowrap: false,
+            on_tag_click: None,
+        }
+    }
+
+    /// A single-line variant that never wraps (the caller clips it): used for
+    /// list rows whose height must be the same for every row.
+    pub fn single_line(id: impl Into<ElementId>, items: Vec<LineItem>) -> Self {
+        Self {
+            id: id.into(),
+            items,
+            nowrap: true,
+            on_tag_click: None,
+        }
+    }
+
+    /// Called when a text item with a `tag` is clicked.
+    pub fn on_tag_click(
+        mut self,
+        on_tag_click: impl Fn(&str, Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_tag_click = Some(Rc::new(on_tag_click));
+        self
+    }
+}
+
+impl IntoElement for ChatLine {
+    type Element = ChatLineElement;
+
+    fn into_element(self) -> Self::Element {
+        ChatLineElement {
+            id: self.id,
+            items: self.items,
+            nowrap: self.nowrap,
+            on_tag_click: self.on_tag_click,
+        }
+    }
+}
+
+pub struct ChatLineElement {
+    id: ElementId,
+    items: Vec<LineItem>,
+    nowrap: bool,
+    on_tag_click: Option<TagClickFn>,
+}
+
+/// A text segment placed on the line.
+pub struct TextPlacement {
+    pub text: SharedString,
+    pub runs: Vec<TextRun>,
+    pub x: Pixels,
+    pub y: Pixels,
+    /// Text width, measured with the same shaping used to place the
+    /// following segment.
+    pub width: Pixels,
+    pub link: Option<SharedString>,
+    pub tag: Option<SharedString>,
+}
+
+pub struct AtomPlacement {
+    pub item_ix: usize,
+    pub x: Pixels,
+    pub y: Pixels,
+    pub width: Pixels,
+    pub height: Pixels,
+}
+
+pub struct LineLayout {
+    pub size: Size<Pixels>,
+    pub texts: Vec<TextPlacement>,
+    pub atoms: Vec<AtomPlacement>,
+}
+
+/// A virtual position in the line: text bytes are their own positions, and
+/// each atom takes one placeholder position (`ATOM_LEN` bytes).
+const ATOM_LEN: usize = 1;
+
+/// Horizontal gap carved out after each inline image atom, separating badges
+/// from each other and from the nickname / text around them.
+const ATOM_GAP: Pixels = px(4.0);
+
+/// OpenType `tnum`: equal-width digits, so times whose digits differ
+/// (00:00 vs 11:11) take the same space in the proportional font.
+fn tabular_figures() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
+
+impl ChatLineElement {
+    pub fn layout(
+        items: &[LineItem],
+        wrap_width: Pixels,
+        text_style: &TextStyle,
+        font_size: Pixels,
+        line_height: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> LineLayout {
+        let mut virtual_len = 0usize;
+        let mut item_ranges: Vec<Range<usize>> = Vec::with_capacity(items.len());
+        for item in items {
+            let len = match item {
+                LineItem::Text { text, .. } => text.len(),
+                LineItem::Atom { .. } => ATOM_LEN,
+            };
+            item_ranges.push(virtual_len..virtual_len + len);
+            virtual_len += len;
+        }
+
+        // A slot holding a base emote and the zero-width (overlay) emotes
+        // drawn over it is as wide as the widest of them, so a wide overlay
+        // never spills over neighbouring text: the base is centred in it.
+        let mut slot_widths: Vec<Pixels> = vec![px(0.0); items.len()];
+        for ix in (0..items.len()).rev() {
+            if let LineItem::Atom {
+                width,
+                overlay: false,
+                ..
+            } = &items[ix]
+            {
+                let mut w = *width;
+                let mut j = ix + 1;
+                while let Some(LineItem::Atom {
+                    width: ow,
+                    overlay: true,
+                    ..
+                }) = items.get(j)
+                {
+                    w = w.max(*ow);
+                    j += 1;
+                }
+                slot_widths[ix] = w;
+            }
+        }
+
+        let fragments: Vec<LineFragment> = items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| match item {
+                LineItem::Text { text, .. } => LineFragment::text(text.as_str()),
+                LineItem::Atom { overlay, .. } => {
+                    if *overlay {
+                        LineFragment::element(px(0.0), ATOM_LEN)
+                    } else {
+                        LineFragment::element(slot_widths[ix] + ATOM_GAP, ATOM_LEN)
+                    }
+                }
+            })
+            .collect();
+
+        let mut wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+        let mut boundaries: Vec<usize> = wrapper
+            .wrap_line(&fragments, wrap_width, IndentAdjustment::SameIndent)
+            .map(|b| b.ix)
+            .collect();
+        if boundaries.last().copied() != Some(virtual_len) {
+            boundaries.push(virtual_len);
+        }
+
+        let mut texts: Vec<TextPlacement> = Vec::new();
+        let mut atoms: Vec<AtomPlacement> = Vec::new();
+        let mut line_y = Pixels::ZERO;
+        let mut max_width = Pixels::ZERO;
+        let mut line_start = 0usize;
+
+        for line_end in boundaries {
+            if line_end < line_start {
+                continue;
+            }
+            // A line with an inline image taller than the text grows to fit
+            // it; text and images are centered within that row.
+            let mut row_height = line_height;
+            let mut has_base = false;
+            for (ix, item) in items.iter().enumerate() {
+                let item_range = item_ranges[ix].clone();
+                let start = line_start.max(item_range.start);
+                let end = line_end.min(item_range.end);
+                if start >= end {
+                    continue;
+                }
+                if let LineItem::Atom {
+                    height, overlay, ..
+                } = item
+                {
+                    // An overlay with no base acts like an ordinary atom.
+                    if !*overlay || !has_base {
+                        row_height = row_height.max(*height);
+                    }
+                    if !*overlay {
+                        has_base = true;
+                    }
+                }
+            }
+
+            let mut x = Pixels::ZERO;
+            let mut base_atom: Option<usize> = None;
+            for (ix, item) in items.iter().enumerate() {
+                let item_range = item_ranges[ix].clone();
+                let start = line_start.max(item_range.start);
+                let end = line_end.min(item_range.end);
+                if start >= end {
+                    continue;
+                }
+                match item {
+                    LineItem::Text {
+                        text,
+                        color,
+                        bold,
+                        tabular,
+                        link,
+                        tag,
+                        ..
+                    } => {
+                        let seg: SharedString = text
+                            [start - item_range.start..end - item_range.start]
+                            .to_string()
+                            .into();
+                        if seg.is_empty() {
+                            continue;
+                        }
+                        let mut run = text_style.to_run(seg.len());
+                        run.color = *color;
+                        if *bold {
+                            run.font.weight = FontWeight::BOLD;
+                        }
+                        if *tabular {
+                            run.font.features = tabular_figures();
+                        }
+                        if link.is_some() {
+                            run.underline = Some(UnderlineStyle {
+                                thickness: px(1.0),
+                                color: Some(*color),
+                                wavy: false,
+                            });
+                        }
+                        let width = window
+                            .text_system()
+                            .shape_line(seg.clone(), font_size, &[run.clone()], None)
+                            .width();
+                        texts.push(TextPlacement {
+                            text: seg,
+                            runs: vec![run],
+                            x,
+                            y: (line_y + (row_height - line_height) / 2.0).round(),
+                            width,
+                            link: link.clone(),
+                            tag: tag.clone(),
+                        });
+                        x += width;
+                    }
+                    LineItem::Atom {
+                        width,
+                        height,
+                        overlay,
+                        ..
+                    } => {
+                        if *overlay && let Some(base_ix) = base_atom {
+                            // Overlay keeps its own size, centered
+                            // horizontally on the base emote and
+                            // bottom-aligned with it (matching the Twitch
+                            // web player / Chatterino).
+                            let base = &atoms[base_ix];
+                            let base_w = base.width;
+                            let base_h = base.height;
+                            let (base_x, base_y) = (base.x, base.y);
+                            atoms.push(AtomPlacement {
+                                item_ix: ix,
+                                x: (base_x + (base_w - *width) / 2.0).round(),
+                                y: (base_y + base_h - *height).round(),
+                                width: *width,
+                                height: *height,
+                            });
+                            continue;
+                        }
+                        // Centre the emote in its slot (widened to fit any
+                        // overlay drawn over it) and snap to a whole pixel so
+                        // the bitmap is not resampled at a half-pixel offset
+                        // (which reads as blur).
+                        let slot = slot_widths[ix];
+                        atoms.push(AtomPlacement {
+                            item_ix: ix,
+                            x: (x + (slot - *width) / 2.0).round(),
+                            y: (line_y + (row_height - *height) / 2.0).round(),
+                            width: *width,
+                            height: *height,
+                        });
+                        base_atom = Some(atoms.len() - 1);
+                        x += slot + ATOM_GAP;
+                    }
+                }
+            }
+            if x > max_width {
+                max_width = x;
+            }
+            line_y += row_height;
+            line_start = line_end;
+        }
+
+        LineLayout {
+            size: size(max_width.ceil(), line_y),
+            texts,
+            atoms,
+        }
+    }
+}
+
+/// Persistent selection state kept with the element across frames.
+struct OwnedSelection {
+    handle: TextSelectionHandle,
+    _refresh: Subscription,
+}
+
+/// The parts of the items that affect the layout (text, weight and atom
+/// sizes — not colours or image sources).
+#[derive(Clone, PartialEq)]
+enum LayoutItem {
+    Text {
+        text: SharedString,
+        bold: bool,
+        tabular: bool,
+    },
+    Atom {
+        width: Pixels,
+        height: Pixels,
+        overlay: bool,
+    },
+}
+
+/// Everything the measured layout depends on.
+#[derive(Clone, PartialEq)]
+struct LayoutKey {
+    items: Vec<LayoutItem>,
+    wrap_width: Pixels,
+    font_size: Pixels,
+    line_height: Pixels,
+    scale: f32,
+}
+
+fn layout_key(
+    items: &[LineItem],
+    wrap_width: Pixels,
+    font_size: Pixels,
+    line_height: Pixels,
+    scale: f32,
+) -> LayoutKey {
+    LayoutKey {
+        items: items
+            .iter()
+            .map(|item| match item {
+                LineItem::Text {
+                    text,
+                    bold,
+                    tabular,
+                    ..
+                } => LayoutItem::Text {
+                    text: text.clone(),
+                    bold: *bold,
+                    tabular: *tabular,
+                },
+                LineItem::Atom {
+                    width,
+                    height,
+                    overlay,
+                    ..
+                } => LayoutItem::Atom {
+                    width: *width,
+                    height: *height,
+                    overlay: *overlay,
+                },
+            })
+            .collect(),
+        wrap_width,
+        font_size,
+        line_height,
+        scale,
+    }
+}
+
+/// The last computed layout of a line, kept across frames so unchanged lines
+/// do not re-wrap and re-shape their text every frame.
+#[derive(Default)]
+pub struct LayoutCache {
+    key: Option<LayoutKey>,
+    layout: Option<Rc<LineLayout>>,
+}
+
+/// Per-element state retained across frames.
+struct ElementState {
+    selection: OwnedSelection,
+    cache: Rc<RefCell<LayoutCache>>,
+    /// The selected text (with emote names) as of the last paint; read by
+    /// the selection's copy callback.
+    copy_text: Rc<RefCell<String>>,
+}
+
+/// Prepared per-segment text layouts and their selection runs.
+pub struct PreparedSegment {
+    text: SharedString,
+    layout: TextLayout,
+    bounds: Bounds<Pixels>,
+    order: u64,
+    /// The StyledText element for painting (its own layout).
+    element: Option<AnyElement>,
+    /// The URL this segment links to, if it is a link.
+    link: Option<SharedString>,
+    /// The tag this segment is clickable as, if any.
+    tag: Option<SharedString>,
+}
+
+impl Element for ChatLineElement {
+    type RequestLayoutState = (
+        Rc<RefCell<LayoutCache>>,
+        TextSelectionHandle,
+        Rc<RefCell<String>>,
+    );
+    type PrepaintState = PreparedState;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
+        let scale = window.scale_factor();
+        let items = self.items.clone();
+        let key_items = layout_key(&items, Pixels::ZERO, font_size, line_height, scale);
+
+        let (handle, cache, copy_text) = window.with_element_state(
+            global_id.expect("ChatLine must have a stable element id"),
+            |retained: Option<ElementState>, window| {
+                let retained = retained.unwrap_or_else(|| {
+                    let handle = TextSelectionHandle::new("", cx);
+                    let refresh = handle.refresh_window_on_change(window, cx);
+                    // The copy text is computed during paint (it includes
+                    // emote names); the selection copies through this callback.
+                    let copy_text: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+                    let copy_for_callback = copy_text.clone();
+                    handle.copy_with(move |_| copy_for_callback.borrow().clone(), cx);
+                    ElementState {
+                        selection: OwnedSelection {
+                            handle,
+                            _refresh: refresh,
+                        },
+                        cache: Rc::new(RefCell::new(LayoutCache::default())),
+                        copy_text,
+                    }
+                });
+                (
+                    (
+                        retained.selection.handle.clone(),
+                        retained.cache.clone(),
+                        retained.copy_text.clone(),
+                    ),
+                    retained,
+                )
+            },
+        );
+
+        let nowrap = self.nowrap;
+        let measure_cache = cache.clone();
+        let layout_id = window.request_measured_layout(Style::default(), {
+            move |known_dimensions, available_space, window, cx| {
+                let wrap_width = if nowrap {
+                    px(1_000_000.0)
+                } else {
+                    known_dimensions
+                        .width
+                        .or(match available_space.width {
+                            AvailableSpace::Definite(width) => Some(width),
+                            _ => None,
+                        })
+                        .unwrap_or(px(100000.0))
+                };
+                let key = LayoutKey {
+                    wrap_width,
+                    ..key_items.clone()
+                };
+                if let Ok(cache) = measure_cache.try_borrow()
+                    && cache.key.as_ref() == Some(&key)
+                    && let Some(layout) = &cache.layout
+                {
+                    return layout.size;
+                }
+                let result = Rc::new(ChatLineElement::layout(
+                    &items,
+                    wrap_width,
+                    &text_style,
+                    font_size,
+                    line_height,
+                    window,
+                    cx,
+                ));
+                let size = result.size;
+                if let Ok(mut cache) = measure_cache.try_borrow_mut() {
+                    cache.key = Some(key);
+                    cache.layout = Some(result);
+                }
+                size
+            }
+        });
+
+        (layout_id, (cache, handle, copy_text))
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
+
+        let cached = request_layout.0.borrow().layout.clone();
+        let layout: Rc<LineLayout> = match cached {
+            Some(layout) => layout,
+            None => Rc::new(ChatLineElement::layout(
+                &self.items,
+                if self.nowrap {
+                    px(1_000_000.0)
+                } else {
+                    bounds.size.width
+                },
+                &text_style,
+                font_size,
+                line_height,
+                window,
+                cx,
+            )),
+        };
+
+        let handle = &request_layout.1;
+        let origin = bounds.origin;
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+
+        // Lay out each text segment as a single-line StyledText at its
+        // position, keeping its TextLayout for selection geometry and paint.
+        let mut segments = Vec::new();
+        for (order, text) in layout.texts.iter().enumerate() {
+            let seg_bounds = Bounds::new(
+                point(origin.x + text.x, origin.y + text.y),
+                size(px(0.), line_height),
+            );
+            let styled = StyledText::new(text.text.clone()).with_runs(text.runs.clone());
+            let seg_layout = styled.layout().clone();
+            let mut el = styled.into_any_element();
+            // Lay the segment out as a single line: give it a very wide
+            // available width so it never wraps here (wrapping was already
+            // decided by the line wrapper).
+            el.layout_as_root(size(px(100000.0), line_height).into(), window, cx);
+            el.prepaint_at(seg_bounds.origin, window, cx);
+            let width = text.width;
+            let seg_bounds = Bounds::new(seg_bounds.origin, size(width, line_height));
+            segments.push(PreparedSegment {
+                text: text.text.clone(),
+                layout: seg_layout,
+                bounds: seg_bounds,
+                order: order as u64,
+                element: Some(el),
+                link: text.link.clone(),
+                tag: text.tag.clone(),
+            });
+        }
+
+        // Atoms.
+        let mut atoms: Vec<PreparedAtom> = Vec::new();
+        for atom in layout.atoms.iter() {
+            if let Some(LineItem::Atom { source, text, .. }) = self.items.get(atom.item_ix) {
+                let (atom_w, atom_h) = (atom.width, atom.height);
+                let atom_origin = point(origin.x + atom.x, origin.y + atom.y);
+                let bounds = Bounds::new(atom_origin, size(atom_w, atom_h));
+                let copy_text = text.clone();
+                if let ImageSource::Resource(resource) = source {
+                    // Decoded through the asset system (which notifies the
+                    // view when loading finishes); skipped until loaded. We
+                    // paint it ourselves so animation frames are paced by the
+                    // image's own delays.
+                    if let Some(Ok(data)) =
+                        window.use_asset::<gpui_kit::ImgResourceLoader>(resource, cx)
+                    {
+                        atoms.push(PreparedAtom {
+                            item_ix: atom.item_ix,
+                            bounds,
+                            text: copy_text,
+                            kind: PreparedAtomKind::Image(data),
+                        });
+                    }
+                    continue;
+                }
+                // Other image sources: fall back to the GPUI img element.
+                let mut element = gpui::img(source.clone())
+                    .w(atom_w)
+                    .h(atom_h)
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element();
+                element.layout_as_root(size(atom_w, atom_h).into(), window, cx);
+                element.prepaint_at(atom_origin, window, cx);
+                atoms.push(PreparedAtom {
+                    item_ix: atom.item_ix,
+                    bounds,
+                    text: copy_text,
+                    kind: PreparedAtomKind::Element(element),
+                });
+            }
+        }
+
+        let text_bounds = segments.iter().map(|s| s.bounds).collect::<Vec<_>>();
+        handle.register(
+            TextSelectionRegistration::new(hitbox.clone(), bounds)
+                .with_text_bounds(text_bounds)
+                .with_rendered_element(handle, window, cx),
+            window,
+            cx,
+        );
+
+        PreparedState {
+            handle: handle.clone(),
+            copy_text: request_layout.2.clone(),
+            segments,
+            atoms,
+            hitbox,
+            line_height,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let runs: Vec<TextSelectionRun> = prepaint
+            .segments
+            .iter()
+            .map(|seg| {
+                TextSelectionRun::new(seg.text.clone(), seg.layout.clone(), seg.bounds)
+                    .with_document_order(seg.order)
+            })
+            .collect();
+        let projection = prepaint.handle.update_runs(&runs, cx);
+        // The copy text of the current selection (the selected text plus the
+        // names of the emotes it spans) and which image atoms it selects.
+        let selected_atoms = {
+            let segments: Vec<(Bounds<Pixels>, &str)> = prepaint
+                .segments
+                .iter()
+                .map(|seg| (seg.bounds, seg.text.as_ref()))
+                .collect();
+            let atoms: Vec<(Bounds<Pixels>, Option<&str>)> = prepaint
+                .atoms
+                .iter()
+                .map(|atom| (atom.bounds, atom.text.as_deref()))
+                .collect();
+            let (copy, selected_atoms) = selected_copy_text(&segments, projection.ranges(), &atoms);
+            *prepaint.copy_text.borrow_mut() = copy;
+            selected_atoms
+        };
+
+        use gpui_kit::component::ActiveTheme as _;
+        let selection_color = cx.theme().colors.selection;
+
+        let view_id = window.current_view();
+        for (seg, range) in prepaint.segments.iter_mut().zip(projection.ranges()) {
+            if let Some(range) = range.clone() {
+                paint_selection(&seg.layout, range, seg.bounds, selection_color, window);
+            }
+            if let Some(element) = &mut seg.element {
+                element.paint(window, cx);
+            }
+        }
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(animation_epoch());
+        // Emote animations only run while the window is active: otherwise a
+        // static frame is shown and no repaint is scheduled.
+        let animate = window.is_window_active();
+        let mut next_change: Option<std::time::Duration> = None;
+        for (atom_ix, atom) in prepaint.atoms.iter_mut().enumerate() {
+            let bounds = &atom.bounds;
+            match &mut atom.kind {
+                PreparedAtomKind::Image(data) => {
+                    let count = data.frame_count();
+                    let (frame_ix, until) = if count <= 1 || !animate {
+                        (0, None)
+                    } else {
+                        animation_frame(data, elapsed)
+                    };
+                    let image_bounds = ObjectFit::Contain.get_bounds(*bounds, data.size(frame_ix));
+                    let _ = window.paint_image(
+                        *bounds,
+                        image_bounds,
+                        Corners::default(),
+                        data.clone(),
+                        frame_ix,
+                        false,
+                    );
+                    if let Some(until) = until {
+                        next_change = Some(match next_change {
+                            Some(c) => c.min(until),
+                            None => until,
+                        });
+                    }
+                }
+                PreparedAtomKind::Element(element) => element.paint(window, cx),
+            }
+            // A selected image atom (emote, badge) is highlighted with the
+            // selection colour, like selected text.
+            if selected_atoms.get(atom_ix).copied().unwrap_or(false) {
+                window.paint_quad(PaintQuad {
+                    bounds: *bounds,
+                    background: selection_color.into(),
+                    corner_radii: Corners::default(),
+                    border_widths: Edges::default(),
+                    border_color: transparent_black(),
+                    border_style: BorderStyle::default(),
+                });
+            }
+        }
+        if let Some(until) = next_change {
+            schedule_animation_notify(now + until, view_id, cx);
+        }
+
+        // Clickable text: links (click opens the URL) and tagged text (e.g.
+        // the nickname: click calls `on_tag_click`). Pointer cursor on hover.
+        #[derive(Clone, PartialEq)]
+        enum Hit {
+            Link(SharedString),
+            Tag(SharedString),
+        }
+        let on_tag_click = self.on_tag_click.clone();
+        let hits: Vec<(Bounds<Pixels>, Hit)> = prepaint
+            .segments
+            .iter()
+            .filter_map(|seg| {
+                if let Some(url) = &seg.link {
+                    return Some((seg.bounds, Hit::Link(url.clone())));
+                }
+                if on_tag_click.is_some()
+                    && let Some(tag) = &seg.tag
+                {
+                    return Some((seg.bounds, Hit::Tag(tag.clone())));
+                }
+                None
+            })
+            .collect();
+        let mut hits: Vec<(Bounds<Pixels>, Hit)> = hits;
+        if on_tag_click.is_some() {
+            for atom in &prepaint.atoms {
+                if let Some(LineItem::Atom { tag: Some(tag), .. }) = self.items.get(atom.item_ix) {
+                    hits.push((atom.bounds, Hit::Tag(tag.clone())));
+                }
+            }
+        }
+        if !hits.is_empty() {
+            fn hit_at(hits: &[(Bounds<Pixels>, Hit)], pos: Point<Pixels>) -> Option<Hit> {
+                hits.iter()
+                    .find(|(bounds, _)| bounds.contains(&pos))
+                    .map(|(_, hit)| hit.clone())
+            }
+            let hits = Rc::new(hits);
+            let hitbox = prepaint.hitbox.clone();
+            let hovered = if hitbox.is_hovered(window) {
+                hit_at(&hits, window.mouse_position())
+            } else {
+                None
+            };
+            if hovered.is_some() {
+                window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+            }
+            // Repaint when the hovered target changes so the cursor follows
+            // the pointer.
+            let mut last_hover = hovered;
+            let hitbox_move = hitbox.clone();
+            let hits_move = hits.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if !phase.bubble() {
+                    return;
+                }
+                let current = if hitbox_move.is_hovered(window) {
+                    hit_at(&hits_move, event.position)
+                } else {
+                    None
+                };
+                if current != last_hover {
+                    last_hover = current;
+                    cx.notify(view_id);
+                }
+            });
+            let hitbox_click = hitbox.clone();
+            let hits_click = hits.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if !phase.bubble() {
+                    return;
+                }
+                if !matches!(event.button, MouseButton::Left | MouseButton::Middle) {
+                    return;
+                }
+                if !hitbox_click.is_hovered(window) {
+                    return;
+                }
+                let Some(hit) = hit_at(&hits_click, event.position) else {
+                    return;
+                };
+                // Ctrl+Option+click is the chat row's moderation gesture;
+                // leave it to the row instead of opening links or tags.
+                let mod_click = event.modifiers.control && event.modifiers.alt;
+                match hit {
+                    Hit::Link(url) => {
+                        // Cmd+click is not for opening links.
+                        if event.modifiers.platform || mod_click {
+                            return;
+                        }
+                        // Don't open a link when the click ends a text
+                        // selection drag.
+                        if gpui_kit::base::TextSelection::has_selection(window, cx) {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        cx.open_url(&url);
+                    }
+                    Hit::Tag(tag) => {
+                        if mod_click {
+                            return;
+                        }
+                        // Don't trigger when the click ends a text selection
+                        // drag.
+                        if gpui_kit::base::TextSelection::has_selection(window, cx) {
+                            return;
+                        }
+                        if let Some(on_tag_click) = &on_tag_click {
+                            cx.stop_propagation();
+                            on_tag_click(&tag, event.position, window, cx);
+                        }
+                    }
+                }
+            });
+        }
+        let _ = prepaint.line_height;
+    }
+}
+
+/// The text copied for the current selection within this line: the selected
+/// parts of the text runs, with the copyable text of the atoms (emote names)
+/// between them. An atom is included when the selection runs through it —
+/// the nearest text before it is selected to its end and the nearest text
+/// after it from its start.
+fn selected_copy_text(
+    segments: &[(Bounds<Pixels>, &str)],
+    ranges: &[Option<Range<usize>>],
+    atoms: &[(Bounds<Pixels>, Option<&str>)],
+) -> (String, Vec<bool>) {
+    enum Piece {
+        Text(usize),
+        Atom(usize),
+    }
+    // Reading order: top to bottom, left to right by each piece's centre.
+    // Text and atoms in a row differ in height and are centred in the row,
+    // so their top edges do not line up; a zero-width overlay is centred on
+    // its base emote, so the two share a centre — the base comes first in
+    // `atoms` and the sort is stable.
+    let mut pieces: Vec<((Pixels, Pixels), Piece)> =
+        Vec::with_capacity(segments.len() + atoms.len());
+    let centre = |bounds: &Bounds<Pixels>| {
+        (
+            bounds.origin.y + bounds.size.height / 2.0,
+            bounds.origin.x + bounds.size.width / 2.0,
+        )
+    };
+    for (ix, (bounds, _)) in segments.iter().enumerate() {
+        pieces.push((centre(bounds), Piece::Text(ix)));
+    }
+    for (ix, (bounds, _)) in atoms.iter().enumerate() {
+        pieces.push((centre(bounds), Piece::Atom(ix)));
+    }
+    pieces.sort_by_key(|(key, _)| *key);
+
+    let range_of = |ix: &usize| ranges.get(*ix).and_then(|r| r.as_ref());
+    let mut out = String::new();
+    let mut selected_atoms = vec![false; atoms.len()];
+    for (i, (_, piece)) in pieces.iter().enumerate() {
+        match piece {
+            Piece::Text(ix) => {
+                if let Some(range) = range_of(ix) {
+                    out.push_str(&segments[*ix].1[range.clone()]);
+                }
+            }
+            Piece::Atom(ix) => {
+                let prev = pieces[..i].iter().rev().find_map(|(_, p)| match p {
+                    Piece::Text(ix) => Some(*ix),
+                    Piece::Atom(_) => None,
+                });
+                let next = pieces[i + 1..].iter().find_map(|(_, p)| match p {
+                    Piece::Text(ix) => Some(*ix),
+                    Piece::Atom(_) => None,
+                });
+                let left_in = prev
+                    .is_none_or(|ix| range_of(&ix).is_some_and(|r| r.end == segments[ix].1.len()));
+                let right_in = next.is_none_or(|ix| range_of(&ix).is_some_and(|r| r.start == 0));
+                let any_selected = prev.is_some_and(|ix| range_of(&ix).is_some())
+                    || next.is_some_and(|ix| range_of(&ix).is_some());
+                if left_in && right_in && any_selected {
+                    selected_atoms[*ix] = true;
+                    if let Some(text) = atoms[*ix].1 {
+                        out.push_str(text);
+                    }
+                }
+            }
+        }
+    }
+    (out, selected_atoms)
+}
+
+pub struct PreparedState {
+    handle: TextSelectionHandle,
+    copy_text: Rc<RefCell<String>>,
+    segments: Vec<PreparedSegment>,
+    atoms: Vec<PreparedAtom>,
+    hitbox: Hitbox,
+    line_height: Pixels,
+}
+
+/// An image atom prepared for painting.
+pub struct PreparedAtom {
+    /// The index of the `LineItem::Atom` this was prepared from.
+    item_ix: usize,
+    /// The atom's window-coordinate bounds.
+    bounds: Bounds<Pixels>,
+    /// The text the atom copies as when selected (an emote's name).
+    text: Option<SharedString>,
+    kind: PreparedAtomKind,
+}
+
+pub enum PreparedAtomKind {
+    /// Decoded image data painted by us: animated images step their frames at
+    /// the frames' own delays (GPUI's `img` element would request a redraw on
+    /// every display frame while any animated image is visible).
+    Image(std::sync::Arc<RenderImage>),
+    /// Fallback for non-resource image sources: a GPUI `img` element.
+    Element(AnyElement),
+}
+
+fn animation_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// The frame to show at `elapsed` since the animation epoch and how long
+/// until the next frame is due.
+fn animation_frame(
+    data: &RenderImage,
+    elapsed: std::time::Duration,
+) -> (usize, Option<std::time::Duration>) {
+    let count = data.frame_count();
+    let mut total = std::time::Duration::ZERO;
+    for i in 0..count {
+        total += std::time::Duration::from(data.delay(i));
+    }
+    if count == 0 || total.is_zero() {
+        return (0, None);
+    }
+    let mut t = elapsed.as_nanos() % total.as_nanos();
+    for i in 0..count {
+        let d = std::time::Duration::from(data.delay(i)).as_nanos();
+        if t < d {
+            return (i, Some(std::time::Duration::from_nanos((d - t) as u64)));
+        }
+        t -= d;
+    }
+    (count - 1, None)
+}
+
+/// Requests a redraw of `view` at `deadline` (one pending timer at a time;
+/// an earlier deadline replaces a later one).
+fn schedule_animation_notify(deadline: std::time::Instant, view: EntityId, cx: &mut App) {
+    use std::cell::RefCell;
+    use std::time::Instant;
+    thread_local! {
+        static PENDING: RefCell<Option<(Instant, Task<()>)>> = const { RefCell::new(None) };
+    }
+    let now = Instant::now();
+    PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        // A timer that fires no later than `deadline` is already pending (one
+        // whose deadline already passed has fired and leaves the slot free).
+        if let Some((d, _)) = &*pending
+            && *d <= deadline
+            && *d > now
+        {
+            return;
+        }
+        let delay = deadline.saturating_duration_since(now);
+        let task = cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.background_executor().timer(delay).await;
+            cx.update(|cx| cx.notify(view));
+        });
+        *pending = Some((deadline, task));
+    });
+}
+
+fn paint_selection(
+    layout: &TextLayout,
+    range: Range<usize>,
+    bounds: Bounds<Pixels>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let (Some(start), Some(end)) = (
+        layout.position_for_index(range.start),
+        layout.position_for_index(range.end),
+    ) else {
+        return;
+    };
+    let line_height = layout.line_height();
+    for quad in selection_quad_bounds(start, end, bounds, line_height) {
+        window.paint_quad(PaintQuad {
+            bounds: quad,
+            background: color.into(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::default(),
+        });
+    }
+}
+
+fn selection_quad_bounds(
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+) -> Vec<Bounds<Pixels>> {
+    if start.y == end.y {
+        return vec![Bounds::from_corners(
+            start,
+            Point::new(end.x, end.y + line_height),
+        )];
+    }
+
+    let mut quads = vec![Bounds::from_corners(
+        start,
+        Point::new(bounds.right(), start.y + line_height),
+    )];
+    if end.y > start.y + line_height {
+        quads.push(Bounds::from_corners(
+            Point::new(bounds.left(), start.y + line_height),
+            Point::new(bounds.right(), end.y),
+        ));
+    }
+    quads.push(Bounds::from_corners(
+        Point::new(bounds.left(), end.y),
+        Point::new(end.x, end.y + line_height),
+    ));
+    quads
+}
+
+#[cfg(test)]
+mod tests {
+
+    use gpui_kit::{Bounds, point, px, size};
+
+    fn copy_text_of(
+        segments: &[(Bounds<gpui_kit::Pixels>, &str)],
+        ranges: &[Option<std::ops::Range<usize>>],
+        atoms: &[(Bounds<gpui_kit::Pixels>, Option<&str>)],
+    ) -> String {
+        super::selected_copy_text(segments, ranges, atoms).0
+    }
+
+    fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui_kit::Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn copy_includes_emote_names_inside_the_selection() {
+        // Text is line-height tall and centred; the emote is taller and
+        // centred in the same row, so its top edge is above the text's.
+        let segments = [
+            (b(0., 6., 40., 20.), "hello "),
+            (b(80., 6., 40., 20.), " world"),
+        ];
+        let atoms = [(b(50., 0., 20., 32.), Some("Kappa"))];
+
+        // Fully selected: the emote name is included between the texts.
+        assert_eq!(
+            copy_text_of(&segments, &[Some(0..6), Some(0..6)], &atoms),
+            "hello Kappa world"
+        );
+        // Selection ends inside the first text: no emote.
+        assert_eq!(
+            copy_text_of(&segments, &[Some(0..5), None], &atoms),
+            "hello"
+        );
+        // Selection starts at the second text: no emote.
+        assert_eq!(
+            copy_text_of(&segments, &[None, Some(1..6)], &atoms),
+            "world"
+        );
+        // A selection spanning several lines: atoms between are included.
+        let segments = [(b(0., 0., 20., 20.), "a "), (b(0., 32., 20., 20.), "b ")];
+        let atoms = [
+            (b(10., 0., 20., 20.), Some("One")),
+            (b(10., 32., 20., 20.), Some("Two")),
+        ];
+        assert_eq!(
+            copy_text_of(&segments, &[Some(0..2), Some(0..2)], &atoms),
+            "a Oneb Two"
+        );
+        // Atoms without text (badges) add nothing.
+        let atoms = [(b(50., 0., 20., 32.), None)];
+        assert_eq!(
+            copy_text_of(&segments, &[Some(0..2), Some(0..2)], &atoms),
+            "a b "
+        );
+    }
+
+    #[test]
+    fn selection_marks_the_covered_atoms() {
+        let segments = [
+            (b(0., 6., 40., 20.), "hello "),
+            (b(80., 6., 40., 20.), " world"),
+        ];
+        let atoms = [(b(50., 0., 20., 32.), Some("Kappa"))];
+        let (_, selected) = super::selected_copy_text(&segments, &[Some(0..6), Some(0..6)], &atoms);
+        assert!(selected[0]);
+        let (_, selected) = super::selected_copy_text(&segments, &[Some(0..5), None], &atoms);
+        assert!(!selected[0]);
+    }
+
+    #[test]
+    fn copy_keeps_the_space_around_a_zero_width_emote() {
+        // "test wires 67 test": wires is an emote, 67 a zero-width overlay
+        // (its name carries the leading space the display hid) drawn over it.
+        let segments = [
+            (b(0., 6., 40., 20.), "test "),
+            (b(120., 6., 40., 20.), " test"),
+        ];
+        let atoms = [
+            (b(40., 0., 32., 32.), Some("wires")),
+            (b(40., 0., 40., 32.), Some(" 67")),
+        ];
+        assert_eq!(
+            copy_text_of(&segments, &[Some(0..5), Some(0..5)], &atoms),
+            "test wires 67 test"
+        );
+    }
+}

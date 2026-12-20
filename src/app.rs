@@ -1,0 +1,6514 @@
+//! Main window: channel bar, tabs, chat list, message input, auth panel.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::ElementExt as _;
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::Selectable as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogFooter};
+use gpui_kit::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::list::{List, ListDelegate as _, ListState};
+use gpui_kit::component::message_scroller::MessageScroller;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{StyledExt as _, ThemeStyled as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::http_client::HttpClient;
+use gpui_kit::*;
+
+use crate::autocomplete::{
+    CandidatesFn, EmoteImageFn, MentionItem, MentionPickedFn, MentionRowFn, NickDelegate,
+};
+use crate::chat::{self, ChatTab, ChatTabEvent, Fragment, ReplyTarget};
+use crate::config::{self, Config};
+use crate::oauth::{self, PendingAuth};
+
+/// Refreshes the saved access token when it is (nearly) expired, persisting
+/// the new tokens to the config file. Runs on a background thread (the Helix
+/// 401 refresher), so it goes through the config file rather than `Config` on
+/// the app. Returns the token to use now; `None` when signed out or the
+/// refresh failed.
+fn refresh_saved_tokens() -> Option<String> {
+    let client_id = oauth::CLIENT_ID;
+    if client_id.is_empty() {
+        return None;
+    }
+    let tokens = Config::read_file().tokens?;
+    // `force_fresh` serializes with other refreshers, re-reads the saved
+    // refresh token under the lock, persists the new tokens and returns
+    // `None` on failure (so a 401 is not retried with the same token).
+    let fresh = oauth::force_fresh(client_id, tokens)?;
+    Some(fresh.access_token)
+}
+use crate::{OpenTabStream, ReplyMentions, ResyncEmotes, SelectTab, ToggleMentions};
+
+type OnCloseFn = Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>;
+type OnPickFn = Rc<dyn Fn(&str, &mut Window, &mut gpui_kit::App)>;
+type OnAutoModActionFn = Rc<dyn Fn(&str, AutoModAction, &mut Window, &mut gpui_kit::App)>;
+type OnModActionFn = Rc<dyn Fn(ModAction, &mut Window, &mut gpui_kit::App)>;
+type OnModTargetFn = Rc<dyn Fn(ModTarget, Point<Pixels>, &mut Window, &mut gpui_kit::App)>;
+type OnReplyFn = Rc<dyn Fn(ReplyTarget, &mut Window, &mut gpui_kit::App)>;
+type OnThreadFn = Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>;
+type OnOpenThreadFn = Rc<dyn Fn(String, ReplyTarget, &mut Window, &mut gpui_kit::App)>;
+type OnRowHoverFn = Rc<dyn Fn(usize, bool, &mut Window, &mut gpui_kit::App)>;
+
+pub struct App {
+    config: Config,
+    http: Arc<dyn HttpClient>,
+    pub(crate) tabs: Vec<Entity<ChatTab>>,
+    active: usize,
+    channel_input: Option<Entity<InputState>>,
+    message_input: Entity<InputState>,
+    nick_list: Entity<ListState<NickDelegate>>,
+    /// Bounds of the message box in window coordinates, measured each frame;
+    /// the autocomplete popup is positioned against them.
+    input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    auth_message: Option<String>,
+    pending_auth: Option<PendingAuth>,
+    /// Set on a title-bar press until the pointer moves: dragging the tab bar
+    /// background moves the window.
+    titlebar_should_move: bool,
+    /// Height of the title bar area in window pixels, measured each frame
+    /// (34 for the compact/side bars; the wrapped tab strip grows taller).
+    titlebar_height: Rc<std::cell::Cell<f32>>,
+    /// Top-strip mode: the tab whose close button is showing on hover, and
+    /// the horizontal spans of the TabBar tabs (window coordinates).
+    hovered_tab: Option<usize>,
+    tab_spans: Rc<std::cell::RefCell<Vec<(f32, f32)>>>,
+    /// The reply-thread popup, when open.
+    thread: Option<ThreadPopup>,
+    /// The mentions archive panel, when open.
+    archive: Option<ArchivePopup>,
+    /// The copypasta search popup (`/pasta <query>`), when open.
+    pasta: Option<PastaPopup>,
+    /// The moderation popup (Cmd+click on a message), when open.
+    mod_popup: Option<ModPopup>,
+    /// Focus handle of the moderation popup (focused while it is open, so
+    /// Esc closes it).
+    mod_popup_focus: FocusHandle,
+    /// Custom-timeout text field of the moderation popup, created while the
+    /// popup is open.
+    mod_timeout_input: Option<Entity<InputState>>,
+    /// Cached per-tab render snapshot (rows + user colours), rebuilt only
+    /// when the tab's lines or user colours change — not every frame.
+    snapshot: Option<(EntityId, Rc<ChatSnapshot>)>,
+    /// The message row currently under the mouse (tab entity, snapshot row
+    /// index); only that row renders its hover action buttons.
+    hovered_row: Option<(EntityId, usize)>,
+    /// Whether the window is the active (key) window.
+    window_active: bool,
+    /// Window geometry waiting to be saved (the save is debounced while the
+    /// window is being moved or resized).
+    pending_window: Option<crate::config::WindowGeometry>,
+    /// The debounce timer task for saving the window geometry.
+    window_save_task: Option<gpui_kit::Task<()>>,
+    /// Number of image uploads in flight (shown in the composer status).
+    uploads_in_flight: usize,
+    /// Last upload error, shown in the composer status until dismissed.
+    upload_error: Option<String>,
+    /// Whether the account menu popover (person icon in the tab bar) is open.
+    account_popover_open: bool,
+    /// Whether the followed-live-channels popover (heart icon) is open.
+    follows_popover_open: bool,
+    follows: FollowsState,
+    /// Scroll position of the vertical tab strip (when the tabs are on a side).
+    side_tab_scroll: gpui_kit::ScrollHandle,
+    /// AutoMod review (EventSub): the signed-in user's id, the current
+    /// EventSub WebSocket session id, and the generation of the running
+    /// EventSub listener (bumped to stop it on sign-out / re-sign-in).
+    automod_user_id: Option<String>,
+    eventsub_session: Option<String>,
+    automod_gen: u64,
+    /// Channels (broadcaster ids) subscribed to the AutoMod topics in the
+    /// current EventSub session.
+    automod_subscribed: std::collections::HashSet<String>,
+    /// Channels (broadcaster ids) subscribed to `channel.chat.notification`
+    /// in the current EventSub session.
+    notification_subscribed: std::collections::HashSet<String>,
+    /// Channels (broadcaster ids) subscribed to `stream.online` /
+    /// `stream.offline` in the current EventSub session.
+    stream_subscribed: std::collections::HashSet<String>,
+}
+
+/// A tab's lines and user colours, converted for rendering.
+struct ChatSnapshot {
+    version: u64,
+    rows: Rc<Vec<LineRow>>,
+    user_colors: Rc<std::collections::HashMap<String, String>>,
+}
+
+/// A reply thread shown in a popup panel over the chat.
+struct ThreadPopup {
+    /// Login of the channel tab the thread was opened in.
+    channel: String,
+    /// Id of the thread's root message.
+    thread_id: String,
+    scroll: gpui_kit::ScrollHandle,
+}
+
+/// The data needed to render the thread popup in one frame.
+struct ThreadView {
+    rows: Rc<Vec<LineRow>>,
+    scroll: gpui_kit::ScrollHandle,
+}
+
+/// A message moderation target (clicking the sender's nickname).
+#[derive(Clone)]
+struct ModTarget {
+    login: String,
+    display_name: String,
+    id: String,
+    user_id: String,
+    /// The message was sent by the signed-in user.
+    own: bool,
+}
+
+/// The moderation popup opened by clicking the sender's nickname.
+#[derive(Clone)]
+struct ModPopup {
+    /// Sender's login (for the IRC command fallback).
+    login: String,
+    display_name: String,
+    msg_id: String,
+    /// Sender's Twitch user id (for the bans API).
+    user_id: String,
+    /// Position within the chat area.
+    position: Point<Pixels>,
+    /// Whether the signed-in user may moderate this channel: decides which
+    /// actions the popup offers (own messages can always be deleted).
+    can_moderate: bool,
+    /// The message was sent by the signed-in user: only deletion is offered.
+    own: bool,
+}
+
+/// A moderation action picked in the popup.
+#[derive(Clone, Copy)]
+enum ModAction {
+    DeleteMessage,
+    /// Timeout in seconds.
+    Timeout(u64),
+    Ban,
+}
+
+type ModClickFn = OnModTargetFn;
+/// Called when the sender's name is clicked: inserts a mention of that login
+/// into the message box at the cursor.
+type NameClickFn = OnPickFn;
+
+/// What to do with an AutoMod-held message (the header buttons).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AutoModAction {
+    /// Post the held message.
+    Allow,
+    /// Refuse the held message.
+    Deny,
+    /// Deny the held message and ban its sender.
+    Ban,
+}
+
+/// Called when an AutoMod "Allow"/"Deny"/"Ban" button is clicked: the held
+/// message's id and the action.
+type AutoModActionFn = OnAutoModActionFn;
+type ModActionFn = OnModActionFn;
+
+/// The mentions archive panel: a scrollable list of recent mentions of the
+/// signed-in user across all tabs.
+struct ArchivePopup {
+    scroll: gpui_kit::ScrollHandle,
+}
+
+/// The copypasta search popup opened by `/pasta <query>`.
+struct PastaPopup {
+    /// The search query.
+    query: String,
+    /// Search results (empty while loading / on error / when nothing matched).
+    items: Vec<crate::pasta::Pasta>,
+    loading: bool,
+    error: Option<String>,
+    scroll: gpui_kit::ScrollHandle,
+}
+
+/// How long an opened follows popover reuses its list before refetching.
+const FOLLOWS_FRESH: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The followed live channels popover's list state.
+#[derive(Default)]
+struct FollowsState {
+    streams: Vec<crate::twitch::FollowedStream>,
+    cursor: Option<String>,
+    loading: bool,
+    loading_more: bool,
+    error: Option<String>,
+    /// When the list was last fetched (debounces reopening the popover).
+    fetched_at: Option<std::time::Instant>,
+    /// Bumped on sign-out so in-flight requests are dropped.
+    generation: u64,
+    scroll: Option<gpui_kit::ScrollHandle>,
+}
+
+/// The data needed to render the copypasta popup in one frame.
+struct PastaView {
+    query: String,
+    items: Rc<Vec<crate::pasta::Pasta>>,
+    loading: bool,
+    error: Option<String>,
+    scroll: gpui_kit::ScrollHandle,
+}
+
+/// The data needed to render the mentions archive in one frame.
+struct ArchiveView {
+    /// (channel login, mention message), latest first.
+    rows: Rc<Vec<(String, LineRow)>>,
+    user_colors: Rc<std::collections::HashMap<String, String>>,
+    scroll: gpui_kit::ScrollHandle,
+}
+
+impl App {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, http: Arc<dyn HttpClient>) -> Self {
+        let config = Config::load();
+        crate::preview::set_helix_auth(
+            oauth::CLIENT_ID,
+            config.tokens.as_ref().map(|t| t.access_token.as_str()),
+        );
+
+        let message_input = cx.new(|cx| InputState::new(window, cx).placeholder("Send a message…"));
+
+        cx.subscribe_in(
+            &message_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.send_message(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        // Re-render when the window is activated or deactivated: emote
+        // animations pause while it is not focused and resume on activation.
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            cx.notify();
+        })
+        .detach();
+
+        // Remember the window's position and size (saved shortly after it
+        // settles, so dragging/resizing does not write the config on every
+        // frame).
+        cx.observe_window_bounds(window, |this, window, cx| {
+            if let WindowBounds::Windowed(bounds) = window.window_bounds() {
+                this.pending_window = Some(crate::config::WindowGeometry {
+                    x: bounds.origin.x.as_f32(),
+                    y: bounds.origin.y.as_f32(),
+                    width: bounds.size.width.as_f32(),
+                    height: bounds.size.height.as_f32(),
+                });
+                this.window_save_task = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(500))
+                        .await;
+                    cx.update(|cx| {
+                        if let Some(app) = weak.upgrade() {
+                            app.update(cx, |this, _| {
+                                if let Some(geometry) = this.pending_window.take() {
+                                    this.config.window = Some(geometry);
+                                    this.config.save();
+                                }
+                            });
+                        }
+                    });
+                }));
+            }
+        })
+        .detach();
+
+        // Nickname autocomplete list for the message input. Its candidates
+        // are the display names seen in the active tab's messages.
+        let weak_app = cx.weak_entity();
+        let nicknames: CandidatesFn = {
+            let weak_app = weak_app.clone();
+            Rc::new(move |cx: &gpui_kit::App| {
+                let Some(entity) = weak_app.upgrade() else {
+                    return Vec::new();
+                };
+                let this = entity.read(cx);
+                this.tabs
+                    .get(this.active)
+                    .map(|tab| tab.read(cx).nicknames.clone())
+                    .unwrap_or_default()
+            })
+        };
+        let emotes: CandidatesFn = {
+            let weak_app = weak_app.clone();
+            Rc::new(move |cx: &gpui_kit::App| {
+                let Some(entity) = weak_app.upgrade() else {
+                    return Vec::new();
+                };
+                let this = entity.read(cx);
+                let Some(tab) = this.tabs.get(this.active) else {
+                    return Vec::new();
+                };
+                let mut names: Vec<String> =
+                    tab.read(cx).registry.by_name.keys().cloned().collect();
+                names.sort_unstable();
+                names
+            })
+        };
+        let emote_image: EmoteImageFn = {
+            let weak_app = weak_app.clone();
+            Rc::new(move |cx: &mut gpui_kit::App, name: &str| {
+                let entity = weak_app.upgrade()?;
+                let (url, dims) = {
+                    let this = entity.read(cx);
+                    let tab = this.tabs.get(this.active)?.read(cx);
+                    let emote = tab.registry.by_name.get(name)?;
+                    (
+                        emote.images.url_2x.clone(),
+                        tab.registry.dims.get(name).copied(),
+                    )
+                };
+                if url.is_empty() {
+                    return None;
+                }
+                let source = crate::emotes::image_source(&url, cx);
+                // 24px tall, keeping the emote's aspect ratio.
+                let height = px(24.0);
+                let width = match dims {
+                    Some((w, h)) if w > 0 && h > 0 => px(24.0 * w as f32 / h as f32),
+                    _ => height,
+                };
+                Some((source, size(width, height)))
+            })
+        };
+        // Resolves a user's chat colour (readable on the autocomplete popup
+        // and the message box backgrounds) by login or display name.
+        let user_color: crate::autocomplete::UserColorFn = {
+            let weak_app = weak_app.clone();
+            Rc::new(move |cx: &gpui_kit::App, name: &str| {
+                let entity = weak_app.upgrade()?;
+                let this = entity.read(cx);
+                let tab = this.tabs.get(this.active)?.read(cx);
+                let hex = tab.user_colors.get(&name.to_lowercase())?;
+                let color = crate::chat::parse_color(hex)?;
+                Some(readable_on(color, cx.theme().colors.background))
+            })
+        };
+        let on_mention_picked: MentionPickedFn = {
+            let weak_app = weak_app.clone();
+            Rc::new(move |cx: &mut gpui_kit::App, item: MentionItem| {
+                if let Some(app) = weak_app.upgrade() {
+                    app.update(cx, |this, cx| this.start_reply_to(item, cx));
+                }
+            })
+        };
+        // Renders a reply-to-mention row as the full styled message (badges,
+        // name colour, mentions, links, emotes) from the chat snapshot.
+        let mention_row: MentionRowFn = {
+            let weak_app = weak_app.clone();
+            Rc::new(
+                move |cx: &mut gpui_kit::App, item: &MentionItem| -> AnyElement {
+                    let Some(entity) = weak_app.upgrade() else {
+                        return div().into_any_element();
+                    };
+                    // Read the message's render data out of the snapshot (the
+                    // snapshot is rebuilt when the tab's lines change).
+                    let found = {
+                        let this = entity.read(cx);
+                        let tab_id = this.tabs.get(this.active).map(|t| t.entity_id());
+                        this.snapshot.as_ref().and_then(|(id, snap)| {
+                            if Some(*id) != tab_id {
+                                return None;
+                            }
+                            let row = snap.rows.iter().find(|r| r.id == item.id).cloned()?;
+                            Some((row, snap.user_colors.clone()))
+                        })
+                    };
+                    let base_bg = cx.theme().colors.background;
+                    let link_color = cx.theme().colors.link;
+                    let (row, user_colors) = match found {
+                        Some(found) => found,
+                        None => {
+                            // Fall back to a plain text row when the message is no
+                            // longer in the loaded lines.
+                            let row = LineRow {
+                                id: item.id.clone(),
+                                ts: 0,
+                                display_name: item.display_name.clone(),
+                                login: item.display_name.to_lowercase(),
+                                user_id: String::new(),
+                                color: None,
+                                badges: Vec::new(),
+                                fragments: vec![Fragment::Text(item.text.clone())],
+                                mentions_me: false,
+                                own: false,
+                                reply: None,
+                                text: item.text.clone(),
+                                first_msg: false,
+                                deleted: false,
+                                system: false,
+                                action: false,
+                                announcement: None,
+                                automod: None,
+                            };
+                            (row, Rc::new(std::collections::HashMap::new()))
+                        }
+                    };
+                    let items = line_items(&row, base_bg, &user_colors, link_color, cx);
+                    use crate::chatline::ChatLine;
+                    // Single line: the autocomplete list's rows all share one
+                    // height, so long messages must not wrap.
+                    ChatLine::single_line(
+                        ElementId::Name(format!("mention-row-{}", item.id).into()),
+                        items,
+                    )
+                    .into_any_element()
+                },
+            )
+        };
+        let nick_list = cx.new(|cx| {
+            ListState::new(
+                NickDelegate::new(
+                    message_input.clone(),
+                    nicknames,
+                    emotes,
+                    emote_image,
+                    user_color,
+                    mention_row,
+                    on_mention_picked,
+                ),
+                window,
+                cx,
+            )
+        });
+
+        // The autocomplete popup is rendered by the app (not by the input's
+        // own list popup, which animates in): search the list as the
+        // message text changes and highlight the first match.
+        //
+        // The search runs in a task, not in the change listener: the
+        // delegate's candidate lookups read the app entity, and the app
+        // entity is still leased while its own listener runs.
+        cx.subscribe_in(
+            &message_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let raw = this.message_input.read(cx).value().to_string();
+                    // A word just finished with a space: if it names an emote,
+                    // make it an emote token (drawn as the emote image).
+                    if let Some((range, word)) =
+                        crate::autocomplete::word_before_trailing_space(&raw)
+                    {
+                        let is_emote = this
+                            .tabs
+                            .get(this.active)
+                            .is_some_and(|tab| tab.read(cx).registry.by_name.contains_key(word));
+                        // Skip when the range is already an emote token.
+                        let already_token =
+                            this.message_input.read(cx).tokens().iter().any(|span| {
+                                span.range() == range && span.token().id().as_ref() == word
+                            });
+                        if is_emote && !already_token {
+                            let input = this.message_input.clone();
+                            let name = word.to_string();
+                            // The input is mid-update while it emits Change:
+                            // replace the word once the event has returned.
+                            cx.spawn_in(window, async move |_, cx| {
+                                _ = cx.update(|window, cx| {
+                                    input.update(cx, |input, cx| {
+                                        let token = gpui_kit::component::input::InlineToken::new(
+                                            name.clone(),
+                                            name,
+                                        );
+                                        // Replacing moves the cursor to the end of
+                                        // the token (before the space); put it back.
+                                        let selection = input.selected_range();
+                                        if input
+                                            .replace_range_with_token(range, token, window, cx)
+                                            .is_ok()
+                                        {
+                                            input.set_selected_range(selection, cx);
+                                        }
+                                    });
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                    let value = raw.trim().to_string();
+                    let list = this.nick_list.clone();
+                    cx.spawn_in(window, async move |_, cx| {
+                        _ = cx.update(|window, cx| {
+                            list.update(cx, |list, cx| {
+                                list.set_query(&value, window, cx);
+                                let has_items = list.delegate().len() > 0;
+                                list.set_selected_index(
+                                    has_items.then(IndexPath::default),
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            });
+                        });
+                    })
+                    .detach();
+                }
+                InputEvent::Blur => {
+                    // Losing focus hides the popup (clearing the rows also
+                    // keeps them from coming back on refocus).
+                    let list = this.nick_list.clone();
+                    cx.spawn_in(window, async move |_, cx| {
+                        _ = cx.update(|window, cx| {
+                            list.update(cx, |list, cx| {
+                                list.delegate_mut().cancel(window, cx);
+                                cx.notify();
+                            });
+                        });
+                    })
+                    .detach();
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        // Re-render when the list's rows or selection change (searches are
+        // started by the delegate, Cmd+R and the key captures).
+        cx.observe(&nick_list, |_, _, cx| cx.notify()).detach();
+
+        // Cmd+1..9 switches to the tab with that index. Registered as a
+        // global action listener so it works whatever holds focus.
+        let weak_tabs = cx.weak_entity();
+        gpui_kit::App::on_action(cx, move |action: &SelectTab, cx: &mut gpui_kit::App| {
+            let Some(idx) = action.index.checked_sub(1) else {
+                return;
+            };
+            if let Some(app) = weak_tabs.upgrade() {
+                app.update(cx, |this, cx| {
+                    if idx < this.tabs.len() {
+                        this.select_tab(idx, cx);
+                    }
+                });
+                // Refocus the message box in every window (deferred: the
+                // window is borrowed while the action is being dispatched).
+                let weak = weak_tabs.clone();
+                cx.defer(move |cx| {
+                    for window in cx.windows() {
+                        let _ = window.update(cx, |_, window, cx| {
+                            if let Some(app) = weak.upgrade() {
+                                app.update(cx, |this, cx| this.focus_message_input(window, cx));
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        // Cmd+O: open the active tab's Twitch stream in the browser.
+        let weak_stream = cx.weak_entity();
+        gpui_kit::App::on_action(cx, move |_: &OpenTabStream, cx: &mut gpui_kit::App| {
+            let Some(app) = weak_stream.upgrade() else {
+                return;
+            };
+            let login = app.update(cx, |this, cx| {
+                this.tabs
+                    .get(this.active)
+                    .map(|tab| tab.read(cx).login.clone())
+            });
+            if let Some(login) = login {
+                cx.open_url(&format!("https://www.twitch.tv/{login}"));
+            }
+        });
+
+        // Cmd+R: open the autocomplete listing recent messages mentioning the
+        // signed-in user; Enter replies to the chosen one, Esc closes it.
+        let weak_mentions = cx.weak_entity();
+        gpui_kit::App::on_action(cx, move |_: &ReplyMentions, cx: &mut gpui_kit::App| {
+            if let Some(app) = weak_mentions.upgrade() {
+                let opened = app.update(cx, |this, cx| this.open_mentions_popup(cx));
+                if opened {
+                    // Focus the message box and open its list popup once the
+                    // current update (which holds the window) has finished.
+                    // MoveDown only opens the popup (selecting the first row):
+                    // a row left selected from a previous open must not be
+                    // stepped past with the key that opened the list.
+                    let weak = weak_mentions.clone();
+                    cx.defer(move |cx| {
+                        for window in cx.windows() {
+                            let _ = window.update(cx, |_, window, cx| {
+                                if let Some(app) = weak.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.focus_message_input(window, cx);
+                                        this.nick_list.update(cx, |list, cx| {
+                                            list.set_selected_index(None, window, cx);
+                                            cx.notify();
+                                        });
+                                    });
+                                    window.dispatch_action(Box::new(MoveDown), cx);
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+        });
+
+        // Cmd+M: open or close the mentions archive panel; Esc closes it.
+        let weak_archive = cx.weak_entity();
+        gpui_kit::App::on_action(cx, move |_: &ToggleMentions, cx: &mut gpui_kit::App| {
+            if let Some(app) = weak_archive.upgrade() {
+                let opened = app.update(cx, |this, cx| {
+                    let was_open = this.archive.is_some();
+                    this.toggle_archive(cx);
+                    !was_open
+                });
+                if opened {
+                    // Focus the message box so Esc closes the panel and
+                    // typing still goes to chat.
+                    let weak = weak_archive.clone();
+                    cx.defer(move |cx| {
+                        for window in cx.windows() {
+                            let _ = window.update(cx, |_, window, cx| {
+                                if let Some(app) = weak.upgrade() {
+                                    app.update(cx, |this, cx| this.focus_message_input(window, cx));
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+        });
+
+        // Ctrl+F5: drop the emote caches and reload emotes/badges for every
+        // open tab.
+        let weak_resync = cx.weak_entity();
+        gpui_kit::App::on_action(cx, move |_: &ResyncEmotes, cx: &mut gpui_kit::App| {
+            if let Some(app) = weak_resync.upgrade() {
+                app.update(cx, |this, cx| {
+                    crate::emotes::clear_cache();
+                    this.reconnect_tabs(cx);
+                });
+            }
+        });
+
+        crate::theme::register_view(cx);
+        // Theme colours are read when each message row is rendered: drop the
+        // chat lists' cached rows so existing messages repaint with the new
+        // colours instead of only new ones.
+        {
+            let weak_app = cx.weak_entity();
+            crate::theme::on_change(move |cx| {
+                if let Some(app) = weak_app.upgrade() {
+                    app.update(cx, |this, cx| {
+                        for tab in &this.tabs {
+                            tab.update(cx, |tab, cx| tab.remeasure_rows(cx));
+                        }
+                    });
+                }
+            });
+        }
+        let mut app = Self {
+            config,
+            http,
+            tabs: Vec::new(),
+            active: 0,
+            channel_input: None,
+            message_input,
+            nick_list,
+            input_bounds: Rc::new(std::cell::Cell::new(Bounds::default())),
+            auth_message: None,
+            pending_auth: None,
+            titlebar_should_move: false,
+            titlebar_height: Rc::new(std::cell::Cell::new(TITLEBAR_HEIGHT)),
+            hovered_tab: None,
+            tab_spans: Rc::new(std::cell::RefCell::new(Vec::new())),
+            thread: None,
+            archive: None,
+            pasta: None,
+            mod_popup: None,
+            mod_popup_focus: cx.focus_handle(),
+            mod_timeout_input: None,
+            snapshot: None,
+            hovered_row: None,
+            window_active: window.is_window_active(),
+            pending_window: None,
+            window_save_task: None,
+            uploads_in_flight: 0,
+            upload_error: None,
+            account_popover_open: false,
+            follows_popover_open: false,
+            follows: FollowsState::default(),
+            side_tab_scroll: gpui_kit::ScrollHandle::new(),
+            automod_user_id: None,
+            eventsub_session: None,
+            automod_gen: 0,
+            automod_subscribed: std::collections::HashSet::new(),
+            notification_subscribed: std::collections::HashSet::new(),
+            stream_subscribed: std::collections::HashSet::new(),
+        };
+
+        let channels = app.config.channels.clone();
+        // Restoring each tab selects it while adding (and updates the saved
+        // last channel), so remember the last-used one and re-select it after.
+        let last_channel = app.config.last_channel.clone();
+        for ch in channels {
+            app.add_tab(ch, window, cx);
+        }
+        if let Some(last) = &last_channel {
+            if let Some(idx) = app.tabs.iter().position(|t| t.read(cx).login == *last) {
+                app.select_tab(idx, cx);
+            } else {
+                app.config.last_channel = Some(last.clone());
+                app.config.save();
+            }
+        }
+
+        // If we have a saved token but no remembered login, look it up so the
+        // IRC session can authenticate (required to send messages).
+        if (app.config.login.is_none() || app.config.display_name.is_none())
+            && app.config.tokens.is_some()
+        {
+            let helix = app.helix_authed().unwrap();
+            cx.spawn(async move |weak, cx| {
+                let user = helix.current_user().await.ok().flatten();
+                cx.update(|cx| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |this, cx| {
+                            let Some(user) = user else { return };
+                            let login_was_missing = this.config.login.is_none();
+                            if this.config.login.is_none() {
+                                this.config.login = Some(user.login);
+                            }
+                            this.config.display_name = Some(user.display_name);
+                            this.config.save();
+                            if login_was_missing {
+                                this.reconnect_tabs(cx);
+                            }
+                        });
+                    }
+                });
+            })
+            .detach();
+        }
+
+        // AutoMod review: EventSub subscriptions for the open channels.
+        app.start_automod(cx);
+
+        // Start with keyboard focus in the message box so the user can type
+        // right away.
+        app.focus_message_input(window, cx);
+        app
+    }
+
+    /// Starts the AutoMod EventSub listener (when signed in with a token that
+    /// has the needed scopes): resolves the user id and connects to EventSub;
+    /// the listener stops when superseded (`automod_gen` changes) or the app
+    /// is dropped.
+    fn start_automod(&mut self, cx: &mut Context<Self>) {
+        self.automod_gen = self.automod_gen.wrapping_add(1);
+        let generation = self.automod_gen;
+        self.automod_user_id = None;
+        self.eventsub_session = None;
+        self.automod_subscribed.clear();
+        self.notification_subscribed.clear();
+        self.stream_subscribed.clear();
+        // Refresh an expired token before opening the EventSub session, so
+        // subscriptions are not created with a stale token.
+        self.refresh_expired_tokens();
+        let Some(tokens) = self.config.tokens.clone() else {
+            self.clear_live(cx);
+            return;
+        };
+        if !oauth::has_required_scopes(&tokens.scopes) {
+            return;
+        }
+        // The EventSub session also serves the live status (stream.online /
+        // stream.offline), and the initial `/streams` check needs no extra
+        // scope beyond a valid user token.
+        self.check_live(cx);
+        let helix = self.helix_authed().unwrap();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let Ok(Some(me)) = helix.current_user().await else {
+                return;
+            };
+            let installed = cx.update(|cx| {
+                let Some(app) = weak.upgrade() else {
+                    return false;
+                };
+                app.update(cx, |this, _| {
+                    if this.automod_gen != generation {
+                        return;
+                    }
+                    this.automod_user_id = Some(me.id.clone());
+                });
+                true
+            });
+            if !installed {
+                return;
+            }
+            let events = crate::eventsub::connect_events();
+            while let Ok(event) = events.recv().await {
+                let alive = cx.update(|cx| {
+                    let Some(app) = weak.upgrade() else {
+                        return false;
+                    };
+                    let mut ours = false;
+                    app.update(cx, |this, cx| {
+                        if this.automod_gen != generation {
+                            return;
+                        }
+                        ours = true;
+                        this.handle_automod_event(event, cx);
+                    });
+                    ours
+                });
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Handles an AutoMod EventSub event (runs on the app's context).
+    fn handle_automod_event(&mut self, event: crate::eventsub::Event, cx: &mut Context<Self>) {
+        use crate::chat::AutoModStatus;
+        use crate::eventsub::Event;
+        match event {
+            Event::Session(session_id) => {
+                self.eventsub_session = Some(session_id.clone());
+                self.automod_subscribed.clear();
+                self.notification_subscribed.clear();
+                self.stream_subscribed.clear();
+                // Subscriptions from earlier sessions (a previous run or a
+                // dropped WebSocket) are stale: they linger as
+                // `websocket_disconnected` and count against the client's
+                // subscription limit, so delete the ones not for this session.
+                if let Some(tokens) = self.config.tokens.clone() {
+                    let http = self.http.clone();
+                    let sid = session_id.clone();
+                    cx.spawn(async move |_, _cx| {
+                        let helix = crate::twitch::Helix::new(
+                            oauth::CLIENT_ID,
+                            tokens.access_token.clone(),
+                            http,
+                        )
+                        .with_refresher(Arc::new(refresh_saved_tokens));
+                        let Ok(subs) = helix.eventsub_subscriptions().await else {
+                            return;
+                        };
+                        for sub in subs {
+                            let Some(id) = sub["id"].as_str() else {
+                                continue;
+                            };
+                            let is_ours = sub["type"].as_str().is_some_and(|t| {
+                                t.starts_with("automod.")
+                                    || t == "channel.chat.notification"
+                                    || t == "stream.online"
+                                    || t == "stream.offline"
+                            });
+                            let sub_session = sub["transport"]["session_id"].as_str();
+                            if is_ours && sub_session != Some(sid.as_str()) {
+                                let _ = helix.delete_eventsub_subscription(id).await;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                // Every open channel gets chat notifications (announcements).
+                let all: Vec<String> = self
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.read(cx).broadcaster_id.clone())
+                    .collect();
+                self.subscribe_notifications(&all, &session_id, cx);
+                // Every open channel gets stream online/offline events
+                // (drives the live dot on the tab).
+                self.subscribe_streams(&all, &session_id, cx);
+                // AutoMod only for channels we may moderate (role known).
+                let ids: Vec<String> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| t.read(cx).role_known() && t.read(cx).can_moderate())
+                    .filter_map(|t| t.read(cx).broadcaster_id.clone())
+                    .collect();
+                self.subscribe_automod(&ids, &session_id, cx);
+            }
+            Event::AutoModHold(hold) => {
+                let Some(tab) = self
+                    .tabs
+                    .iter()
+                    .find(|t| {
+                        t.read(cx)
+                            .login
+                            .eq_ignore_ascii_case(&hold.broadcaster_login)
+                    })
+                    .cloned()
+                else {
+                    return;
+                };
+                tab.update(cx, |tab, cx| tab.push_automod(&hold, cx));
+            }
+            Event::AutoModUpdate(update) => {
+                let status = match update.status.as_str() {
+                    "approved" => AutoModStatus::Allowed,
+                    "denied" => AutoModStatus::Denied,
+                    _ => return,
+                };
+                let Some(tab) = self
+                    .tabs
+                    .iter()
+                    .find(|t| {
+                        t.read(cx)
+                            .login
+                            .eq_ignore_ascii_case(&update.broadcaster_login)
+                    })
+                    .cloned()
+                else {
+                    return;
+                };
+                tab.update(cx, |tab, cx| {
+                    tab.set_automod_status(&update.message_id, status, cx)
+                });
+            }
+            Event::Announcement(ann) => {
+                let Some(tab) = self
+                    .tabs
+                    .iter()
+                    .find(|t| {
+                        t.read(cx)
+                            .login
+                            .eq_ignore_ascii_case(&ann.broadcaster_login)
+                    })
+                    .cloned()
+                else {
+                    return;
+                };
+                tab.update(cx, |tab, cx| tab.push_announcement(&ann, cx));
+            }
+            Event::StreamOnline { broadcaster_login } => {
+                self.set_tab_live(&broadcaster_login, true, cx);
+            }
+            Event::StreamOffline { broadcaster_login } => {
+                self.set_tab_live(&broadcaster_login, false, cx);
+            }
+        }
+    }
+
+    /// Clears the live dot on every tab (signed out, or a token that cannot
+    /// read stream status).
+    fn clear_live(&mut self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            tab.update(cx, |tab, cx| tab.set_live(false, cx));
+        }
+        cx.notify();
+    }
+
+    /// Marks the tab for `login` live or offline (the live dot).
+    fn set_tab_live(&mut self, login: &str, live: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.read(cx).login.eq_ignore_ascii_case(login))
+            .cloned()
+        else {
+            return;
+        };
+        tab.update(cx, |tab, cx| tab.set_live(live, cx));
+        cx.notify();
+    }
+
+    /// Checks which open channels are currently streaming (Helix `/streams`,
+    /// which returns only live channels) and sets the live dot on their tabs.
+    /// Best effort: on error the dots stay as they are (EventSub events
+    /// still keep them up to date).
+    fn check_live(&mut self, cx: &mut Context<Self>) {
+        let Some(helix) = self.helix_authed() else {
+            return;
+        };
+        let logins: Vec<String> = self.tabs.iter().map(|t| t.read(cx).login.clone()).collect();
+        if logins.is_empty() {
+            return;
+        }
+        let generation = self.automod_gen;
+        cx.spawn(async move |weak, cx| {
+            let Ok(live) = helix.live_streams(&logins).await else {
+                return;
+            };
+            cx.update(|cx| {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                app.update(cx, |this, cx| {
+                    if this.automod_gen != generation {
+                        return;
+                    }
+                    for tab in &this.tabs {
+                        let login = tab.read(cx).login.clone();
+                        let is_live = live.iter().any(|l| l.eq_ignore_ascii_case(&login));
+                        tab.update(cx, |tab, cx| tab.set_live(is_live, cx));
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Creates the `automod.message.hold` and `automod.message.update`
+    /// EventSub subscriptions for `broadcaster_ids` on `session_id` (once per
+    /// session; failures — e.g. not a moderator of the channel — are
+    /// ignored).
+    fn subscribe_automod(
+        &mut self,
+        broadcaster_ids: &[String],
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(tokens), Some(user_id)) =
+            (self.config.tokens.clone(), self.automod_user_id.clone())
+        else {
+            return;
+        };
+        let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
+        for broadcaster_id in broadcaster_ids {
+            if !self.automod_subscribed.insert(broadcaster_id.clone()) {
+                continue;
+            }
+            let http = self.http.clone();
+            let session_id = session_id.to_string();
+            let broadcaster_id = broadcaster_id.clone();
+            let user_id = user_id.clone();
+            let token = tokens.access_token.clone();
+            let refresher = refresher.clone();
+            cx.spawn(async move |_, _cx| {
+                let helix = crate::twitch::Helix::new(oauth::CLIENT_ID, token, http)
+                    .with_refresher(refresher);
+                let condition = serde_json::json!({
+                    "broadcaster_user_id": broadcaster_id,
+                    "moderator_user_id": user_id,
+                });
+                // Version 2 carries the `reason` (and the AutoMod category /
+                // blocked term details).
+                let _ = helix
+                    .create_eventsub_subscription(
+                        "automod.message.hold",
+                        "2",
+                        condition.clone(),
+                        &session_id,
+                    )
+                    .await;
+                let _ = helix
+                    .create_eventsub_subscription(
+                        "automod.message.update",
+                        "2",
+                        condition,
+                        &session_id,
+                    )
+                    .await;
+            })
+            .detach();
+        }
+    }
+
+    /// Creates the `channel.chat.notification` subscription for each
+    /// broadcaster (once per session). Needs no moderator rights; the
+    /// announcement `notice_type` carries the colour we highlight with.
+    fn subscribe_notifications(
+        &mut self,
+        broadcaster_ids: &[String],
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(tokens), Some(user_id)) =
+            (self.config.tokens.clone(), self.automod_user_id.clone())
+        else {
+            return;
+        };
+        let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
+        for broadcaster_id in broadcaster_ids {
+            if !self.notification_subscribed.insert(broadcaster_id.clone()) {
+                continue;
+            }
+            let http = self.http.clone();
+            let session_id = session_id.to_string();
+            let broadcaster_id = broadcaster_id.clone();
+            let user_id = user_id.clone();
+            let token = tokens.access_token.clone();
+            let refresher = refresher.clone();
+            cx.spawn(async move |_, _cx| {
+                let helix = crate::twitch::Helix::new(oauth::CLIENT_ID, token, http)
+                    .with_refresher(refresher);
+                let result = helix
+                    .create_eventsub_subscription(
+                        "channel.chat.notification",
+                        "1",
+                        serde_json::json!({
+                            "broadcaster_user_id": broadcaster_id,
+                            "user_id": user_id,
+                        }),
+                        &session_id,
+                    )
+                    .await;
+                let _ = result;
+            })
+            .detach();
+        }
+    }
+
+    /// Creates the `stream.online` and `stream.offline` subscriptions for
+    /// each broadcaster (once per session); failures are ignored.
+    fn subscribe_streams(
+        &mut self,
+        broadcaster_ids: &[String],
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tokens) = self.config.tokens.clone() else {
+            return;
+        };
+        let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
+        for broadcaster_id in broadcaster_ids {
+            if !self.stream_subscribed.insert(broadcaster_id.clone()) {
+                continue;
+            }
+            let http = self.http.clone();
+            let session_id = session_id.to_string();
+            let broadcaster_id = broadcaster_id.clone();
+            let token = tokens.access_token.clone();
+            let refresher = refresher.clone();
+            cx.spawn(async move |_, _cx| {
+                let helix = crate::twitch::Helix::new(oauth::CLIENT_ID, token, http)
+                    .with_refresher(refresher);
+                let condition = serde_json::json!({
+                    "broadcaster_user_id": broadcaster_id,
+                });
+                let _ = helix
+                    .create_eventsub_subscription(
+                        "stream.online",
+                        "1",
+                        condition.clone(),
+                        &session_id,
+                    )
+                    .await;
+                let _ = helix
+                    .create_eventsub_subscription("stream.offline", "1", condition, &session_id)
+                    .await;
+            })
+            .detach();
+        }
+    }
+
+    /// Allows or denies a held AutoMod message (Helix "Manage Held AutoMod
+    /// Messages"); the line is updated on success, a notice is added on
+    /// failure.
+    fn automod_action(&mut self, msg_id: &str, action: AutoModAction, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.read(cx).has_automod(msg_id))
+            .cloned()
+        else {
+            return;
+        };
+        let (Some(helix), Some(user_id)) = (self.helix_authed(), self.automod_user_id.clone())
+        else {
+            tab.update(cx, |tab, cx| {
+                tab.add_notice(
+                    "You must be signed in to manage AutoMod messages.".into(),
+                    cx,
+                )
+            });
+            cx.notify();
+            return;
+        };
+        let broadcaster_id = tab.read(cx).broadcaster_id.clone();
+        let target_user_id = tab
+            .read(cx)
+            .lines
+            .iter()
+            .find(|l| l.automod.as_ref().is_some_and(|a| a.msg_id == msg_id))
+            .map(|l| l.user_id.clone())
+            .unwrap_or_default();
+        let msg_id = msg_id.to_string();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result: anyhow::Result<()> = async {
+                match action {
+                    AutoModAction::Allow => {
+                        helix
+                            .manage_automod_message(&user_id, &msg_id, "ALLOW")
+                            .await
+                    }
+                    AutoModAction::Deny => {
+                        helix
+                            .manage_automod_message(&user_id, &msg_id, "DENY")
+                            .await
+                    }
+                    AutoModAction::Ban => {
+                        let broadcaster_id = broadcaster_id
+                            .ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
+                        // The held message is denied; the sender is banned.
+                        let _ = helix
+                            .manage_automod_message(&user_id, &msg_id, "DENY")
+                            .await;
+                        helix
+                            .ban_chat_user(&broadcaster_id, &user_id, &target_user_id, None, None)
+                            .await
+                    }
+                }
+            }
+            .await;
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.reload_refreshed_tokens();
+                        match result {
+                            Ok(()) => {
+                                let status = match action {
+                                    AutoModAction::Allow => crate::chat::AutoModStatus::Allowed,
+                                    AutoModAction::Deny | AutoModAction::Ban => {
+                                        crate::chat::AutoModStatus::Denied
+                                    }
+                                };
+                                tab.update(cx, |tab, cx| {
+                                    tab.set_automod_status(&msg_id, status, cx)
+                                });
+                            }
+                            Err(e) => {
+                                let verb = match action {
+                                    AutoModAction::Allow => "allow",
+                                    AutoModAction::Deny => "deny",
+                                    AutoModAction::Ban => "ban",
+                                };
+                                tab.update(cx, |tab, cx| {
+                                    tab.add_notice(
+                                        format!("Failed to {verb} AutoMod message: {e}"),
+                                        cx,
+                                    )
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Returns a Helix client authenticated with the saved tokens. A 401
+    /// refreshes the token (from the saved tokens, persisting the new ones to
+    /// the config file) and retries once, so actions taken after the access
+    /// token's ~1 hour lifetime still work. `None` when signed out.
+    fn helix_authed(&self) -> Option<crate::twitch::Helix> {
+        let tokens = self.config.tokens.clone()?;
+        let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
+        Some(
+            crate::twitch::Helix::new(
+                oauth::CLIENT_ID,
+                tokens.access_token.clone(),
+                self.http.clone(),
+            )
+            .with_refresher(refresher),
+        )
+    }
+
+    /// Refreshes an expired saved token and persists it. Runs on a background
+    /// thread (the Helix refresher), so it reads/writes the config file.
+    /// Returns `true` when a usable (unexpired) token is available afterwards,
+    /// `false` when the tokens are expired and refreshing them failed.
+    fn refresh_expired_tokens(&mut self) -> bool {
+        let Some(tokens) = self.config.tokens.clone() else {
+            return false;
+        };
+        if tokens.expires_at > crate::oauth::now_secs() + 60 {
+            return true;
+        }
+        if oauth::CLIENT_ID.is_empty() {
+            return false;
+        }
+        // `force_fresh`: `None` when the refresh failed (e.g. the refresh
+        // token was revoked or already consumed), so callers do not attempt
+        // authenticated connections with a dead token.
+        let Some(fresh) = oauth::force_fresh(oauth::CLIENT_ID, tokens) else {
+            return false;
+        };
+        if self.config.tokens.as_ref().map(|t| &t.access_token) != Some(&fresh.access_token) {
+            self.config.tokens = Some(fresh.clone());
+            self.config.save();
+            crate::preview::set_helix_auth(oauth::CLIENT_ID, Some(fresh.access_token.as_str()));
+        }
+        true
+    }
+
+    /// Forces a refresh of the saved tokens even if they don't look expired
+    /// (Twitch rejected them, e.g. a revoked token). Returns `true` when fresh
+    /// tokens were obtained and saved.
+    fn force_refresh_tokens(&mut self) -> bool {
+        let Some(tokens) = self.config.tokens.clone() else {
+            return false;
+        };
+        let Some(refresh_token) = tokens.refresh_token.as_deref() else {
+            return false;
+        };
+        let _guard = oauth::refresh_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fresh = match oauth::refresh(oauth::CLIENT_ID, refresh_token) {
+            Ok(fresh) => fresh,
+            Err(_) => return false,
+        };
+        self.config.tokens = Some(fresh.clone());
+        self.config.save();
+        crate::preview::set_helix_auth(oauth::CLIENT_ID, Some(fresh.access_token.as_str()));
+        true
+    }
+
+    fn reconnect_tabs(&mut self, cx: &mut Context<Self>) {
+        // Refresh before reconnecting so an expired access token does not
+        // make every IRC session fail with `Login authentication failed`.
+        let fresh = self.refresh_expired_tokens();
+        let tokens = fresh.then(|| self.config.tokens.clone()).flatten();
+        for tab in self.tabs.clone() {
+            tab.update(cx, |tab, _| tab.close());
+            chat::start(
+                &tab,
+                cx,
+                self.http.clone(),
+                oauth::CLIENT_ID.to_string(),
+                tokens.clone(),
+                self.config.login.clone(),
+            );
+        }
+        cx.notify();
+    }
+
+    /// Makes the tab at `idx` the active one and clears its unread-mention
+    /// dot; remembers it as the last used channel.
+    fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.active = idx;
+        self.mod_popup = None;
+        let tab = self.tabs[idx].clone();
+        tab.update(cx, |tab, cx| {
+            if tab.unread_mentions {
+                tab.unread_mentions = false;
+                cx.notify();
+            }
+        });
+        let login = tab.read(cx).login.clone();
+        self.config.last_channel = Some(login);
+        self.config.save();
+        cx.notify();
+    }
+
+    /// Closes the tab at `idx`: stops its chat, removes it from the tab list
+    /// and the saved channels. The previously active tab stays active; if it
+    /// was the one closed, the tab taking its slot (or the last one) becomes
+    /// active.
+    fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.hovered_tab = None;
+        let active_tab = self.tabs.get(self.active).cloned();
+        let tab = self.tabs.remove(idx);
+        tab.update(cx, |tab, _| tab.close());
+        let login = tab.read(cx).login.clone();
+        self.config.channels.retain(|c| c != &login);
+        if self.tabs.is_empty() {
+            self.active = 0;
+            self.config.last_channel = None;
+            self.config.save();
+            cx.notify();
+            return;
+        }
+        self.active = active_tab
+            .and_then(|t| self.tabs.iter().position(|x| *x == t))
+            .unwrap_or_else(|| idx.min(self.tabs.len() - 1));
+        if let Some(tab) = self.tabs.get(self.active) {
+            let login = tab.read(cx).login.clone();
+            self.config.last_channel = Some(login);
+        }
+        self.mod_popup = None;
+        self.config.save();
+        cx.notify();
+    }
+
+    /// Moves the tab at `from` to position `to` (drag-reordering the tab
+    /// strip). The active tab stays the same one.
+    fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        self.hovered_tab = None;
+        let active_tab = self.tabs.get(self.active).cloned();
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(a) = active_tab
+            && let Some(ix) = self.tabs.iter().position(|t| *t == a)
+        {
+            self.active = ix;
+        }
+        self.config.channels = self.tabs.iter().map(|t| t.read(cx).login.clone()).collect();
+        self.config.save();
+        cx.notify();
+    }
+
+    fn add_tab(&mut self, login: String, _window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let login = login.trim().trim_start_matches('#').to_lowercase();
+        if login.is_empty() {
+            return self.active;
+        }
+        if let Some(idx) = self.tabs.iter().position(|t| t.read(cx).login == login) {
+            self.select_tab(idx, cx);
+            return idx;
+        }
+        let tab = cx.new(|cx| ChatTab::new(login.clone(), cx));
+        // A mention plays a notification sound unless it is in the active tab
+        // of the focused window (where it is read right away). In the active
+        // tab it is seen immediately, so it leaves no unread dot.
+        cx.subscribe(&tab, |this, tab, event: &ChatTabEvent, cx| {
+            if matches!(event, ChatTabEvent::ChannelLoaded) {
+                // The channel id is known now: subscribe to its chat
+                // notifications (announcements) and stream online/offline
+                // events when the EventSub session is up, and check
+                // whether it is live right away.
+                if let Some(session) = this.eventsub_session.clone()
+                    && let Some(id) = tab.read(cx).broadcaster_id.clone()
+                {
+                    this.subscribe_notifications(std::slice::from_ref(&id), &session, cx);
+                    this.subscribe_streams(&[id], &session, cx);
+                }
+                this.check_live(cx);
+                return;
+            }
+            if matches!(event, ChatTabEvent::RoleKnown) {
+                // Our channel role is known now: subscribe to the channel's
+                // AutoMod events only when we may moderate it (moderator or
+                // broadcaster), so Twitch never gets a subscription it
+                // would reject with 403.
+                if tab.read(cx).can_moderate()
+                    && let Some(session) = this.eventsub_session.clone()
+                    && let Some(id) = tab.read(cx).broadcaster_id.clone()
+                {
+                    this.subscribe_automod(&[id], &session, cx);
+                }
+                return;
+            }
+            if matches!(event, ChatTabEvent::AuthFailed) {
+                // IRC rejected the token: it is expired, revoked, or its
+                // scopes changed, regardless of the saved expiry. Force a
+                // refresh once; if that works reconnect all tabs with the
+                // new token, otherwise the session can't be recovered
+                // automatically — drop the dead credentials and ask the user
+                // to sign in again.
+                if this.force_refresh_tokens() {
+                    this.auth_message = None;
+                    this.reconnect_tabs(cx);
+                } else if this.config.tokens.is_some() {
+                    this.config.tokens = None;
+                    this.config.save();
+                    crate::preview::set_helix_auth(oauth::CLIENT_ID, None);
+                    this.auth_message = Some("Session expired — sign in again".into());
+                    this.start_automod(cx);
+                    this.reconnect_tabs(cx);
+                }
+                return;
+            }
+            let tab_active = this.tabs.get(this.active) == Some(&tab);
+            if tab_active {
+                tab.update(cx, |tab, cx| {
+                    if tab.unread_mentions {
+                        tab.unread_mentions = false;
+                        cx.notify();
+                    }
+                });
+            }
+            if mention_sound_applies(tab_active, this.window_active) {
+                play_mention_sound();
+                cx.notify();
+            }
+        })
+        .detach();
+        let client_id = oauth::CLIENT_ID.to_string();
+        let tokens = self.config.tokens.clone();
+        let login_user = self.config.login.clone();
+        self.tabs.push(tab.clone());
+        let idx = self.tabs.len() - 1;
+        self.config.add_channel(&login);
+        self.select_tab(idx, cx);
+
+        // Refresh expired tokens before connecting, then start the tab.
+        let http = self.http.clone();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            // `force_fresh` serializes refreshes and re-reads the saved
+            // refresh token under the lock, so opening several tabs at once
+            // doesn't race Twitch's refresh-token rotation. `None` means the
+            // token is expired and could not be refreshed: connect read-only
+            // instead of sending a dead token (which Twitch rejects with
+            // `Login authentication failed`).
+            let fresh = match tokens {
+                Some(t) if !client_id.is_empty() => {
+                    let client_id = client_id.clone();
+                    smol::unblock(move || oauth::force_fresh(&client_id, t)).await
+                }
+                other => other,
+            };
+            let tokens = fresh.clone();
+            // Persist a refreshed token if it changed.
+            cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if let Some(t) = &fresh {
+                            if this.config.tokens.as_ref().map(|old| &old.access_token)
+                                != Some(&t.access_token)
+                            {
+                                this.config.tokens = Some(t.clone());
+                                this.config.save();
+                                crate::preview::set_helix_auth(
+                                    oauth::CLIENT_ID,
+                                    Some(t.access_token.as_str()),
+                                );
+                            }
+                        } else if this.config.tokens.is_some() {
+                            // Expired and unrefreshable: prompt to sign in
+                            // again rather than silently failing in chat.
+                            this.auth_message = Some("Session expired — sign in again".into());
+                        }
+                        let http = http.clone();
+                        chat::start(
+                            &tab,
+                            cx,
+                            http,
+                            client_id.clone(),
+                            tokens.clone(),
+                            login_user.clone(),
+                        );
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+        idx
+    }
+
+    fn open_new_channel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Channel nickname"));
+        self.channel_input = Some(input.clone());
+
+        let enter_input = input.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    let value = enter_input.read(cx).value().to_string();
+                    if !value.trim().is_empty() {
+                        this.add_tab(value, window, cx);
+                    }
+                    this.channel_input = None;
+                    cx.notify();
+                    window.close_dialog(cx);
+                    this.focus_message_input(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        let weak_ok = cx.weak_entity();
+        let ok_input = input.clone();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let input = ok_input.clone();
+            let ok_input = ok_input.clone();
+            let weak = weak_ok.clone();
+            dialog
+                .title("Add channel")
+                .content(move |content, _window, _cx| content.child(Input::new(&input).w_full()))
+                .footer(DialogFooter::new().child(
+                    DialogAction::new().child(Button::new("add-channel-ok").primary().label("Add")),
+                ))
+                .on_ok(move |_, window, cx| {
+                    let value = ok_input.read(cx).value().to_string();
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| {
+                            if !value.trim().is_empty() {
+                                this.add_tab(value, window, cx);
+                            }
+                            this.channel_input = None;
+                            this.focus_message_input(window, cx);
+                            cx.notify();
+                        });
+                    }
+                    true
+                })
+        });
+    }
+
+    /// Returns keyboard focus to the message box after actions that take it
+    /// away (clicking a tab, adding or closing one, …).
+    fn focus_message_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.message_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Uploads an image file in the background and appends its public link to
+    /// the message box when it finishes.
+    fn upload_image_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".into());
+        if !crate::upload::is_image_path(&path) {
+            self.upload_error = Some(format!("{name} is not an image"));
+            cx.notify();
+            return;
+        }
+        self.uploads_in_flight += 1;
+        self.upload_error = None;
+        cx.notify();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = smol::unblock(move || crate::upload::upload_file(&path)).await;
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.uploads_in_flight = this.uploads_in_flight.saturating_sub(1);
+                        this.finish_upload(result, cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Uploads raw image bytes (e.g. from the clipboard).
+    fn upload_image_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        format: gpui_kit::ImageFormat,
+        cx: &mut Context<Self>,
+    ) {
+        let ext = format.extension();
+        let name = format!("image.{ext}");
+        let mime = format.mime_type();
+        self.uploads_in_flight += 1;
+        self.upload_error = None;
+        cx.notify();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result =
+                smol::unblock(move || crate::upload::upload_bytes(bytes, &name, mime)).await;
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.uploads_in_flight = this.uploads_in_flight.saturating_sub(1);
+                        this.finish_upload(result, cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Called on the main thread when an upload finishes: appends the link to
+    /// the message box or shows the error.
+    fn finish_upload(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(link) => {
+                // The message box lives on the window; insert the link through
+                // the input entity (needs a window, so defer to the active
+                // window's update).
+                let weak = cx.weak_entity();
+                cx.defer(move |cx| {
+                    for window in cx.windows() {
+                        let _ = window.update(cx, |_, window, cx| {
+                            if let Some(app) = weak.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    let value = this.message_input.read(cx).value().to_string();
+                                    let sep = if value.is_empty()
+                                        || value.ends_with(char::is_whitespace)
+                                    {
+                                        ""
+                                    } else {
+                                        " "
+                                    };
+                                    let new_value = format!("{value}{sep}{link}");
+                                    this.message_input.update(cx, |input, cx| {
+                                        input.set_value(new_value, window, cx)
+                                    });
+                                    this.focus_message_input(window, cx);
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    }
+                });
+            }
+            Err(e) => {
+                self.upload_error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.message_input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.send_text(&text, cx);
+        self.message_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    /// Sends `text` in the active tab as the signed-in user (as a reply when
+    /// a reply target is set). Twitch echoes the message back over IRC (with
+    /// its real id and tags), which is what adds it to the transcript.
+    fn send_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active).cloned() else {
+            return;
+        };
+        // A `/command` is handled here (Twitch's IRC server no longer
+        // accepts chat commands over PRIVMSG: it answers "Unrecognized
+        // command"). Moderation commands go through the Helix API; `/me` is
+        // still sent as a chat message.
+        if let Some(command) = crate::command::parse_command(trimmed) {
+            tab.update(cx, |tab, cx| {
+                tab.reply_target = None;
+                cx.notify();
+            });
+            self.run_chat_command(command, tab, cx);
+            return;
+        }
+        let target = tab.read(cx).reply_target.clone();
+        match target {
+            Some(target) => {
+                tab.read(cx).send_reply(text, &target.id);
+                tab.update(cx, |tab, cx| {
+                    tab.reply_target = None;
+                    cx.notify();
+                });
+            }
+            None => {
+                tab.read(cx).send(text);
+            }
+        }
+    }
+
+    /// Runs a `/command` typed in the message box. Moderation commands go
+    /// through the Helix API; `/me` is sent as an ordinary message; unknown
+    /// commands get a notice in the tab.
+    fn run_chat_command(
+        &mut self,
+        command: crate::command::ChatCommand,
+        tab: Entity<ChatTab>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::command::ChatCommand;
+        let notice = |tab: &Entity<ChatTab>, text: String, cx: &mut Context<Self>| {
+            tab.update(cx, |tab, cx| tab.add_notice(text, cx));
+        };
+        match command {
+            ChatCommand::Unknown(name) => {
+                notice(&tab, format!("Unrecognized command: {name}"), cx);
+            }
+            ChatCommand::Me(text) => {
+                // Twitch turns `/me` into a CTCP ACTION and echoes it back.
+                tab.read(cx).send(&format!("/me {text}"));
+            }
+            ChatCommand::Pasta { query } => {
+                if query.trim().is_empty() {
+                    notice(&tab, "Usage: /pasta <query>".into(), cx);
+                } else {
+                    self.open_pasta_popup(query, cx);
+                }
+            }
+            ChatCommand::PastaAdd => {
+                cx.open_url("https://ext.rte.net.ru/pasta/add");
+            }
+            ChatCommand::Delete { msg_id } => {
+                let Some(helix) = self.helix_authed() else {
+                    notice(&tab, "You must be signed in to delete messages.".into(), cx);
+                    cx.notify();
+                    return;
+                };
+                let broadcaster_id = tab.read(cx).broadcaster_id.clone();
+                let tab = tab.clone();
+                let weak = cx.weak_entity();
+                cx.spawn(async move |_weak, cx| {
+                    let result: anyhow::Result<()> = async {
+                        let broadcaster_id = broadcaster_id
+                            .ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
+                        let moderator_id = helix
+                            .current_user()
+                            .await?
+                            .ok_or_else(|| anyhow::anyhow!("not signed in"))?
+                            .id;
+                        helix
+                            .delete_chat_message(&broadcaster_id, &moderator_id, &msg_id)
+                            .await
+                    }
+                    .await;
+                    if let Err(e) = result {
+                        cx.update(|cx| {
+                            tab.update(cx, |tab, cx| {
+                                tab.add_notice(format!("Failed to delete message: {e}"), cx)
+                            });
+                        });
+                    }
+                    cx.update(|cx| {
+                        if let Some(app) = weak.upgrade() {
+                            app.update(cx, |this, _| this.reload_refreshed_tokens());
+                        }
+                    });
+                })
+                .detach();
+            }
+            ChatCommand::Ban { user, reason } => {
+                self.run_ban_command(&tab, user, None, reason, cx);
+            }
+            ChatCommand::Timeout {
+                user,
+                duration_secs,
+                reason,
+            } => {
+                let secs = duration_secs.unwrap_or(600);
+                self.run_ban_command(&tab, user, Some(secs), reason, cx);
+            }
+            ChatCommand::Unban { user } => {
+                let Some(helix) = self.helix_authed() else {
+                    notice(&tab, "You must be signed in to unban users.".into(), cx);
+                    cx.notify();
+                    return;
+                };
+                let broadcaster_id = tab.read(cx).broadcaster_id.clone();
+                let weak = cx.weak_entity();
+                cx.spawn(async move |_weak, cx| {
+                    let result: anyhow::Result<()> = async {
+                        let broadcaster_id = broadcaster_id
+                            .ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
+                        let moderator_id = helix
+                            .current_user()
+                            .await?
+                            .ok_or_else(|| anyhow::anyhow!("not signed in"))?
+                            .id;
+                        let target = helix
+                            .user_by_login(&user)
+                            .await?
+                            .ok_or_else(|| anyhow::anyhow!("user {user} not found"))?;
+                        helix
+                            .unban_chat_user(&broadcaster_id, &moderator_id, &target.id)
+                            .await
+                    }
+                    .await;
+                    if let Err(e) = result {
+                        cx.update(|cx| {
+                            tab.update(cx, |tab, cx| {
+                                tab.add_notice(format!("Failed to unban {user}: {e}"), cx)
+                            });
+                        });
+                    }
+                    cx.update(|cx| {
+                        if let Some(app) = weak.upgrade() {
+                            app.update(cx, |this, _| this.reload_refreshed_tokens());
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Runs `/ban` (duration `None`) or `/timeout` (`Some(secs)`) for `user`
+    /// through the Helix bans API, reporting failures in the tab.
+    fn run_ban_command(
+        &mut self,
+        tab: &Entity<ChatTab>,
+        user: String,
+        duration_secs: Option<u64>,
+        reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(helix) = self.helix_authed() else {
+            tab.update(cx, |tab, cx| {
+                tab.add_notice("You must be signed in to moderate.".into(), cx)
+            });
+            cx.notify();
+            return;
+        };
+        let broadcaster_id = tab.read(cx).broadcaster_id.clone();
+        let tab = tab.clone();
+        let user_for_msg = user.clone();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_weak, cx| {
+            let result: anyhow::Result<()> = async {
+                let broadcaster_id =
+                    broadcaster_id.ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
+                let moderator_id = helix
+                    .current_user()
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?
+                    .id;
+                let target = helix
+                    .user_by_login(&user)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("user {user} not found"))?;
+                helix
+                    .ban_chat_user(
+                        &broadcaster_id,
+                        &moderator_id,
+                        &target.id,
+                        duration_secs,
+                        reason.as_deref(),
+                    )
+                    .await
+            }
+            .await;
+            if let Err(e) = result {
+                cx.update(|cx| {
+                    tab.update(cx, |tab, cx| {
+                        tab.add_notice(format!("Failed to moderate {user_for_msg}: {e}"), cx)
+                    });
+                });
+            }
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, _| this.reload_refreshed_tokens());
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Picks up tokens refreshed on a background thread (a Helix 401 retry)
+    /// into the in-memory config, so later actions and the account menu see
+    /// the new access token instead of the stale one.
+    fn reload_refreshed_tokens(&mut self) {
+        let Some(saved) = Config::read_file().tokens else {
+            return;
+        };
+        if self.config.tokens.as_ref().map(|t| &t.access_token) != Some(&saved.access_token) {
+            crate::preview::set_helix_auth(oauth::CLIENT_ID, Some(saved.access_token.as_str()));
+            self.config.tokens = Some(saved);
+        }
+    }
+
+    /// Copies the message text and sends it in the active tab.
+    fn copy_and_send(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+        // Sends as a plain message, not as a reply.
+        if let Some(tab) = self.tabs.get(self.active).cloned() {
+            tab.read(cx).send(&text);
+        }
+        cx.notify();
+    }
+
+    /// Messages mentioning the signed-in user in the active tab, latest first.
+    fn mention_candidates(&self, cx: &mut Context<Self>) -> Vec<MentionItem> {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return Vec::new();
+        };
+        tab.read(cx)
+            .lines
+            .iter()
+            .rev()
+            .filter(|l| l.mentions_me && !l.own && !l.deleted)
+            .take(10)
+            .map(|l| MentionItem {
+                id: l.id.clone(),
+                display_name: l.display_name.clone(),
+                text: l.text.clone(),
+            })
+            .collect()
+    }
+
+    /// Opens the reply-to-mention list in the message box's autocomplete
+    /// popup. Returns whether there is anything to show.
+    fn open_mentions_popup(&mut self, cx: &mut Context<Self>) -> bool {
+        let items = self.mention_candidates(cx);
+        self.nick_list.update(cx, |list, cx| {
+            let opened = list.delegate_mut().begin_mentions(items, cx);
+            if opened {
+                cx.notify();
+            }
+            opened
+        })
+    }
+
+    /// Sets the active tab's reply target to a message picked in the
+    /// reply-to-mention list.
+    fn start_reply_to(&mut self, item: MentionItem, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active).cloned() {
+            tab.update(cx, |tab, cx| {
+                tab.reply_target = Some(ReplyTarget {
+                    id: item.id,
+                    display_name: item.display_name,
+                    body: item.text,
+                });
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Sets the active tab's reply target: the next sent message is a reply
+    /// to `target`.
+    fn start_reply(&mut self, target: ReplyTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active).cloned() {
+            tab.update(cx, |tab, cx| {
+                tab.reply_target = Some(target);
+                cx.notify();
+            });
+        }
+        self.focus_message_input(window, cx);
+        cx.notify();
+    }
+
+    /// Inserts `@name ` into the message box at the cursor (replacing any
+    /// selection) and turns it into a mention token, as when typing or
+    /// pasting a mention. Called when the sender's name is clicked in a chat
+    /// line; `name` keeps the display name's casing.
+    fn insert_mention(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if name.is_empty() {
+            return;
+        }
+        let mention = format!("@{name} ");
+        self.message_input
+            .update(cx, |input, cx| input.replace(mention, window, cx));
+        let input = self.message_input.clone();
+        self.tokenize_emotes(&input, window, cx);
+        self.focus_message_input(window, cx);
+        cx.notify();
+    }
+
+    /// Cancels replying (the next message is sent normally).
+    fn cancel_reply(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active).cloned() {
+            tab.update(cx, |tab, cx| {
+                tab.reply_target = None;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Opens the reply-thread popup for the thread rooted at `thread_id` in
+    /// the active tab.
+    fn open_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let channel = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.read(cx).login.clone())
+            .unwrap_or_default();
+        self.thread = Some(ThreadPopup {
+            channel,
+            thread_id,
+            scroll: gpui_kit::ScrollHandle::new(),
+        });
+        self.archive = None;
+        cx.notify();
+    }
+
+    fn close_thread(&mut self, cx: &mut Context<Self>) {
+        self.thread = None;
+        cx.notify();
+    }
+
+    /// All recent mentions of the signed-in user across every tab, latest
+    /// first: (channel login, message row).
+    fn mention_archive_rows(&self, cx: &mut Context<Self>) -> Vec<(String, LineRow)> {
+        let mut mentions: Vec<(u64, String, chat::Line)> = Vec::new();
+        for tab in &self.tabs {
+            let t = tab.read(cx);
+            for line in &t.lines {
+                if line.mentions_me && !line.own {
+                    mentions.push((line.ts, t.login.clone(), line.clone()));
+                }
+            }
+        }
+        mentions.sort_by_key(|m| std::cmp::Reverse(m.0));
+        mentions
+            .into_iter()
+            .map(|(_, channel, line)| (channel, LineRow::from(line)))
+            .collect()
+    }
+
+    /// Opens or closes the mentions archive panel.
+    fn toggle_archive(&mut self, cx: &mut Context<Self>) {
+        if self.archive.is_some() {
+            self.archive = None;
+        } else {
+            // The archive and the thread panel share the right-side slot.
+            self.thread = None;
+            self.archive = Some(ArchivePopup {
+                scroll: gpui_kit::ScrollHandle::new(),
+            });
+        }
+        cx.notify();
+    }
+
+    fn close_archive(&mut self, cx: &mut Context<Self>) {
+        self.archive = None;
+        cx.notify();
+    }
+
+    /// Opens the copypasta search popup for `query` and fetches its results.
+    fn open_pasta_popup(&mut self, query: String, cx: &mut Context<Self>) {
+        let query = query.trim().to_string();
+        self.pasta = Some(PastaPopup {
+            query: query.clone(),
+            items: Vec::new(),
+            loading: true,
+            error: None,
+            scroll: gpui_kit::ScrollHandle::new(),
+        });
+        cx.notify();
+        let weak = cx.weak_entity();
+        let http = self.http.clone();
+        cx.spawn(async move |_, cx| {
+            let result = crate::pasta::search(http, &query).await;
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        // Ignore a result for a popup that was closed or
+                        // replaced by another search meanwhile.
+                        let Some(popup) = this.pasta.as_mut() else {
+                            return;
+                        };
+                        if popup.query != query {
+                            return;
+                        }
+                        popup.loading = false;
+                        match result {
+                            Ok(items) => popup.items = items,
+                            Err(e) => popup.error = Some(e),
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn close_pasta(&mut self, cx: &mut Context<Self>) {
+        self.pasta = None;
+        cx.notify();
+    }
+
+    /// Replaces every emote-named word and every `@name` mention in the
+    /// message box with inline tokens, so pasted text renders its emote names
+    /// as images and its mentions in the user's chat colour. Existing tokens
+    /// (and words overlapping them) are left alone.
+    fn tokenize_emotes(
+        &self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::component::input::InlineToken;
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let text = input.read(cx).value().to_string();
+        // (range, token): emote names and `@name` mentions. Each token's text
+        // equals the text it replaces, so replacing one range does not shift
+        // the ranges of the others.
+        let mut tokens: Vec<(std::ops::Range<usize>, InlineToken)> = Vec::new();
+        {
+            let registry = &tab.read(cx).registry;
+            for (range, word) in
+                crate::autocomplete::emote_words(&text, &|w| registry.by_name.contains_key(w))
+            {
+                tokens.push((range, InlineToken::new(word.to_string(), word.to_string())));
+            }
+        }
+        for (range, name) in crate::autocomplete::mention_words(&text) {
+            tokens.push((
+                range,
+                InlineToken::new(format!("mention:{name}"), format!("@{name}")),
+            ));
+        }
+        if tokens.is_empty() {
+            return;
+        }
+        let selection = input.read(cx).selected_range();
+        let existing: Vec<std::ops::Range<usize>> = input
+            .read(cx)
+            .tokens()
+            .iter()
+            .map(|span| span.range())
+            .collect();
+        let mut changed = false;
+        for (range, token) in tokens {
+            let overlaps = existing
+                .iter()
+                .any(|r| r.start < range.end && range.start < r.end);
+            if overlaps {
+                continue;
+            }
+            input.update(cx, |input, cx| {
+                let _ = input.replace_range_with_token(range, token, window, cx);
+            });
+            changed = true;
+        }
+        if changed {
+            input.update(cx, |input, cx| input.set_selected_range(selection, cx));
+        }
+    }
+
+    /// Puts a picked copypasta into the message box (replacing a still-typed
+    /// `/pasta ...` command, if any) and closes the popup.
+    fn paste_pasta(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.message_input.read(cx).value().to_string();
+        let trimmed = current.trim();
+        let prefix = if let Some(rest) = trimmed.strip_prefix("/pasta") {
+            // The command may still be in the box (Esc closes the popup, the
+            // text is cleared on Enter): drop it.
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                ""
+            } else {
+                &current[..]
+            }
+        } else {
+            trimmed
+        };
+        let value = if prefix.is_empty() {
+            text.to_string()
+        } else {
+            format!("{prefix} {text}")
+        };
+        self.message_input
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        self.pasta = None;
+        self.focus_message_input(window, cx);
+        cx.notify();
+    }
+
+    /// Opens the moderation popup at `position` (window coordinates) for the
+    /// clicked message. Only moderators and the broadcaster can moderate, so
+    /// for anyone else nothing opens.
+    fn open_mod_popup(
+        &mut self,
+        target: ModTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let can_moderate = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.read(cx).can_moderate());
+        // Any signed-in user can delete their own message; everything else
+        // needs moderation rights.
+        if !can_moderate && !target.own {
+            return;
+        }
+        self.mod_popup = Some(ModPopup {
+            login: target.login,
+            display_name: target.display_name,
+            msg_id: target.id,
+            user_id: target.user_id,
+            position,
+            can_moderate,
+            own: target.own,
+        });
+        // The custom-timeout field: Enter applies the typed duration.
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Custom"));
+        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.mod_custom_timeout(window, cx);
+            }
+        })
+        .detach();
+        self.mod_timeout_input = Some(input);
+        cx.notify();
+    }
+
+    /// Applies the custom timeout typed in the moderation popup's field
+    /// (a number of seconds or a duration like `10m`).
+    fn mod_custom_timeout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.mod_timeout_input.clone() else {
+            return;
+        };
+        let raw = input.read(cx).value().to_string();
+        let Some(secs) = crate::command::parse_duration(raw.trim()) else {
+            return;
+        };
+        self.mod_action(ModAction::Timeout(secs), cx);
+        self.focus_message_input(window, cx);
+    }
+
+    fn close_mod_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mod_popup = None;
+        self.mod_timeout_input = None;
+        self.focus_message_input(window, cx);
+        cx.notify();
+    }
+
+    /// Runs a moderation action on the message of the open popup by sending
+    /// the matching Twitch chat command in the active tab.
+    fn mod_action(&mut self, action: ModAction, cx: &mut Context<Self>) {
+        let Some(popup) = self.mod_popup.take() else {
+            return;
+        };
+        self.mod_timeout_input = None;
+        let Some(tab) = self.tabs.get(self.active).cloned() else {
+            return;
+        };
+        let broadcaster_id = tab.read(cx).broadcaster_id.clone();
+
+        // The bans API needs the target's user id; without one (e.g. a locally
+        // echoed message) fall back to the IRC chat command.
+        if matches!(action, ModAction::Timeout(_) | ModAction::Ban) && popup.user_id.is_empty() {
+            tab.read(cx).send(&moderation_command(action, &popup));
+            cx.notify();
+            return;
+        }
+        // A message not yet confirmed by Twitch (local echo, no real id) or
+        // no Helix token: use the IRC chat command instead.
+        let local_id = popup.msg_id.starts_with("local-");
+        let helix = self.helix_authed().filter(|_| !local_id);
+        let Some(helix) = helix else {
+            if !local_id {
+                tab.read(cx).send(&moderation_command(action, &popup));
+            }
+            cx.notify();
+            return;
+        };
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_weak, cx| {
+            let _: anyhow::Result<()> = async {
+                let broadcaster_id =
+                    broadcaster_id.ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
+                let moderator_id = helix
+                    .current_user()
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?
+                    .id;
+                match action {
+                    ModAction::DeleteMessage => {
+                        helix
+                            .delete_chat_message(&broadcaster_id, &moderator_id, &popup.msg_id)
+                            .await
+                    }
+                    ModAction::Timeout(secs) => {
+                        helix
+                            .ban_chat_user(
+                                &broadcaster_id,
+                                &moderator_id,
+                                &popup.user_id,
+                                Some(secs),
+                                None,
+                            )
+                            .await
+                    }
+                    ModAction::Ban => {
+                        helix
+                            .ban_chat_user(
+                                &broadcaster_id,
+                                &moderator_id,
+                                &popup.user_id,
+                                None,
+                                None,
+                            )
+                            .await
+                    }
+                }
+            }
+            .await;
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, _| this.reload_refreshed_tokens());
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A mention in the archive was clicked: switch to its tab and start
+    /// replying to it.
+    fn reply_from_archive(
+        &mut self,
+        channel: String,
+        target: ReplyTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.read(cx).login == channel) {
+            self.select_tab(idx, cx);
+        }
+        if let Some(tab) = self.tabs.get(self.active).cloned() {
+            tab.update(cx, |tab, cx| {
+                tab.reply_target = Some(target);
+                cx.notify();
+            });
+        }
+        self.archive = None;
+        self.focus_message_input(window, cx);
+        cx.notify();
+    }
+
+    /// Records the hovered message row (from the row's hover listener).
+    fn set_row_hover(&mut self, tab: EntityId, ix: usize, hovered: bool, cx: &mut Context<Self>) {
+        let next = if hovered { Some((tab, ix)) } else { None };
+        if hovered {
+            if self.hovered_row != next {
+                self.hovered_row = next;
+                cx.notify();
+            }
+        } else if self.hovered_row == Some((tab, ix)) {
+            self.hovered_row = None;
+            cx.notify();
+        }
+    }
+
+    /// The render snapshot for `tab`, reusing the cached one when the tab has
+    /// not changed since it was built.
+    fn snapshot_for(&mut self, tab: &Entity<ChatTab>, cx: &mut Context<Self>) -> Rc<ChatSnapshot> {
+        let version = tab.read(cx).version;
+        if let Some((id, snapshot)) = &self.snapshot
+            && *id == tab.entity_id()
+            && snapshot.version == version
+        {
+            return snapshot.clone();
+        }
+        let t = tab.read(cx);
+        let snapshot = Rc::new(ChatSnapshot {
+            version,
+            rows: Rc::new(t.lines.iter().cloned().map(LineRow::from).collect()),
+            user_colors: Rc::new(t.user_colors.clone()),
+        });
+        self.snapshot = Some((tab.entity_id(), snapshot.clone()));
+        snapshot
+    }
+
+    /// Signs the user out: forgets the tokens/login and reconnects the open
+    /// tabs without credentials (read-only).
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.config.tokens = None;
+        crate::preview::set_helix_auth(oauth::CLIENT_ID, None);
+        self.config.login = None;
+        self.config.display_name = None;
+        self.config.save();
+        self.auth_message = None;
+        self.pending_auth = None;
+        self.follows = FollowsState {
+            generation: self.follows.generation + 1,
+            ..Default::default()
+        };
+        self.follows_popover_open = false;
+        self.start_automod(cx);
+        self.reconnect_tabs(cx);
+        cx.notify();
+    }
+
+    fn start_auth(&mut self, cx: &mut Context<Self>) {
+        self.account_popover_open = false;
+        let pending = PendingAuth::new(oauth::CLIENT_ID.to_string());
+        let url = pending.authorize_url();
+        let state = pending.state.clone();
+        let verifier = pending.verifier.clone();
+        let client_id = pending.client_id.clone();
+        self.pending_auth = Some(pending);
+        self.auth_message = Some("Waiting for browser authorization…".into());
+        cx.open_url(&url);
+
+        let http = self.http.clone();
+        cx.spawn(async move |weak, cx| {
+            let pending = PendingAuth {
+                state,
+                verifier,
+                client_id: client_id.clone(),
+            };
+            let result = smol::unblock(move || oauth::wait_for_code_and_exchange(&pending)).await;
+            let result = match result {
+                Ok(tokens) => {
+                    // Fetch the account login so the IRC connection can
+                    // authenticate as this user and send messages.
+                    let helix = crate::twitch::Helix::new(
+                        client_id.clone(),
+                        tokens.access_token.clone(),
+                        http.clone(),
+                    );
+                    let user = helix.current_user().await.ok().flatten();
+                    Ok((tokens, user))
+                }
+                Err(e) => Err(e),
+            };
+            cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        match result {
+                            Ok((tokens, user)) => {
+                                crate::preview::set_helix_auth(
+                                    oauth::CLIENT_ID,
+                                    Some(tokens.access_token.as_str()),
+                                );
+                                this.config.tokens = Some(tokens);
+                                if let Some(user) = user {
+                                    this.config.login = Some(user.login);
+                                    this.config.display_name = Some(user.display_name);
+                                }
+                                this.config.save();
+                                this.auth_message = None;
+                                this.pending_auth = None;
+                                // Reconnect open tabs with the new credentials
+                                // so sending works without reopening them.
+                                this.start_automod(cx);
+                                this.reconnect_tabs(cx);
+                            }
+                            Err(e) => {
+                                this.auth_message = Some(format!("Auth failed: {e}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+/// Height of the title bar / tab strip (the window's top strip; also the
+/// drag area for moving the window).
+const TITLEBAR_HEIGHT: f32 = 34.0;
+
+/// The payload carried while a tab is dragged along the strip: the dragged
+/// tab's entity id (and its label, for the drag preview).
+#[derive(Clone)]
+struct DraggedTab {
+    id: EntityId,
+    label: SharedString,
+}
+
+/// The preview that follows the cursor while a tab is dragged.
+struct TabDragPreview {
+    label: SharedString,
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .items_center()
+            .h(px(30.0))
+            .px_3()
+            .rounded_t(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().tokens.tab_active)
+            .text_color(cx.theme().tab_active_foreground)
+            .opacity(0.8)
+            .child(self.label.clone())
+    }
+}
+
+impl Render for App {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Auto-scrolling to new messages pauses while Option or Cmd is held
+        // down: while held the scroller updates are held back, and they are
+        // applied (resuming tail following) once the modifier is released.
+        let modifiers_held = {
+            let m = window.modifiers();
+            match config::settings().pause_scroll_modifier.as_str() {
+                "cmd" => m.platform,
+                "control" => m.control,
+                "shift" => m.shift,
+                _ => m.alt,
+            }
+        };
+        chat::set_autoscroll_suppressed(modifiers_held);
+        if modifiers_held {
+            if !chat::autoscroll_poll_active() {
+                chat::set_autoscroll_poll_active(true);
+                // Re-render while the modifier is held so its release is
+                // noticed (releasing a modifier alone produces no state
+                // change that would trigger a render).
+                cx.spawn(async move |weak, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(120))
+                            .await;
+                        if !chat::autoscroll_poll_active() {
+                            break;
+                        }
+                        cx.update(|cx| {
+                            if let Some(app) = weak.upgrade() {
+                                app.update(cx, |_this, cx| cx.notify());
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        } else {
+            chat::set_autoscroll_poll_active(false);
+            if self.tabs.iter().any(|tab| tab.read(cx).scroller_stale()) {
+                for tab in self.tabs.clone() {
+                    tab.update(cx, |tab, cx| tab.flush_scroller(cx));
+                }
+            }
+        }
+        let theme = cx.theme();
+        let colors = theme.colors;
+
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        }
+
+        // The top strip (the tab bar when it is at the top, or the window's
+        // title bar when the tabs live on a side) is the window's drag area:
+        // dragging its background moves the window; double-clicking it does
+        // the title bar's zoom/restore. Controls (tabs, buttons) consume
+        // their press first (`default_prevented`). The strip's height is
+        // measured each frame: 34 for the compact bar, more when the tabs
+        // wrap onto several rows.
+        let tab_bar_height = self.titlebar_height.clone();
+
+        let position = config::settings().tab_bar_position;
+        let side = match position.as_str() {
+            "left" => Some(true),
+            "right" => Some(false),
+            _ => None,
+        };
+
+        let body: AnyElement = if let Some(tab_entity) = self.tabs.get(self.active).cloned() {
+            self.render_chat_panel(&tab_entity, window, cx)
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_color(colors.muted_foreground)
+                        .child("Add a channel to start chatting"),
+                )
+                .into_any_element()
+        };
+
+        let content: AnyElement = match side {
+            // Tabs on a side: a slim title bar on top (traffic lights, drag
+            // area, app controls), then the vertical tab strip beside the
+            // chat body.
+            Some(left) => {
+                let topbar = self.render_topbar(cx);
+                let strip = self.render_side_tabs(cx);
+                let main = if left {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(strip)
+                        .child(div().flex_1().min_w_0().h_full().child(body))
+                } else {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(div().flex_1().min_w_0().h_full().child(body))
+                        .child(strip)
+                };
+                v_flex()
+                    .size_full()
+                    .child(topbar)
+                    .child(main)
+                    .into_any_element()
+            }
+            // Top: the tab strip doubles as the title bar.
+            None => {
+                // The title bar grows when the tabs wrap onto several rows;
+                // the chat body takes the remaining height (its own root is
+                // `size_full()`, so constrain it with `flex_1` + `min_h_0` or
+                // it would overlap the taller bar).
+                let titlebar = self.render_titlebar(cx);
+                v_flex()
+                    .size_full()
+                    .child(titlebar)
+                    .child(div().flex_1().min_h_0().w_full().child(body))
+                    .into_any_element()
+            }
+        };
+
+        let click_height = tab_bar_height.clone();
+        let hover_height = tab_bar_height.clone();
+        v_flex()
+            .id("app-root")
+            .key_context(crate::settings::APP_KEY_CONTEXT)
+            .size_full()
+            .text_color(colors.foreground)
+            .bg(colors.background)
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, _cx| {
+                // Only the title bar's background zooms: a control under the
+                // pointer consumed the press (`titlebar_should_move` is set
+                // on mouse-down from the same check), so double-clicking a
+                // button or a tab does not maximise the window.
+                if event.click_count() >= 2
+                    && this.titlebar_should_move
+                    && event.position().y <= px(click_height.get())
+                    && !window.default_prevented()
+                {
+                    window.titlebar_double_click();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, _cx| {
+                    // Controls (tabs, buttons) consume their press first.
+                    this.titlebar_should_move =
+                        event.position.y <= px(tab_bar_height.get()) && !window.default_prevented();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.titlebar_should_move = false),
+            )
+            .on_mouse_move(
+                cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                    // The tab bar's own mouse-move only fires while the pointer is
+                    // over it; once the pointer leaves, clear the hovered tab so
+                    // its close button disappears.
+                    if this.hovered_tab.is_some()
+                        && matches!(
+                            config::settings().tab_bar_position.as_str(),
+                            "top" | "top_wrapped"
+                        )
+                        && event.position.y > px(hover_height.get())
+                    {
+                        this.hovered_tab = None;
+                        cx.notify();
+                    }
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.titlebar_should_move = false;
+                        return;
+                    }
+                    if this.titlebar_should_move {
+                        this.titlebar_should_move = false;
+                        cx.stop_active_drag(window);
+                        window.start_window_move();
+                    }
+                }),
+            )
+            .child(content)
+            .into_any_element()
+    }
+}
+
+impl App {
+    /// The title bar / tab strip: a leading space for the macOS traffic
+    /// lights, the channel tabs (a `TabBar`), and the trailing app controls
+    /// (account, archive, add channel).
+    fn render_titlebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if config::settings().tab_bar_position == "top_wrapped" {
+            return self.render_wrapped_titlebar(cx);
+        }
+        let colors = cx.theme().colors;
+        let active = self.active;
+        let hovered = self.hovered_tab;
+        if self.tab_spans.borrow().len() != self.tabs.len() {
+            self.tab_spans
+                .borrow_mut()
+                .resize(self.tabs.len(), (0.0, 0.0));
+        }
+        let spans = self.tab_spans.clone();
+        let mut tabs: Vec<Tab> = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let (login, mentioned, live) = {
+                let t = tab.read(cx);
+                (t.login.clone(), t.unread_mentions && i != active, t.live)
+            };
+            let tab_entity = tab.entity_id();
+            let label: SharedString = login.clone().into();
+            let live_dot = live.then(live_dot);
+            // TabBar tabs can't carry their own hover handler, and the bar's
+            // shared `tab-bar` group would light up every tab at once. Each
+            // tab plants two zero-size canvases — one in its prefix, one in
+            // its suffix — that record its horizontal span; a mouse-move
+            // handler on the bar picks the tab under the pointer. The close
+            // button is an absolute overlay on the tab's right edge (the tab
+            // renders `relative()`), so it takes no layout space and the
+            // tabs don't shift on hover.
+            let left = spans.clone();
+            let right = spans.clone();
+            let mention_color = crate::theme::tab_mention_color(colors);
+            tabs.push(
+                Tab::new()
+                    .prefix(div().flex().items_center().gap_1().child(canvas(
+                        move |bounds, _, _| {
+                            left.borrow_mut()[i].0 = f32::from(bounds.origin.x);
+                        },
+                        |_, _, _, _| {},
+                    )))
+                    .when(mentioned, |this| {
+                        // Unread mention: the label is drawn in the mention
+                        // colour instead of a badge dot.
+                        this.child(div().text_color(mention_color).child(login.clone()))
+                    })
+                    .when(!mentioned, |this| this.label(login))
+                    .suffix(
+                        div()
+                            .relative()
+                            // Fill the tab's height (`Segmented` default size is
+                            // 2rem) so the live dot's `top_0`/`right_0` anchor
+                            // to the tab's outer top-right corner (the library
+                            // wraps the suffix in a plain, unsized div).
+                            .h(rems(2.0))
+                            .child(canvas(
+                                move |bounds, _, _| {
+                                    right.borrow_mut()[i].1 =
+                                        f32::from(bounds.origin.x) + f32::from(bounds.size.width);
+                                },
+                                |_, _, _, _| {},
+                            ))
+                            .when_some(live_dot, |el, dot| {
+                                // Live dot: top-right corner, overlaying (not
+                                // taking layout space in) the tab.
+                                el.child(div().absolute().top(px(8.)).right(px(5.)).child(dot))
+                            })
+                            .when(hovered == Some(i), |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .right_0()
+                                        .bottom_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            Button::new(("close-tab", i))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(gpui_kit::component::Icon::new(
+                                                    gpui_kit::assets::IconName::Close,
+                                                ))
+                                                .tooltip("Close tab")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        // Don't select the tab as well.
+                                                        cx.stop_propagation();
+                                                        this.close_tab(i, cx);
+                                                        this.focus_message_input(window, cx);
+                                                    },
+                                                )),
+                                        ),
+                                )
+                            }),
+                    )
+                    // Drag a tab along the strip to reorder it.
+                    .on_drag(
+                        DraggedTab {
+                            id: tab_entity,
+                            label,
+                        },
+                        |drag: &DraggedTab, _offset, _window, cx| {
+                            let label = drag.label.clone();
+                            cx.new(|_| TabDragPreview { label })
+                        },
+                    )
+                    // Dropping a dragged tab on this one moves it to this
+                    // tab's place in the strip.
+                    .drag_over::<DraggedTab>(|style, _, _, cx| {
+                        style
+                            .bg(cx.theme().tokens.tab_active)
+                            .border_color(cx.theme().drag_border)
+                    })
+                    .on_drop(cx.listener(move |this, drag: &DraggedTab, _window, cx| {
+                        if let Some(from) = this.tabs.iter().position(|t| t.entity_id() == drag.id)
+                        {
+                            this.move_tab(from, i, cx);
+                        }
+                    })),
+            );
+        }
+
+        let height = self.titlebar_height.clone();
+        let move_spans = self.tab_spans.clone();
+        h_flex()
+            .id("titlebar")
+            .w_full()
+            .h(px(TITLEBAR_HEIGHT))
+            .items_center()
+            .gap_2()
+            .bg(colors.tab_bar)
+            .on_prepaint(move |bounds, _, _| {
+                height.set(f32::from(bounds.size.height));
+            })
+            // Room for the macOS traffic lights, which float over the top of
+            // the content (transparent title bar).
+            .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
+            .child(
+                div().flex_1().min_w_0().h_full().child(
+                    h_flex()
+                        .id("tab-strip")
+                        .items_end()
+                        .h_full()
+                        .w_full()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                TabBar::new("channel-tabs")
+                                    //.folder()
+                                    //.pill()
+                                    .segmented()
+                                    .selected_index(active)
+                                    .children(tabs)
+                                    // The (empty) suffix makes the bar lay
+                                    // out its `last_empty_space` after the
+                                    // tabs — the drop zone that takes a
+                                    // dragged tab to the end of the strip.
+                                    .suffix(div())
+                                    .last_empty_space(
+                                        div()
+                                            .id("tab-strip-tail")
+                                            .self_stretch()
+                                            .flex_grow_1()
+                                            .min_w_16()
+                                            .on_drop(cx.listener(
+                                                |this, drag: &DraggedTab, _window, cx| {
+                                                    if let Some(from) = this
+                                                        .tabs
+                                                        .iter()
+                                                        .position(|t| t.entity_id() == drag.id)
+                                                    {
+                                                        let to = this.tabs.len().saturating_sub(1);
+                                                        this.move_tab(from, to, cx);
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                                        // A double click on a tab selects it,
+                                        // it does not zoom the window.
+                                        window.prevent_default();
+                                        // The tab bar also reports clicks on a
+                                        // tab's close button; the tab may
+                                        // already be gone by now.
+                                        if *ix < this.tabs.len() {
+                                            this.select_tab(*ix, cx);
+                                        }
+                                        this.focus_message_input(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                ),
+            )
+            .child(
+                h_flex()
+                    .h_full()
+                    .items_center()
+                    .gap_1()
+                    .pl(px(8.0))
+                    .pr(px(4.0))
+                    .child(self.render_title_suffix(cx)),
+            )
+            // Picks the tab whose recorded span contains the pointer. Leaving
+            // the bar is handled on the root (see `on_mouse_move` below): a
+            // mouse-move only reaches this handler while the pointer is over
+            // the bar.
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if config::settings().tab_bar_position != "top" {
+                    return;
+                }
+                let x = f32::from(event.position.x);
+                let next = move_spans
+                    .borrow()
+                    .iter()
+                    .position(|(l, r)| *r > *l && x >= *l && x <= *r);
+                if next != this.hovered_tab {
+                    this.hovered_tab = next;
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// The "Top" (wrapped) title bar: the app controls on the first row, the
+    /// channel tabs as wrapping pills below them. Only the pill under the
+    /// pointer shows its close button (an absolute overlay, so nothing
+    /// shifts). Selection rides on each `Tab`'s own `on_click`; drag/drop
+    /// reorders like the compact bar.
+    fn render_wrapped_titlebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let active = self.active;
+        let hovered = self.hovered_tab;
+        let mut row = h_flex()
+            .id("tabs-wrap")
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .min_w_0();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let (login, mentioned, live) = {
+                let t = tab.read(cx);
+                (t.login.clone(), t.unread_mentions && i != active, t.live)
+            };
+            let tab_entity = tab.entity_id();
+            let label: SharedString = login.clone().into();
+            let selected = i == active;
+            let mention_color = crate::theme::tab_mention_color(colors);
+            // Each pill is its own id'd wrapper so GPUI element ids don't
+            // collide across tabs (same trick as the side tab strip). The
+            // active look is the same inset rounded fill the TabBar's
+            // segmented indicator paints.
+            row = row.child(
+                h_flex()
+                    .id(("wrap-tab", i))
+                    .relative()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .rounded_lg()
+                    .when(selected, |el| {
+                        el.bg(cx.theme().tokens.background).shadow_xs()
+                    })
+                    .text_color(if selected {
+                        colors.tab_active_foreground
+                    } else {
+                        colors.muted_foreground
+                    })
+                    .hover(|el| el.text_color(colors.tab_active_foreground))
+                    .child(
+                        Tab::new()
+                            .segmented()
+                            .selected(selected)
+                            .when(mentioned, |this| {
+                                // Unread mention: the label is drawn in the
+                                // mention colour instead of a badge dot.
+                                this.child(div().text_color(mention_color).child(login.clone()))
+                            })
+                            .when(!mentioned, |this| this.label(login))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                // A double click on a tab selects it, it does
+                                // not zoom the window.
+                                window.prevent_default();
+                                if i < this.tabs.len() {
+                                    this.select_tab(i, cx);
+                                }
+                                this.focus_message_input(window, cx);
+                                cx.notify();
+                            }))
+                            .on_drag(
+                                DraggedTab {
+                                    id: tab_entity,
+                                    label,
+                                },
+                                |drag: &DraggedTab, _offset, _window, cx| {
+                                    let label = drag.label.clone();
+                                    cx.new(|_| TabDragPreview { label })
+                                },
+                            ),
+                    )
+                    .when(live, |el| {
+                        // Live dot: top-right corner, overlaying the pill.
+                        // Offset by the pill's `px_1` padding so the dot sits
+                        // on the pill's outer edge, not inside the padding.
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(-2.0))
+                                .right(px(-2.0))
+                                .child(live_dot()),
+                        )
+                    })
+                    .when(hovered == Some(i), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    Button::new(("close-tab-wrap", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(gpui_kit::component::Icon::new(
+                                            gpui_kit::assets::IconName::Close,
+                                        ))
+                                        .tooltip("Close tab")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(i, cx);
+                                            this.focus_message_input(window, cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .drag_over::<DraggedTab>(|style, _, _, cx| {
+                        style
+                            .bg(cx.theme().tokens.tab_active)
+                            .border_color(cx.theme().drag_border)
+                    })
+                    .on_drop(cx.listener(move |this, drag: &DraggedTab, _window, cx| {
+                        if let Some(from) = this.tabs.iter().position(|t| t.entity_id() == drag.id)
+                        {
+                            this.move_tab(from, i, cx);
+                        }
+                    }))
+                    // Per-pill hover (not a whole-bar group): only the pill
+                    // under the pointer shows its close button.
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        let next = if *hovered { Some(i) } else { None };
+                        let changed = match next {
+                            Some(ix) => this.hovered_tab != Some(ix),
+                            None => this.hovered_tab == Some(i),
+                        };
+                        if changed {
+                            if let Some(ix) = next {
+                                this.hovered_tab = Some(ix);
+                            } else if this.hovered_tab == Some(i) {
+                                this.hovered_tab = None;
+                            }
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+
+        let height = self.titlebar_height.clone();
+        h_flex()
+            .id("titlebar")
+            .w_full()
+            .min_h(px(TITLEBAR_HEIGHT))
+            // The bar grows with the wrapped rows; the chat body below it
+            // takes the rest, so the bar must not be squeezed into the body.
+            .flex_shrink_0()
+            .items_start()
+            .gap_2()
+            .bg(colors.tab_bar)
+            .on_prepaint(move |bounds, _, _| {
+                height.set(f32::from(bounds.size.height).max(TITLEBAR_HEIGHT));
+            })
+            // No traffic-light inset in wrapped mode: the tab rows use the
+            // full width.
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    // First row: the app controls, aligned right (same row
+                    // height as the compact title bar).
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(TITLEBAR_HEIGHT))
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .pl(px(8.0))
+                            .pr(px(4.0))
+                            .child(self.render_title_suffix(cx)),
+                    )
+                    // The wrapping tab pills.
+                    .child(div().w_full().px_2().pb_1().child(row)),
+            )
+            .into_any_element()
+    }
+}
+
+impl App {
+    /// The slim top bar used when the tabs live on a side: room for the
+    /// traffic lights and the window drag area, with the app controls on the
+    /// right (the tabs are in the side strip).
+    fn render_topbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let height = self.titlebar_height.clone();
+        h_flex()
+            .id("titlebar")
+            .w_full()
+            .h(px(TITLEBAR_HEIGHT))
+            .flex_shrink_0()
+            .items_center()
+            .bg(colors.tab_bar)
+            .on_prepaint(move |bounds, _, _| {
+                height.set(f32::from(bounds.size.height));
+            })
+            .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
+            .child(div().flex_1().h_full())
+            .child(
+                h_flex()
+                    .h_full()
+                    .items_center()
+                    .gap_1()
+                    .pl(px(8.0))
+                    .pr(px(4.0))
+                    .child(self.render_title_suffix(cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The vertical channel tab strip (same tab behaviour as the horizontal
+    /// one: click, close button, unread-mention dot, drag to reorder).
+    fn render_side_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let active = self.active;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let (login, mentioned, live) = {
+                let t = tab.read(cx);
+                (t.login.clone(), t.unread_mentions && i != active, t.live)
+            };
+            let tab_entity = tab.entity_id();
+            let label: SharedString = login.clone().into();
+            let selected = i == active;
+            let mention_color = crate::theme::tab_mention_color(colors);
+            // The row is its own id'd wrapper so GPUI element ids don't
+            // collide across tabs (same trick as the wrapped top strip). It
+            // looks like the top tabs: the active row is an inset rounded fill
+            // (the segmented indicator's colour) with a subtle shadow, and the
+            // close button only shows for the hovered row; the label takes the
+            // hover fill and text colour the segmented `Tab` gives it.
+            rows.push(
+                h_flex()
+                    .id(("side-tab", i))
+                    .relative()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .rounded_lg()
+                    .when(selected, |el| {
+                        el.bg(cx.theme().tokens.background).shadow_xs()
+                    })
+                    .text_color(if selected {
+                        colors.tab_active_foreground
+                    } else {
+                        colors.muted_foreground
+                    })
+                    .hover(|el| el.text_color(colors.tab_active_foreground))
+                    .child(
+                        // The label keeps the same size as in the top bar and
+                        // ellipsizes when the close button slides in on hover.
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .map(|this| {
+                                if mentioned {
+                                    // Unread mention: the label is drawn in
+                                    // the mention colour instead of a badge dot.
+                                    this.text_color(mention_color).child(login.clone())
+                                } else {
+                                    this.child(login)
+                                }
+                            }),
+                    )
+                    .when(live, |el| {
+                        // Live dot: top-right corner, overlaying the row.
+                        // Offset by the row's `px_1` padding so the dot sits
+                        // on the row's outer edge, not inside the padding.
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(-2.0))
+                                .right(px(-2.0))
+                                .child(live_dot()),
+                        )
+                    })
+                    .when(self.hovered_tab == Some(i), |el| {
+                        el.child(
+                            Button::new(("close-tab-side", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(gpui_kit::component::Icon::new(
+                                    gpui_kit::assets::IconName::Close,
+                                ))
+                                .tooltip("Close tab")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_tab(i, cx);
+                                    this.focus_message_input(window, cx);
+                                })),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        // A double click on a tab selects it, it does not
+                        // zoom the window.
+                        window.prevent_default();
+                        if i < this.tabs.len() {
+                            this.select_tab(i, cx);
+                        }
+                        this.focus_message_input(window, cx);
+                        cx.notify();
+                    }))
+                    .on_drag(
+                        DraggedTab {
+                            id: tab_entity,
+                            label,
+                        },
+                        |drag: &DraggedTab, _offset, _window, cx| {
+                            let label = drag.label.clone();
+                            cx.new(|_| TabDragPreview { label })
+                        },
+                    )
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        let next = if *hovered { Some(i) } else { None };
+                        let changed = match next {
+                            Some(ix) => this.hovered_tab != Some(ix),
+                            None => this.hovered_tab == Some(i),
+                        };
+                        if changed {
+                            if let Some(ix) = next {
+                                this.hovered_tab = Some(ix);
+                            } else if this.hovered_tab == Some(i) {
+                                this.hovered_tab = None;
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .drag_over::<DraggedTab>(|style, _, _, cx| {
+                        style
+                            .bg(cx.theme().tokens.tab_active)
+                            .border_color(cx.theme().drag_border)
+                    })
+                    .on_drop(cx.listener(move |this, drag: &DraggedTab, _window, cx| {
+                        if let Some(from) = this.tabs.iter().position(|t| t.entity_id() == drag.id)
+                        {
+                            this.move_tab(from, i, cx);
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let scroll = self.side_tab_scroll.clone();
+        let mut scroll_area = v_flex()
+            .id("side-tabs-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .gap_1()
+            .p_2()
+            .children(rows);
+        // Drop zone under the last tab: drag a tab there to move it to the end.
+        scroll_area = scroll_area.child(
+            div()
+                .id("side-tab-tail")
+                .w_full()
+                .min_h(px(24.0))
+                .flex_grow_1()
+                .on_drop(cx.listener(|this, drag: &DraggedTab, _window, cx| {
+                    if let Some(from) = this.tabs.iter().position(|t| t.entity_id() == drag.id) {
+                        let to = this.tabs.len().saturating_sub(1);
+                        this.move_tab(from, to, cx);
+                    }
+                })),
+        );
+        let left = config::settings().tab_bar_position == "left";
+        v_flex()
+            .id("side-tabs")
+            .w(px(180.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(colors.tab_bar)
+            .when(left, |el| el.border_r_1())
+            .when(!left, |el| el.border_l_1())
+            .border_color(colors.border)
+            .child(scroll_area)
+            .into_any_element()
+    }
+
+    /// Renders the trailing controls of the title bar: auth notices, the
+    /// account menu, the mentions archive toggle and the add-channel button.
+    pub fn render_title_suffix(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        h_flex()
+            .items_center()
+            .gap_1()
+            .when_some(self.auth_message.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(msg),
+                )
+            })
+            .when(self.pending_auth.is_some(), |el| {
+                el.child(
+                    Button::new("open-auth-again")
+                        .xsmall()
+                        .label("Reopen browser")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(p) = &this.pending_auth {
+                                cx.open_url(&p.authorize_url());
+                            }
+                        })),
+                )
+            })
+            .child(self.render_account_menu(cx))
+            .child(self.render_follows_menu(cx))
+            .child(
+                Button::new("mentions-archive")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::component::Icon::new(
+                        gpui_kit::assets::IconName::Archive,
+                    ))
+                    .tooltip("Recent mentions")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_archive(cx);
+                        // Focus the chat area so Esc closes the panel (and
+                        // typing still goes to chat).
+                        if this.archive.is_some() {
+                            this.focus_message_input(window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("open-settings")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::component::Icon::new(
+                        gpui_kit::assets::IconName::Cog,
+                    ))
+                    .tooltip("Settings")
+                    .on_click(cx.listener(|_, _, _window, cx| {
+                        crate::settings::open(cx);
+                    })),
+            )
+            .child(
+                Button::new("new-channel")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::component::Icon::new(
+                        gpui_kit::assets::IconName::Plus,
+                    ))
+                    .tooltip("Add channel")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new_channel_dialog(window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// The account popover (person icon in the tab bar): a sign-in button
+    /// when signed out; the login and a log-out button when signed in.
+    fn render_account_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::popover::Popover;
+        let colors = cx.theme().colors;
+        let logged_in = self.config.tokens.is_some();
+        let login = self
+            .config
+            .display_name
+            .clone()
+            .or_else(|| self.config.login.clone())
+            .unwrap_or_default();
+        // A token obtained before scopes were added lacks them until signing
+        // in again (moderation needs the extra scopes).
+        let needs_reauth = self
+            .config
+            .tokens
+            .as_ref()
+            .is_some_and(|t| !oauth::has_required_scopes(&t.scopes));
+
+        let weak_open = cx.weak_entity();
+        let weak_sign_in = cx.weak_entity();
+        let weak_reauth = cx.weak_entity();
+        let weak_sign_out = cx.weak_entity();
+        Popover::new("account-popover")
+            .anchor(Anchor::TopRight)
+            .open(self.account_popover_open)
+            .on_open_change(move |open: &bool, _, cx| {
+                if let Some(app) = weak_open.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.account_popover_open = *open;
+                        cx.notify();
+                    });
+                }
+            })
+            .trigger(
+                Button::new("account")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::component::Icon::new(
+                        gpui_kit::assets::IconName::User,
+                    ))
+                    .tooltip("Account"),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .min_w(px(180.0))
+                    .when(!logged_in, |el| {
+                        el.child(Button::new("sign-in").primary().label("Sign in").on_click(
+                            move |_, _, cx| {
+                                if let Some(app) = weak_sign_in.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.account_popover_open = false;
+                                        this.start_auth(cx);
+                                    });
+                                }
+                            },
+                        ))
+                    })
+                    .when(logged_in, |el| {
+                        el.child(div().text_sm().child(if login.is_empty() {
+                            "Signed in".to_string()
+                        } else {
+                            format!("Signed in as {login}")
+                        }))
+                        .when(needs_reauth, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child("Sign in again to grant moderation permissions"),
+                            )
+                            .child(
+                                Button::new("reauth")
+                                    .xsmall()
+                                    .label("Re-authorize")
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(app) = weak_reauth.upgrade() {
+                                            app.update(cx, |this, cx| {
+                                                this.account_popover_open = false;
+                                                this.start_auth(cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new("sign-out").xsmall().label("Log out").on_click(
+                                move |_, _, cx| {
+                                    if let Some(app) = weak_sign_out.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.account_popover_open = false;
+                                            this.sign_out(cx);
+                                        });
+                                    }
+                                },
+                            ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The followed-live-channels popover (heart icon in the tab bar). Needs a
+    /// signed-in user; the list is only refetched when it is older than
+    /// [`FOLLOWS_FRESH`], not on every open.
+    fn render_follows_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::popover::Popover;
+        let colors = cx.theme().colors;
+        let logged_in = self.config.tokens.is_some();
+
+        let weak_open = cx.weak_entity();
+        let weak_more = cx.weak_entity();
+        let scroll = self
+            .follows
+            .scroll
+            .get_or_insert_with(gpui_kit::ScrollHandle::new)
+            .clone();
+        // Fetch the next page once the list is scrolled close to the bottom
+        // (re-armed as new pages arrive). Not done while a page is in flight;
+        // the completion re-renders and re-arms this check.
+        let has_more = self.follows.cursor.is_some();
+        if has_more && !self.follows.loading_more && !self.follows.loading {
+            let scroll_obs = scroll.clone();
+            let weak_app = cx.weak_entity();
+            cx.defer(move |cx| {
+                let Some(app) = weak_app.upgrade() else {
+                    return;
+                };
+                let max_y = scroll_obs.max_offset().y;
+                let near_bottom = max_y > px(0.0) && max_y - scroll_obs.offset().y < px(160.0);
+                if near_bottom {
+                    app.update(cx, |this, cx| {
+                        if !this.follows.loading_more {
+                            this.load_follows_page(cx);
+                        }
+                    });
+                }
+            });
+        }
+
+        let mut list = v_flex().id("follows-list").flex_1().min_h_0();
+        let body: AnyElement = if self.follows.loading && self.follows.streams.is_empty() {
+            div()
+                .px_3()
+                .py_3()
+                .text_sm()
+                .text_color(colors.muted_foreground)
+                .child("Loading…")
+                .into_any_element()
+        } else if let Some(err) = &self.follows.error {
+            div()
+                .px_3()
+                .py_3()
+                .text_sm()
+                .text_color(colors.danger)
+                .child(err.clone())
+                .into_any_element()
+        } else if self.follows.streams.is_empty() {
+            div()
+                .px_3()
+                .py_3()
+                .text_sm()
+                .text_color(colors.muted_foreground)
+                .child("No followed channels are live.")
+                .into_any_element()
+        } else {
+            for (ix, stream) in self.follows.streams.iter().enumerate() {
+                let thumb = stream
+                    .thumbnail_url
+                    .replace("{width}", "320")
+                    .replace("{height}", "180");
+                let url = format!("https://www.twitch.tv/{}", stream.user_login);
+                let tip = stream.title.clone();
+                list = list.child(
+                    h_flex()
+                        .id(("followed-stream", ix))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.border))
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .items_start()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .tooltip(move |window, cx| {
+                            let max = f32::from(window.viewport_size().width) - 48.0;
+                            let tip = tip.clone();
+                            gpui_kit::component::tooltip::Tooltip::element(move |_, cx| {
+                                div()
+                                    .max_w(px(max.max(120.0)))
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::NORMAL)
+                                    .text_color(cx.theme().popover_foreground)
+                                    .child(tip.clone())
+                            })
+                            .build(window, cx)
+                        })
+                        .tooltip_show_delay(std::time::Duration::from_millis(1000))
+                        .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url))
+                        .child(
+                            gpui::img(crate::emotes::image_source(&thumb, cx))
+                                .w(px(128.0))
+                                .h(px(72.0))
+                                .flex_none()
+                                .object_fit(gpui_kit::ObjectFit::Cover),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                        .text_color(colors.foreground)
+                                        .child(stream.user_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(colors.foreground)
+                                        .truncate()
+                                        .child(stream.title.clone()),
+                                )
+                                .child(div().text_xs().text_color(colors.muted_foreground).child(
+                                    format!(
+                                        "{} · {} viewers",
+                                        stream.game_name, stream.viewer_count
+                                    ),
+                                )),
+                        ),
+                );
+            }
+            if self.follows.loading_more {
+                list = list.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child("Loading more…"),
+                );
+            }
+            div()
+                .id("follows-scroll")
+                .flex_1()
+                .min_h_0()
+                .max_h(px(420.0))
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .child(list)
+                .into_any_element()
+        };
+
+        Popover::new("follows-popover")
+            .anchor(Anchor::TopRight)
+            .open(self.follows_popover_open)
+            .on_open_change(move |open: &bool, _, cx| {
+                if let Some(app) = weak_open.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.follows_popover_open = *open;
+                        if *open {
+                            this.refresh_follows_if_stale(cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .trigger(
+                Button::new("follows")
+                    .ghost()
+                    .xsmall()
+                    .disabled(!logged_in)
+                    .icon(gpui_kit::component::Icon::new(
+                        gpui_kit::assets::IconName::Heart,
+                    ))
+                    .tooltip(if logged_in {
+                        "Followed channels"
+                    } else {
+                        "Sign in to see followed channels"
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .w(px(520.0))
+                    .max_h(px(420.0))
+                    .when(logged_in, |el| {
+                        el.child(body)
+                            .when(has_more && !self.follows.loading, |el| {
+                                el.child(
+                                    Button::new("follows-load-more")
+                                        .xsmall()
+                                        .label("Load more")
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(app) = weak_more.upgrade() {
+                                                app.update(cx, |this, cx| {
+                                                    this.load_follows_page(cx)
+                                                });
+                                            }
+                                        }),
+                                )
+                            })
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Fetches the followed-live list on popover open unless it was fetched
+    /// within [`FOLLOWS_FRESH`] (so reopening does not hit the API).
+    fn refresh_follows_if_stale(&mut self, cx: &mut Context<Self>) {
+        if self.config.tokens.is_none() || self.follows.loading {
+            return;
+        }
+        let fresh = self
+            .follows
+            .fetched_at
+            .is_some_and(|t| t.elapsed() < FOLLOWS_FRESH);
+        if fresh && self.follows.error.is_none() {
+            return;
+        }
+        self.follows.loading = true;
+        self.follows.error = None;
+        self.follows.cursor = None;
+        self.follows.streams.clear();
+        self.load_follows_page(cx);
+    }
+
+    /// Loads one page of followed live channels (`cursor` in the state).
+    fn load_follows_page(&mut self, cx: &mut Context<Self>) {
+        let Some(helix) = self.helix_authed() else {
+            return;
+        };
+        if self.follows.loading_more {
+            return;
+        }
+        self.follows.loading = true;
+        self.follows.loading_more = true;
+        let after = self.follows.cursor.clone();
+        let generation = self.follows.generation;
+        cx.spawn(async move |weak, cx| {
+            let result = async {
+                let me = helix
+                    .current_user()
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
+                helix.followed_streams(&me.id, after.as_deref()).await
+            }
+            .await;
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| {
+                    if this.follows.generation != generation {
+                        return;
+                    }
+                    this.follows.loading = false;
+                    this.follows.loading_more = false;
+                    match result {
+                        Ok(page) => {
+                            let first_page = after.is_none();
+                            if first_page {
+                                this.follows.streams = page.streams;
+                            } else {
+                                this.follows.streams.extend(page.streams);
+                            }
+                            this.follows.cursor = page.cursor;
+                            this.follows.error = None;
+                            if first_page {
+                                this.follows.fetched_at = Some(std::time::Instant::now());
+                            }
+                        }
+                        Err(e) => {
+                            this.follows.error =
+                                Some(format!("Failed to load followed channels: {e}"));
+                            if after.is_none() {
+                                this.follows.streams.clear();
+                                this.follows.fetched_at = None;
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Renders the chat view of `tab_entity` (the active tab's content).
+    pub fn render_chat_panel(
+        &mut self,
+        tab_entity: &Entity<ChatTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let authorized = self.config.tokens.is_some();
+        let tab_entity = tab_entity.clone();
+        let thread = self
+            .thread
+            .as_ref()
+            .filter(|t| t.channel == tab_entity.read(cx).login)
+            .map(|t| {
+                let lines = tab_entity.read(cx).thread_lines(&t.thread_id);
+                ThreadView {
+                    rows: Rc::new(lines.into_iter().map(LineRow::from).collect()),
+                    scroll: t.scroll.clone(),
+                }
+            });
+        let snapshot = self.snapshot_for(&tab_entity, cx);
+        let archive = self.archive.as_ref().map(|a| ArchiveView {
+            rows: Rc::new(self.mention_archive_rows(cx)),
+            user_colors: snapshot.user_colors.clone(),
+            scroll: a.scroll.clone(),
+        });
+        let pasta = self.pasta.as_ref().map(|p| PastaView {
+            query: p.query.clone(),
+            items: Rc::new(p.items.clone()),
+            loading: p.loading,
+            error: p.error.clone(),
+            scroll: p.scroll.clone(),
+        });
+        let hovered_row = self
+            .hovered_row
+            .filter(|(id, _)| *id == tab_entity.entity_id())
+            .map(|(_, ix)| ix);
+        let _ = colors;
+        let autocomplete_visible = authorized
+            && self.message_input.focus_handle(cx).is_focused(window)
+            && self.nick_list.read(cx).delegate().visible_count(cx) > 0;
+        render_chat(
+            tab_entity,
+            &snapshot,
+            hovered_row,
+            &self.message_input,
+            &self.nick_list,
+            authorized,
+            thread,
+            archive,
+            pasta,
+            self.mod_popup.clone(),
+            &self.mod_popup_focus,
+            self.mod_timeout_input.clone(),
+            self.uploads_in_flight,
+            self.upload_error.clone(),
+            self.input_bounds.clone(),
+            autocomplete_visible,
+            cx,
+        )
+        .into_any_element()
+    }
+}
+
+/// Draws an inline token in the message box: an emote token (id/text is the
+/// emote name) draws the emote image at the input's line height; a mention
+/// token (id `mention:<name>`, text `@name`) draws the text in the user's
+/// chat colour, as mentions are drawn in chat. Other tokens get the default
+/// look.
+fn render_input_token(
+    ctx: &gpui_kit::component::input::InlineTokenContext,
+    weak: &WeakEntity<App>,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
+    use gpui_kit::component::input::InputToken;
+    let line_height = ctx.line_height();
+    if let Some(name) = ctx.token().id().strip_prefix("mention:") {
+        let name = name.to_lowercase();
+        let color = weak.upgrade().and_then(|app| {
+            // Like chat lines, mentioning colours follow the
+            // `mention_username_colors` setting.
+            if !crate::config::settings().mention_username_colors {
+                return None;
+            }
+            let this = app.read(cx);
+            let tab = this.tabs.get(this.active)?.read(cx);
+            let hex = tab.user_colors.get(&name)?;
+            let color = crate::chat::parse_color(hex)?;
+            Some(readable_on(color, cx.theme().colors.background))
+        });
+        let selected = ctx.is_selected();
+        return div()
+            .id(("input-mention-token", ctx.range().start))
+            .flex()
+            .items_center()
+            .h(line_height)
+            .rounded(cx.theme().radius)
+            .font_weight(gpui_kit::FontWeight::BOLD)
+            .when_some(color, |el, c| el.text_color(c))
+            .when(selected, |el| el.bg(cx.theme().selection))
+            .child(ctx.token().text().to_string())
+            .into_any_element();
+    }
+    // Which emote image(s) this token draws, and how: a zero-width emote
+    // that follows an emote overlays it, like in a chat line. The base
+    // emote draws the overlays on top of it (the overlay token itself draws
+    // nothing), with its slot widened to the widest of them so nothing
+    // spills over neighbouring text.
+    struct EmoteImage {
+        url: String,
+        width: f32,
+        height: f32,
+    }
+    let emote = weak.upgrade().and_then(|app| {
+        let this = app.read(cx);
+        let tab = this.tabs.get(this.active)?.read(cx);
+        let registry = &tab.registry;
+        let height = f32::from(line_height);
+        let emote_image = |name: &str| -> Option<EmoteImage> {
+            let emote = registry.by_name.get(name)?;
+            let url = emote.images.url_2x.clone();
+            if url.is_empty() {
+                return None;
+            }
+            let (w, h) = registry.dims.get(name).copied().unwrap_or((0, 0));
+            let width = if w > 0 && h > 0 {
+                height * w as f32 / h as f32
+            } else {
+                height
+            };
+            Some(EmoteImage { url, width, height })
+        };
+        let name = ctx.token().text().to_string();
+        let current = emote_image(&name)?;
+
+        let input = this.message_input.read(cx);
+        let spans = input.tokens();
+        let text = input.value().to_string();
+        let range = ctx.range();
+        let ix = spans.iter().position(|s| s.range() == range)?;
+        // A token is an overlay when it is a zero-width emote and the token
+        // right before it is an emote (with only whitespace between them).
+        let is_overlay = |i: usize| -> bool {
+            if i == 0 {
+                return false;
+            }
+            let span = &spans[i];
+            let name = span.token().text();
+            if !registry.zero_width.contains(name.as_ref()) {
+                return false;
+            }
+            let prev = &spans[i - 1];
+            if prev.token().id().strip_prefix("mention:").is_some() {
+                return false;
+            }
+            let prev_name = prev.token().text();
+            if !registry.by_name.contains_key(prev_name.as_ref()) {
+                return false;
+            }
+            let between = prev.range().end.min(text.len())..span.range().start.min(text.len());
+            between.start <= between.end
+                && text
+                    .get(between)
+                    .is_some_and(|s| s.chars().all(char::is_whitespace))
+        };
+        if is_overlay(ix) {
+            // Drawn by the base emote's token: take no space of its own.
+            return Some((current, Vec::new(), true));
+        }
+        // Consecutive overlay tokens following this emote are drawn over it.
+        let mut overlays = Vec::new();
+        let mut j = ix + 1;
+        while j < spans.len() && is_overlay(j) {
+            if let Some(image) = emote_image(spans[j].token().text()) {
+                overlays.push(image);
+            }
+            j += 1;
+        }
+        Some((current, overlays, false))
+    });
+    let Some((base, overlays, overlay_only)) = emote else {
+        return InputToken::new(ctx).into_any_element();
+    };
+    let selected = ctx.is_selected();
+    fn img(
+        image: &EmoteImage,
+        id: (&'static str, usize),
+        cx: &mut gpui_kit::App,
+    ) -> gpui::Stateful<gpui::Img> {
+        gpui::img(crate::emotes::image_source(&image.url, cx))
+            .id(id)
+            .w(px(image.width))
+            .h(px(image.height))
+            .object_fit(gpui_kit::ObjectFit::Contain)
+    }
+    if overlay_only {
+        // The overlay is drawn over its base emote (which follows it in
+        // token order); this token only holds the place in the text.
+        return div()
+            .id(("input-emote-overlay", ctx.range().start))
+            .h(line_height)
+            .w(px(0.0))
+            .into_any_element();
+    }
+    // The slot is as wide as the widest of the base and its overlays; each is
+    // centred in it (so overlays centre on the base), as in chat lines.
+    let slot = overlays
+        .iter()
+        .fold(base.width, |w, o| w.max(o.width))
+        .max(1.0);
+    let lx = |w: f32| px((slot - w) / 2.0);
+    div()
+        .id(("input-emote-token", ctx.range().start))
+        .relative()
+        .h(line_height)
+        .w(px(slot))
+        .rounded(cx.theme().radius)
+        .when(selected, |el| el.bg(cx.theme().selection))
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(lx(base.width))
+                // An element id is needed for animated emotes: GPUI keeps the
+                // current frame in the element's state across frames.
+                .child(img(&base, ("input-emote-img", ctx.range().start), cx)),
+        )
+        .children(overlays.iter().enumerate().map(|(k, overlay)| {
+            div()
+                .absolute()
+                .top(px((f32::from(line_height) - overlay.height).max(0.0)))
+                .left(lx(overlay.width))
+                .child(img(
+                    overlay,
+                    ("input-emote-overlay-img", ctx.range().start + k + 1),
+                    cx,
+                ))
+        }))
+        .into_any_element()
+}
+
+/// A Twitch clip preview card: the thumbnail with the clip's title,
+/// "<streamer> playing <game>" and "Clipped <date> by <user> – <num> views"
+/// to its right, on a rounded panel.
+fn render_clip_card(
+    ix: usize,
+    clip: &crate::preview::ClipInfo,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
+    let colors = cx.theme().colors;
+    // Same slightly lighter panel as the alternating chat rows.
+    let mut card_bg = colors.background;
+    card_bg.l = (card_bg.l + 0.04).min(1.0);
+    let text_color = readable_on(colors.foreground, card_bg);
+    let muted_color = readable_on(colors.muted_foreground, card_bg);
+    let (w, h) = crate::preview::CLIP_THUMBNAIL_SIZE;
+    let thumbnail = crate::chatline::LineItem::Atom {
+        source: crate::emotes::image_source(&clip.thumbnail_url, cx),
+        width: px(w),
+        height: px(h),
+        overlay: false,
+        text: None,
+        tag: None,
+    };
+    let views = match clip.view_count {
+        1 => "1 view".to_string(),
+        n => format!("{n} views"),
+    };
+    let date = crate::preview::format_date(&clip.created_at);
+    let meta = h_flex()
+        .gap_1()
+        .child(
+            div()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(clip.broadcaster.clone()),
+        )
+        .when(!clip.game.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_color(muted_color)
+                    .child(format!("playing {}", clip.game)),
+            )
+        });
+    h_flex()
+        .pt(px(2.0))
+        .gap_2()
+        .items_start()
+        .p_1p5()
+        .bg(card_bg)
+        .rounded(cx.theme().radius_lg)
+        .child(div().rounded(cx.theme().radius).overflow_hidden().child(
+            crate::chatline::ChatLine::new(("chat-clip-thumb", ix), vec![thumbnail]),
+        ))
+        .child(
+            v_flex()
+                .text_sm()
+                .text_color(text_color)
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(clip.title.clone()),
+                )
+                .child(meta)
+                .child(
+                    div()
+                        .text_color(muted_color)
+                        .child(format!("Clipped {date} by {} – {views}", clip.creator)),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_chat(
+    tab: Entity<ChatTab>,
+    snapshot: &Rc<ChatSnapshot>,
+    hovered_row: Option<usize>,
+    message_input: &Entity<InputState>,
+    nick_list: &Entity<ListState<NickDelegate>>,
+    authorized: bool,
+    thread: Option<ThreadView>,
+    archive: Option<ArchiveView>,
+    pasta: Option<PastaView>,
+    mod_popup: Option<ModPopup>,
+    mod_popup_focus: &FocusHandle,
+    mod_timeout_input: Option<Entity<InputState>>,
+    uploads_in_flight: usize,
+    upload_error: Option<String>,
+    // Bounds of the message box (measured each frame) and whether the
+    // autocomplete popup is showing for it.
+    input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    autocomplete_visible: bool,
+    cx: &mut Context<App>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let colors = theme.colors;
+    let (status, scroller, reply_target) = {
+        let t = tab.read(cx);
+        (t.status.clone(), t.scroller.clone(), t.reply_target.clone())
+    };
+    let user_colors = snapshot.user_colors.clone();
+
+    // Handlers used by the message rows (which are rendered with a plain
+    // `&mut App`): start a reply, open a reply thread.
+    let on_reply: OnReplyFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |target, window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.start_reply(target, window, cx));
+            }
+        })
+    };
+    let on_thread: OnThreadFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |thread_id, _window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.open_thread(thread_id, cx));
+            }
+        })
+    };
+    let on_copy_send: OnThreadFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |text, _window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.copy_and_send(text, cx));
+            }
+        })
+    };
+    let tab_id = tab.entity_id();
+    let on_row_hover: OnRowHoverFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |ix, hovered, _window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.set_row_hover(tab_id, ix, hovered, cx));
+            }
+        })
+    };
+    let on_mod_click: ModClickFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |target, position, window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| {
+                    this.open_mod_popup(target, position, window, cx);
+                    if this.mod_popup.is_some() {
+                        // Focus the popup so Esc closes it.
+                        window.focus(&this.mod_popup_focus, cx);
+                    }
+                });
+            }
+        })
+    };
+    let on_automod: AutoModActionFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |msg_id, action, _window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.automod_action(msg_id, action, cx));
+            }
+        })
+    };
+    let on_name_click: NameClickFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |login, window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.insert_mention(login, window, cx));
+            }
+        })
+    };
+
+    // The rows snapshot (cached across frames until the tab changes).
+    let rows = snapshot.rows.clone();
+    // Slightly lighter background for every other message row.
+    let alt_bg = {
+        let mut c = colors.background;
+        c.l = (c.l + 0.04).min(1.0);
+        c
+    };
+    let border_color = colors.border;
+    let link_color = colors.link;
+
+    let has_mod_popup = mod_popup.is_some();
+    let has_reply_target = reply_target.is_some();
+    let has_archive = archive.is_some();
+    let has_thread = thread.is_some();
+    let has_pasta = pasta.is_some();
+    v_flex()
+        .size_full()
+        .relative()
+        // Esc closes the moderation popup, the mentions archive or the
+        // thread panel, or stops replying. This is the input's Escape action
+        // captured on the way down: the focused message input would
+        // otherwise handle (and stop) it first.
+        .when(
+            has_mod_popup || has_archive || has_thread || has_pasta || has_reply_target,
+            |el| {
+                let weak = cx.weak_entity();
+                el.capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| {
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| {
+                            if this.mod_popup.is_some() {
+                                this.close_mod_popup(window, cx);
+                            } else if this.pasta.is_some() {
+                                this.close_pasta(cx);
+                            } else if this.archive.is_some() {
+                                this.close_archive(cx);
+                            } else if this.thread.is_some() {
+                                this.close_thread(cx);
+                            } else {
+                                this.cancel_reply(cx);
+                            }
+                        });
+                    }
+                    cx.stop_propagation();
+                })
+            },
+        )
+        .when(!status.is_empty(), |el| {
+            el.child(
+                h_flex().px_4().py_1().gap_2().child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(status.clone()),
+                ),
+            )
+        })
+        .child({
+            let settings = config::settings();
+            let mut list = div().flex_1();
+            if let Some(family) = settings.font_family.clone() {
+                list = list.font_family(family);
+            }
+            list.text_size(px(settings.font_size)).child(
+                // The list's element id carries the theme revision: when theme
+                // colours change, a fresh id makes the list rebuild its rows
+                // instead of reusing the cached ones.
+                MessageScroller::new(
+                    ElementId::Name(format!("chat-list-{}", crate::theme::revision_id()).into()),
+                    scroller,
+                    {
+                        let on_reply = on_reply.clone();
+                        let on_thread = on_thread.clone();
+                        let on_copy_send = on_copy_send.clone();
+                        let on_row_hover = on_row_hover.clone();
+                        let on_mod_click = on_mod_click.clone();
+                        let on_name_click = on_name_click.clone();
+                        let on_automod = on_automod.clone();
+                        let user_colors = user_colors.clone();
+                        move |ix, _window, cx| {
+                            // Read the theme-revision entity so the list's row
+                            // cache re-renders this row when theme colours change.
+                            let _ = crate::theme::revision(cx).read(cx);
+                            rows.get(ix)
+                                .map(|row| {
+                                    render_line(
+                                        ix,
+                                        hovered_row == Some(ix),
+                                        row,
+                                        &user_colors,
+                                        alt_bg,
+                                        border_color,
+                                        link_color,
+                                        &on_reply,
+                                        &on_thread,
+                                        &on_copy_send,
+                                        &on_row_hover,
+                                        &on_mod_click,
+                                        &on_name_click,
+                                        &on_automod,
+                                        cx,
+                                    )
+                                })
+                                .unwrap_or_else(|| div().into_any_element())
+                        }
+                    },
+                )
+                // Strip the scroller's row padding so the alternating background
+                // can span the full row width (padding is applied per line).
+                .with_row_style(
+                    StyleRefinement::default()
+                        .pt(px(0.0))
+                        .pb(px(0.0))
+                        .px(px(0.0)),
+                )
+                // No list inset above the first / below the last message (the
+                // scroller would otherwise pad them by 8px).
+                .with_list_style(StyleRefinement::default().pt(px(0.0)).pb(px(0.0))),
+            )
+        })
+        .child(
+            v_flex()
+                // Dropping image files onto the composer uploads them and
+                // pastes the resulting link into the message box.
+                .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
+                    style.bg(gpui_kit::hsla(0.6, 0.8, 0.5, 0.15))
+                })
+                .on_drop::<gpui_kit::ExternalPaths>({
+                    let weak = cx.weak_entity();
+                    move |paths, _, cx| {
+                        if let Some(app) = weak.upgrade() {
+                            let files: Vec<std::path::PathBuf> = paths
+                                .paths()
+                                .iter()
+                                .filter(|p| crate::upload::is_image_path(p))
+                                .cloned()
+                                .collect();
+                            if files.is_empty() {
+                                return;
+                            }
+                            app.update(cx, |this, cx| {
+                                for path in files {
+                                    this.upload_image_file(path, cx);
+                                }
+                            });
+                        }
+                    }
+                })
+                .when(uploads_in_flight > 0 || upload_error.is_some(), |el| {
+                    el.child(
+                        h_flex()
+                            .px_3()
+                            .pt_2()
+                            .gap_2()
+                            .items_center()
+                            .when(uploads_in_flight > 0, |el| {
+                                el.child(div().text_xs().text_color(colors.muted_foreground).child(
+                                    format!(
+                                        "Uploading image{}…",
+                                        if uploads_in_flight > 1 { "s" } else { "" }
+                                    ),
+                                ))
+                            })
+                            .when_some(upload_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(gpui_kit::hsla(0.0, 0.8, 0.5, 1.0))
+                                        .child(err),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-upload-error")
+                                        .px_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_color(colors.muted_foreground)
+                                        .hover(|s| s.bg(colors.border))
+                                        .child("×")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.upload_error = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                })
+                .when_some(reply_target, |el, target| {
+                    el.child(
+                        h_flex()
+                            .px_3()
+                            .pt_2()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!(
+                                        "Replying to {}: {}",
+                                        target.display_name, target.body
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("cancel-reply")
+                                    .px_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_color(colors.muted_foreground)
+                                    .hover(|s| s.bg(colors.border))
+                                    .child("×")
+                                    .on_click(cx.listener(|this, _, _, cx| this.cancel_reply(cx))),
+                            ),
+                    )
+                })
+                .child(h_flex().p_2().gap_2().child({
+                    // Tab completes the popup's selected/first match; with no
+                    // popup open it opens the emote autocomplete for the word
+                    // being typed.
+                    let list = nick_list.clone();
+                    let input = message_input.clone();
+                    let bounds = input_bounds.clone();
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_prepaint(move |b, _, _| bounds.set(b))
+                        .capture_action(move |_: &IndentInline, window, cx| {
+                            let value = input.read(cx).value().to_string();
+                            let target = list.read(cx).delegate().target();
+                            if let Some((kind, name)) = target
+                                && list.read(cx).delegate().is_active(&value)
+                            {
+                                if crate::autocomplete::apply_completion(
+                                    &input, &value, kind, &name, window, cx,
+                                ) {
+                                    list.update(cx, |list, _| list.delegate_mut().clear_bare());
+                                    cx.stop_propagation();
+                                }
+                                return;
+                            }
+                            // No popup: Tab on a word opens the emote list for it.
+                            if list.read(cx).delegate().is_active(&value) {
+                                return;
+                            }
+                            let opened = list.update(cx, |list, cx| {
+                                list.delegate_mut().begin_bare_emote(&value, cx)
+                            });
+                            if opened {
+                                cx.stop_propagation();
+                                window.dispatch_action(Box::new(MoveDown), cx);
+                            }
+                        })
+                        // Down moves through the popup's rows (wrapping), or
+                        // opens the popup for what is typed: selecting the
+                        // first match after Esc/Enter cleared it.
+                        .capture_action({
+                            let list = nick_list.clone();
+                            let input = message_input.clone();
+                            move |_: &MoveDown, window, cx| {
+                                let shown = list.read(cx).delegate().visible_count(cx);
+                                if shown > 0 {
+                                    let selected = list.read(cx).selected_index().map(|ix| ix.row);
+                                    let next = match selected {
+                                        Some(row) => (row + 1) % shown,
+                                        None => 0,
+                                    };
+                                    list.update(cx, |list, cx| {
+                                        list.set_selected_index(
+                                            Some(IndexPath::new(next)),
+                                            window,
+                                            cx,
+                                        );
+                                        list.scroll_to_selected_item(window, cx);
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                // Closed (or dismissed): search for the text
+                                // and highlight the first match.
+                                let raw = input.read(cx).value().to_string();
+                                if !list.read(cx).delegate().is_active(&raw) {
+                                    return;
+                                }
+                                let query = raw.trim().to_string();
+                                let opened = list.update(cx, |list, cx| {
+                                    list.set_query(&query, window, cx);
+                                    let has_items = list.delegate().len() > 0;
+                                    list.set_selected_index(
+                                        has_items.then(IndexPath::default),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                    has_items
+                                });
+                                if opened {
+                                    cx.stop_propagation();
+                                }
+                            }
+                        })
+                        // Up moves to the previous row; on the first row it
+                        // wraps to the last one.
+                        .capture_action({
+                            let list = nick_list.clone();
+                            move |_: &MoveUp, window, cx| {
+                                let shown = list.read(cx).delegate().visible_count(cx);
+                                if shown == 0 {
+                                    return;
+                                }
+                                let selected = list.read(cx).selected_index();
+                                let at_first = match selected {
+                                    None => true,
+                                    Some(ix) => ix.row == 0 && ix.section == 0,
+                                };
+                                let next = if at_first {
+                                    shown - 1
+                                } else {
+                                    selected.map(|ix| ix.row).unwrap_or(0).saturating_sub(1)
+                                };
+                                list.update(cx, |list, cx| {
+                                    list.set_selected_index(Some(IndexPath::new(next)), window, cx);
+                                    list.scroll_to_selected_item(window, cx);
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
+                        // Enter accepts the highlighted row; with nothing
+                        // highlighted it sends the message as usual.
+                        .capture_action({
+                            let list = nick_list.clone();
+                            move |_: &Enter, window, cx| {
+                                let showing = list.read(cx).delegate().visible_count(cx) > 0;
+                                if !showing || list.read(cx).selected_index().is_none() {
+                                    return;
+                                }
+                                list.update(cx, |list, cx| {
+                                    list.delegate_mut().confirm(false, window, cx);
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
+                        // Esc closes the popup (its rows are cleared; the
+                        // next keystroke or Down opens it again).
+                        .capture_action({
+                            let list = nick_list.clone();
+                            move |_: &Escape, window, cx| {
+                                if list.read(cx).delegate().visible_count(cx) == 0 {
+                                    return;
+                                }
+                                list.update(cx, |list, cx| {
+                                    list.delegate_mut().cancel(window, cx);
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(
+                            Input::new(message_input)
+                                .disabled(!authorized)
+                                .bordered(false)
+                                // Completed emotes are atomic inline
+                                // tokens, drawn as emote images.
+                                .token({
+                                    let weak = cx.weak_entity();
+                                    move |ctx, _window, cx| render_input_token(ctx, &weak, cx)
+                                })
+                                // Pasting an image (or a copied image
+                                // file) uploads it and inserts the
+                                // link instead of pasting text. Pasting
+                                // text that contains emote names turns those
+                                // words into emote tokens (drawn as images).
+                                .on_paste({
+                                    let weak = cx.weak_entity();
+                                    let input = message_input.clone();
+                                    move |item: &gpui_kit::ClipboardItem, window, cx| {
+                                        use gpui_kit::ClipboardEntry;
+                                        let Some(app) = weak.upgrade() else {
+                                            return false;
+                                        };
+                                        for entry in &item.entries {
+                                            match entry {
+                                                ClipboardEntry::Image(img) => {
+                                                    let bytes = img.bytes.clone();
+                                                    let format = img.format;
+                                                    app.update(cx, |this, cx| {
+                                                        this.upload_image_bytes(bytes, format, cx);
+                                                    });
+                                                    return true;
+                                                }
+                                                ClipboardEntry::ExternalPaths(paths) => {
+                                                    let files: Vec<_> = paths
+                                                        .paths()
+                                                        .iter()
+                                                        .filter(|p| crate::upload::is_image_path(p))
+                                                        .cloned()
+                                                        .collect();
+                                                    if !files.is_empty() {
+                                                        app.update(cx, |this, cx| {
+                                                            for p in files {
+                                                                this.upload_image_file(p, cx);
+                                                            }
+                                                        });
+                                                        return true;
+                                                    }
+                                                }
+                                                ClipboardEntry::String(_) => {}
+                                            }
+                                        }
+                                        // Plain text paste: only intercept it when
+                                        // the pasted text names emotes (so those
+                                        // words become emote tokens); otherwise let
+                                        // the input paste normally.
+                                        let Some(text) = item.text().filter(|t| !t.is_empty())
+                                        else {
+                                            return false;
+                                        };
+                                        let has_tokens = !crate::autocomplete::mention_words(&text)
+                                            .is_empty()
+                                            || {
+                                                let this = app.read(cx);
+                                                this.tabs.get(this.active).is_some_and(|tab| {
+                                                    let registry = &tab.read(cx).registry;
+                                                    !crate::autocomplete::emote_words(&text, &|w| {
+                                                        registry.by_name.contains_key(w)
+                                                    })
+                                                    .is_empty()
+                                                })
+                                            };
+                                        if !has_tokens {
+                                            return false;
+                                        }
+                                        // Same-line breaks as the default paste:
+                                        // a single-line field gets spaces.
+                                        let text =
+                                            text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                                        app.update(cx, |this, cx| {
+                                            input.update(cx, |input, cx| {
+                                                input.replace(text, window, cx);
+                                            });
+                                            // Turn emote words in the box into
+                                            // emote tokens (skipping words
+                                            // already in a token).
+                                            this.tokenize_emotes(&input, window, cx);
+                                        });
+                                        true
+                                    }
+                                }),
+                        )
+                })),
+        )
+        // The emote/user/reply autocomplete popup: a plain list under (or,
+        // near the bottom of the window, above) the message box. Rendered
+        // here rather than by the input's own list popup, which animates in.
+        .when(autocomplete_visible, |el| {
+            let bounds = input_bounds.get();
+            let list = nick_list.clone();
+            let weak = cx.weak_entity();
+            let panel = v_flex()
+                .occlude()
+                .w(bounds.size.width)
+                .popover_style(cx)
+                // Keep the input focused while the popup is clicked.
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                .on_mouse_down_out(move |event: &MouseDownEvent, window, cx| {
+                    // Clicks in the message box itself leave the popup up.
+                    if bounds.contains(&event.position) {
+                        return;
+                    }
+                    list.update(cx, |list, cx| {
+                        list.delegate_mut().cancel(window, cx);
+                        cx.notify();
+                    });
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |_, cx| cx.notify());
+                    }
+                })
+                .child(
+                    List::new(nick_list)
+                        .with_size(gpui_kit::component::Size::Medium)
+                        .max_h(rems(20.))
+                        .paddings(Edges::all(px(4.))),
+                );
+            el.child(
+                deferred(
+                    gpui_kit::base::Positioner::side(bounds)
+                        .placement(gpui_kit::base::Placement::Bottom)
+                        .align(gpui_kit::base::Align::Start)
+                        .offset(px(6.))
+                        .margin(px(8.))
+                        .child(panel),
+                )
+                .with_priority(gpui_kit::base::POPUP_PRIORITY),
+            )
+        })
+        .when_some(thread, |el, thread| {
+            let on_close: OnCloseFn = {
+                let weak = cx.weak_entity();
+                Rc::new(move |_window, cx| {
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| this.close_thread(cx));
+                    }
+                })
+            };
+            let panel = render_thread_panel(
+                thread,
+                hovered_row,
+                user_colors.clone(),
+                alt_bg,
+                border_color,
+                link_color,
+                &on_reply,
+                &on_thread,
+                &on_copy_send,
+                &on_row_hover,
+                &on_mod_click,
+                &on_name_click,
+                &on_close,
+                &colors,
+                cx,
+            );
+            // Backdrop: a click anywhere outside the panel closes it.
+            let on_close_bg = on_close.clone();
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .id("thread-backdrop")
+                    .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
+                        on_close_bg(window, cx);
+                    }),
+            )
+            .child(panel)
+        })
+        .when_some(archive, |el, archive| {
+            let on_close: OnCloseFn = {
+                let weak = cx.weak_entity();
+                Rc::new(move |_window, cx| {
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| this.close_archive(cx));
+                    }
+                })
+            };
+            let on_open: OnOpenThreadFn = {
+                let weak = cx.weak_entity();
+                Rc::new(move |channel, target, window, cx| {
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| {
+                            this.reply_from_archive(channel, target, window, cx)
+                        });
+                    }
+                })
+            };
+            let panel = render_archive_panel(
+                archive,
+                alt_bg,
+                border_color,
+                link_color,
+                &on_open,
+                &on_close,
+                &colors,
+                cx,
+            );
+            let on_close_bg = on_close.clone();
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .id("archive-backdrop")
+                    .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
+                        on_close_bg(window, cx);
+                    }),
+            )
+            .child(panel)
+        })
+        .when_some(pasta, |el, pasta| {
+            let on_close: OnCloseFn = {
+                let weak = cx.weak_entity();
+                Rc::new(move |_window, cx| {
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| this.close_pasta(cx));
+                    }
+                })
+            };
+            let on_pick: OnPickFn = {
+                let weak = cx.weak_entity();
+                Rc::new(move |text, window, cx| {
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| this.paste_pasta(text, window, cx));
+                    }
+                })
+            };
+            let panel = render_pasta_popup(pasta, &on_pick, &on_close, &colors, cx);
+            let on_close_bg = on_close.clone();
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .id("pasta-backdrop")
+                    .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
+                        on_close_bg(window, cx);
+                    }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(panel),
+            )
+        })
+        .when_some(mod_popup, |el, popup| {
+            let on_close: OnCloseFn = {
+                let weak = cx.weak_entity();
+                Rc::new(move |window, cx| {
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| this.close_mod_popup(window, cx));
+                    }
+                })
+            };
+            let on_action: ModActionFn = {
+                let weak = cx.weak_entity();
+                Rc::new(move |action, window, cx| {
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| {
+                            this.mod_action(action, cx);
+                            this.focus_message_input(window, cx);
+                        });
+                    }
+                })
+            };
+            let position = popup.position;
+            let panel = render_mod_popup(
+                popup,
+                &on_action,
+                &on_close,
+                mod_popup_focus,
+                mod_timeout_input.as_ref(),
+                &colors,
+            );
+            let on_close_bg = on_close.clone();
+            el.child(div().absolute().inset_0().id("mod-backdrop").on_mouse_down(
+                MouseButton::Left,
+                move |_: &MouseDownEvent, window, cx| {
+                    on_close_bg(window, cx);
+                },
+            ))
+            // Positioned at the click point in window coordinates and kept
+            // inside the window (flips/snaps when clicked near an edge).
+            .child(
+                deferred(anchored().position(position).snap_to_window().child(panel))
+                    .with_priority(gpui_kit::base::POPUP_PRIORITY),
+            )
+        })
+}
+
+/// The Twitch chat command for a moderation action on a popup's message.
+fn moderation_command(action: ModAction, popup: &ModPopup) -> String {
+    match action {
+        ModAction::DeleteMessage => format!("/delete {}", popup.msg_id),
+        ModAction::Timeout(secs) => format!("/timeout {} {secs}", popup.login),
+        ModAction::Ban => format!("/ban {}", popup.login),
+    }
+}
+
+/// The moderation popup opened by Cmd+clicking a message: buttons to delete
+/// the message, time the sender out, or ban them.
+fn render_mod_popup(
+    popup: ModPopup,
+    on_action: &ModActionFn,
+    on_close: &OnCloseFn,
+    focus: &FocusHandle,
+    timeout_input: Option<&Entity<InputState>>,
+    colors: &gpui_kit::component::theme::ThemeColor,
+) -> AnyElement {
+    let button = |id: &'static str, label: &'static str, action: ModAction| -> AnyElement {
+        let on_action = on_action.clone();
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .label(label)
+            .on_click(move |_: &ClickEvent, window, cx| on_action(action, window, cx))
+            .into_any_element()
+    };
+    let timeouts = h_flex().gap_1().children(
+        [
+            ("1s", 1u64),
+            ("10s", 10),
+            ("1m", 60),
+            ("10m", 600),
+            ("30m", 1800),
+            ("1h", 3600),
+            ("2h", 7200),
+        ]
+        .into_iter()
+        .map(|(label, secs)| {
+            let on_action = on_action.clone();
+            Button::new(ElementId::Name(format!("mod-timeout-{label}").into()))
+                .ghost()
+                .xsmall()
+                .label(label)
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    on_action(ModAction::Timeout(secs), window, cx)
+                })
+                .into_any_element()
+        }),
+    );
+    let on_close_esc = on_close.clone();
+    let mut panel = div()
+        .id("mod-popup")
+        .track_focus(focus)
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                on_close_esc(window, cx);
+                cx.stop_propagation();
+            }
+        })
+        .occlude()
+        .w(px(232.0))
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .bg(colors.background)
+        .border_1()
+        .border_color(colors.border)
+        .rounded_lg()
+        .shadow_lg()
+        .child(
+            div()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(format!("Moderate {}", popup.display_name)),
+        )
+        .child(button(
+            "mod-delete",
+            "Delete message",
+            ModAction::DeleteMessage,
+        ));
+    if popup.can_moderate && !popup.own {
+        panel = panel.child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child("Timeout"),
+                )
+                // The custom timeout field: Enter applies the typed duration.
+                .when_some(timeout_input, |el, input| {
+                    el.child(div().flex_1().min_w_0().child(Input::new(input).xsmall()))
+                }),
+        );
+        panel = panel.child(timeouts).child(div().mt_1().child({
+            let on_action = on_action.clone();
+            Button::new("mod-ban")
+                .danger()
+                .xsmall()
+                .label("Permanently ban")
+                .on_click(move |_: &ClickEvent, window, cx| on_action(ModAction::Ban, window, cx))
+                .into_any_element()
+        }));
+    }
+    panel.into_any_element()
+}
+
+/// The copypasta search popup opened by `/pasta`: a centered panel listing
+/// the results of the search (text and author); clicking a result puts its
+/// text into the message box.
+fn render_pasta_popup(
+    pasta: PastaView,
+    on_pick: &OnPickFn,
+    on_close: &OnCloseFn,
+    colors: &gpui_kit::component::theme::ThemeColor,
+    _cx: &mut gpui_kit::App,
+) -> AnyElement {
+    let on_close_btn = on_close.clone();
+    let scroll = pasta.scroll.clone();
+    let mut list = v_flex().id("pasta-list").flex_1().min_h_0();
+    let body: AnyElement = if pasta.loading {
+        div()
+            .px_3()
+            .py_3()
+            .text_sm()
+            .text_color(colors.muted_foreground)
+            .child("Searching…")
+            .into_any_element()
+    } else if let Some(err) = &pasta.error {
+        div()
+            .px_3()
+            .py_3()
+            .text_sm()
+            .text_color(colors.danger)
+            .child(err.clone())
+            .into_any_element()
+    } else if pasta.items.is_empty() {
+        div()
+            .px_3()
+            .py_3()
+            .text_sm()
+            .text_color(colors.muted_foreground)
+            .child("No copypastas found.")
+            .into_any_element()
+    } else {
+        for (ix, item) in pasta.items.iter().enumerate() {
+            let on_pick = on_pick.clone();
+            let text = item.text.clone();
+            list = list.child(
+                v_flex()
+                    .id(("pasta-item", ix))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.border))
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(colors.foreground)
+                            .child(item.text.clone()),
+                    )
+                    .when_some(item.author.clone(), |el, author| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(format!("by {author}")),
+                        )
+                    })
+                    .on_click(move |_: &ClickEvent, window, cx| on_pick(&text, window, cx)),
+            );
+        }
+        div()
+            .id("pasta-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .child(list)
+            .into_any_element()
+    };
+    v_flex()
+        .id("pasta-panel")
+        .occlude()
+        .w(px(560.0))
+        .max_h(relative(0.7))
+        .overflow_hidden()
+        .bg(colors.background)
+        .border_1()
+        .border_color(colors.border)
+        .rounded_lg()
+        .shadow_lg()
+        .child(
+            h_flex()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(colors.foreground)
+                        .child(format!("Pasta search: \"{}\"", pasta.query)),
+                )
+                .child(
+                    div()
+                        .id("pasta-close")
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(colors.muted_foreground)
+                        .hover(|s| s.bg(colors.border))
+                        .child("×")
+                        .on_click(move |_: &ClickEvent, window, cx| on_close_btn(window, cx)),
+                ),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+/// The mentions archive panel: a scrollable list of recent messages that
+/// mentioned the signed-in user, newest first.
+#[allow(clippy::too_many_arguments)]
+fn render_archive_panel(
+    archive: ArchiveView,
+    alt_bg: Hsla,
+    border_color: Hsla,
+    link_color: Hsla,
+    on_open: &OnOpenThreadFn,
+    on_close: &OnCloseFn,
+    colors: &gpui_kit::component::theme::ThemeColor,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
+    use crate::chatline::ChatLine;
+    let on_close_btn = on_close.clone();
+    let scroll = archive.scroll.clone();
+    let base_bg = colors.background;
+    let user_colors = archive.user_colors.clone();
+    // Row element ids are offset so they do not collide with the chat list's
+    // or the thread panel's.
+    const ARCHIVE_ROW_OFFSET: usize = 2_000_000;
+    let rows: Vec<AnyElement> = archive
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(ix, (channel, row))| {
+            let items = line_items(row, base_bg, &user_colors, link_color, cx);
+            let target = ReplyTarget {
+                id: row.id.clone(),
+                display_name: row.display_name.clone(),
+                body: row.text.clone(),
+            };
+            let channel_click = channel.clone();
+            let on_open = on_open.clone();
+            v_flex()
+                .id(("archive-row", ix))
+                .cursor_pointer()
+                .hover(|s| s.bg(alt_bg))
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(border_color)
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    on_open(channel_click.clone(), target.clone(), window, cx)
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(format!("#{channel}")),
+                )
+                .child(div().w_full().min_w_0().child(ChatLine::new(
+                    ("archive-line", ix + ARCHIVE_ROW_OFFSET),
+                    items,
+                )))
+                .into_any_element()
+        })
+        .collect();
+    div()
+        .id("archive-panel")
+        .absolute()
+        .top_4()
+        .bottom_4()
+        .right_4()
+        .w(px(420.0))
+        .occlude()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(colors.background)
+        .border_1()
+        .border_color(colors.border)
+        .rounded_lg()
+        .shadow_lg()
+        .child(
+            h_flex()
+                .px_3()
+                .py_2()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.foreground)
+                        .child("Mentions"),
+                )
+                .child(
+                    div()
+                        .id("archive-close")
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(colors.muted_foreground)
+                        .hover(|s| s.bg(colors.border))
+                        .child("×")
+                        .on_click(move |_: &ClickEvent, window, cx| on_close_btn(window, cx)),
+                ),
+        )
+        .child(
+            div()
+                .id("archive-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .children(rows),
+        )
+        .into_any_element()
+}
+
+#[derive(Clone)]
+struct LineRow {
+    id: String,
+    /// Sent time in unix milliseconds, 0 when unknown.
+    ts: u64,
+    display_name: String,
+    login: String,
+    user_id: String,
+    color: Option<String>,
+    badges: Vec<String>,
+    fragments: Vec<Fragment>,
+    mentions_me: bool,
+    own: bool,
+    /// The replied-to message when this message is a reply.
+    reply: Option<chat::ReplyRef>,
+    /// Plain text of the message.
+    text: String,
+    /// The sender's first message in this channel.
+    first_msg: bool,
+    /// Deleted message, or a message from a banned/timed-out user: shown
+    /// dimmed.
+    deleted: bool,
+    /// A system notice (moderation action) rather than a chat message.
+    system: bool,
+    /// An `/me` action message: no colon after the name, sender-coloured
+    /// text.
+    action: bool,
+    /// A `/announce` message with its colour name (`PRIMARY` when none).
+    announcement: Option<String>,
+    /// Set when the line is a message held by AutoMod for review.
+    automod: Option<chat::AutoModInfo>,
+}
+
+impl From<crate::chat::Line> for LineRow {
+    fn from(l: crate::chat::Line) -> Self {
+        Self {
+            id: l.id,
+            ts: l.ts,
+            display_name: l.display_name,
+            login: l.login,
+            user_id: l.user_id,
+            color: l.color,
+            badges: l.badges,
+            fragments: l.fragments,
+            mentions_me: l.mentions_me,
+            own: l.own,
+            reply: l.reply,
+            text: l.text,
+            first_msg: l.first_msg,
+            deleted: l.deleted,
+            system: l.system,
+            action: l.action,
+            announcement: l.announcement,
+            automod: l.automod,
+        }
+    }
+}
+
+/// The popup panel showing a reply thread's messages.
+#[allow(clippy::too_many_arguments)]
+fn render_thread_panel(
+    thread: ThreadView,
+    hovered_row: Option<usize>,
+    user_colors: Rc<std::collections::HashMap<String, String>>,
+    alt_bg: Hsla,
+    border_color: Hsla,
+    link_color: Hsla,
+    on_reply: &OnReplyFn,
+    on_thread: &OnThreadFn,
+    on_copy_send: &OnThreadFn,
+    on_row_hover: &OnRowHoverFn,
+    on_mod_click: &ModClickFn,
+    on_name_click: &NameClickFn,
+    on_close: &OnCloseFn,
+    colors: &gpui_kit::component::theme::ThemeColor,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
+    let on_close_btn = on_close.clone();
+    let scroll = thread.scroll.clone();
+    // Row element ids are offset so they do not collide with the chat list's.
+    const THREAD_ROW_OFFSET: usize = 1_000_000;
+    let rows: Vec<AnyElement> = thread
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(ix, row)| {
+            let row_ix = ix + THREAD_ROW_OFFSET;
+            let no_automod: AutoModActionFn = Rc::new(|_, _, _, _| {});
+            render_line(
+                row_ix,
+                hovered_row == Some(row_ix),
+                row,
+                &user_colors,
+                alt_bg,
+                border_color,
+                link_color,
+                on_reply,
+                on_thread,
+                on_copy_send,
+                on_row_hover,
+                on_mod_click,
+                on_name_click,
+                &no_automod,
+                cx,
+            )
+        })
+        .collect();
+    div()
+        .id("thread-panel")
+        .absolute()
+        .top_4()
+        .bottom_4()
+        .right_4()
+        .w(px(420.0))
+        .occlude()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(colors.background)
+        .border_1()
+        .border_color(colors.border)
+        .rounded_lg()
+        .shadow_lg()
+        .child(
+            h_flex()
+                .px_3()
+                .py_2()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.foreground)
+                        .child("Thread"),
+                )
+                .child(
+                    div()
+                        .id("thread-close")
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(colors.muted_foreground)
+                        .hover(|s| s.bg(colors.border))
+                        .child("×")
+                        .on_click(move |_: &ClickEvent, window, cx| on_close_btn(window, cx)),
+                ),
+        )
+        .child(
+            div()
+                .id("thread-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                .children(rows),
+        )
+        .into_any_element()
+}
+
+/// Minimum contrast ratio (WCAG AA for normal text) a nickname is shown with.
+const MIN_CONTRAST: f32 = 4.5;
+
+/// WCAG relative luminance of a colour (sRGB, 0..1 range, alpha ignored).
+fn luminance(c: Hsla) -> f32 {
+    let rgb = c.to_rgb();
+    let lin = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb.r) + 0.7152 * lin(rgb.g) + 0.0722 * lin(rgb.b)
+}
+
+/// WCAG contrast ratio between two colours (1..21).
+fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Returns `color` adjusted so it stays readable on `bg`: if its contrast is
+/// below [`MIN_CONTRAST`], its lightness is moved toward white (on dark
+/// backgrounds) or black (on light ones) just far enough to pass, keeping
+/// hue and saturation.
+fn readable_on(color: Hsla, bg: Hsla) -> Hsla {
+    // Memoised: this runs for every visible row on every frame.
+    fn bits(c: Hsla) -> [u32; 4] {
+        [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()]
+    }
+    type ReadableCache = std::cell::RefCell<std::collections::HashMap<([u32; 4], [u32; 4]), Hsla>>;
+    let key = (bits(color), bits(bg));
+    thread_local! {
+        static CACHE: ReadableCache = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(cached) = CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return cached;
+    }
+    let result = readable_on_uncached(color, bg);
+    CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert(key, result);
+    });
+    result
+}
+
+fn readable_on_uncached(color: Hsla, bg: Hsla) -> Hsla {
+    if contrast_ratio(color, bg) >= MIN_CONTRAST {
+        return color;
+    }
+    // Luminance at which white and black give the same contrast against `bg`.
+    let lighten = luminance(bg) <= 0.1791;
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0;
+        let passes = contrast_ratio(
+            Hsla {
+                l: mid,
+                a: 1.0,
+                ..color
+            },
+            bg,
+        ) >= MIN_CONTRAST;
+        if passes == lighten {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Hsla {
+        l: if lighten { hi } else { lo },
+        a: 1.0,
+        ..color
+    }
+}
+
+/// Builds the inline items of a message row — badges, the coloured nickname
+/// and the message fragments (mentions, links, emotes) — with text colours
+/// adjusted to stay readable on `row_bg`. Shared by the chat list and the
+/// reply-to-mention autocomplete popup.
+fn line_items(
+    row: &LineRow,
+    row_bg: Hsla,
+    user_colors: &std::collections::HashMap<String, String>,
+    link_color: Hsla,
+    cx: &mut gpui_kit::App,
+) -> Vec<crate::chatline::LineItem> {
+    use crate::chatline::LineItem;
+    // Message text uses the theme's foreground (the "Text" colour in the
+    // Theme settings), kept readable on the row background.
+    let text_color = readable_on(cx.theme().colors.foreground, row_bg);
+    let link_color = readable_on(link_color, row_bg);
+    let name_color = readable_on(
+        row.color
+            .as_deref()
+            .and_then(chat::parse_color)
+            .unwrap_or(gpui::hsla(0.0, 0.0, 0.7, 1.0)),
+        row_bg,
+    );
+
+    let mut items: Vec<LineItem> = Vec::new();
+    // The message's time of day (HH:MM), muted grey, before the badges.
+    if row.ts != 0 && config::settings().show_timestamp {
+        let time_color = readable_on(cx.theme().colors.muted_foreground, row_bg);
+        // Plain proportional text, like Chatterino: no fixed column.
+        items.push(LineItem::Text {
+            text: format!("{} ", chat::format_time(row.ts)).into(),
+            color: time_color,
+            bold: false,
+            tabular: true,
+            link: None,
+            tag: None,
+        });
+    }
+    if row.system {
+        // A moderation notice: muted, no name prefix, no badges.
+        let muted = readable_on(gpui::hsla(0.0, 0.0, 0.55, 1.0), row_bg);
+        items.push(LineItem::Text {
+            text: row.text.clone().into(),
+            color: muted,
+            bold: false,
+            tabular: false,
+            link: None,
+            tag: None,
+        });
+        return items;
+    }
+    for url in &row.badges {
+        items.push(LineItem::Atom {
+            source: (url.clone()).into(),
+            width: px(18.0),
+            height: px(18.0),
+            overlay: false,
+            text: None,
+            tag: None,
+        });
+    }
+    // `/me` actions have no colon after the name and are coloured like the
+    // name (the whole message is the sender's emote), as Chatterino shows
+    // them.
+    let message_color = if row.action { name_color } else { text_color };
+    // The sender's name is clickable: clicking it inserts a mention of them
+    // into the message box at the cursor (`name:<display name>` tags it for
+    // `on_name_click`). The `: ` (or space for `/me`) after it is separate so
+    // only the name itself is clickable.
+    if row.login.is_empty() {
+        items.push(LineItem::Text {
+            text: if row.action {
+                format!("{} ", row.display_name)
+            } else {
+                format!("{}: ", row.display_name)
+            }
+            .into(),
+            color: name_color,
+            bold: true,
+            tabular: false,
+            link: None,
+            tag: None,
+        });
+    } else {
+        items.push(LineItem::Text {
+            text: row.display_name.clone().into(),
+            color: name_color,
+            bold: true,
+            tabular: false,
+            link: None,
+            // The display name (with its original casing) is what gets
+            // mentioned when the name is clicked.
+            tag: Some(format!("name:{}", row.display_name).into()),
+        });
+        items.push(LineItem::Text {
+            text: if row.action { " " } else { ": " }.into(),
+            color: name_color,
+            bold: true,
+            tabular: false,
+            link: None,
+            tag: None,
+        });
+    }
+    // Blocked terms of a held AutoMod message are highlighted in red.
+    let (blocked, blocked_color) = match &row.automod {
+        Some(automod) if !automod.blocked.is_empty() => (
+            automod.blocked.clone(),
+            Some(readable_on(Hsla::from(gpui::rgb(0xe78284u32)), row_bg)),
+        ),
+        _ => (Vec::new(), None),
+    };
+    push_fragments(
+        &mut items,
+        &row.fragments,
+        message_color,
+        link_color,
+        user_colors,
+        row_bg,
+        &blocked,
+        blocked_color,
+        cx,
+    );
+    items
+}
+
+/// Splits `text` into runs of plain text and the occurrences of any of
+/// `terms` (case-insensitive), marking the matched runs `true`.
+fn split_highlighted(text: &str, terms: &[String]) -> Vec<(String, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    let terms: Vec<Vec<char>> = terms
+        .iter()
+        .filter(|t| !t.is_empty())
+        .map(|t| t.chars().collect())
+        .collect();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut plain = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut matched = None;
+        for term in &terms {
+            if i + term.len() <= chars.len()
+                && (0..term.len()).all(|k| chars[i + k].to_lowercase().eq(term[k].to_lowercase()))
+            {
+                matched = Some(term.len());
+                break;
+            }
+        }
+        match matched {
+            Some(len) => {
+                if !plain.is_empty() {
+                    out.push((std::mem::take(&mut plain), false));
+                }
+                out.push((chars[i..i + len].iter().collect(), true));
+                i += len;
+            }
+            None => {
+                plain.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    if !plain.is_empty() {
+        out.push((plain, false));
+    }
+    if out.is_empty() && !text.is_empty() {
+        out.push((text.to_string(), false));
+    }
+    out
+}
+
+/// Adds a message's fragments (text, links, mentions, emotes) as inline
+/// items; mentions take the mentioned user's chat colour.
+#[allow(clippy::too_many_arguments)]
+fn push_fragments(
+    items: &mut Vec<crate::chatline::LineItem>,
+    fragments: &[Fragment],
+    message_color: Hsla,
+    link_color: Hsla,
+    user_colors: &std::collections::HashMap<String, String>,
+    row_bg: Hsla,
+    blocked: &[String],
+    blocked_color: Option<Hsla>,
+    cx: &mut gpui_kit::App,
+) {
+    use crate::chatline::LineItem;
+    for frag in fragments {
+        match frag {
+            Fragment::Text(t) => {
+                // Highlight occurrences of blocked terms (AutoMod holds).
+                let Some(hit_color) = blocked_color.filter(|_| !blocked.is_empty()) else {
+                    items.push(LineItem::Text {
+                        text: t.clone().into(),
+                        color: message_color,
+                        bold: false,
+                        tabular: false,
+                        link: None,
+                        tag: None,
+                    });
+                    continue;
+                };
+                for (piece, hit) in split_highlighted(t, blocked) {
+                    items.push(LineItem::Text {
+                        text: piece.into(),
+                        color: if hit { hit_color } else { message_color },
+                        bold: hit,
+                        tabular: false,
+                        link: None,
+                        tag: None,
+                    });
+                }
+            }
+            Fragment::Link { url, text } => {
+                // A blocked link (AutoMod `blocked_link` hold) is highlighted
+                // too.
+                let hit_color = blocked_color.filter(|_| !blocked.is_empty());
+                let Some(hit_color) = hit_color else {
+                    items.push(LineItem::Text {
+                        text: text.clone().into(),
+                        color: link_color,
+                        bold: false,
+                        tabular: false,
+                        link: Some(url.clone().into()),
+                        tag: None,
+                    });
+                    continue;
+                };
+                for (piece, hit) in split_highlighted(text, blocked) {
+                    items.push(LineItem::Text {
+                        text: piece.into(),
+                        color: if hit { hit_color } else { link_color },
+                        bold: hit,
+                        tabular: false,
+                        link: Some(url.clone().into()),
+                        tag: None,
+                    });
+                }
+            }
+            Fragment::Mention { text, login } => {
+                // An @mention is shown bold in the mentioned user's chat
+                // colour when that user has been seen in chat (unless the
+                // setting turns that off); otherwise it keeps the ordinary
+                // message text colour.
+                let color = if crate::config::settings().mention_username_colors {
+                    user_colors
+                        .get(login)
+                        .and_then(|c| chat::parse_color(c))
+                        .map(|c| readable_on(c, row_bg))
+                        .unwrap_or(message_color)
+                } else {
+                    message_color
+                };
+                items.push(LineItem::Text {
+                    text: text.clone().into(),
+                    color,
+                    bold: true,
+                    tabular: false,
+                    link: None,
+                    tag: None,
+                })
+            }
+            Fragment::Emote {
+                name,
+                url,
+                width,
+                height,
+                zero_width,
+            } => {
+                // Emotes display at 32px height, keeping their aspect ratio.
+                let h = 32.0;
+                let w = if *height > 0 && *width > 0 {
+                    h * (*width as f32) / (*height as f32)
+                } else {
+                    h
+                };
+                // A zero-width emote overlays the emote before it; the
+                // whitespace between them was hidden for display but belongs
+                // to the message text, so it is kept when copying.
+                let copy_text = if *zero_width {
+                    format!(" {name}")
+                } else {
+                    name.clone()
+                };
+                items.push(LineItem::Atom {
+                    source: crate::emotes::image_source(url, cx),
+                    width: px(w),
+                    height: px(h),
+                    overlay: *zero_width,
+                    text: Some(copy_text.into()),
+                    tag: None,
+                })
+            }
+        }
+    }
+}
+
+/// The theme/settings-derived colours and toggles a chat row is rendered
+/// with. Computed once per row, shared by the headers, the message and the
+/// row background so they cannot drift apart.
+struct RowStyle {
+    /// The background painted behind the message text (base background with
+    /// any highlight blended in); used to keep text colours readable.
+    row_bg: Hsla,
+    /// The highlight tint painted over the row, if any (blended by the
+    /// element, not part of `row_bg`).
+    tint: Option<Hsla>,
+    /// The plain alternating background (when `alternating_rows` is on).
+    alt_bg: Hsla,
+    /// Whether this row is an odd index and gets the alternating background.
+    alternate: bool,
+    announcement_color: Option<Hsla>,
+    link_color: Hsla,
+    border_color: Hsla,
+    separators: bool,
+}
+
+/// All callbacks and settings a chat row needs to build its buttons and
+/// hover behaviour. Groups the arguments so `render_line` and its helpers do
+/// not take a dozen parameters each.
+struct LineCtx<'a> {
+    user_colors: &'a std::collections::HashMap<String, String>,
+    on_reply: &'a OnReplyFn,
+    on_thread: &'a OnThreadFn,
+    on_copy_send: &'a OnThreadFn,
+    on_name_click: &'a NameClickFn,
+    on_automod: &'a AutoModActionFn,
+}
+
+/// The row background: announcement tint wins, then AutoMod, then our own
+/// message, first-time chatter, mentions and finally the alternating row.
+fn row_style(
+    ix: usize,
+    row: &LineRow,
+    alt_bg: Hsla,
+    border_color: Hsla,
+    link_color: Hsla,
+    cx: &mut gpui_kit::App,
+) -> RowStyle {
+    let settings = config::settings();
+    let own_tint = config::parse_hex_color(&settings.own_color)
+        .unwrap_or(Hsla::from(gpui::rgb(0xa6d189u32)))
+        .opacity(0.18);
+    let mention_tint = config::parse_hex_color(&settings.mention_color)
+        .unwrap_or(Hsla::from(gpui::rgb(0xe78284u32)))
+        .opacity(0.20);
+    let first_msg_tint = Hsla::from(gpui::rgb(0xca9ee6u32)).opacity(0.18);
+    let automod_tint = Hsla::from(gpui::rgb(0x8caaeeu32)).opacity(0.18);
+    let highlight_own = settings.highlight_own;
+    let highlight_mentions = settings.highlight_mentions;
+    let alternating = settings.alternating_rows;
+    let announcement_color: Option<Hsla> = row.announcement.as_deref().map(|name| {
+        match name {
+            "BLUE" => gpui::rgb(0x8caaeeu32),
+            "GREEN" => gpui::rgb(0xa6d189u32),
+            "ORANGE" => gpui::rgb(0xef9f76u32),
+            "PURPLE" => gpui::rgb(0xca9ee6u32),
+            _ => gpui::rgb(0x81c8beu32),
+        }
+        .into()
+    });
+    let base_bg = cx.theme().colors.background;
+    // The tint painted over the row, highest priority first.
+    let tint = if let Some(color) = announcement_color {
+        Some(color.opacity(0.22))
+    } else if row.automod.is_some() {
+        Some(automod_tint)
+    } else if row.own && highlight_own {
+        Some(own_tint)
+    } else if !row.own && row.first_msg {
+        Some(first_msg_tint)
+    } else if !row.own && row.mentions_me && highlight_mentions {
+        Some(mention_tint)
+    } else {
+        None
+    };
+    let row_bg = tint.map_or(base_bg, |t| base_bg.blend(t));
+    RowStyle {
+        row_bg,
+        tint,
+        alt_bg,
+        alternate: alternating && ix % 2 == 1 && tint.is_none(),
+        announcement_color,
+        link_color,
+        border_color,
+        separators: settings.message_separators,
+    }
+}
+
+/// Header for a reply: clicking the sender name opens the thread; the message
+/// text is not a link.
+fn reply_header(
+    ix: usize,
+    reply: &chat::ReplyRef,
+    muted_color: Hsla,
+    link_color: Hsla,
+    on_thread: &OnThreadFn,
+) -> AnyElement {
+    let thread_id = reply.thread_id.clone();
+    let on_thread = on_thread.clone();
+    div()
+        .w_full()
+        .min_w_0()
+        .truncate()
+        .pb(px(2.0))
+        .text_xs()
+        .text_color(muted_color)
+        .flex()
+        .gap_1()
+        .items_center()
+        .child(
+            div()
+                .flex_none()
+                .child(gpui_kit::component::Icon::new(
+                    gpui_kit::assets::IconName::MessageCircleReply,
+                ))
+                .text_color(muted_color),
+        )
+        .child(
+            div()
+                .id(("reply-header-name", ix))
+                .flex_none()
+                .cursor_pointer()
+                .hover(|s| s.text_color(link_color))
+                .child(format!("Replying to {}:", reply.display_name))
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    on_thread(thread_id.clone(), window, cx)
+                }),
+        )
+        .child(div().min_w_0().truncate().child(reply.body.clone()))
+        .into_any_element()
+}
+
+/// AutoMod header above a held message: the reason and the review buttons
+/// (Catppuccin Frappé: green allow, yellow deny, red ban). Once it is decided
+/// the buttons are replaced by the resulting status.
+fn automod_header(
+    ix: usize,
+    automod: &chat::AutoModInfo,
+    muted_color: Hsla,
+    on_automod: &AutoModActionFn,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
+    use gpui_kit::component::button::ButtonCustomVariant;
+    let reason = automod.reason.replace('_', " ");
+    let header = h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .items_center()
+        .pb(px(2.0))
+        .text_xs()
+        .text_color(muted_color)
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap_1()
+                .items_center()
+                // "Automod" in Catppuccin Frappé mauve (purple).
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(Hsla::from(gpui::rgb(0xca9ee6u32)))
+                        .child("Automod"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("held a message for reason: {reason}")),
+                ),
+        )
+        .child(div().flex_1());
+    let colored = |label: &'static str, id, color: Hsla, action: AutoModAction| {
+        let msg_id = automod.msg_id.clone();
+        let on_action = on_automod.clone();
+        let variant = ButtonCustomVariant::new(cx)
+            .color(color)
+            .foreground(color)
+            .hover(color.opacity(0.35))
+            .active(color.opacity(0.5));
+        Button::new(id)
+            .xsmall()
+            .label(label)
+            .custom(variant)
+            .on_click(move |_: &ClickEvent, window, cx| on_action(&msg_id, action, window, cx))
+    };
+    match automod.status {
+        chat::AutoModStatus::Pending => header
+            .child(colored(
+                "Allow",
+                ("automod-allow", ix),
+                Hsla::from(gpui::rgb(0xa6d189u32)),
+                AutoModAction::Allow,
+            ))
+            .child(colored(
+                "Deny",
+                ("automod-deny", ix),
+                Hsla::from(gpui::rgb(0xe5c890u32)),
+                AutoModAction::Deny,
+            ))
+            .child(colored(
+                "Ban",
+                ("automod-ban", ix),
+                Hsla::from(gpui::rgb(0xe78284u32)),
+                AutoModAction::Ban,
+            )),
+        status => header.child(match status {
+            chat::AutoModStatus::Allowed => "Allowed",
+            chat::AutoModStatus::Denied => "Denied",
+            chat::AutoModStatus::Pending => "",
+        }),
+    }
+    .into_any_element()
+}
+
+/// Announcement header: the coloured "Announcement" label above a `/announce`
+/// message.
+fn announcement_header(color: Hsla, row_bg: Hsla, muted_color: Hsla) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .items_center()
+        .pb(px(2.0))
+        .text_xs()
+        .text_color(muted_color)
+        .child(
+            div()
+                .flex_none()
+                .text_color(readable_on(color, row_bg))
+                .child("Announcement"),
+        )
+        .into_any_element()
+}
+
+/// Full-width badge above a first-time chatter's message.
+fn first_msg_header(muted_color: Hsla) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .truncate()
+        .pb(px(2.0))
+        .text_xs()
+        .text_color(muted_color)
+        .child("First time chatter")
+        .into_any_element()
+}
+
+/// The message itself plus any image / clip preview below it.
+fn message_body(
+    ix: usize,
+    row: &LineRow,
+    row_style: &RowStyle,
+    ctx: &LineCtx<'_>,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
+    use crate::chatline::ChatLine;
+    let settings = config::settings();
+    let items = line_items(
+        row,
+        row_style.row_bg,
+        ctx.user_colors,
+        row_style.link_color,
+        cx,
+    );
+    let mut clip_preview = None;
+    let preview = row
+        .fragments
+        .iter()
+        .find_map(|fragment| match fragment {
+            Fragment::Link { url, .. } => {
+                if crate::preview::clip_slug(url).is_some() {
+                    if !settings.preview_clips {
+                        return None;
+                    }
+                    let clip = crate::preview::resolve_clip(url, cx)?;
+                    clip_preview = Some(render_clip_card(ix, &clip, cx));
+                    return None;
+                }
+                if !settings.preview_images {
+                    return None;
+                }
+                crate::preview::resolve_preview_url(url, cx)
+            }
+            _ => None,
+        })
+        .and_then(|url| {
+            let (w, h) = crate::preview::preview_size(&url, cx)?;
+            Some((
+                crate::chatline::LineItem::Atom {
+                    source: crate::emotes::image_source(&url, cx),
+                    width: px(w),
+                    height: px(h),
+                    overlay: false,
+                    text: None,
+                    // Clicking the preview opens the full-size viewer window
+                    // (handled by on_tag_click).
+                    tag: Some(url.clone().into()),
+                },
+                url,
+            ))
+        });
+    let on_name_click = ctx.on_name_click.clone();
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(ChatLine::new(("chat-line", ix), items).on_tag_click(
+            // Clicking the sender's name inserts a mention of them into
+            // the message box at the cursor.
+            move |tag, _pos, window, cx| {
+                if let Some(name) = tag.strip_prefix("name:") {
+                    cx.stop_propagation();
+                    on_name_click(name, window, cx);
+                }
+            },
+        ))
+        .when_some(clip_preview, |el, card| el.child(card))
+        .when_some(preview, |el, (atom, url)| {
+            // Clicking the preview opens the full-size image in its own
+            // window; Esc closes it.
+            el.child(div().pt(px(2.0)).child(
+                ChatLine::new(("chat-preview", ix), vec![atom]).on_tag_click({
+                    let url = url.clone();
+                    move |tag, _pos, _window, cx| {
+                        if tag == url {
+                            crate::image_viewer::open(tag, cx);
+                        }
+                    }
+                }),
+            ))
+        })
+        .into_any_element()
+}
+
+/// The hover action buttons (Reply / Copy / Copy & send). They float over the
+/// top-right of the message without taking any layout space, so the message
+/// never reflows when the buttons appear or disappear.
+fn hover_buttons(
+    ix: usize,
+    hovered: bool,
+    row: &LineRow,
+    row_bg: Hsla,
+    ctx: &LineCtx<'_>,
+    cx: &mut gpui_kit::App,
+) -> Option<AnyElement> {
+    if !hovered || row.system || row.automod.is_some() {
+        return None;
+    }
+    let target = ReplyTarget {
+        id: row.id.clone(),
+        display_name: row.display_name.clone(),
+        body: row.text.clone(),
+    };
+    let on_reply = ctx.on_reply.clone();
+    // The buttons sit on a solid strip painted in the row's own background, so
+    // they never let the message text show through. The buttons themselves
+    // have no hover/active fill at all (custom variant with the strip colour
+    // in every state): a hover-dependent button background re-renders the
+    // button subtree inside the floating overlay and made it flicker.
+    let button = |id, icon| {
+        use gpui_kit::component::button::ButtonCustomVariant;
+        Button::new(id)
+            .xsmall()
+            .icon(gpui_kit::component::Icon::new(icon))
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(row_bg)
+                    .foreground(cx.theme().colors.foreground)
+                    .hover(row_bg)
+                    .active(row_bg)
+                    .hover_foreground(cx.theme().colors.foreground),
+            )
+    };
+    Some(
+        h_flex()
+            .absolute()
+            .top_1()
+            .right_3()
+            // Solid, opaque strip matching the row background so the buttons
+            // stay readable over text. No `.occlude()`: the buttons themselves
+            // register their own hitboxes, and an occluding strip made the
+            // row's hover listener see the pointer leave the row when it
+            // entered the buttons (the row then unmounted them -> flicker).
+            .bg(row_bg)
+            .rounded_md()
+            .gap_1()
+            .child(
+                button(("reply-btn", ix), gpui_kit::assets::IconName::CornerUpLeft)
+                    .tooltip("Reply")
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        on_reply(target.clone(), window, cx)
+                    }),
+            )
+            .child({
+                let text = row.text.clone();
+                button(("copy-btn", ix), gpui_kit::assets::IconName::Copy)
+                    .tooltip("Copy message")
+                    .on_click(move |_: &ClickEvent, _window, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+                    })
+            })
+            .child({
+                let text = row.text.clone();
+                let on_copy_send = ctx.on_copy_send.clone();
+                button(("copy-send-btn", ix), gpui_kit::assets::IconName::Send)
+                    .tooltip("Copy message and send it in this channel")
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        on_copy_send(text.clone(), window, cx)
+                    })
+            })
+            .into_any_element(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_line(
+    ix: usize,
+    hovered: bool,
+    row: &LineRow,
+    user_colors: &std::collections::HashMap<String, String>,
+    alt_bg: Hsla,
+    border_color: Hsla,
+    link_color: Hsla,
+    on_reply: &OnReplyFn,
+    on_thread: &OnThreadFn,
+    on_copy_send: &OnThreadFn,
+    on_row_hover: &OnRowHoverFn,
+    on_mod_click: &ModClickFn,
+    on_name_click: &NameClickFn,
+    on_automod: &AutoModActionFn,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
+    let muted_color = cx.theme().colors.muted_foreground;
+    let style = row_style(ix, row, alt_bg, border_color, link_color, cx);
+    let ctx = LineCtx {
+        user_colors,
+        on_reply,
+        on_thread,
+        on_copy_send,
+        on_name_click,
+        on_automod,
+    };
+    let is_system = row.system;
+    let on_row_hover = on_row_hover.clone();
+
+    // The background actually painted behind the row: the alternating row
+    // background when it applies, otherwise the row tint over the base. The
+    // floating button strip is painted in this same colour so it blends in.
+    let painted_bg = if style.alternate {
+        style.alt_bg
+    } else {
+        style
+            .tint
+            .map_or(style.row_bg, |t| cx.theme().colors.background.blend(t))
+    };
+    let buttons = hover_buttons(ix, hovered, row, painted_bg, &ctx, cx);
+    let mod_target = ModTarget {
+        login: row.login.clone(),
+        display_name: row.display_name.clone(),
+        id: row.id.clone(),
+        user_id: row.user_id.clone(),
+        own: row.own,
+    };
+    // Ctrl+Option (Control+Alt) + click anywhere on a message opens the
+    // moderation popup for its sender. On macOS GPUI reports a Ctrl+click as
+    // a right-button click with `control` cleared, so there the gesture is a
+    // right click with Option held.
+    let on_mod_click = on_mod_click.clone();
+    let mod_click = {
+        let on_mod_click = on_mod_click.clone();
+        let mod_target = mod_target.clone();
+        move |position: Point<Pixels>, window: &mut Window, cx: &mut gpui_kit::App| {
+            if !is_system {
+                on_mod_click(mod_target.clone(), position, window, cx);
+            }
+        }
+    };
+
+    div()
+        .id(("chat-row", ix))
+        .on_hover(move |hovered: &bool, window, cx| {
+            if !is_system {
+                on_row_hover(ix, *hovered, window, cx);
+            }
+        })
+        .on_click({
+            let mod_click = mod_click.clone();
+            move |event: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
+                // Ctrl+Option+click on macOS arrives as a right click
+                // (handled below); elsewhere it stays a left click.
+                if cfg!(not(target_os = "macos")) {
+                    let modifiers = event.modifiers();
+                    if modifiers.control && modifiers.alt {
+                        cx.stop_propagation();
+                        mod_click(event.position(), window, cx);
+                    }
+                }
+            }
+        })
+        .on_mouse_up(
+            MouseButton::Right,
+            move |event: &MouseUpEvent, window, cx| {
+                if cfg!(target_os = "macos") && event.modifiers.alt {
+                    // Don't open the popup when a right click ends a text
+                    // selection drag.
+                    if gpui_kit::base::TextSelection::has_selection(window, cx) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    mod_click(event.position, window, cx);
+                }
+            },
+        )
+        .relative()
+        .w_full()
+        .min_w_0()
+        .pl_1()
+        .pr_3()
+        .py_1()
+        // Alternating row background: only when no highlight tint is set.
+        .when(style.alternate, |el| el.bg(style.alt_bg))
+        // Highlight tint painted over everything else.
+        .when_some(style.tint, |el, tint| el.bg(tint))
+        .when(row.deleted, |el| el.opacity(0.45))
+        // A thin separator between messages.
+        .when(style.separators, |el| {
+            el.border_b_1().border_color(style.border_color)
+        })
+        .flex()
+        .flex_col()
+        .when_some(row.automod.as_ref(), |el, automod| {
+            el.child(automod_header(ix, automod, muted_color, ctx.on_automod, cx))
+        })
+        .when_some(style.announcement_color, |el, color| {
+            el.child(announcement_header(color, style.row_bg, muted_color))
+        })
+        .when(row.first_msg && !row.own, |el| {
+            el.child(first_msg_header(muted_color))
+        })
+        .when_some(row.reply.as_ref(), |el, reply| {
+            el.child(reply_header(
+                ix,
+                reply,
+                muted_color,
+                link_color,
+                ctx.on_thread,
+            ))
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .gap_1()
+                .child(message_body(ix, row, &style, &ctx, cx)),
+        )
+        .children(buttons)
+        .into_any_element()
+}
+
+/// The small live dot badge shown in a live tab's top-right corner. It is
+/// absolutely positioned by the tab, so it never takes layout space.
+fn live_dot() -> Div {
+    div().size(px(7.0)).rounded_full().bg(gpui::rgb(0xff0000))
+}
+
+/// Whether a mention should play the notification sound: when the app is not
+/// focused, or when the mention is in a tab other than the active one (so the
+/// message is not on screen). A mention in the active tab of the focused
+/// window is already being read and stays silent.
+fn mention_sound_applies(tab_active: bool, window_active: bool) -> bool {
+    !(tab_active && window_active)
+}
+
+/// Plays the notification sound when someone mentions us, debounced so a
+/// burst of mentions does not stack sounds.
+fn play_mention_sound() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
+    let last = LAST.get_or_init(|| Mutex::new(None));
+    if let Ok(mut last) = last.lock() {
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    // Pop-up Sound by BeezleFM -- https://freesound.org/s/512135/ --
+    // License: Attribution 4.0
+    const WAV: &[u8] = include_bytes!("../assets/pop-up-sound.wav");
+
+    use std::sync::OnceLock;
+    // The output stream must stay alive, so keep one sink for the process and
+    // queue a player onto its mixer for each play. Reopened if playback fails
+    // (e.g. the output device changed).
+    static MIXER: OnceLock<std::sync::Mutex<Option<rodio::MixerDeviceSink>>> = OnceLock::new();
+    let mixer = MIXER.get_or_init(|| std::sync::Mutex::new(None));
+    let Ok(mut mixer) = mixer.lock() else { return };
+    if mixer.is_none() {
+        // Not `open_default_sink`: it presets a fixed 2048-sample buffer, which
+        // CoreAudio rejects (its max is 1024), so it fails on macOS.
+        *mixer = rodio::DeviceSinkBuilder::from_default_device()
+            .and_then(|b| b.open_sink_or_fallback())
+            .ok();
+    }
+    let Some(sink) = mixer.as_ref() else { return };
+    let Ok(decoder) = rodio::Decoder::new(std::io::Cursor::new(WAV)) else {
+        return;
+    };
+    use rodio::Source as _;
+    sink.mixer().add(decoder.amplify(0.6));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_highlighted;
+
+    #[test]
+    fn splits_blocked_terms_in_text() {
+        let terms = vec!["badword".to_string()];
+        assert_eq!(
+            split_highlighted("hello badword world", &terms),
+            vec![
+                ("hello ".to_string(), false),
+                ("badword".to_string(), true),
+                (" world".to_string(), false),
+            ]
+        );
+        // Case-insensitive, and keeps the original spelling.
+        assert_eq!(
+            split_highlighted("BadWord!", &terms),
+            vec![("BadWord".to_string(), true), ("!".to_string(), false)]
+        );
+        // No terms: the whole text is plain.
+        assert_eq!(
+            split_highlighted("hello", &[]),
+            vec![("hello".to_string(), false)]
+        );
+        // A term that is also a substring of another: matches at each spot.
+        let terms = vec!["ab".to_string(), "cd".to_string()];
+        assert_eq!(
+            split_highlighted("xab..cdy", &terms),
+            vec![
+                ("x".to_string(), false),
+                ("ab".to_string(), true),
+                ("..".to_string(), false),
+                ("cd".to_string(), true),
+                ("y".to_string(), false),
+            ]
+        );
+    }
+}

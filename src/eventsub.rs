@@ -1,0 +1,456 @@
+//! Twitch EventSub over WebSocket, for AutoMod-held messages (Twitch only
+//! tells moderators about held messages through EventSub, not IRC) and for
+//! announcements (`channel.chat.notification` carries the announcement
+//! notice type and its colour).
+//!
+//! The connection announces its session id (`Event::Session`) so the app can
+//! create the `automod.message.hold` / `automod.message.update` and
+//! `channel.chat.notification` subscriptions through Helix for each open
+//! channel.
+
+use std::time::Duration;
+
+const EVENTS_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
+
+/// A message held by AutoMod for review.
+#[derive(Debug, Clone)]
+pub struct AutoModHold {
+    pub broadcaster_login: String,
+    pub user_id: String,
+    pub user_login: String,
+    pub user_name: String,
+    pub message_id: String,
+    pub text: String,
+    /// Why it was held: `automod`, `blocked_term`, `blocked_link`, `unknown`.
+    pub reason: String,
+    /// The blocked terms (or links) found in the message (v2 events).
+    pub blocked_terms: Vec<String>,
+}
+
+/// The resolution of a held message (approved or denied, by a moderator or
+/// the broadcaster).
+#[derive(Debug, Clone)]
+pub struct AutoModUpdate {
+    pub broadcaster_login: String,
+    pub message_id: String,
+    /// `approved` or `denied`.
+    pub status: String,
+}
+
+/// An announcement shown in chat (`channel.chat.notification` with
+/// `notice_type` `announcement` / `shared_chat_announcement`).
+#[derive(Debug, Clone)]
+pub struct ChatAnnouncement {
+    pub broadcaster_login: String,
+    pub message_id: String,
+    pub user_login: String,
+    pub user_name: String,
+    /// The announcement text (`message.text`).
+    pub text: String,
+    /// Unix ms from the event's `message` / receive time when absent.
+    pub ts: u64,
+    /// `PRIMARY`, `BLUE`, `GREEN`, `ORANGE` or `PURPLE`.
+    pub color: String,
+}
+
+/// What the EventSub connection reports to the app.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// A new WebSocket session is ready; the app creates the subscriptions
+    /// for its open channels against this session id.
+    Session(String),
+    /// A message was held by AutoMod.
+    AutoModHold(AutoModHold),
+    /// A held message was approved or denied.
+    AutoModUpdate(AutoModUpdate),
+    /// An announcement was shown in chat (carries its colour).
+    Announcement(ChatAnnouncement),
+    /// A channel went live (`stream.online`).
+    StreamOnline { broadcaster_login: String },
+    /// A channel went offline (`stream.offline`).
+    StreamOffline { broadcaster_login: String },
+}
+
+/// Connects to EventSub in a background thread and returns the receiver of
+/// its events. Reconnects (with backoff) until the receiver is dropped.
+pub fn connect_events() -> async_channel::Receiver<Event> {
+    let (tx, rx) = async_channel::unbounded();
+    std::thread::spawn(move || {
+        let mut backoff_ms = 1000u64;
+        let mut url = EVENTS_URL.to_string();
+        loop {
+            match session(&url, &tx) {
+                SessionOutcome::Closed => return,
+                SessionOutcome::Reconnect(next) => {
+                    url = next;
+                    backoff_ms = 1000;
+                    if tx.is_closed() {
+                        return;
+                    }
+                    continue;
+                }
+                SessionOutcome::Lost => {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(30_000);
+                }
+            }
+            if tx.is_closed() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+enum SessionOutcome {
+    Closed,
+    Lost,
+    /// The server asked us to move to a new URL (session_reconnect).
+    Reconnect(String),
+}
+
+/// A human-readable reason for an `automod.message.hold` event: version 2's
+/// `reason` (`automod`, `blocked_term`, `blocked_link`, `unknown`), with the
+/// AutoMod category for `automod` holds and the matched blocked term(s) for
+/// `blocked_term` / `blocked_link` holds. Version 1 events only had
+/// `category`/`level` directly on the event.
+fn describe_hold_reason(event: &serde_json::Value) -> String {
+    let reason = event["reason"].as_str().unwrap_or("");
+    match reason {
+        "automod" => {
+            let category = event["automod"]["category"].as_str().unwrap_or("");
+            if category.is_empty() {
+                "automod".to_string()
+            } else {
+                format!("automod ({category})")
+            }
+        }
+        "blocked_term" | "blocked_link" => {
+            let base = if reason == "blocked_link" {
+                "blocked link"
+            } else {
+                "blocked term"
+            };
+            let terms = blocked_terms(event);
+            if terms.is_empty() {
+                base.to_string()
+            } else {
+                format!(
+                    "{base}: {}",
+                    terms
+                        .iter()
+                        .map(|t| format!("\"{t}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
+        "unknown" => "unknown".to_string(),
+        "" => {
+            // v1 payloads have no `reason`, only `category`.
+            let category = event["automod"]["category"]
+                .as_str()
+                .or_else(|| event["category"].as_str())
+                .unwrap_or("");
+            if category.is_empty() {
+                "unknown".to_string()
+            } else {
+                category.to_string()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The blocked terms (or links) matched in the message, taken from the v2
+/// event's `blocked_term.terms_found` boundaries (Unicode code point offsets
+/// into the message text).
+fn blocked_terms(event: &serde_json::Value) -> Vec<String> {
+    let text: Vec<char> = event["message"]["text"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    let Some(found) = event["blocked_term"]["terms_found"].as_array() else {
+        return out;
+    };
+    for term in found {
+        let (Some(start), Some(end)) = (
+            term["boundary"]["start_pos"].as_u64(),
+            term["boundary"]["end_pos"].as_u64(),
+        ) else {
+            continue;
+        };
+        let (start, end) = (start as usize, end as usize);
+        if start > end || end >= text.len() {
+            continue;
+        }
+        let matched: String = text[start..=end].iter().collect();
+        if !matched.is_empty() && !out.contains(&matched) {
+            out.push(matched);
+        }
+    }
+    out
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Parses an RFC3339 timestamp (like `2026-01-02T03:04:05.678Z`) to unix ms.
+fn parse_rfc3339_ms(s: &str) -> Option<u64> {
+    // Time is not a dependency here: parse the fixed `YYYY-MM-DDTHH:MM:SS`
+    // prefix as if UTC (ignoring any fractional/offset suffix).
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let num = |a: usize, z: usize| s.get(a..z)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, se) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's civil date algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86_400 + h * 3_600 + mi * 60 + se;
+    Some((secs.max(0) as u64) * 1000)
+}
+
+fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
+    let (mut ws, _resp) = match tungstenite::connect(url) {
+        Ok(c) => c,
+        Err(_) => return SessionOutcome::Lost,
+    };
+    // The first message must be session_welcome; it gives the session id and
+    // the keepalive interval.
+    let mut keepalive = 10u64;
+    loop {
+        let Some(v) = read_json(&mut ws) else {
+            return SessionOutcome::Lost;
+        };
+        match v["metadata"]["message_type"].as_str() {
+            Some("session_welcome") => {
+                if let Some(t) = v["payload"]["session"]["keepalive_timeout_seconds"].as_u64() {
+                    keepalive = t.max(1);
+                }
+                let sid = v["payload"]["session"]["id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                if !sid.is_empty() && tx.send_blocking(Event::Session(sid)).is_err() {
+                    return SessionOutcome::Closed;
+                }
+                break;
+            }
+            Some("session_keepalive") => continue,
+            _ => return SessionOutcome::Lost,
+        }
+    }
+    // The server sends a keepalive at least every `keepalive` seconds; a
+    // connection silent for longer is dead.
+    set_read_timeout(&mut ws, Duration::from_secs(keepalive * 2));
+
+    loop {
+        let Some(v) = read_json(&mut ws) else {
+            return SessionOutcome::Lost;
+        };
+        match v["metadata"]["message_type"].as_str() {
+            Some("session_keepalive") => {}
+            Some("session_reconnect") => {
+                let next = v["payload"]["session"]["reconnect_url"]
+                    .as_str()
+                    .unwrap_or(EVENTS_URL)
+                    .to_string();
+                return SessionOutcome::Reconnect(next);
+            }
+            Some("notification") => {
+                let sub_type = v["metadata"]["subscription_type"].as_str().unwrap_or("");
+                let event = &v["payload"]["event"];
+                match sub_type {
+                    "automod.message.hold" => {
+                        let hold = AutoModHold {
+                            broadcaster_login: event["broadcaster_user_login"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                            user_id: event["user_id"].as_str().unwrap_or("").to_string(),
+                            user_login: event["user_login"].as_str().unwrap_or("").to_string(),
+                            user_name: event["user_name"].as_str().unwrap_or("").to_string(),
+                            message_id: event["message_id"].as_str().unwrap_or("").to_string(),
+                            text: event["message"]["text"].as_str().unwrap_or("").to_string(),
+                            reason: describe_hold_reason(event),
+                            blocked_terms: blocked_terms(event),
+                        };
+                        if !hold.message_id.is_empty()
+                            && tx.send_blocking(Event::AutoModHold(hold)).is_err()
+                        {
+                            return SessionOutcome::Closed;
+                        }
+                    }
+                    "automod.message.update" => {
+                        let update = AutoModUpdate {
+                            broadcaster_login: event["broadcaster_user_login"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                            message_id: event["message_id"].as_str().unwrap_or("").to_string(),
+                            status: event["status"].as_str().unwrap_or("").to_string(),
+                        };
+                        if !update.message_id.is_empty()
+                            && tx.send_blocking(Event::AutoModUpdate(update)).is_err()
+                        {
+                            return SessionOutcome::Closed;
+                        }
+                    }
+                    _ => {}
+                }
+                if matches!(sub_type, "stream.online" | "stream.offline") {
+                    let broadcaster_login = event["broadcaster_user_login"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    if !broadcaster_login.is_empty() {
+                        let ev = if sub_type == "stream.online" {
+                            Event::StreamOnline { broadcaster_login }
+                        } else {
+                            Event::StreamOffline { broadcaster_login }
+                        };
+                        if tx.send_blocking(ev).is_err() {
+                            return SessionOutcome::Closed;
+                        }
+                    }
+                }
+                if sub_type == "channel.chat.notification" {
+                    let notice_type = event["notice_type"].as_str().unwrap_or("");
+                    if matches!(notice_type, "announcement" | "shared_chat_announcement") {
+                        let color = event["announcement"]["color"]
+                            .as_str()
+                            .filter(|c| !c.is_empty())
+                            .unwrap_or("PRIMARY");
+                        let ann = ChatAnnouncement {
+                            broadcaster_login: event["broadcaster_user_login"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                            message_id: event["message_id"].as_str().unwrap_or("").to_string(),
+                            user_login: event["chatter_user_login"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                            user_name: event["chatter_user_name"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                            text: event["message"]["text"].as_str().unwrap_or("").to_string(),
+                            ts: event["message"]["sent_at"]
+                                .as_str()
+                                .and_then(parse_rfc3339_ms)
+                                .unwrap_or_else(now_ms),
+                            color: color.to_string(),
+                        };
+                        if !ann.message_id.is_empty()
+                            && tx.send_blocking(Event::Announcement(ann)).is_err()
+                        {
+                            return SessionOutcome::Closed;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if tx.is_closed() {
+            return SessionOutcome::Closed;
+        }
+    }
+}
+
+/// Reads one text message and parses it as JSON; `None` on error/timeout.
+fn read_json(
+    ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+) -> Option<serde_json::Value> {
+    use tungstenite::Message;
+    loop {
+        match ws.read() {
+            Ok(Message::Text(text)) => return serde_json::from_str(&text).ok(),
+            Ok(Message::Binary(bytes)) => return serde_json::from_slice(&bytes).ok(),
+            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
+            Ok(Message::Close(_)) => return None,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Sets the read timeout on the WebSocket's underlying TCP stream.
+fn set_read_timeout(
+    ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    timeout: Duration,
+) {
+    match ws.get_mut() {
+        tungstenite::stream::MaybeTlsStream::Plain(stream) => {
+            let _ = stream.set_read_timeout(Some(timeout));
+        }
+        tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
+            let _ = stream.sock.set_read_timeout(Some(timeout));
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn describes_hold_reasons() {
+        let automod = json!({
+            "reason": "automod",
+            "automod": { "category": "aggression", "level": 1 },
+            "message": { "text": "bad words here" },
+        });
+        assert_eq!(describe_hold_reason(&automod), "automod (aggression)");
+
+        let blocked = json!({
+            "reason": "blocked_term",
+            "automod": null,
+            "message": { "text": "hello badword world badword" },
+            "blocked_term": { "terms_found": [
+                { "term_id": "1", "boundary": { "start_pos": 6, "end_pos": 12 } },
+                { "term_id": "1", "boundary": { "start_pos": 20, "end_pos": 26 } }
+            ] },
+        });
+        assert_eq!(describe_hold_reason(&blocked), "blocked term: \"badword\"");
+        assert_eq!(blocked_terms(&blocked), vec!["badword".to_string()]);
+
+        let link = json!({
+            "reason": "blocked_link",
+            "message": { "text": "go to bad.example.com now" },
+            "blocked_term": { "terms_found": [
+                { "boundary": { "start_pos": 6, "end_pos": 20 } }
+            ] },
+        });
+        assert_eq!(
+            describe_hold_reason(&link),
+            "blocked link: \"bad.example.com\""
+        );
+
+        let v1 = json!({ "category": "hate", "level": 2, "message": { "text": "x" } });
+        assert_eq!(describe_hold_reason(&v1), "hate");
+
+        let unknown = json!({ "reason": "unknown", "message": { "text": "x" } });
+        assert_eq!(describe_hold_reason(&unknown), "unknown");
+    }
+}

@@ -22,10 +22,3 @@ Run from source:
 ```sh
 cargo run --release
 ```
-
-Build the macOS app bundle (`target/Purrly.app`):
-
-```sh
-cargo build --release
-./scripts/make-app.sh
-```

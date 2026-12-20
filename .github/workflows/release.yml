@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGER_VERSION: "0.11.8"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            label: macos-arm64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            label: linux-x64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            label: windows-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.label }}
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libvulkan-dev libwayland-dev libxkbcommon-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-x11-dev libfontconfig-dev libfuse2 patchelf
+
+      - name: Check tag matches Cargo.toml version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [ "$tag" != "$cargo_version" ]; then
+            echo "::error::tag v$tag does not match Cargo.toml version $cargo_version"
+            exit 1
+          fi
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          PURRLY_CLIENT_ID: ${{ secrets.PURRLY_CLIENT_ID || 'ci-placeholder' }}
+
+      - name: Install cargo-packager
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager@${{ env.PACKAGER_VERSION }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          [ "${{ github.ref_type }}" = "tag" ] || version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          prefix="Purrly-v${version}-${{ matrix.label }}"
+          mkdir -p dist
+          formats=""
+          case "${{ runner.os }}" in
+            macOS)   formats="dmg" ;;
+            Windows) formats="nsis" ;;
+            Linux)   formats="appimage,deb" ;;
+          esac
+          # Semver prereleases (e.g. 0.2.0-beta.1) are accepted by dmg/AppImage/NSIS,
+          # but dpkg forbids hyphenated versions and the NSIS bump rejects a
+          # non-numeric prerelease, so pack the base version; the archive
+          # filename (and the tag) still carries the prerelease.
+          pack_version="${version%%-*}"
+          cargo packager --release --target ${{ matrix.target }} --formats "$formats" --version "$pack_version"
+
+          # Normalise names to Purrly-v<version>-<label>.<ext> and add checksums.
+          shopt -s nullglob
+          for f in dist/*; do
+            base="$(basename "$f")"
+            case "$base" in
+              *.dmg)      ext="dmg" ;;
+              *.AppImage) ext="AppImage" ;;
+              *.deb)      ext="deb" ;;
+              *.exe)      ext="exe" ;;
+              *)          continue ;;
+            esac
+            [ "$base" = "${prefix}.${ext}" ] || mv "$f" "${prefix}.${ext}"
+          done
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            mkdir -p "target/${{ matrix.target }}/release"
+            tar -czf "${prefix}.tar.gz" -C "target/${{ matrix.target }}/release" purrly
+          fi
+          for f in "${prefix}".*; do
+            sum="$(shasum -a 256 "$f" 2>/dev/null || sha256sum "$f")"
+            echo "$sum" > "$f.sha256"
+          done
+          ls -la "${prefix}".*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: purrly-${{ matrix.label }}
+          path: Purrly-v*.*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: purrly-*
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Purrly-*.{dmg,exe,AppImage,deb,tar.gz,sha256}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

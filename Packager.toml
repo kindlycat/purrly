@@ -1,0 +1,22 @@
+productName = "Purrly"
+identifier = "com.purrly.app"
+description = "A Twitch chat desktop app"
+category = "SocialNetworking"
+binaries = [{ path = "purrly", main = true }]
+outDir = "dist"
+
+[macos]
+minimumSystemVersion = "13.0"
+
+[nsis]
+installMode = "currentUser"
+installerIcon = "assets/AppIcon.icns"
+
+[deb]
+depends = ["libasound2", "libvulkan1", "libfontconfig1", "libxkbcommon0", "libwayland-client0"]
+
+[linux]
+generateDesktopEntry = true
+
+[appimage]
+bins = ["purrly"]

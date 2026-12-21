@@ -11,13 +11,10 @@ minimumSystemVersion = "13.0"
 
 [nsis]
 installMode = "currentUser"
-installerIcon = "assets/AppIcon.icns"
+installerIcon = "assets/AppIcon.ico"
 
 [deb]
 depends = ["libasound2", "libvulkan1", "libfontconfig1", "libxkbcommon0", "libwayland-client0"]
 
 [linux]
 generateDesktopEntry = true
-
-[appimage]
-bins = ["purrly"]

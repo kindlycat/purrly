@@ -8,6 +8,11 @@ outDir = "dist"
 
 [macos]
 minimumSystemVersion = "13.0"
+# Ad-hoc sign the .app bundle. Without an identity, the bundle is left
+# unsigned while its arm64 binary keeps a linker ad-hoc signature, which
+# Gatekeeper reports as "damaged". With a real Developer ID, replace "-"
+# with that identity and add notarization credentials.
+signingIdentity = "-"
 
 [nsis]
 installMode = "currentUser"

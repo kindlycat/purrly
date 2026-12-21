@@ -748,6 +748,7 @@ impl Element for ChatLineElement {
                 let bounds = Bounds::new(atom_origin, size(atom_w, atom_h));
                 let copy_text = text.clone();
                 if let ImageSource::Resource(resource) = source {
+                    crate::image_cache::note_visible(resource);
                     // Decoded through the asset system (which notifies the
                     // view when loading finishes); skipped until loaded. We
                     // paint it ourselves so animation frames are paced by the

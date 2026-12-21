@@ -37,11 +37,82 @@ fn image_cache_dir() -> PathBuf {
     crate::emotes::cache_dir().join("img")
 }
 
+// ── decoded-image visibility tracking ─────────────────────────────────────
+//
+// GPUI's asset system caches every decoded `RenderImage` in `App.loading_assets`
+// until `remove_asset` is called, and purrly never called it, so every emote
+// ever shown (all animation frames, at full CDN resolution) stayed in memory
+// for the whole session. These helpers let us evict the decoded images that
+// are no longer on screen while keeping the visible ones:
+//
+//  * `note_visible` records each image referenced during a render (called from
+//    `image_source` and from the line prepaint), stamping it with the current
+//    time,
+//  * `evict_unseen_images` runs after the frame and drops resources that have
+//    not been referenced for a while, freeing the pixels and (via GPUI's
+//    `Weak` liveness check) the GPU atlas tile.
+//
+// No per-frame "clear then refill": the chat body is a cached view whose
+// prepaint/paint are reused on animation ticks, so its images are not
+// re-`note_visible`d every frame. A time stamp with a few seconds of keep-alive
+// keeps them alive without that, and keeps recently-scrolled-off images warm
+// so scrolling back does not immediately reload them.
+
+thread_local! {
+    /// Time (ms since an arbitrary epoch) of the last `note_visible` per image.
+    static SEEN: std::cell::RefCell<std::collections::HashMap<gpui_kit::Resource, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// How long an image that has not been referenced stays decoded before being
+/// evicted. Long enough that scrolling a little and back is instant; short
+/// enough that a long session does not accumulate every emote ever shown.
+const IMAGE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Records that an image resource is referenced now.
+pub fn note_visible(resource: &gpui_kit::Resource) {
+    let now = now_ms();
+    SEEN.with(|seen| {
+        seen.borrow_mut().insert(resource.clone(), now);
+    });
+}
+
+/// Evicts every loaded image resource that has not been referenced for
+/// [`IMAGE_KEEP_ALIVE`]: its decoded `RenderImage` is dropped and its GPU tile
+/// becomes reclaimable.
+pub fn evict_unseen_images(cx: &mut gpui_kit::App) {
+    let now = now_ms();
+    let keep_ms = IMAGE_KEEP_ALIVE.as_millis() as u64;
+    let mut evicted = Vec::new();
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        seen.retain(|resource, last_seen| {
+            if now.saturating_sub(*last_seen) <= keep_ms {
+                return true;
+            }
+            evicted.push(resource.clone());
+            false
+        });
+    });
+    for resource in evicted {
+        gpui_kit::ImageSource::Resource(resource).remove_asset(cx);
+    }
+}
+
 /// Drops the cached images (in memory and on disk).
 pub fn clear_cache() {
     if let Ok(mut map) = resolved_images().lock() {
         map.clear();
     }
+    SEEN.with(|seen| seen.borrow_mut().clear());
     if let Ok(mut names) = cached_image_names().lock() {
         *names = Some(std::collections::HashSet::new());
     }
@@ -144,40 +215,51 @@ pub fn warm_image_cache() {
 
 /// Returns an image source for `url`: the cached file when present, else the
 /// URL (and starts a background download that fills the cache for next time).
+/// Every returned source is recorded as visible so the asset eviction pass
+/// keeps images that are on screen and drops the rest.
 pub fn image_source(url: &str, cx: &mut gpui_kit::App) -> gpui_kit::ImageSource {
-    if let Some(path) = resolved_images()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(url).cloned())
-    {
-        return path.into();
-    }
-    let Some(path) = cached_image_path(url) else {
-        return url.to_string().into();
-    };
-    // Use the background-scanned directory listing when it is ready (a
-    // single directory read at startup); fall back to a stat per URL before
-    // the scan finishes. Look up by name under the lock (no big clone).
-    let file_name = path.file_name().and_then(|n| n.to_str());
-    let on_disk = match cached_image_names().lock().ok() {
-        Some(guard) if guard.is_some() => guard.as_ref().unwrap().contains(file_name.unwrap_or("")),
-        _ => path.exists(),
-    };
-    if on_disk {
-        if let Ok(mut map) = resolved_images().lock() {
-            map.insert(url.to_string(), path.clone());
+    let source: gpui_kit::ImageSource = {
+        if let Some(path) = resolved_images()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(url).cloned())
+        {
+            path.into()
+        } else if let Some(path) = cached_image_path(url) {
+            // Use the background-scanned directory listing when it is ready (a
+            // single directory read at startup); fall back to a stat per URL before
+            // the scan finishes. Look up by name under the lock (no big clone).
+            let file_name = path.file_name().and_then(|n| n.to_str());
+            let on_disk = match cached_image_names().lock().ok() {
+                Some(guard) if guard.is_some() => {
+                    guard.as_ref().unwrap().contains(file_name.unwrap_or(""))
+                }
+                _ => path.exists(),
+            };
+            if on_disk {
+                if let Ok(mut map) = resolved_images().lock() {
+                    map.insert(url.to_string(), path.clone());
+                }
+                // The image cache has a TTL: an expired file is still shown from
+                // disk, but refreshed in the background so updated CDN images are
+                // picked up. Checked once per URL (the resolved path is cached
+                // above), not on every frame.
+                if file_is_stale(&path, IMAGE_CACHE_TTL_SECS) {
+                    spawn_download(url, cx);
+                }
+                path.into()
+            } else {
+                spawn_download(url, cx);
+                url.to_string().into()
+            }
+        } else {
+            url.to_string().into()
         }
-        // The image cache has a TTL: an expired file is still shown from
-        // disk, but refreshed in the background so updated CDN images are
-        // picked up. Checked once per URL (the resolved path is cached
-        // above), not on every frame.
-        if file_is_stale(&path, IMAGE_CACHE_TTL_SECS) {
-            spawn_download(url, cx);
-        }
-        return path.into();
+    };
+    if let gpui_kit::ImageSource::Resource(resource) = &source {
+        note_visible(resource);
     }
-    spawn_download(url, cx);
-    url.to_string().into()
+    source
 }
 
 /// Starts one background download for `url` (at most one per URL per
@@ -277,9 +359,10 @@ pub fn image_dims(url: &str) -> Option<(u32, u32)> {
 }
 
 /// Fetches the image at `url` and calls `loaded` with its raw bytes on the
-/// foreground thread (not called when the download fails). Emote CDN images
-/// come from the disk cache; other URLs are downloaded once per session and
-/// kept in memory. Concurrent requests for the same URL share one download.
+/// foreground thread (not called when the download fails). Concurrent requests
+/// for the same URL share one download. Bytes are not retained after delivery
+/// (they are moved into the viewer), so repeated opens re-read the URL rather
+/// than pinning every viewed image in memory for the session.
 pub fn fetch_image_bytes(
     url: &str,
     cx: &mut gpui_kit::App,
@@ -292,27 +375,16 @@ pub fn fetch_image_bytes(
     // foreground thread; a `Mutex` is used for the static's Sync.
     struct NotSend(LoadedFn);
     unsafe impl Send for NotSend {}
-    static BYTES: std::sync::OnceLock<Mutex<HashMap<String, Vec<u8>>>> = std::sync::OnceLock::new();
     static WAITERS: std::sync::OnceLock<Mutex<HashMap<String, Vec<NotSend>>>> =
         std::sync::OnceLock::new();
-    let bytes_map = BYTES.get_or_init(|| Mutex::new(HashMap::new()));
     let waiters = WAITERS.get_or_init(|| Mutex::new(HashMap::new()));
 
-    let cached = bytes_map.lock().ok().and_then(|m| m.get(url).cloned());
-    if let Some(bytes) = cached {
-        loaded(bytes, cx);
-        return;
-    }
     if let Some(path) = resolved_images()
         .lock()
         .ok()
         .and_then(|m| m.get(url).cloned())
         && let Ok(bytes) = std::fs::read(&path)
     {
-        bytes_map
-            .lock()
-            .ok()
-            .map(|mut m| m.insert(url.to_string(), bytes.clone()));
         loaded(bytes, cx);
         return;
     }
@@ -353,10 +425,6 @@ pub fn fetch_image_bytes(
         let result = fetch.await;
         let queued = waiters.lock().ok().and_then(|mut w| w.remove(&url_owned));
         if let Ok(bytes) = result {
-            bytes_map
-                .lock()
-                .ok()
-                .map(|mut m| m.insert(url_owned.clone(), bytes.clone()));
             let all = queued.unwrap_or_default();
             cx.update(|cx| {
                 for NotSend(f) in all {

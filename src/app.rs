@@ -2933,6 +2933,10 @@ impl Render for AppBody {
         // A fresh body render pass: the lines painted in it re-register their
         // animated emote atoms for the overlay.
         crate::chatline::begin_emote_pass();
+        // Once this frame has painted (its prepaint re-noted every visible
+        // image), drop decoded images that have not been referenced for a
+        // while: keeps the asset cache bounded to roughly what is on screen.
+        cx.defer(crate::image_cache::evict_unseen_images);
         app.update(cx, |app, app_cx| app.render_body(window, app_cx))
             .into_any_element()
     }
@@ -7043,8 +7047,16 @@ fn play_mention_sound() {
     let Ok(mut mixer) = mixer.lock() else { return };
     if mixer.is_none() {
         // Not `open_default_sink`: it presets a fixed 2048-sample buffer, which
-        // CoreAudio rejects (its max is 1024), so it fails on macOS.
+        // CoreAudio rejects (its max is 1024), so it fails on macOS. Xruns are
+        // harmless for a short notification sound, so don't spam stderr.
         *mixer = rodio::DeviceSinkBuilder::from_default_device()
+            .map(|b| {
+                b.with_error_callback(|err| {
+                    if err.kind() != rodio::CpalErrorKind::Xrun {
+                        eprintln!("audio stream error: {err}");
+                    }
+                })
+            })
             .and_then(|b| b.open_sink_or_fallback())
             .ok();
     }

@@ -3,6 +3,7 @@ identifier = "com.purrly.app"
 description = "A Twitch chat desktop app"
 category = "SocialNetworking"
 binaries = [{ path = "purrly", main = true }]
+icons = ["assets/AppIcon.icns", "assets/icon.png"]
 outDir = "dist"
 
 [macos]

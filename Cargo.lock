@@ -5440,7 +5440,7 @@ dependencies = [
  "futures-lite",
  "gpui-kit",
  "image",
- "libc",
+ "jiff 1.1.1",
  "reqwest",
  "rodio",
  "serde",

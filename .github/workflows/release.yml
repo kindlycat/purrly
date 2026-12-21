@@ -100,14 +100,17 @@ jobs:
           # `name` is set explicitly to work around a cargo-packager 0.11.8 bug:
           # when `name` is unset and `--config` is used, it tries to
           # set_current_dir() the config *file*, failing with ENOTDIR.
+          # `binariesDir` is set here too because --binaries-dir is parsed but
+          # ignored in 0.11.8, so binaries would otherwise be looked up in dist/.
           pack_version="${version%%-*}"
           {
             echo "name = \"purrly\""
             echo "version = \"${pack_version}\""
+            echo "binariesDir = \"target/${{ matrix.target }}/release\""
             cat Packager.toml
           } > Packager.ci.toml
           cargo packager --release --target ${{ matrix.target }} --formats "$formats" \
-            --config Packager.ci.toml --binaries-dir "target/${{ matrix.target }}/release"
+            --config Packager.ci.toml
           rm -f Packager.ci.toml
           ls -la dist/
 

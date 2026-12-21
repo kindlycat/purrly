@@ -134,43 +134,24 @@ pub const CLIP_THUMBNAIL_SIZE: (f32, f32) = (150.0, 85.0);
 /// A clip's creation time (`2026-12-18T11:52:59Z`) as a local date like
 /// "Dec 18" (with the year appended when it is not the current one).
 pub fn format_date(rfc3339: &str) -> String {
-    let field =
-        |range: std::ops::Range<usize>| rfc3339.get(range).and_then(|s| s.parse::<i32>().ok());
-    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
-        field(0..4),
-        field(5..7),
-        field(8..10),
-        field(11..13),
-        field(14..16),
-        field(17..19),
-    ) else {
+    // Parse the UTC timestamp, then show it in the local time zone.
+    let Ok(parsed) = rfc3339.parse::<jiff::Timestamp>() else {
         return rfc3339.to_string();
     };
-    // SAFETY: timegm/localtime_r only read the `tm` they are given or fill
-    // the one passed to them; they do not touch globals through us.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = year - 1900;
-    tm.tm_mon = month - 1;
-    tm.tm_mday = day;
-    tm.tm_hour = hour;
-    tm.tm_min = minute;
-    tm.tm_sec = second;
-    let secs = unsafe { libc::timegm(&mut tm) };
-    let mut local: libc::tm = unsafe { std::mem::zeroed() };
-    let mut now: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&secs, &mut local);
-        let t = libc::time(std::ptr::null_mut());
-        libc::localtime_r(&t, &mut now);
-    }
+    let tz = jiff::tz::TimeZone::system();
+    let local = parsed.to_zoned_datetime(tz.clone());
+    let now = jiff::Timestamp::now().to_zoned_datetime(tz);
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let month = MONTHS.get(local.tm_mon as usize).copied().unwrap_or("");
-    if local.tm_year == now.tm_year {
-        format!("{month} {}", local.tm_mday)
+    let month = MONTHS
+        .get((local.month() - 1) as usize)
+        .copied()
+        .unwrap_or("");
+    if local.year() == now.year() {
+        format!("{month} {}", local.day())
     } else {
-        format!("{month} {}, {}", local.tm_mday, local.tm_year + 1900)
+        format!("{month} {}, {}", local.day(), local.year())
     }
 }
 

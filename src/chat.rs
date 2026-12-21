@@ -1199,13 +1199,12 @@ pub fn format_time(ts_ms: u64) -> String {
     if ts_ms == 0 {
         return String::new();
     }
-    let secs = (ts_ms / 1000) as libc::time_t;
-    // SAFETY: localtime_r fills the tm we pass; it does not touch globals.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&secs, &mut tm);
-    }
-    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    let secs = (ts_ms / 1000) as i64;
+    let Ok(ts) = jiff::Timestamp::from_second(secs) else {
+        return String::new();
+    };
+    let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::system());
+    format!("{:02}:{:02}", zoned.hour(), zoned.minute())
 }
 
 pub fn parse_color(c: &str) -> Option<Hsla> {

@@ -33,7 +33,7 @@ jobs:
             label: windows-x64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -148,6 +148,12 @@ jobs:
             echo "$sum" > "$f.sha256"
           done
           ls -la "${prefix}".*
+
+      - name: Remove DMG signature
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          find . -name '*.dmg' -print -exec codesign --remove-signature {} \;
 
       - uses: actions/upload-artifact@v4
         with:

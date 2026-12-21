@@ -6662,46 +6662,6 @@ fn play_mention_sound() {
     sink.mixer().add(decoder.amplify(0.6));
 }
 
-#[cfg(test)]
-mod tests {
-    use super::split_highlighted;
-
-    #[test]
-    fn splits_blocked_terms_in_text() {
-        let terms = vec!["badword".to_string()];
-        assert_eq!(
-            split_highlighted("hello badword world", &terms),
-            vec![
-                ("hello ".to_string(), false),
-                ("badword".to_string(), true),
-                (" world".to_string(), false),
-            ]
-        );
-        // Case-insensitive, and keeps the original spelling.
-        assert_eq!(
-            split_highlighted("BadWord!", &terms),
-            vec![("BadWord".to_string(), true), ("!".to_string(), false)]
-        );
-        // No terms: the whole text is plain.
-        assert_eq!(
-            split_highlighted("hello", &[]),
-            vec![("hello".to_string(), false)]
-        );
-        // A term that is also a substring of another: matches at each spot.
-        let terms = vec!["ab".to_string(), "cd".to_string()];
-        assert_eq!(
-            split_highlighted("xab..cdy", &terms),
-            vec![
-                ("x".to_string(), false),
-                ("ab".to_string(), true),
-                ("..".to_string(), false),
-                ("cd".to_string(), true),
-                ("y".to_string(), false),
-            ]
-        );
-    }
-}
-
 /// The mentions archive panel and its click-outside backdrop.
 fn render_archive_overlay(
     archive: Option<ArchiveView>,
@@ -6852,4 +6812,44 @@ fn render_mod_overlay(
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_highlighted;
+
+    #[test]
+    fn splits_blocked_terms_in_text() {
+        let terms = vec!["badword".to_string()];
+        assert_eq!(
+            split_highlighted("hello badword world", &terms),
+            vec![
+                ("hello ".to_string(), false),
+                ("badword".to_string(), true),
+                (" world".to_string(), false),
+            ]
+        );
+        // Case-insensitive, and keeps the original spelling.
+        assert_eq!(
+            split_highlighted("BadWord!", &terms),
+            vec![("BadWord".to_string(), true), ("!".to_string(), false)]
+        );
+        // No terms: the whole text is plain.
+        assert_eq!(
+            split_highlighted("hello", &[]),
+            vec![("hello".to_string(), false)]
+        );
+        // A term that is also a substring of another: matches at each spot.
+        let terms = vec!["ab".to_string(), "cd".to_string()];
+        assert_eq!(
+            split_highlighted("xab..cdy", &terms),
+            vec![
+                ("x".to_string(), false),
+                ("ab".to_string(), true),
+                ("..".to_string(), false),
+                ("cd".to_string(), true),
+                ("y".to_string(), false),
+            ]
+        );
+    }
 }

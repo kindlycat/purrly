@@ -13,11 +13,13 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Input, InputEvent, InputState, Textarea, TextareaMode, TextareaState,
+};
 use gpui_kit::component::list::{List, ListDelegate as _, ListState};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{StyledExt as _, ThemeStyled as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
@@ -63,8 +65,8 @@ pub struct App {
     pub(crate) tabs: Vec<Entity<ChatTab>>,
     active: usize,
     channel_input: Option<Entity<InputState>>,
-    message_input: Entity<InputState>,
-    nick_list: Entity<ListState<NickDelegate>>,
+    message_input: Entity<TextareaState>,
+    nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
     /// Bounds of the message box in window coordinates, measured each frame;
     /// the autocomplete popup is positioned against them.
     input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -284,7 +286,14 @@ impl App {
             config.tokens.as_ref().map(|t| t.access_token.as_str()),
         );
 
-        let message_input = cx.new(|cx| InputState::new(window, cx).placeholder("Send a message…"));
+        // Auto-growing chat box: one row when empty, growing with the text
+        // up to a cap; Enter sends, Shift+Enter starts a new line.
+        let message_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Send a message…")
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+        });
 
         cx.subscribe_in(
             &message_input,
@@ -2275,7 +2284,7 @@ impl App {
     /// (and words overlapping them) are left alone.
     fn tokenize_emotes(
         &self,
-        input: &Entity<InputState>,
+        input: &Entity<TextareaState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4102,6 +4111,30 @@ impl App {
     }
 }
 
+/// Opaque surface of the message box and its autocomplete list: the theme's
+/// input colour over the chat background, so it is always solid (the theme's
+/// input colour can carry alpha).
+fn composer_bg(cx: &gpui_kit::App) -> Hsla {
+    let theme = cx.theme();
+    // `blend` takes the overlay as the second argument; put the input colour
+    // on top of the opaque background and force the result opaque.
+    let bg = theme.background;
+    let fill = theme.input_background();
+    let blended = bg.blend(fill);
+    Hsla { a: 1.0, ..blended }
+}
+
+/// 1px border of the message box and its autocomplete list: a darkened
+/// version of the theme border, so the two fields read as outlined dark.
+fn composer_border(cx: &gpui_kit::App) -> Hsla {
+    let border = cx.theme().border;
+    Hsla {
+        l: (border.l - 0.12).max(0.0),
+        a: 1.0,
+        ..border
+    }
+}
+
 /// Draws an inline token in the message box: an emote token (id/text is the
 /// emote name) draws the emote image at the input's line height; a mention
 /// token (id `mention:<name>`, text `@name`) draws the text in the user's
@@ -4356,8 +4389,8 @@ fn render_chat(
     tab: Entity<ChatTab>,
     snapshot: &Rc<ChatSnapshot>,
     hovered_row: Option<usize>,
-    message_input: &Entity<InputState>,
-    nick_list: &Entity<ListState<NickDelegate>>,
+    message_input: &Entity<TextareaState>,
+    nick_list: &Entity<ListState<NickDelegate<TextareaMode>>>,
     authorized: bool,
     thread: Option<ThreadView>,
     archive: Option<ArchiveView>,
@@ -4679,231 +4712,247 @@ fn render_chat(
                     div()
                         .flex_1()
                         .min_w_0()
+                        // Measured on a borderless wrapper: `on_prepaint`
+                        // reports the children's bounds, which sit inside the
+                        // box's 1px border.
                         .on_prepaint(move |b, _, _| bounds.set(b))
-                        .capture_action(move |_: &IndentInline, window, cx| {
-                            let value = input.read(cx).value().to_string();
-                            let target = list.read(cx).delegate().target();
-                            if let Some((kind, name)) = target
-                                && list.read(cx).delegate().is_active(&value)
-                            {
-                                if crate::autocomplete::apply_completion(
-                                    &input, &value, kind, &name, window, cx,
-                                ) {
-                                    list.update(cx, |list, _| list.delegate_mut().clear_bare());
-                                    cx.stop_propagation();
+                        .child(
+                        div()
+                            .size_full()
+                            .min_w_0()
+                            // One opaque surface shared with the autocomplete list
+                            // and a 1px dark border.
+                            .bg(composer_bg(cx))
+                            .border_1()
+                            .rounded(px(8.0))
+                            .border_color(composer_border(cx))
+                            .when(autocomplete_visible, |el| el.rounded_t(px(0.)))
+                            .capture_action(move |_: &IndentInline, window, cx| {
+                                let value = input.read(cx).value().to_string();
+                                let target = list.read(cx).delegate().target();
+                                if let Some((kind, name)) = target
+                                    && list.read(cx).delegate().is_active(&value)
+                                {
+                                    if crate::autocomplete::apply_completion(
+                                        &input, &value, kind, &name, window, cx,
+                                    ) {
+                                        list.update(cx, |list, _| list.delegate_mut().clear_bare());
+                                        cx.stop_propagation();
+                                    }
+                                    return;
                                 }
-                                return;
-                            }
-                            // No popup: Tab on a word opens the emote list for it.
-                            if list.read(cx).delegate().is_active(&value) {
-                                return;
-                            }
-                            let opened = list.update(cx, |list, cx| {
-                                list.delegate_mut().begin_bare_emote(&value, cx)
-                            });
-                            if opened {
-                                cx.stop_propagation();
-                                window.dispatch_action(Box::new(MoveDown), cx);
-                            }
-                        })
-                        // Down moves through the popup's rows (wrapping), or
-                        // opens the popup for what is typed: selecting the
-                        // first match after Esc/Enter cleared it.
-                        .capture_action({
-                            let list = nick_list.clone();
-                            let input = message_input.clone();
-                            move |_: &MoveDown, window, cx| {
-                                let shown = list.read(cx).delegate().visible_count(cx);
-                                if shown > 0 {
-                                    let selected = list.read(cx).selected_index().map(|ix| ix.row);
-                                    let next = match selected {
-                                        Some(row) => (row + 1) % shown,
-                                        None => 0,
-                                    };
-                                    list.update(cx, |list, cx| {
+                                // No popup: Tab on a word opens the emote list for it.
+                                if list.read(cx).delegate().is_active(&value) {
+                                    return;
+                                }
+                                let opened = list.update(cx, |list, cx| {
+                                    list.delegate_mut().begin_bare_emote(&value, cx)
+                                });
+                                if opened {
+                                    cx.stop_propagation();
+                                    window.dispatch_action(Box::new(MoveDown), cx);
+                                }
+                            })
+                            // Down moves through the popup's rows (wrapping), or
+                            // opens the popup for what is typed: selecting the
+                            // first match after Esc/Enter cleared it.
+                            .capture_action({
+                                let list = nick_list.clone();
+                                let input = message_input.clone();
+                                move |_: &MoveDown, window, cx| {
+                                    let shown = list.read(cx).delegate().visible_count(cx);
+                                    if shown > 0 {
+                                        let selected = list.read(cx).selected_index().map(|ix| ix.row);
+                                        let next = match selected {
+                                            Some(row) => (row + 1) % shown,
+                                            None => 0,
+                                        };
+                                        list.update(cx, |list, cx| {
+                                            list.set_selected_index(
+                                                Some(IndexPath::new(next)),
+                                                window,
+                                                cx,
+                                            );
+                                            list.scroll_to_selected_item(window, cx);
+                                            cx.notify();
+                                        });
+                                        cx.stop_propagation();
+                                        return;
+                                    }
+                                    // Closed (or dismissed): search for the text
+                                    // and highlight the first match.
+                                    let raw = input.read(cx).value().to_string();
+                                    if !list.read(cx).delegate().is_active(&raw) {
+                                        return;
+                                    }
+                                    let query = raw.trim().to_string();
+                                    let opened = list.update(cx, |list, cx| {
+                                        list.set_query(&query, window, cx);
+                                        let has_items = list.delegate().len() > 0;
                                         list.set_selected_index(
-                                            Some(IndexPath::new(next)),
+                                            has_items.then(IndexPath::default),
                                             window,
                                             cx,
                                         );
+                                        cx.notify();
+                                        has_items
+                                    });
+                                    if opened {
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            })
+                            // Up moves to the previous row; on the first row it
+                            // wraps to the last one.
+                            .capture_action({
+                                let list = nick_list.clone();
+                                move |_: &MoveUp, window, cx| {
+                                    let shown = list.read(cx).delegate().visible_count(cx);
+                                    if shown == 0 {
+                                        return;
+                                    }
+                                    let selected = list.read(cx).selected_index();
+                                    let at_first = match selected {
+                                        None => true,
+                                        Some(ix) => ix.row == 0 && ix.section == 0,
+                                    };
+                                    let next = if at_first {
+                                        shown - 1
+                                    } else {
+                                        selected.map(|ix| ix.row).unwrap_or(0).saturating_sub(1)
+                                    };
+                                    list.update(cx, |list, cx| {
+                                        list.set_selected_index(Some(IndexPath::new(next)), window, cx);
                                         list.scroll_to_selected_item(window, cx);
                                         cx.notify();
                                     });
                                     cx.stop_propagation();
-                                    return;
                                 }
-                                // Closed (or dismissed): search for the text
-                                // and highlight the first match.
-                                let raw = input.read(cx).value().to_string();
-                                if !list.read(cx).delegate().is_active(&raw) {
-                                    return;
-                                }
-                                let query = raw.trim().to_string();
-                                let opened = list.update(cx, |list, cx| {
-                                    list.set_query(&query, window, cx);
-                                    let has_items = list.delegate().len() > 0;
-                                    list.set_selected_index(
-                                        has_items.then(IndexPath::default),
-                                        window,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                    has_items
-                                });
-                                if opened {
+                            })
+                            // Enter accepts the highlighted row; with nothing
+                            // highlighted it sends the message as usual.
+                            .capture_action({
+                                let list = nick_list.clone();
+                                move |_: &Enter, window, cx| {
+                                    let showing = list.read(cx).delegate().visible_count(cx) > 0;
+                                    if !showing || list.read(cx).selected_index().is_none() {
+                                        return;
+                                    }
+                                    list.update(cx, |list, cx| {
+                                        list.delegate_mut().confirm(false, window, cx);
+                                        cx.notify();
+                                    });
                                     cx.stop_propagation();
                                 }
-                            }
-                        })
-                        // Up moves to the previous row; on the first row it
-                        // wraps to the last one.
-                        .capture_action({
-                            let list = nick_list.clone();
-                            move |_: &MoveUp, window, cx| {
-                                let shown = list.read(cx).delegate().visible_count(cx);
-                                if shown == 0 {
-                                    return;
+                            })
+                            // Esc closes the popup (its rows are cleared; the
+                            // next keystroke or Down opens it again).
+                            .capture_action({
+                                let list = nick_list.clone();
+                                move |_: &Escape, window, cx| {
+                                    if list.read(cx).delegate().visible_count(cx) == 0 {
+                                        return;
+                                    }
+                                    list.update(cx, |list, cx| {
+                                        list.delegate_mut().cancel(window, cx);
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
                                 }
-                                let selected = list.read(cx).selected_index();
-                                let at_first = match selected {
-                                    None => true,
-                                    Some(ix) => ix.row == 0 && ix.section == 0,
-                                };
-                                let next = if at_first {
-                                    shown - 1
-                                } else {
-                                    selected.map(|ix| ix.row).unwrap_or(0).saturating_sub(1)
-                                };
-                                list.update(cx, |list, cx| {
-                                    list.set_selected_index(Some(IndexPath::new(next)), window, cx);
-                                    list.scroll_to_selected_item(window, cx);
-                                    cx.notify();
-                                });
-                                cx.stop_propagation();
-                            }
-                        })
-                        // Enter accepts the highlighted row; with nothing
-                        // highlighted it sends the message as usual.
-                        .capture_action({
-                            let list = nick_list.clone();
-                            move |_: &Enter, window, cx| {
-                                let showing = list.read(cx).delegate().visible_count(cx) > 0;
-                                if !showing || list.read(cx).selected_index().is_none() {
-                                    return;
-                                }
-                                list.update(cx, |list, cx| {
-                                    list.delegate_mut().confirm(false, window, cx);
-                                    cx.notify();
-                                });
-                                cx.stop_propagation();
-                            }
-                        })
-                        // Esc closes the popup (its rows are cleared; the
-                        // next keystroke or Down opens it again).
-                        .capture_action({
-                            let list = nick_list.clone();
-                            move |_: &Escape, window, cx| {
-                                if list.read(cx).delegate().visible_count(cx) == 0 {
-                                    return;
-                                }
-                                list.update(cx, |list, cx| {
-                                    list.delegate_mut().cancel(window, cx);
-                                    cx.notify();
-                                });
-                                cx.stop_propagation();
-                            }
-                        })
-                        .child(
-                            Input::new(message_input)
-                                .disabled(!authorized)
-                                .bordered(false)
-                                // Completed emotes are atomic inline
-                                // tokens, drawn as emote images.
-                                .token({
-                                    let weak = cx.weak_entity();
-                                    move |ctx, _window, cx| render_input_token(ctx, &weak, cx)
-                                })
-                                // Pasting an image (or a copied image
-                                // file) uploads it and inserts the
-                                // link instead of pasting text. Pasting
-                                // text that contains emote names turns those
-                                // words into emote tokens (drawn as images).
-                                .on_paste({
-                                    let weak = cx.weak_entity();
-                                    let input = message_input.clone();
-                                    move |item: &gpui_kit::ClipboardItem, window, cx| {
-                                        use gpui_kit::ClipboardEntry;
-                                        let Some(app) = weak.upgrade() else {
-                                            return false;
-                                        };
-                                        for entry in &item.entries {
-                                            match entry {
-                                                ClipboardEntry::Image(img) => {
-                                                    let bytes = img.bytes.clone();
-                                                    let format = img.format;
-                                                    app.update(cx, |this, cx| {
-                                                        this.upload_image_bytes(bytes, format, cx);
-                                                    });
-                                                    return true;
-                                                }
-                                                ClipboardEntry::ExternalPaths(paths) => {
-                                                    let files: Vec<_> = paths
-                                                        .paths()
-                                                        .iter()
-                                                        .filter(|p| crate::upload::is_image_path(p))
-                                                        .cloned()
-                                                        .collect();
-                                                    if !files.is_empty() {
+                            })
+                            .child(
+                                Textarea::new(message_input)
+                                    .disabled(!authorized)
+                                    // The wrapper above owns the border and
+                                    // background; the text sits flush inside it.
+                                    .appearance(false)
+                                    // Completed emotes are atomic inline
+                                    // tokens, drawn as emote images.
+                                    .token({
+                                        let weak = cx.weak_entity();
+                                        move |ctx, _window, cx| render_input_token(ctx, &weak, cx)
+                                    })
+                                    // Pasting an image (or a copied image
+                                    // file) uploads it and inserts the
+                                    // link instead of pasting text. Pasting
+                                    // text that contains emote names turns those
+                                    // words into emote tokens (drawn as images).
+                                    .on_paste({
+                                        let weak = cx.weak_entity();
+                                        let input = message_input.clone();
+                                        move |item: &gpui_kit::ClipboardItem, window, cx| {
+                                            use gpui_kit::ClipboardEntry;
+                                            let Some(app) = weak.upgrade() else {
+                                                return false;
+                                            };
+                                            for entry in &item.entries {
+                                                match entry {
+                                                    ClipboardEntry::Image(img) => {
+                                                        let bytes = img.bytes.clone();
+                                                        let format = img.format;
                                                         app.update(cx, |this, cx| {
-                                                            for p in files {
-                                                                this.upload_image_file(p, cx);
-                                                            }
+                                                            this.upload_image_bytes(bytes, format, cx);
                                                         });
                                                         return true;
                                                     }
+                                                    ClipboardEntry::ExternalPaths(paths) => {
+                                                        let files: Vec<_> = paths
+                                                            .paths()
+                                                            .iter()
+                                                            .filter(|p| crate::upload::is_image_path(p))
+                                                            .cloned()
+                                                            .collect();
+                                                        if !files.is_empty() {
+                                                            app.update(cx, |this, cx| {
+                                                                for p in files {
+                                                                    this.upload_image_file(p, cx);
+                                                                }
+                                                            });
+                                                            return true;
+                                                        }
+                                                    }
+                                                    ClipboardEntry::String(_) => {}
                                                 }
-                                                ClipboardEntry::String(_) => {}
                                             }
-                                        }
-                                        // Plain text paste: only intercept it when
-                                        // the pasted text names emotes (so those
-                                        // words become emote tokens); otherwise let
-                                        // the input paste normally.
-                                        let Some(text) = item.text().filter(|t| !t.is_empty())
-                                        else {
-                                            return false;
-                                        };
-                                        let has_tokens = !crate::autocomplete::mention_words(&text)
-                                            .is_empty()
-                                            || {
-                                                let this = app.read(cx);
-                                                this.tabs.get(this.active).is_some_and(|tab| {
-                                                    let registry = &tab.read(cx).registry;
-                                                    !crate::autocomplete::emote_words(&text, &|w| {
-                                                        registry.by_name.contains_key(w)
-                                                    })
-                                                    .is_empty()
-                                                })
+                                            // Plain text paste: only intercept it when
+                                            // the pasted text names emotes (so those
+                                            // words become emote tokens); otherwise let
+                                            // the input paste normally.
+                                            let Some(text) = item.text().filter(|t| !t.is_empty())
+                                            else {
+                                                return false;
                                             };
-                                        if !has_tokens {
-                                            return false;
-                                        }
-                                        // Same-line breaks as the default paste:
-                                        // a single-line field gets spaces.
-                                        let text =
-                                            text.replace("\r\n", " ").replace(['\r', '\n'], " ");
-                                        app.update(cx, |this, cx| {
-                                            input.update(cx, |input, cx| {
-                                                input.replace(text, window, cx);
+                                            let has_tokens = !crate::autocomplete::mention_words(&text)
+                                                .is_empty()
+                                                || {
+                                                    let this = app.read(cx);
+                                                    this.tabs.get(this.active).is_some_and(|tab| {
+                                                        let registry = &tab.read(cx).registry;
+                                                        !crate::autocomplete::emote_words(&text, &|w| {
+                                                            registry.by_name.contains_key(w)
+                                                        })
+                                                        .is_empty()
+                                                    })
+                                                };
+                                            if !has_tokens {
+                                                return false;
+                                            }
+                                            // The message box is multi-line: keep
+                                            // pasted line breaks as they are.
+                                            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                                            app.update(cx, |this, cx| {
+                                                input.update(cx, |input, cx| {
+                                                    input.replace(text, window, cx);
+                                                });
+                                                // Turn emote words in the box into
+                                                // emote tokens (skipping words
+                                                // already in a token).
+                                                this.tokenize_emotes(&input, window, cx);
                                             });
-                                            // Turn emote words in the box into
-                                            // emote tokens (skipping words
-                                            // already in a token).
-                                            this.tokenize_emotes(&input, window, cx);
-                                        });
-                                        true
-                                    }
-                                }),
+                                            true
+                                        }
+                                    }),
+                            ),
                         )
                 })),
         )
@@ -4917,7 +4966,15 @@ fn render_chat(
             let panel = v_flex()
                 .occlude()
                 .w(bounds.size.width)
-                .popover_style(cx)
+                // Same surface as the box, 1px dark border, but no bottom
+                // border and no bottom round corners: the list attaches at
+                // its bottom edge.
+                .bg(composer_bg(cx))
+                .border_1()
+                .border_b_0()
+                .border_color(composer_border(cx))
+                .rounded(px(8.))
+                .rounded_b(px(0.))
                 // Keep the input focused while the popup is clicked.
                 .capture_any_mouse_down(|_, window, _| window.prevent_default())
                 .on_mouse_down_out(move |event: &MouseDownEvent, window, cx| {
@@ -4934,18 +4991,27 @@ fn render_chat(
                     }
                 })
                 .child(
+                    // Rows span the full inner width, like the message box's
+                    // interior: only vertical padding, no side inset.
                     List::new(nick_list)
                         .with_size(gpui_kit::component::Size::Medium)
                         .max_h(rems(20.))
-                        .paddings(Edges::all(px(4.))),
+                        .paddings(Edges {
+                            top: px(4.),
+                            bottom: px(4.),
+                            ..Edges::default()
+                        }),
                 );
             el.child(
                 deferred(
                     gpui_kit::base::Positioner::side(bounds)
-                        .placement(gpui_kit::base::Placement::Bottom)
+                        // Opens upward: the list's bottom edge joins the
+                        // box's top edge.
+                        .placement(gpui_kit::base::Placement::Top)
                         .align(gpui_kit::base::Align::Start)
-                        .offset(px(6.))
-                        .margin(px(8.))
+                        // Overlap the box by 1px: the list's bottom edge sits
+                        // on the box's top border, hiding the seam.
+                        .offset(px(-1.))
                         .child(panel),
                 )
                 .with_priority(gpui_kit::base::POPUP_PRIORITY),

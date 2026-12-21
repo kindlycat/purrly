@@ -8,7 +8,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
-use gpui_kit::component::input::{InlineToken, InputState};
+use gpui_kit::base::input::{
+    InlineToken, InlineTokenError, InputBaseState, InputMode, InputModeKind, TextareaMode,
+};
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
 use gpui_kit::component::{IndexPath, h_flex};
 use gpui_kit::*;
@@ -173,14 +175,18 @@ pub fn token_range(text: &str, kind: TokenKind) -> Option<Range<usize>> {
 /// mention completions become an atomic token `@name` (drawn in the user's
 /// chat colour). Everything is followed by a space. Returns whether the input
 /// changed.
-pub fn apply_completion(
-    input: &Entity<InputState>,
+pub fn apply_completion<M>(
+    input: &Entity<InputBaseState<M>>,
     value: &str,
     kind: TokenKind,
     name: &str,
     window: &mut Window,
     cx: &mut App,
-) -> bool {
+) -> bool
+where
+    M: InputModeKind,
+    InputBaseState<M>: CompInput,
+{
     let Some(range) = token_range(value, kind) else {
         return false;
     };
@@ -192,12 +198,12 @@ pub fn apply_completion(
     };
     let replaced = input.update(cx, |input, cx| {
         input
-            .replace_range_with_token(range.clone(), token, window, cx)
+            .input_replace_range_with_token(range.clone(), token, window, cx)
             .is_ok()
     });
     if replaced {
         // A trailing space separates the token from the next word.
-        input.update(cx, |input, cx| input.insert(" ", window, cx));
+        input.update(cx, |input, cx| input.input_insert(" ".into(), window, cx));
         return true;
     }
     // Fallback plain-text completion: replace only the trailing token, in
@@ -208,8 +214,8 @@ pub fn apply_completion(
         _ => format!("{name} "),
     };
     input.update(cx, |input, cx| {
-        input.set_selected_range(range, cx);
-        input.replace(replacement, window, cx);
+        input.input_set_selected_range(range, cx);
+        input.input_replace(replacement.into(), window, cx);
     });
     true
 }
@@ -241,12 +247,74 @@ pub type EmoteImageFn = Rc<dyn Fn(&mut App, &str) -> Option<(ImageSource, Size<P
 /// the user autocomplete rows.
 pub type UserColorFn = Rc<dyn Fn(&App, &str) -> Option<Hsla>>;
 
-pub struct NickDelegate {
-    input: Entity<InputState>,
+/// The state a [`NickDelegate`] completes into: the single-line
+/// [`InputState`] kind, or the auto-growing [`TextareaState`] kind used by
+/// the message box.
+pub trait CompInput: Sized {
+    fn input_value(&self) -> SharedString;
+    fn input_set_selected_range(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>);
+    fn input_replace(&mut self, text: SharedString, window: &mut Window, cx: &mut Context<Self>);
+    fn input_insert(&mut self, text: SharedString, window: &mut Window, cx: &mut Context<Self>);
+    fn input_replace_range_with_token(
+        &mut self,
+        range: std::ops::Range<usize>,
+        token: InlineToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), InlineTokenError>;
+}
+
+macro_rules! comp_input {
+    ($mode:ty) => {
+        impl CompInput for InputBaseState<$mode> {
+            fn input_value(&self) -> SharedString {
+                self.value()
+            }
+            fn input_set_selected_range(
+                &mut self,
+                range: std::ops::Range<usize>,
+                cx: &mut Context<Self>,
+            ) {
+                self.set_selected_range(range, cx)
+            }
+            fn input_replace(
+                &mut self,
+                text: SharedString,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) {
+                self.replace(text, window, cx)
+            }
+            fn input_insert(
+                &mut self,
+                text: SharedString,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) {
+                self.insert(text, window, cx)
+            }
+            fn input_replace_range_with_token(
+                &mut self,
+                range: std::ops::Range<usize>,
+                token: InlineToken,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> Result<(), InlineTokenError> {
+                self.replace_range_with_token(range, token, window, cx)
+            }
+        }
+    };
+}
+comp_input!(InputMode);
+comp_input!(TextareaMode);
+
+pub struct NickDelegate<M: InputModeKind = InputMode> {
+    input: Entity<InputBaseState<M>>,
     nicknames: CandidatesFn,
     emotes: CandidatesFn,
     emote_image: EmoteImageFn,
     user_color: UserColorFn,
+    _mode: std::marker::PhantomData<fn() -> M>,
     mention_row: MentionRowFn,
     on_mention_picked: MentionPickedFn,
     items: Vec<String>,
@@ -264,9 +332,12 @@ pub struct NickDelegate {
     mentions_open_value: String,
 }
 
-impl NickDelegate {
+impl<M: InputModeKind> NickDelegate<M>
+where
+    InputBaseState<M>: CompInput,
+{
     pub fn new(
-        input: Entity<InputState>,
+        input: Entity<InputBaseState<M>>,
         nicknames: CandidatesFn,
         emotes: CandidatesFn,
         emote_image: EmoteImageFn,
@@ -280,6 +351,7 @@ impl NickDelegate {
             emotes,
             emote_image,
             user_color,
+            _mode: std::marker::PhantomData,
             mention_row,
             on_mention_picked,
             items: Vec::new(),
@@ -300,7 +372,7 @@ impl NickDelegate {
         let Some(name) = ix.and_then(|i| self.items.get(i)).cloned() else {
             return;
         };
-        let value = self.input.read(cx).value().to_string();
+        let value = self.input.read(cx).input_value().to_string();
         apply_completion(&self.input, &value, kind, &name, window, cx);
     }
 
@@ -357,7 +429,7 @@ impl NickDelegate {
     /// show.
     pub fn begin_mentions(&mut self, items: Vec<MentionItem>, cx: &App) -> bool {
         self.mention_items = items;
-        self.mentions_open_value = self.input.read(cx).value().to_string();
+        self.mentions_open_value = self.input.read(cx).input_value().to_string();
         self.mentions_mode = !self.mention_items.is_empty();
         self.items.clear();
         self.kind = None;
@@ -376,7 +448,7 @@ impl NickDelegate {
     /// popup is inactive or the input changed since the mentions were opened.
     pub fn visible_count(&self, cx: &App) -> usize {
         if self.mentions_mode {
-            if self.input.read(cx).value() != self.mentions_open_value {
+            if self.input.read(cx).input_value() != self.mentions_open_value {
                 return 0;
             }
             return self.mention_items.len();
@@ -384,7 +456,7 @@ impl NickDelegate {
         // The popup searches with the trimmed input text, so a trailing space
         // is invisible to `perform_search`. Hide the popup once the token is
         // no longer being typed (e.g. "@ki " / ":Kap " finished).
-        let value = self.input.read(cx).value();
+        let value = self.input.read(cx).input_value();
         if !self.is_active(&value) {
             return 0;
         }
@@ -404,7 +476,10 @@ impl NickDelegate {
     }
 }
 
-impl ListDelegate for NickDelegate {
+impl<M: InputModeKind> ListDelegate for NickDelegate<M>
+where
+    InputBaseState<M>: CompInput,
+{
     type Item = ListItem;
 
     fn perform_search(
@@ -417,7 +492,7 @@ impl ListDelegate for NickDelegate {
         if self.mentions_mode {
             // The mention list is fixed (the latest mentions); it only ends
             // when the input text changes or a row is accepted.
-            if self.input.read(cx).value() == self.mentions_open_value {
+            if self.input.read(cx).input_value() == self.mentions_open_value {
                 cx.notify();
                 let has_items = !self.mention_items.is_empty();
                 return cx.spawn_in(window, async move |list, cx| {
@@ -431,7 +506,7 @@ impl ListDelegate for NickDelegate {
             }
             self.clear_mentions();
         }
-        let raw = self.input.read(cx).value().to_string();
+        let raw = self.input.read(cx).input_value().to_string();
         let token = match token_prefix(query) {
             Some((kind, prefix)) => {
                 // A prefixed token takes over from a bare-word completion.

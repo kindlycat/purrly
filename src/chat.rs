@@ -1648,7 +1648,7 @@ pub fn start(
                                     let channel = tab.login.clone();
                                     let http = recent_http.clone();
                                     cx.spawn(async move |weak_tab, cx| {
-                                        let lines = crate::recent::fetch(&http, &channel, 50)
+                                        let lines = crate::recent::fetch(&http, &channel, 800)
                                             .await
                                             .unwrap_or_default();
                                         cx.update(|cx| {

@@ -868,9 +868,16 @@ impl Element for ChatLineElement {
                     cx.notify(view_id);
                 }
             });
+            // The click handler runs on mouse down rather than up: by the
+            // time the button is released, a text selection drag started on
+            // the press has already set a selection, which a click on a
+            // nickname after selecting text would otherwise see as the end
+            // of a drag and ignore. A press that starts a drag clears the
+            // selection and does not trigger this, and a plain click clears
+            // any earlier selection on the press before it reaches here.
             let hitbox_click = hitbox.clone();
             let hits_click = hits.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if !phase.bubble() {
                     return;
                 }
@@ -892,20 +899,20 @@ impl Element for ChatLineElement {
                         if event.modifiers.platform || mod_click {
                             return;
                         }
-                        // Don't open a link when the click ends a text
-                        // selection drag.
-                        if gpui_kit::base::TextSelection::has_selection(window, cx) {
+                        // A press that starts a text selection (Shift extends
+                        // one) must not also open the link.
+                        if event.modifiers.shift
+                            || gpui_kit::base::TextSelection::has_selection(window, cx)
+                        {
                             return;
                         }
                         cx.stop_propagation();
                         cx.open_url(&url);
                     }
                     Hit::Tag(tag) => {
-                        if mod_click {
+                        if mod_click || event.modifiers.shift {
                             return;
                         }
-                        // Don't trigger when the click ends a text selection
-                        // drag.
                         if gpui_kit::base::TextSelection::has_selection(window, cx) {
                             return;
                         }

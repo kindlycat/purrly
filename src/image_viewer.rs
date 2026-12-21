@@ -9,7 +9,7 @@ use gpui_kit::*;
 /// opens at the same default size as the settings window, centered; the
 /// image is scaled to fit inside it.
 pub fn open(url: &str, cx: &mut App) {
-    crate::emotes::fetch_image_bytes(url, cx, move |bytes, cx| {
+    crate::image_cache::fetch_image_bytes(url, cx, move |bytes, cx| {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -74,22 +74,33 @@ impl Render for ImageViewer {
         window.defer(cx, move |window, cx| window.focus(&focus, cx));
         let colors = cx.theme().colors;
         let titlebar = h_flex()
+            .items_center()
             .w_full()
             .h(px(TITLEBAR_HEIGHT))
             .flex_none()
-            .items_center()
             .bg(colors.tab_bar)
             .border_b_1()
             .border_color(colors.border)
             // Room for the macOS traffic lights, which float over the bar.
             .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
+            // The label and the empty space beside it move the window on
+            // Windows (a control area under the caption buttons would win the
+            // hit-test over them).
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.foreground)
-                    .child("Image"),
-            );
+                crate::app::window_drag_area()
+                    .flex()
+                    .flex_1()
+                    .h_full()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.foreground)
+                            .child("Image"),
+                    ),
+            )
+            .child(crate::app::WindowCaptionButtons);
         v_flex()
             .id("image-viewer")
             .track_focus(&self.focus)
@@ -102,6 +113,11 @@ impl Render for ImageViewer {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, _cx| {
+                    // Windows moves the window natively from the caption
+                    // hit-test (`WindowControlArea::Drag`).
+                    if cfg!(target_os = "windows") {
+                        return;
+                    }
                     this.titlebar_should_move =
                         event.position.y <= px(TITLEBAR_HEIGHT) && !window.default_prevented();
                 }),
@@ -113,6 +129,9 @@ impl Render for ImageViewer {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if event.pressed_button != Some(MouseButton::Left) {
                     this.titlebar_should_move = false;
+                    return;
+                }
+                if cfg!(target_os = "windows") {
                     return;
                 }
                 if this.titlebar_should_move {

@@ -128,8 +128,8 @@ pub fn clip_slug(url: &str) -> Option<String> {
     valid.then(|| slug.to_string())
 }
 
-/// The display size of a clip thumbnail (half the 300×170 preview width).
-pub const CLIP_THUMBNAIL_SIZE: (f32, f32) = (150.0, 85.0);
+/// The display size of a clip thumbnail
+pub const CLIP_THUMBNAIL_SIZE: (f32, f32) = (130.0, 65.0);
 
 /// A clip's creation time (`2026-12-18T11:52:59Z`) as a local date like
 /// "Dec 18" (with the year appended when it is not the current one).

@@ -106,7 +106,7 @@ impl EmoteRegistry {
             // from the cached image when it is on disk (third-party sets
             // carry their own, see `insert_third_party`).
             if !self.dims.contains_key(&e.name)
-                && let Some(dims) = crate::emotes::image_dims(&e.images.url_2x)
+                && let Some(dims) = crate::image_cache::image_dims(&e.images.url_2x)
             {
                 self.dims.insert(e.name.clone(), dims);
             }
@@ -123,7 +123,7 @@ impl EmoteRegistry {
             return Some(*dims);
         }
         let url = &self.by_name.get(name)?.images.url_2x;
-        crate::emotes::image_dims(url)
+        crate::image_cache::image_dims(url)
     }
 
     /// Inserts third-party (7TV / BTTV / FFZ) emotes, keeping their source

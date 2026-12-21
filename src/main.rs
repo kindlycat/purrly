@@ -11,6 +11,7 @@ mod emotes;
 mod eventsub;
 mod ffz;
 mod http;
+mod image_cache;
 mod image_viewer;
 mod irc;
 mod oauth;
@@ -93,7 +94,7 @@ fn main() {
     config::migrate_legacy_data();
     // Scan the emote image cache in the background so the first chat frame
     // does not stat the filesystem per emote (and decode them synchronously).
-    emotes::warm_image_cache();
+    image_cache::warm_image_cache();
     let http_client = http::new();
     gpui_kit::application()
         .with_assets(AppAssets)

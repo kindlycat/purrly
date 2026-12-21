@@ -975,19 +975,30 @@ impl Render for SettingsWindow {
             .w_full()
             .h(px(TITLEBAR_HEIGHT))
             .items_center()
-            .gap_2()
             .bg(colors.tab_bar)
             .border_b_1()
             .border_color(colors.border)
             // Room for the macOS traffic lights, which float over the bar.
             .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
+            // The label and the empty space beside it move the window on
+            // Windows (a control area under the caption buttons would win the
+            // hit-test over them).
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.foreground)
-                    .child("Settings"),
-            );
+                crate::app::window_drag_area()
+                    .flex()
+                    .flex_1()
+                    .h_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.foreground)
+                            .child("Settings"),
+                    ),
+            )
+            .child(crate::app::WindowCaptionButtons);
         v_flex()
             .id("settings-root")
             .track_focus(&self.focus)
@@ -1006,6 +1017,11 @@ impl Render for SettingsWindow {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, _cx| {
+                    // Windows moves the window natively from the caption
+                    // hit-test (`WindowControlArea::Drag`).
+                    if cfg!(target_os = "windows") {
+                        return;
+                    }
                     this.titlebar_should_move =
                         event.position.y <= px(TITLEBAR_HEIGHT) && !window.default_prevented();
                 }),
@@ -1017,6 +1033,9 @@ impl Render for SettingsWindow {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if event.pressed_button != Some(MouseButton::Left) {
                     this.titlebar_should_move = false;
+                    return;
+                }
+                if cfg!(target_os = "windows") {
                     return;
                 }
                 if this.titlebar_should_move {

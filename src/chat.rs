@@ -60,19 +60,6 @@ fn autoscroll_suppressed() -> bool {
     AUTOSCROLL_SUPPRESSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether the app is polling for the modifier to be released while
-/// auto-scrolling is suppressed.
-static AUTOSCROLL_POLL_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_autoscroll_poll_active(active: bool) {
-    AUTOSCROLL_POLL_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn autoscroll_poll_active() -> bool {
-    AUTOSCROLL_POLL_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Events a chat tab emits to the app.
 #[derive(Debug, Clone)]
 pub enum ChatTabEvent {
@@ -183,6 +170,11 @@ pub struct ChatTab {
     pub broadcaster_id: Option<String>,
     pub status: String,
     pub lines: Vec<Line>,
+    /// Stream index of `lines[0]`: how many lines have been dropped from the
+    /// front of the transcript so far. Keeps a line's position (and so the
+    /// alternating row background derived from it) fixed while the scrollback
+    /// limit trims older lines.
+    pub line_base: usize,
     /// Display names seen in this channel's messages, most recent first.
     pub nicknames: Vec<String>,
     /// Chat colours of users seen in this channel (and our own), keyed by
@@ -216,10 +208,6 @@ pub struct ChatTab {
     /// The scroller was not updated because auto-scrolling was suppressed;
     /// `flush_scroller` catches it up.
     scroller_stale: bool,
-    /// Whether the list was following its tail when the suppression began
-    /// (then the flush resumes following; otherwise the reading position is
-    /// kept).
-    stale_was_following: bool,
     /// A new message mentioning the signed-in user arrived; cleared when the
     /// tab becomes active (drives the dot on the tab).
     pub unread_mentions: bool,
@@ -242,6 +230,7 @@ impl ChatTab {
             broadcaster_id: None,
             status: "connecting…".into(),
             lines: Vec::new(),
+            line_base: 0,
             nicknames: Vec::new(),
             user_colors: std::collections::HashMap::new(),
             registry: EmoteRegistry::default(),
@@ -257,7 +246,6 @@ impl ChatTab {
             recent_loading: false,
             reply_target: None,
             scroller_stale: false,
-            stale_was_following: false,
             unread_mentions: false,
             live: false,
             version: 0,
@@ -547,28 +535,22 @@ impl ChatTab {
             return;
         }
         self.version = self.version.wrapping_add(1);
-        if self.lines.len() > max_lines() {
-            let removed = self.lines.len() - max_lines();
-            self.lines.drain(..removed);
-        }
+        self.trim_lines();
         self.sync_scroller(cx);
         cx.notify();
     }
 
     /// Marks the scroller as needing to catch up once the modifier is
-    /// released, remembering whether it was following the tail.
-    fn mark_scroller_stale(&mut self, cx: &Context<Self>) {
-        if !self.scroller_stale {
-            self.scroller_stale = true;
-            self.stale_was_following = self.scroller.read(cx).is_following_tail();
-        }
+    /// released.
+    fn mark_scroller_stale(&mut self) {
+        self.scroller_stale = true;
     }
 
     /// Brings the scroller's row count in line with `lines` (or marks it
     /// stale when auto-scrolling is suppressed).
     fn sync_scroller(&mut self, cx: &mut Context<Self>) {
         if autoscroll_suppressed() {
-            self.mark_scroller_stale(cx);
+            self.mark_scroller_stale();
             return;
         }
         self.scroller_stale = false;
@@ -590,7 +572,7 @@ impl ChatTab {
         self.scroller_stale
     }
 
-    /// Applies a scroller update held back while auto-scrolling was
+    /// Applies the scroller update held back while auto-scrolling was
     /// suppressed: a list that was following the tail jumps to the latest
     /// message, one that the user had scrolled up keeps its position.
     pub fn flush_scroller(&mut self, cx: &mut Context<Self>) {
@@ -598,16 +580,81 @@ impl ChatTab {
             return;
         }
         self.scroller_stale = false;
+        // Lines were kept past the scrollback limit while the scroller was
+        // frozen (see `trim_lines`); bring the list in line with them now.
+        let trimmed = self.trim_lines();
+        if trimmed > 0 {
+            self.version = self.version.wrapping_add(1);
+        }
         let count = self.lines.len();
         let scroller = self.scroller.clone();
-        if self.stale_was_following {
+        if scroller.read(cx).is_following_tail() {
             scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
         } else {
             let old = scroller.read(cx).item_count();
+            let removed = trimmed.min(old);
             scroller.update(cx, |scroller, cx| {
-                let _ = scroller.splice(0..old, count, cx);
+                // Drop the rows trimmed off the front (the anchor follows the
+                // surviving rows, so the message being read stays put), then
+                // add the lines that arrived meanwhile at the end.
+                if removed > 0 {
+                    let _ = scroller.splice(0..removed, 0, cx);
+                }
+                let shown = old - removed;
+                if count > shown {
+                    let _ = scroller.append(count - shown, cx);
+                }
             });
         }
+        cx.notify();
+    }
+
+    /// Drops the oldest lines beyond the scrollback limit, keeping the stream
+    /// numbering of the survivors (`line_base`). Returns how many were removed.
+    ///
+    /// Nothing is trimmed while auto-scrolling is suppressed: the scroller is
+    /// not told about the new lines then, so the rows it shows still address
+    /// `lines` by their old positions. Dropping the front would shift every
+    /// visible row and make the transcript slide upward as if it were still
+    /// following. `flush_scroller` trims the excess once the modifier is
+    /// released.
+    fn trim_lines(&mut self) -> usize {
+        if autoscroll_suppressed() {
+            return 0;
+        }
+        let max = max_lines();
+        if self.lines.len() <= max {
+            return 0;
+        }
+        let removed = self.lines.len() - max;
+        self.lines.drain(..removed);
+        self.line_base += removed;
+        removed
+    }
+
+    /// Updates the virtual list for the line just appended to `lines`
+    /// (`version` already bumped). While auto-scrolling is suppressed the
+    /// scroller is left alone (marked stale): `flush_scroller` applies the
+    /// pending lines, trimming included, once the modifier is released.
+    fn scroller_added_line(&mut self, cx: &mut Context<Self>) {
+        if autoscroll_suppressed() {
+            self.mark_scroller_stale();
+            return;
+        }
+        if self.scroller_stale {
+            // Suppression ended without the app render flushing the backlog
+            // (defensive): bring the scroller up to date, this line included.
+            self.flush_scroller(cx);
+            return;
+        }
+        let removed = self.trim_lines();
+        let scroller = self.scroller.clone();
+        scroller.update(cx, |scroller, cx| {
+            if removed > 0 {
+                scroller.splice(0..removed, 0, cx);
+            }
+            scroller.append(1, cx);
+        });
     }
 
     /// Appends a chat line and updates the virtual list accordingly.
@@ -624,25 +671,7 @@ impl ChatTab {
         }
         self.lines.push(line);
         self.version = self.version.wrapping_add(1);
-        let mut removed = 0;
-        if self.lines.len() > max_lines() {
-            removed = self.lines.len() - max_lines();
-            self.lines.drain(..removed);
-        }
-        if autoscroll_suppressed() {
-            self.mark_scroller_stale(cx);
-        } else if self.scroller_stale {
-            // Suppression ended without a flush (defensive): catch up now.
-            self.flush_scroller(cx);
-        } else {
-            let scroller = self.scroller.clone();
-            scroller.update(cx, |scroller, cx| {
-                if removed > 0 {
-                    scroller.splice(0..removed, 0, cx);
-                }
-                scroller.append(1, cx);
-            });
-        }
+        self.scroller_added_line(cx);
         cx.notify();
     }
 
@@ -722,24 +751,7 @@ impl ChatTab {
     fn push_line(&mut self, line: Line, cx: &mut Context<Self>) {
         self.lines.push(line);
         self.version = self.version.wrapping_add(1);
-        let mut removed = 0;
-        if self.lines.len() > max_lines() {
-            removed = self.lines.len() - max_lines();
-            self.lines.drain(..removed);
-        }
-        if autoscroll_suppressed() {
-            self.mark_scroller_stale(cx);
-        } else if self.scroller_stale {
-            self.flush_scroller(cx);
-        } else {
-            let scroller = self.scroller.clone();
-            scroller.update(cx, |scroller, cx| {
-                if removed > 0 {
-                    scroller.splice(0..removed, 0, cx);
-                }
-                scroller.append(1, cx);
-            });
-        }
+        self.scroller_added_line(cx);
         cx.notify();
     }
 
@@ -805,24 +817,7 @@ impl ChatTab {
         let line = self.system_line(text, ts);
         self.lines.push(line);
         self.version = self.version.wrapping_add(1);
-        let mut removed = 0;
-        if self.lines.len() > max_lines() {
-            removed = self.lines.len() - max_lines();
-            self.lines.drain(..removed);
-        }
-        if autoscroll_suppressed() {
-            self.mark_scroller_stale(cx);
-        } else if self.scroller_stale {
-            self.flush_scroller(cx);
-        } else {
-            let scroller = self.scroller.clone();
-            scroller.update(cx, |scroller, cx| {
-                if removed > 0 {
-                    scroller.splice(0..removed, 0, cx);
-                }
-                scroller.append(1, cx);
-            });
-        }
+        self.scroller_added_line(cx);
         cx.notify();
     }
 
@@ -863,24 +858,7 @@ impl ChatTab {
         });
         self.lines.push(line);
         self.version = self.version.wrapping_add(1);
-        let mut removed = 0;
-        if self.lines.len() > max_lines() {
-            removed = self.lines.len() - max_lines();
-            self.lines.drain(..removed);
-        }
-        if autoscroll_suppressed() {
-            self.mark_scroller_stale(cx);
-        } else if self.scroller_stale {
-            self.flush_scroller(cx);
-        } else {
-            let scroller = self.scroller.clone();
-            scroller.update(cx, |scroller, cx| {
-                if removed > 0 {
-                    scroller.splice(0..removed, 0, cx);
-                }
-                scroller.append(1, cx);
-            });
-        }
+        self.scroller_added_line(cx);
         cx.notify();
     }
 

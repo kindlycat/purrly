@@ -396,7 +396,7 @@ impl App {
                 if url.is_empty() {
                     return None;
                 }
-                let source = crate::emotes::image_source(&url, cx);
+                let source = crate::image_cache::image_source(&url, cx);
                 // Natural pixel height capped at 24px (keeping the aspect
                 // ratio), like the input and chat renderers.
                 let height_px = match dims {
@@ -480,6 +480,7 @@ impl App {
                                 action: false,
                                 announcement: None,
                                 automod: None,
+                                stream_ix: 0,
                             };
                             (row, Rc::new(std::collections::HashMap::new()))
                         }
@@ -2569,9 +2570,20 @@ impl App {
             return snapshot.clone();
         }
         let t = tab.read(cx);
+        let base = t.line_base;
         let snapshot = Rc::new(ChatSnapshot {
             version,
-            rows: Rc::new(t.lines.iter().cloned().map(LineRow::from).collect()),
+            rows: Rc::new(
+                t.lines
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, line)| {
+                        let mut row = LineRow::from(line.clone());
+                        row.stream_ix = base + ix;
+                        row
+                    })
+                    .collect(),
+            ),
             user_colors: Rc::new(t.user_colors.clone()),
         });
         self.snapshot = Some((tab.entity_id(), snapshot.clone()));
@@ -2671,6 +2683,159 @@ impl App {
 /// Height of the title bar / tab strip (the window's top strip; also the
 /// drag area for moving the window).
 const TITLEBAR_HEIGHT: f32 = 34.0;
+
+/// Lets Windows move the window from the title bar: the platform has no
+/// `start_window_move` equivalent, it natively drags a window when the caption
+/// hit-test (`HTCAPTION`) wins at a point, which gpui wires to an element
+/// marked `WindowControlArea::Drag`. Only the title bar's empty space carries
+/// it: the hit-test prefers a control area over anything else, so a drag area
+/// under the tabs or buttons would turn them into caption clicks.
+#[cfg(target_os = "windows")]
+pub(crate) fn window_drag_area() -> Div {
+    div().window_control_area(WindowControlArea::Drag)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn window_drag_area() -> Div {
+    div()
+}
+
+/// The window's caption buttons — minimize, maximize/restore and close — as
+/// drawn at the end of a title bar on the platforms where the window hides
+/// the system title bar (Windows, Linux with client-side decorations):
+/// without them a window with a transparent title bar has no way to close.
+/// On Windows the platform reads `WindowControlArea::{Min, Max, Close}` and
+/// handles the click itself (the native caption hit-test); elsewhere the
+/// button acts on the window directly. macOS keeps its traffic lights, so
+/// the buttons are not drawn there.
+#[derive(Clone, Copy, IntoElement)]
+pub(crate) struct WindowCaptionButtons;
+
+impl RenderOnce for WindowCaptionButtons {
+    fn render(self, window: &mut Window, cx: &mut gpui_kit::App) -> impl IntoElement {
+        let theme = cx.theme();
+        let colors = theme.colors;
+        let mut buttons: Vec<Stateful<Div>> = Vec::new();
+        // macOS draws its traffic lights; elsewhere the window hides the
+        // system title bar. On Linux the window manager may still draw its
+        // own (server-side decorations, e.g. without a compositor), in which
+        // case our buttons would double it up.
+        let show = if cfg!(target_os = "macos") {
+            false
+        } else if cfg!(target_os = "linux") {
+            matches!(window.window_decorations(), Decorations::Client { .. })
+        } else {
+            true
+        };
+        if !show {
+            return div().into_any_element();
+        }
+        let normal = CaptionColors {
+            fg: colors.secondary_foreground,
+            hover_bg: colors.secondary_hover,
+            active_bg: colors.secondary_active,
+        };
+        if window.window_controls().minimize {
+            buttons.push(caption_button(
+                "window-minimize",
+                "Minimize",
+                WindowControlArea::Min,
+                gpui_kit::assets::IconName::WindowMinimize,
+                normal,
+                |window, _cx| window.minimize_window(),
+            ));
+        }
+        if window.window_controls().maximize {
+            let icon = if window.is_maximized() {
+                gpui_kit::assets::IconName::WindowRestore
+            } else {
+                gpui_kit::assets::IconName::WindowMaximize
+            };
+            buttons.push(caption_button(
+                "window-maximize",
+                "Maximize",
+                WindowControlArea::Max,
+                icon,
+                normal,
+                |window, _cx| window.zoom_window(),
+            ));
+        }
+        buttons.push(caption_button(
+            "window-close",
+            "Close",
+            WindowControlArea::Close,
+            gpui_kit::assets::IconName::WindowClose,
+            CaptionColors {
+                fg: colors.danger_foreground,
+                hover_bg: colors.danger,
+                active_bg: colors.danger_active,
+            },
+            |window, _cx| window.remove_window(),
+        ));
+        h_flex()
+            .h_full()
+            .flex_shrink_0()
+            .children(buttons)
+            .into_any_element()
+    }
+}
+
+/// Foreground, hover and active colours of one caption button.
+#[derive(Clone, Copy)]
+struct CaptionColors {
+    fg: Hsla,
+    hover_bg: Hsla,
+    active_bg: Hsla,
+}
+
+/// One caption button: a square matching the title bar's height, with the
+/// hover/active colours of the platform's own caption buttons.
+fn caption_button(
+    id: &'static str,
+    label: &'static str,
+    area: WindowControlArea,
+    icon: gpui_kit::assets::IconName,
+    colors: CaptionColors,
+    on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
+) -> Stateful<Div> {
+    let CaptionColors {
+        fg,
+        hover_bg,
+        active_bg,
+    } = colors;
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex()
+        .w(px(TITLEBAR_HEIGHT))
+        .h_full()
+        .flex_shrink_0()
+        .justify_center()
+        .items_center()
+        .hover(|style| style.bg(hover_bg).text_color(fg))
+        .active(|style| style.bg(active_bg).text_color(fg))
+        // On Windows the platform handles the click from the caption hit-test
+        // (WM_NCLBUTTONDOWN/UP): the press must reach DefWindowProc, so the
+        // button must not consume it.
+        .when(cfg!(target_os = "windows"), |el| {
+            el.window_control_area(area)
+        })
+        // Elsewhere (Linux client decorations) it is an ordinary button: take
+        // the press so the title bar does not start moving the window from
+        // under it.
+        .when(cfg!(target_os = "linux"), |el| {
+            el.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(window, cx);
+            })
+        })
+        .child(gpui_kit::component::Icon::new(icon).small())
+}
 
 /// The payload carried while a tab is dragged along the strip: the dragged
 /// tab's entity id (and its label, for the drag preview).
@@ -2832,6 +2997,8 @@ impl Render for App {
         // Auto-scrolling to new messages pauses while Option or Cmd is held
         // down: while held the scroller updates are held back, and they are
         // applied (resuming tail following) once the modifier is released.
+        // `on_modifiers_changed` below re-renders the app as the modifier is
+        // pressed and released, so this sees each change.
         let modifiers_held = {
             let m = window.modifiers();
             match config::settings().pause_scroll_modifier.as_str() {
@@ -2842,35 +3009,9 @@ impl Render for App {
             }
         };
         chat::set_autoscroll_suppressed(modifiers_held);
-        if modifiers_held {
-            if !chat::autoscroll_poll_active() {
-                chat::set_autoscroll_poll_active(true);
-                // Re-render while the modifier is held so its release is
-                // noticed (releasing a modifier alone produces no state
-                // change that would trigger a render).
-                cx.spawn(async move |weak, cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(120))
-                            .await;
-                        if !chat::autoscroll_poll_active() {
-                            break;
-                        }
-                        cx.update(|cx| {
-                            if let Some(app) = weak.upgrade() {
-                                app.update(cx, |this, cx| this.changed(cx));
-                            }
-                        });
-                    }
-                })
-                .detach();
-            }
-        } else {
-            chat::set_autoscroll_poll_active(false);
-            if self.tabs.iter().any(|tab| tab.read(cx).scroller_stale()) {
-                for tab in self.tabs.clone() {
-                    tab.update(cx, |tab, cx| tab.flush_scroller(cx));
-                }
+        if !modifiers_held && self.tabs.iter().any(|tab| tab.read(cx).scroller_stale()) {
+            for tab in self.tabs.clone() {
+                tab.update(cx, |tab, cx| tab.flush_scroller(cx));
             }
         }
         let colors = cx.theme().colors;
@@ -2904,6 +3045,13 @@ impl Render for App {
         let mut root = v_flex()
             .id("app-root")
             .key_context(crate::settings::APP_KEY_CONTEXT)
+            .on_modifiers_changed(cx.listener(|this, _: &ModifiersChangedEvent, _window, cx| {
+                // Re-render so the auto-scroll pause (read from the
+                // window's modifiers in `render`) follows the modifier
+                // being pressed and released. A modifier press alone
+                // changes no app state, so nothing else would trigger it.
+                this.changed(cx);
+            }))
             .relative()
             .size_full()
             .text_color(colors.foreground)
@@ -2932,6 +3080,12 @@ impl Render for App {
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, window, _cx| {
+                // Windows moves the window natively from the caption hit-test
+                // (`WindowControlArea::Drag`), so only the other platforms use
+                // the manual move below.
+                if cfg!(target_os = "windows") {
+                    return;
+                }
                 // Controls (tabs, buttons) consume their press first.
                 this.titlebar_should_move =
                     event.position.y <= px(tab_bar_height.get()) && !window.default_prevented();
@@ -2989,6 +3143,9 @@ impl Render for App {
                 }
                 if event.pressed_button != Some(MouseButton::Left) {
                     this.titlebar_should_move = false;
+                    return;
+                }
+                if cfg!(target_os = "windows") {
                     return;
                 }
                 if this.titlebar_should_move {
@@ -3280,7 +3437,7 @@ impl App {
                                     // dragged tab to the end of the strip.
                                     .suffix(div())
                                     .last_empty_space(
-                                        div()
+                                        window_drag_area()
                                             .id("tab-strip-tail")
                                             .self_stretch()
                                             .flex_grow_1()
@@ -3321,6 +3478,7 @@ impl App {
                     .pr(px(4.0))
                     .child(self.render_title_suffix(cx)),
             )
+            .child(WindowCaptionButtons)
             // Picks the tab whose recorded span contains the pointer. Leaving
             // the bar is handled on the root (see `on_mouse_move` below): a
             // mouse-move only reaches this handler while the pointer is over
@@ -3516,7 +3674,12 @@ impl App {
                             .gap_1()
                             .pl(px(8.0))
                             .pr(px(4.0))
-                            .child(self.render_title_suffix(cx)),
+                            // The empty part of the row moves the window.
+                            .when(cfg!(target_os = "windows"), |el| {
+                                el.child(window_drag_area().flex_1().h_full())
+                            })
+                            .child(self.render_title_suffix(cx))
+                            .child(WindowCaptionButtons),
                     )
                     // The wrapping tab pills.
                     .child(div().w_full().px_2().pb_1().child(row)),
@@ -3543,7 +3706,8 @@ impl App {
                 height.set(f32::from(bounds.size.height));
             })
             .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
-            .child(div().flex_1().h_full())
+            // The empty left side moves the window.
+            .child(window_drag_area().flex_1().h_full())
             .child(
                 h_flex()
                     .h_full()
@@ -3553,6 +3717,7 @@ impl App {
                     .pr(px(4.0))
                     .child(self.render_title_suffix(cx)),
             )
+            .child(WindowCaptionButtons)
             .into_any_element()
     }
 
@@ -4039,7 +4204,7 @@ impl App {
                             }
                         })
                         .child(
-                            gpui::img(crate::emotes::image_source(&thumb, cx))
+                            gpui::img(crate::image_cache::image_source(&thumb, cx))
                                 .w(px(128.0))
                                 .h(px(72.0))
                                 .flex_none()
@@ -4301,7 +4466,17 @@ impl App {
             .map(|t| {
                 let lines = tab_entity.read(cx).thread_lines(&t.thread_id);
                 ThreadView {
-                    rows: Rc::new(lines.into_iter().map(LineRow::from).collect()),
+                    rows: Rc::new(
+                        lines
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, line)| {
+                                let mut row = LineRow::from(line);
+                                row.stream_ix = THREAD_ROW_OFFSET + ix;
+                                row
+                            })
+                            .collect(),
+                    ),
                     scroll: t.scroll.clone(),
                 }
             });
@@ -4482,7 +4657,7 @@ fn render_input_token(
     ) -> gpui::Stateful<gpui::Img> {
         // Explicit size: the box is exactly one line tall (the token slot),
         // sized from the emote's aspect ratio, so the image never exceeds it.
-        gpui::img(crate::emotes::image_source(&image.url, cx))
+        gpui::img(crate::image_cache::image_source(&image.url, cx))
             .id(id)
             .w(px(image.width))
             .h(px(image.height))
@@ -4551,7 +4726,7 @@ fn render_clip_card(
     let muted_color = readable_on(colors.muted_foreground, card_bg);
     let (w, h) = crate::preview::CLIP_THUMBNAIL_SIZE;
     let thumbnail = crate::chatline::LineItem::Atom {
-        source: crate::emotes::image_source(&clip.thumbnail_url, cx),
+        source: crate::image_cache::image_source(&clip.thumbnail_url, cx),
         width: px(w),
         height: px(h),
         overlay: false,
@@ -4578,31 +4753,29 @@ fn render_clip_card(
             )
         });
     h_flex()
-        .pt(px(2.0))
-        .gap_2()
         .items_start()
-        .p_1p5()
+        .p_2()
         .bg(card_bg)
         .rounded(cx.theme().radius_lg)
         .child(
-            div().rounded(cx.theme().radius).overflow_hidden().child(
-                crate::chatline::ChatLine::new(("chat-clip-thumb", ix), vec![thumbnail])
-                    .external_emotes(external_emotes),
-            ),
+            crate::chatline::ChatLine::new(("chat-clip-thumb", ix), vec![thumbnail])
+                .external_emotes(external_emotes),
         )
         .child(
             v_flex()
+                .gap(px(0.))
                 .text_sm()
                 .text_color(text_color)
-                .gap(px(2.0))
                 .child(
                     div()
+                        .line_height(relative(1.5))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child(clip.title.clone()),
                 )
-                .child(meta)
+                .child(meta.line_height(relative(1.5)))
                 .child(
                     div()
+                        .line_height(relative(1.5))
                         .text_color(muted_color)
                         .child(format!("Clipped {date} by {} – {views}", clip.creator)),
                 ),
@@ -4801,9 +4974,15 @@ fn render_message_list(
                     let _ = crate::theme::revision(cx).read(cx);
                     rows.get(ix)
                         .map(|row| {
+                            // Key the row by its stable stream index, not the
+                            // list position: trimming the oldest lines shifts
+                            // every position by one, which would move the
+                            // hovered-row highlight and row ids to the wrong
+                            // message.
+                            let row_ix = row.stream_ix;
                             render_line(
-                                ix,
-                                hovered_row == Some(ix),
+                                row_ix,
+                                hovered_row == Some(row_ix),
                                 row,
                                 &user_colors,
                                 styles.alt_bg,
@@ -5730,6 +5909,12 @@ struct LineRow {
     announcement: Option<String>,
     /// Set when the line is a message held by AutoMod for review.
     automod: Option<chat::AutoModInfo>,
+    /// Position of the line in its list, stable while older lines are trimmed
+    /// off the front (the chat transcript numbers from `ChatTab::line_base`):
+    /// the alternating row background's stripe, the hovered-row match and the
+    /// row's element ids all key off it, so a row keeps its background and its
+    /// hovered state as the list shifts under it.
+    stream_ix: usize,
 }
 
 impl From<crate::chat::Line> for LineRow {
@@ -5753,9 +5938,14 @@ impl From<crate::chat::Line> for LineRow {
             action: l.action,
             announcement: l.announcement,
             automod: l.automod,
+            stream_ix: 0,
         }
     }
 }
+
+/// Thread-panel row indices are offset so they do not collide with the chat
+/// list's stream indices.
+const THREAD_ROW_OFFSET: usize = 1_000_000;
 
 /// The popup panel showing a reply thread's messages.
 #[allow(clippy::too_many_arguments)]
@@ -5778,14 +5968,11 @@ fn render_thread_panel(
 ) -> AnyElement {
     let on_close_btn = on_close.clone();
     let scroll = thread.scroll.clone();
-    // Row element ids are offset so they do not collide with the chat list's.
-    const THREAD_ROW_OFFSET: usize = 1_000_000;
     let rows: Vec<AnyElement> = thread
         .rows
         .iter()
-        .enumerate()
-        .map(|(ix, row)| {
-            let row_ix = ix + THREAD_ROW_OFFSET;
+        .map(|row| {
+            let row_ix = row.stream_ix;
             let no_automod: AutoModActionFn = Rc::new(|_, _, _, _| {});
             render_line(
                 row_ix,
@@ -5995,7 +6182,7 @@ fn line_items(
     }
     for url in &row.badges {
         items.push(LineItem::Atom {
-            source: crate::emotes::image_source(url, cx),
+            source: crate::image_cache::image_source(url, cx),
             width: px(18.0),
             height: px(18.0),
             overlay: false,
@@ -6230,7 +6417,7 @@ fn push_fragments(
                     name.clone()
                 };
                 items.push(LineItem::Atom {
-                    source: crate::emotes::image_source(url, cx),
+                    source: crate::image_cache::image_source(url, cx),
                     width: px(w),
                     height: px(h),
                     overlay: *zero_width,
@@ -6254,7 +6441,8 @@ struct RowStyle {
     tint: Option<Hsla>,
     /// The plain alternating background (when `alternating_rows` is on).
     alt_bg: Hsla,
-    /// Whether this row is an odd index and gets the alternating background.
+    /// Whether this row is on an odd stripe and gets the alternating
+    /// background.
     alternate: bool,
     announcement_color: Option<Hsla>,
     link_color: Hsla,
@@ -6277,7 +6465,6 @@ struct LineCtx<'a> {
 /// The row background: announcement tint wins, then AutoMod, then our own
 /// message, first-time chatter, mentions and finally the alternating row.
 fn row_style(
-    ix: usize,
     row: &LineRow,
     alt_bg: Hsla,
     border_color: Hsla,
@@ -6326,7 +6513,7 @@ fn row_style(
         row_bg,
         tint,
         alt_bg,
-        alternate: alternating && ix % 2 == 1 && tint.is_none(),
+        alternate: alternating && row.stream_ix % 2 == 1 && tint.is_none(),
         announcement_color,
         link_color,
         border_color,
@@ -6537,7 +6724,7 @@ fn message_body(
             let (w, h) = crate::preview::preview_size(&url, cx)?;
             Some((
                 crate::chatline::LineItem::Atom {
-                    source: crate::emotes::image_source(&url, cx),
+                    source: crate::image_cache::image_source(&url, cx),
                     width: px(w),
                     height: px(h),
                     overlay: false,
@@ -6689,7 +6876,7 @@ fn render_line(
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
     let muted_color = cx.theme().colors.muted_foreground;
-    let style = row_style(ix, row, alt_bg, border_color, link_color, cx);
+    let style = row_style(row, alt_bg, border_color, link_color, cx);
     let ctx = LineCtx {
         user_colors,
         on_reply,

@@ -282,5 +282,105 @@ fn set_dock_icon() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Sets the window icon of the running app from the ICO embedded in the
+/// binary, so the icon also shows when the app is launched as a plain
+/// executable (e.g. `cargo run`) rather than from an installed bundle.
+#[cfg(target_os = "windows")]
+fn set_dock_icon() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, EnumWindows, GetWindowThreadProcessId, HICON, ICON_BIG,
+        ICON_SMALL, ICON_SMALL2, LR_DEFAULTCOLOR, LookupIconIdFromDirectoryEx, SendMessageW,
+        WM_SETICON,
+    };
+    use windows_sys::core::BOOL;
+
+    /// `assets/AppIcon.ico`: an ICONDIR header followed by ICONDIRENTRY rows.
+    const ICO: &[u8] = include_bytes!("../assets/AppIcon.ico");
+    const ENTRY_SIZE: usize = 16;
+
+    /// Creates the icon image from `ICO` whose size is closest to `size`x`size`.
+    unsafe fn icon(size: i32) -> HICON {
+        let count = u16::from_le_bytes([ICO[4], ICO[5]]) as usize;
+        let dir = &ICO[6..6 + count * ENTRY_SIZE];
+        // SAFETY: `dir` is the ICONDIRENTRY array that follows the ICONDIR.
+        let id = unsafe {
+            LookupIconIdFromDirectoryEx(dir.as_ptr().cast(), 1, size, size, LR_DEFAULTCOLOR)
+        };
+        // For a file-backed ICO the id is the 1-based index of the chosen entry.
+        let Some(entry) = (id > 0)
+            .then(|| (id as usize).checked_sub(1))
+            .flatten()
+            .and_then(|i| dir.get(i * ENTRY_SIZE..(i + 1) * ENTRY_SIZE))
+        else {
+            return std::ptr::null_mut();
+        };
+        let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+        let Some(bits) = offset.checked_add(len).and_then(|end| ICO.get(offset..end)) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: `bits` is a complete icon image (BITMAPINFOHEADER + XOR mask).
+        unsafe {
+            CreateIconFromResourceEx(
+                bits.as_ptr(),
+                len as u32,
+                1,
+                0x0003_0000,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )
+        }
+    }
+
+    struct Ctx {
+        pid: u32,
+        small: HICON,
+        big: HICON,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the `&mut Ctx` passed to EnumWindows below.
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        let mut pid = 0u32;
+        // SAFETY: `hwnd` is a live window.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == ctx.pid {
+            for (kind, hicon) in [
+                (ICON_SMALL as usize, ctx.small),
+                (ICON_SMALL2 as usize, ctx.small),
+                (ICON_BIG as usize, ctx.big),
+            ] {
+                // SAFETY: the icons live for the lifetime of the process and
+                // are owned by `hwnd` from here on.
+                unsafe {
+                    SendMessageW(hwnd, WM_SETICON, kind, hicon as LPARAM);
+                }
+            }
+        }
+        1
+    }
+
+    let mut ctx = Ctx {
+        // SAFETY: plain Win32 query.
+        pid: unsafe { GetCurrentProcessId() },
+        // SAFETY: see `icon`.
+        small: unsafe { icon(16) },
+        // SAFETY: see `icon`.
+        big: unsafe { icon(32) },
+    };
+    if ctx.small.is_null() && ctx.big.is_null() {
+        return;
+    }
+    // SAFETY: `enum_proc` only touches `ctx` during this call.
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut ctx as *mut Ctx as LPARAM);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn set_dock_icon() {}

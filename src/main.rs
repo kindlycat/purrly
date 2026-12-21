@@ -70,11 +70,18 @@ gpui_kit::assets::icon_assets!(
     ]
 );
 
+/// The app icon (also the source for the macOS Dock icon), embedded so the UI
+/// can draw it regardless of the working directory or install location.
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
 #[derive(Clone, Copy, Debug, Default)]
 struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if path == "icon.png" {
+            return Ok(Some(std::borrow::Cow::Borrowed(APP_ICON_PNG)));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -84,6 +91,7 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
         let mut paths = gpui_kit::assets::Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
+        paths.push("icon.png".into());
         paths.sort();
         paths.dedup();
         Ok(paths)
@@ -262,7 +270,6 @@ fn set_dock_icon() {
             unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
         unsafe { f(obj, s, bytes, len) }
     }
-    static PNG: &[u8] = include_bytes!("../assets/icon.png");
     unsafe {
         let app = send0(class("NSApplication"), sel("sharedApplication"));
         if app.is_null() {
@@ -271,8 +278,8 @@ fn set_dock_icon() {
         let data = send_bytes(
             class("NSData"),
             sel("dataWithBytes:length:"),
-            PNG.as_ptr() as *const c_void,
-            PNG.len(),
+            APP_ICON_PNG.as_ptr() as *const c_void,
+            APP_ICON_PNG.len(),
         );
         let image = send0(class("NSImage"), sel("alloc"));
         let image = send1(image, sel("initWithData:"), data);
@@ -282,58 +289,26 @@ fn set_dock_icon() {
     }
 }
 
-/// Sets the window icon of the running app from the ICO embedded in the
-/// binary, so the icon also shows when the app is launched as a plain
-/// executable (e.g. `cargo run`) rather than from an installed bundle.
+/// Sets the window icon of every top-level window of this process from the
+/// icon resource (`assets/purrly.rc`) embedded by `build.rs`.
+///
+/// gpui loads resource `#1` for its window class, but the icon is only a
+/// fallback when the window has no `WM_SETICON` icon of its own (which is the
+/// case for the taskbar button and Alt-Tab); set it explicitly so those match
+/// the exe icon.
 #[cfg(target_os = "windows")]
 fn set_dock_icon() {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconFromResourceEx, EnumWindows, GetWindowThreadProcessId, HICON, ICON_BIG,
-        ICON_SMALL, ICON_SMALL2, LR_DEFAULTCOLOR, LookupIconIdFromDirectoryEx, SendMessageW,
-        WM_SETICON,
+        EnumWindows, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2,
+        IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SendMessageW, WM_SETICON,
     };
-    use windows_sys::core::BOOL;
+    use windows_sys::core::{BOOL, PCWSTR};
 
-    /// `assets/AppIcon.ico`: an ICONDIR header followed by ICONDIRENTRY rows.
-    const ICO: &[u8] = include_bytes!("../assets/AppIcon.ico");
-    const ENTRY_SIZE: usize = 16;
-
-    /// Creates the icon image from `ICO` whose size is closest to `size`x`size`.
-    unsafe fn icon(size: i32) -> HICON {
-        let count = u16::from_le_bytes([ICO[4], ICO[5]]) as usize;
-        let dir = &ICO[6..6 + count * ENTRY_SIZE];
-        // SAFETY: `dir` is the ICONDIRENTRY array that follows the ICONDIR.
-        let id = unsafe {
-            LookupIconIdFromDirectoryEx(dir.as_ptr().cast(), 1, size, size, LR_DEFAULTCOLOR)
-        };
-        // For a file-backed ICO the id is the 1-based index of the chosen entry.
-        let Some(entry) = (id > 0)
-            .then(|| (id as usize).checked_sub(1))
-            .flatten()
-            .and_then(|i| dir.get(i * ENTRY_SIZE..(i + 1) * ENTRY_SIZE))
-        else {
-            return std::ptr::null_mut();
-        };
-        let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
-        let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
-        let Some(bits) = offset.checked_add(len).and_then(|end| ICO.get(offset..end)) else {
-            return std::ptr::null_mut();
-        };
-        // SAFETY: `bits` is a complete icon image (BITMAPINFOHEADER + XOR mask).
-        unsafe {
-            CreateIconFromResourceEx(
-                bits.as_ptr(),
-                len as u32,
-                1,
-                0x0003_0000,
-                size,
-                size,
-                LR_DEFAULTCOLOR,
-            )
-        }
-    }
+    // `IDI_ICON1` from `assets/purrly.rc`, as a `MAKEINTRESOURCEW` pointer.
+    const IDI_APP_ICON: PCWSTR = 1 as PCWSTR;
 
     struct Ctx {
         pid: u32,
@@ -355,6 +330,11 @@ fn set_dock_icon() {
                 (ICON_SMALL2 as usize, ctx.small),
                 (ICON_BIG as usize, ctx.big),
             ] {
+                // Skip missing sizes instead of clearing the icon gpui may
+                // have set from the window class.
+                if hicon.is_null() {
+                    continue;
+                }
                 // SAFETY: the icons live for the lifetime of the process and
                 // are owned by `hwnd` from here on.
                 unsafe {
@@ -365,17 +345,19 @@ fn set_dock_icon() {
         1
     }
 
+    let pid = unsafe { GetCurrentProcessId() };
+    // Load the icon from the resource embedded by build.rs (the same one
+    // Explorer shows for purrly.exe). `LoadImageW` picks the closest size from
+    // the ICO group, so the 16/32 px frames are used for the caption buttons
+    // and taskbar.
+    let hmodule = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let small = unsafe { LoadImageW(hmodule, IDI_APP_ICON, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) };
+    let big = unsafe { LoadImageW(hmodule, IDI_APP_ICON, IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR) };
     let mut ctx = Ctx {
-        // SAFETY: plain Win32 query.
-        pid: unsafe { GetCurrentProcessId() },
-        // SAFETY: see `icon`.
-        small: unsafe { icon(16) },
-        // SAFETY: see `icon`.
-        big: unsafe { icon(32) },
+        pid,
+        small: small as HICON,
+        big: big as HICON,
     };
-    if ctx.small.is_null() && ctx.big.is_null() {
-        return;
-    }
     // SAFETY: `enum_proc` only touches `ctx` during this call.
     unsafe {
         EnumWindows(Some(enum_proc), &mut ctx as *mut Ctx as LPARAM);

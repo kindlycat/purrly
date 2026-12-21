@@ -2711,6 +2711,27 @@ pub(crate) fn window_drag_area() -> Div {
 #[derive(Clone, Copy, IntoElement)]
 pub(crate) struct WindowCaptionButtons;
 
+impl WindowCaptionButtons {
+    /// Whether this platform draws the caption buttons at all.
+    fn visible(window: &Window) -> bool {
+        if cfg!(target_os = "macos") {
+            false
+        } else if cfg!(target_os = "linux") {
+            matches!(window.window_decorations(), Decorations::Client { .. })
+        } else {
+            true
+        }
+    }
+}
+
+// Width of the caption-button overlay drawn at the top-right of the main
+// window, measured as it is painted. The title bars inside the cached body
+// reserve this much room on their right edge. Zero when the platform hides
+// the buttons (macOS traffic lights, Linux server-side decorations).
+thread_local! {
+    static WINDOW_CAPTION_INSET: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
 impl RenderOnce for WindowCaptionButtons {
     fn render(self, window: &mut Window, cx: &mut gpui_kit::App) -> impl IntoElement {
         let theme = cx.theme();
@@ -2720,14 +2741,7 @@ impl RenderOnce for WindowCaptionButtons {
         // system title bar. On Linux the window manager may still draw its
         // own (server-side decorations, e.g. without a compositor), in which
         // case our buttons would double it up.
-        let show = if cfg!(target_os = "macos") {
-            false
-        } else if cfg!(target_os = "linux") {
-            matches!(window.window_decorations(), Decorations::Client { .. })
-        } else {
-            true
-        };
-        if !show {
+        if !Self::visible(window) {
             return div().into_any_element();
         }
         let normal = CaptionColors {
@@ -3160,6 +3174,25 @@ impl Render for App {
             }),
         )
         .child(body.cached(StyleRefinement::default().size_full()))
+        // The caption buttons are drawn outside the cached body: when the
+        // body is reused from the previous frame, the control hitboxes it
+        // painted would not be recorded for the new frame, and Windows's
+        // caption hit-test (which asks for the hitbox under the pointer at
+        // `WM_NCHITTEST`) would stop finding the buttons. Keeping them in
+        // the always-built window root keeps their hitboxes fresh every
+        // frame.
+        .child(
+            h_flex()
+                .absolute()
+                .top_0()
+                .right_0()
+                .h(px(TITLEBAR_HEIGHT))
+                .items_center()
+                .on_prepaint(move |bounds, _, _| {
+                    WINDOW_CAPTION_INSET.with(|inset| inset.set(f32::from(bounds.size.width)));
+                })
+                .child(WindowCaptionButtons),
+        )
         .child(overlay)
         .children(popups)
     }
@@ -3480,9 +3513,13 @@ impl App {
                     .gap_1()
                     .pl(px(8.0))
                     .pr(px(4.0))
+                    // Leave room for the caption buttons, which the window
+                    // draws over the title bar (see `App::render`).
+                    .when(self.caption_buttons_inset() > 0., |el| {
+                        el.pr(px(4.0 + self.caption_buttons_inset()))
+                    })
                     .child(self.render_title_suffix(cx)),
             )
-            .child(WindowCaptionButtons)
             // Picks the tab whose recorded span contains the pointer. Leaving
             // the bar is handled on the root (see `on_mouse_move` below): a
             // mouse-move only reaches this handler while the pointer is over
@@ -3678,12 +3715,17 @@ impl App {
                             .gap_1()
                             .pl(px(8.0))
                             .pr(px(4.0))
+                            // Leave room for the caption buttons, which the
+                            // window draws over the title bar (see
+                            // `App::render`).
+                            .when(self.caption_buttons_inset() > 0., |el| {
+                                el.pr(px(4.0 + self.caption_buttons_inset()))
+                            })
                             // The empty part of the row moves the window.
                             .when(cfg!(target_os = "windows"), |el| {
                                 el.child(window_drag_area().flex_1().h_full())
                             })
-                            .child(self.render_title_suffix(cx))
-                            .child(WindowCaptionButtons),
+                            .child(self.render_title_suffix(cx)),
                     )
                     // The wrapping tab pills.
                     .child(div().w_full().px_2().pb_1().child(row)),
@@ -3719,9 +3761,13 @@ impl App {
                     .gap_1()
                     .pl(px(8.0))
                     .pr(px(4.0))
+                    // Leave room for the caption buttons, which the window
+                    // draws over the top bar (see `App::render`).
+                    .when(self.caption_buttons_inset() > 0., |el| {
+                        el.pr(px(4.0 + self.caption_buttons_inset()))
+                    })
                     .child(self.render_title_suffix(cx)),
             )
-            .child(WindowCaptionButtons)
             .into_any_element()
     }
 
@@ -3917,6 +3963,13 @@ impl App {
             .child(scroll_area)
             .child(handle)
             .into_any_element()
+    }
+
+    /// The width the caption buttons take out of the title bar's right edge.
+    /// The buttons are drawn by the window root as an overlay (see
+    /// `App::render`), so the title bars reserve room for them with this.
+    fn caption_buttons_inset(&self) -> f32 {
+        WINDOW_CAPTION_INSET.with(|inset| inset.get())
     }
 
     /// Renders the trailing controls of the title bar: auth notices, the

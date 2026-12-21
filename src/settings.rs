@@ -798,11 +798,11 @@ impl SettingsWindow {
             .gap_4()
             .items_center()
             .child(
-                gpui::img(gpui::ImageSource::from(
-                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png"),
-                ))
-                .w(px(128.0))
-                .h(px(128.0)),
+                // Embedded in the binary (see `AppAssets`), not read from the
+                // checkout: an installed build has no `assets/` directory.
+                gpui::img(gpui::ImageSource::from("icon.png"))
+                    .w(px(128.0))
+                    .h(px(128.0)),
             )
             .child(
                 div()
@@ -972,24 +972,27 @@ impl Render for SettingsWindow {
             Section::About => self.render_about(cx),
         };
         let titlebar = h_flex()
+            .relative()
             .w_full()
             .h(px(TITLEBAR_HEIGHT))
             .items_center()
+            .justify_center()
             .bg(colors.tab_bar)
             .border_b_1()
             .border_color(colors.border)
-            // Room for the macOS traffic lights, which float over the bar.
-            .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
-            // The label and the empty space beside it move the window on
-            // Windows (a control area under the caption buttons would win the
+            // The label is centred in the bar and moves the window on Windows
+            // (a control area under the caption buttons would win the
             // hit-test over them).
             .child(
                 crate::app::window_drag_area()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
                     .flex()
-                    .flex_1()
-                    .h_full()
                     .items_center()
-                    .gap_2()
+                    .justify_center()
                     .child(
                         div()
                             .text_sm()

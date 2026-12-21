@@ -7,6 +7,7 @@
 use std::path::Path;
 
 fn main() {
+    embed_windows_resources();
     println!("cargo:rerun-if-changed=.env");
     println!("cargo:rerun-if-env-changed=PURRLY_CLIENT_ID");
 
@@ -33,3 +34,18 @@ fn main() {
 
     println!("cargo:rustc-env=PURRLY_CLIENT_ID={value}");
 }
+
+/// Embeds `assets/purrly.rc` (the exe icon and version info) into the Windows
+/// binary. Compiled only when targeting Windows, so the crate still builds on
+/// macOS/Linux hosts without a resource compiler.
+#[cfg(target_os = "windows")]
+fn embed_windows_resources() {
+    println!("cargo:rerun-if-changed=assets/purrly.rc");
+    println!("cargo:rerun-if-changed=assets/AppIcon.ico");
+    embed_resource::compile("assets/purrly.rc", embed_resource::NONE)
+        .manifest_optional()
+        .unwrap();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn embed_windows_resources() {}

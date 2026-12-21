@@ -91,8 +91,20 @@ jobs:
           # but dpkg forbids hyphenated versions and the NSIS bump rejects a
           # non-numeric prerelease, so pack the base version; the archive
           # filename (and the tag) still carries the prerelease.
+          #
+          # cargo-packager has no --version flag, so inject the version into a
+          # generated config that inherits everything else from Packager.toml.
+          # It is written in the repo root so relative paths (binaries, icons)
+          # still resolve correctly.
           pack_version="${version%%-*}"
-          cargo packager --release --target ${{ matrix.target }} --formats "$formats" --version "$pack_version"
+          {
+            echo "version = \"${pack_version}\""
+            cat Packager.toml
+          } > Packager.ci.toml
+          cargo packager --release --target ${{ matrix.target }} --formats "$formats" \
+            --config Packager.ci.toml --binaries-dir "target/${{ matrix.target }}/release"
+          rm -f Packager.ci.toml
+          ls -la dist/
 
           # Normalise names to Purrly-v<version>-<label>.<ext> and add checksums.
           shopt -s nullglob

@@ -4,6 +4,12 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      os:
+        description: "OS to build"
+        type: choice
+        options: [all, macos, linux, windows]
+        default: all
 
 permissions:
   contents: read
@@ -17,20 +23,29 @@ env:
   PACKAGER_VERSION: "0.11.8"
 
 jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          SELECTED: ${{ inputs.os || 'all' }}
+        run: |
+          all='[
+            {"os":"macos-latest","target":"aarch64-apple-darwin","label":"macos-arm64"},
+            {"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","label":"linux-x64"},
+            {"os":"windows-latest","target":"x86_64-pc-windows-msvc","label":"windows-x64"}
+          ]'
+          picked=$(jq -c --arg s "$SELECTED" '[.[] | select($s == "all" or (.label | startswith($s)))]' <<<"$all")
+          echo "matrix=$picked" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: setup
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            label: macos-arm64
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            label: linux-x64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            label: windows-x64
+        include: ${{ fromJSON(needs.setup.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

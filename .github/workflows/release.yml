@@ -109,6 +109,18 @@ jobs:
             echo "binariesDir = \"target/${{ matrix.target }}/release\""
             cat Packager.toml
           } > Packager.ci.toml
+          # cargo-packager downloads AppRun-x86_64 with mode 0764, which `cp`
+          # then masks to 0744; appimagetool rejects AppRun unless it is 0755.
+          # Pre-seed the tool cache with the right mode so the download is skipped.
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            tools="$HOME/.cache/.cargo-packager/AppImage"
+            mkdir -p "$tools"
+            if [ ! -f "$tools/AppRun-x86_64" ]; then
+              curl -fsSL https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64 \
+                -o "$tools/AppRun-x86_64" || rm -f "$tools/AppRun-x86_64"
+            fi
+            if [ -f "$tools/AppRun-x86_64" ]; then chmod 0755 "$tools/AppRun-x86_64"; fi
+          fi
           cargo packager --release --target ${{ matrix.target }} --formats "$formats" \
             --config Packager.ci.toml
           rm -f Packager.ci.toml

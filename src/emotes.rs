@@ -479,8 +479,49 @@ async fn download_to(http: &Arc<dyn HttpClient>, url: &str, path: &PathBuf) -> R
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    remember_image_dims(url, &bytes);
     std::fs::write(path, bytes)?;
     Ok(())
+}
+
+/// Pixel size of an emote image, keyed by its URL. Filled when an image is
+/// downloaded and, for images already on disk, decoded on first lookup.
+/// Twitch's API does not send emote dimensions (third-party sets do), so
+/// this is how they get an aspect ratio for display.
+fn image_dims_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u32, u32)>> {
+    static DIMS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (u32, u32)>>,
+    > = std::sync::OnceLock::new();
+    DIMS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Reads the dimensions out of encoded image bytes (PNG, GIF, WebP, JPEG).
+fn remember_image_dims(url: &str, bytes: &[u8]) {
+    if let Some((w, h)) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+        && w > 0
+        && h > 0
+        && let Ok(mut map) = image_dims_cache().lock()
+    {
+        map.insert(url.to_string(), (w, h));
+    }
+}
+
+/// The pixel size of the emote image at `url`: from the in-memory cache, or
+/// decoded from the on-disk image cache when it is there (which also caches
+/// the result). `None` while the image has not been downloaded yet.
+pub fn image_dims(url: &str) -> Option<(u32, u32)> {
+    if let Ok(map) = image_dims_cache().lock()
+        && let Some(dims) = map.get(url)
+    {
+        return Some(*dims);
+    }
+    let path = cached_image_path(url)?;
+    let bytes = std::fs::read(&path).ok()?;
+    remember_image_dims(url, &bytes);
+    image_dims_cache().lock().ok()?.get(url).copied()
 }
 
 /// Fetches the image at `url` and calls `loaded` with its raw bytes on the

@@ -102,9 +102,28 @@ pub struct EmoteRegistry {
 impl EmoteRegistry {
     pub fn insert_emotes(&mut self, emotes: Vec<Emote>) {
         for e in emotes {
+            // Twitch does not send emote dimensions; take the aspect ratio
+            // from the cached image when it is on disk (third-party sets
+            // carry their own, see `insert_third_party`).
+            if !self.dims.contains_key(&e.name)
+                && let Some(dims) = crate::emotes::image_dims(&e.images.url_2x)
+            {
+                self.dims.insert(e.name.clone(), dims);
+            }
             self.by_id.insert(e.id.clone(), e.clone());
             self.by_name.insert(e.name.clone(), e);
         }
+    }
+
+    /// The pixel size of emote `name`, for aspect-ratio scaling. Twitch
+    /// sends no dimensions, so those are read (once) from the cached image
+    /// file; `None` while the image has not been downloaded yet.
+    pub fn emote_dims(&self, name: &str) -> Option<(u32, u32)> {
+        if let Some(dims) = self.dims.get(name) {
+            return Some(*dims);
+        }
+        let url = &self.by_name.get(name)?.images.url_2x;
+        crate::emotes::image_dims(url)
     }
 
     /// Inserts third-party (7TV / BTTV / FFZ) emotes, keeping their source

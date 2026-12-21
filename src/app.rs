@@ -19,7 +19,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::list::{List, ListDelegate as _, ListState};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{StyledExt as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
@@ -384,19 +384,21 @@ impl App {
                     let this = entity.read(cx);
                     let tab = this.tabs.get(this.active)?.read(cx);
                     let emote = tab.registry.by_name.get(name)?;
-                    (
-                        emote.images.url_2x.clone(),
-                        tab.registry.dims.get(name).copied(),
-                    )
+                    (emote.images.url_2x.clone(), tab.registry.emote_dims(name))
                 };
                 if url.is_empty() {
                     return None;
                 }
                 let source = crate::emotes::image_source(&url, cx);
-                // 24px tall, keeping the emote's aspect ratio.
-                let height = px(24.0);
+                // Natural pixel height capped at 24px (keeping the aspect
+                // ratio), like the input and chat renderers.
+                let height_px = match dims {
+                    Some((_, h)) if h > 0 => (h as f32).min(24.0),
+                    _ => 24.0,
+                };
+                let height = px(height_px);
                 let width = match dims {
-                    Some((w, h)) if w > 0 && h > 0 => px(24.0 * w as f32 / h as f32),
+                    Some((w, h)) if w > 0 && h > 0 => px(height_px * w as f32 / h as f32),
                     _ => height,
                 };
                 Some((source, size(width, height)))
@@ -4053,7 +4055,6 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let colors = cx.theme().colors;
         let authorized = self.config.tokens.is_some();
         let tab_entity = tab_entity.clone();
         let thread = self
@@ -4084,54 +4085,31 @@ impl App {
             .hovered_row
             .filter(|(id, _)| *id == tab_entity.entity_id())
             .map(|(_, ix)| ix);
-        let _ = colors;
         let autocomplete_visible = authorized
             && self.message_input.focus_handle(cx).is_focused(window)
             && self.nick_list.read(cx).delegate().visible_count(cx) > 0;
         render_chat(
-            tab_entity,
-            &snapshot,
-            hovered_row,
-            &self.message_input,
-            &self.nick_list,
-            authorized,
-            thread,
-            archive,
-            pasta,
-            self.mod_popup.clone(),
-            &self.mod_popup_focus,
-            self.mod_timeout_input.clone(),
-            self.uploads_in_flight,
-            self.upload_error.clone(),
-            self.input_bounds.clone(),
-            autocomplete_visible,
+            ChatRenderArgs {
+                tab: tab_entity,
+                snapshot,
+                hovered_row,
+                message_input: self.message_input.clone(),
+                nick_list: self.nick_list.clone(),
+                authorized,
+                thread,
+                archive,
+                pasta,
+                mod_popup: self.mod_popup.clone(),
+                mod_popup_focus: self.mod_popup_focus.clone(),
+                mod_timeout_input: self.mod_timeout_input.clone(),
+                uploads_in_flight: self.uploads_in_flight,
+                upload_error: self.upload_error.clone(),
+                input_bounds: self.input_bounds.clone(),
+                autocomplete_visible,
+            },
             cx,
         )
         .into_any_element()
-    }
-}
-
-/// Opaque surface of the message box and its autocomplete list: the theme's
-/// input colour over the chat background, so it is always solid (the theme's
-/// input colour can carry alpha).
-fn composer_bg(cx: &gpui_kit::App) -> Hsla {
-    let theme = cx.theme();
-    // `blend` takes the overlay as the second argument; put the input colour
-    // on top of the opaque background and force the result opaque.
-    let bg = theme.background;
-    let fill = theme.input_background();
-    let blended = bg.blend(fill);
-    Hsla { a: 1.0, ..blended }
-}
-
-/// 1px border of the message box and its autocomplete list: a darkened
-/// version of the theme border, so the two fields read as outlined dark.
-fn composer_border(cx: &gpui_kit::App) -> Hsla {
-    let border = cx.theme().border;
-    Hsla {
-        l: (border.l - 0.12).max(0.0),
-        a: 1.0,
-        ..border
     }
 }
 
@@ -4188,14 +4166,21 @@ fn render_input_token(
         let this = app.read(cx);
         let tab = this.tabs.get(this.active)?.read(cx);
         let registry = &tab.registry;
-        let height = f32::from(line_height);
+        let line_height_f = f32::from(line_height);
         let emote_image = |name: &str| -> Option<EmoteImage> {
             let emote = registry.by_name.get(name)?;
             let url = emote.images.url_2x.clone();
             if url.is_empty() {
                 return None;
             }
-            let (w, h) = registry.dims.get(name).copied().unwrap_or((0, 0));
+            let (w, h) = registry.emote_dims(name).unwrap_or((0, 0));
+            // Natural pixel height, capped at the line height (smaller
+            // emotes are not upscaled), keeping the aspect ratio.
+            let height = if h > 0 {
+                (h as f32).min(line_height_f)
+            } else {
+                line_height_f
+            };
             let width = if w > 0 && h > 0 {
                 height * w as f32 / h as f32
             } else {
@@ -4260,6 +4245,8 @@ fn render_input_token(
         id: (&'static str, usize),
         cx: &mut gpui_kit::App,
     ) -> gpui::Stateful<gpui::Img> {
+        // Explicit size: the box is exactly one line tall (the token slot),
+        // sized from the emote's aspect ratio, so the image never exceeds it.
         gpui::img(crate::emotes::image_source(&image.url, cx))
             .id(id)
             .w(px(image.width))
@@ -4292,7 +4279,7 @@ fn render_input_token(
         .child(
             div()
                 .absolute()
-                .top(px(0.0))
+                .top(px((f32::from(line_height) - base.height).max(0.0)))
                 .left(lx(base.width))
                 // An element id is needed for animated emotes: GPUI keeps the
                 // current frame in the element's state across frames.
@@ -4384,800 +4371,789 @@ fn render_clip_card(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_chat(
+/// Everything `render_chat` needs to draw the chat view.
+struct ChatRenderArgs {
     tab: Entity<ChatTab>,
-    snapshot: &Rc<ChatSnapshot>,
+    snapshot: Rc<ChatSnapshot>,
     hovered_row: Option<usize>,
-    message_input: &Entity<TextareaState>,
-    nick_list: &Entity<ListState<NickDelegate<TextareaMode>>>,
+    message_input: Entity<TextareaState>,
+    nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
     authorized: bool,
     thread: Option<ThreadView>,
     archive: Option<ArchiveView>,
     pasta: Option<PastaView>,
     mod_popup: Option<ModPopup>,
-    mod_popup_focus: &FocusHandle,
+    mod_popup_focus: FocusHandle,
     mod_timeout_input: Option<Entity<InputState>>,
     uploads_in_flight: usize,
     upload_error: Option<String>,
-    // Bounds of the message box (measured each frame) and whether the
-    // autocomplete popup is showing for it.
+    /// Bounds of the message box (measured each frame).
     input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Whether the autocomplete popup is showing for the message box.
     autocomplete_visible: bool,
-    cx: &mut Context<App>,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    let colors = theme.colors;
-    let (status, scroller, reply_target) = {
-        let t = tab.read(cx);
-        (t.status.clone(), t.scroller.clone(), t.reply_target.clone())
-    };
-    let user_colors = snapshot.user_colors.clone();
+}
 
-    // Handlers used by the message rows (which are rendered with a plain
-    // `&mut App`): start a reply, open a reply thread.
-    let on_reply: OnReplyFn = {
-        let weak = cx.weak_entity();
-        Rc::new(move |target, window, cx| {
-            if let Some(app) = weak.upgrade() {
-                app.update(cx, |this, cx| this.start_reply(target, window, cx));
-            }
-        })
-    };
-    let on_thread: OnThreadFn = {
-        let weak = cx.weak_entity();
-        Rc::new(move |thread_id, _window, cx| {
-            if let Some(app) = weak.upgrade() {
-                app.update(cx, |this, cx| this.open_thread(thread_id, cx));
-            }
-        })
-    };
-    let on_copy_send: OnThreadFn = {
-        let weak = cx.weak_entity();
-        Rc::new(move |text, _window, cx| {
-            if let Some(app) = weak.upgrade() {
-                app.update(cx, |this, cx| this.copy_and_send(text, cx));
-            }
-        })
-    };
-    let tab_id = tab.entity_id();
-    let on_row_hover: OnRowHoverFn = {
-        let weak = cx.weak_entity();
-        Rc::new(move |ix, hovered, _window, cx| {
-            if let Some(app) = weak.upgrade() {
-                app.update(cx, |this, cx| this.set_row_hover(tab_id, ix, hovered, cx));
-            }
-        })
-    };
-    let on_mod_click: ModClickFn = {
-        let weak = cx.weak_entity();
-        Rc::new(move |target, position, window, cx| {
-            if let Some(app) = weak.upgrade() {
-                app.update(cx, |this, cx| {
-                    this.open_mod_popup(target, position, window, cx);
-                    if this.mod_popup.is_some() {
-                        // Focus the popup so Esc closes it.
-                        window.focus(&this.mod_popup_focus, cx);
-                    }
-                });
-            }
-        })
-    };
-    let on_automod: AutoModActionFn = {
-        let weak = cx.weak_entity();
-        Rc::new(move |msg_id, action, _window, cx| {
-            if let Some(app) = weak.upgrade() {
-                app.update(cx, |this, cx| this.automod_action(msg_id, action, cx));
-            }
-        })
-    };
-    let on_name_click: NameClickFn = {
-        let weak = cx.weak_entity();
-        Rc::new(move |login, window, cx| {
-            if let Some(app) = weak.upgrade() {
-                app.update(cx, |this, cx| this.insert_mention(login, window, cx));
-            }
-        })
-    };
+/// Row-level callbacks handed to the message scroller and the popups.
+struct ChatHandlers {
+    on_reply: OnReplyFn,
+    on_thread: OnThreadFn,
+    on_copy_send: OnThreadFn,
+    on_row_hover: OnRowHoverFn,
+    on_mod_click: ModClickFn,
+    on_automod: AutoModActionFn,
+    on_name_click: NameClickFn,
+}
 
-    // The rows snapshot (cached across frames until the tab changes).
-    let rows = snapshot.rows.clone();
-    // Slightly lighter background for every other message row.
-    let alt_bg = {
-        let mut c = colors.background;
-        c.l = (c.l + 0.04).min(1.0);
-        c
-    };
-    let border_color = colors.border;
-    let link_color = colors.link;
+impl ChatHandlers {
+    fn new(tab: Entity<ChatTab>, cx: &mut Context<App>) -> Self {
+        let tab_id = tab.entity_id();
+        let weak = cx.weak_entity();
+        let weak2 = cx.weak_entity();
+        let weak3 = cx.weak_entity();
+        let weak4 = cx.weak_entity();
+        let weak5 = cx.weak_entity();
+        let weak6 = cx.weak_entity();
+        let weak7 = cx.weak_entity();
+        Self {
+            on_reply: Rc::new(move |target, window, cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| this.start_reply(target, window, cx));
+                }
+            }),
+            on_thread: Rc::new(move |thread_id, _window, cx| {
+                if let Some(app) = weak2.upgrade() {
+                    app.update(cx, |this, cx| this.open_thread(thread_id, cx));
+                }
+            }),
+            on_copy_send: Rc::new(move |text, _window, cx| {
+                if let Some(app) = weak3.upgrade() {
+                    app.update(cx, |this, cx| this.copy_and_send(text, cx));
+                }
+            }),
+            on_row_hover: Rc::new(move |ix, hovered, _window, cx| {
+                if let Some(app) = weak4.upgrade() {
+                    app.update(cx, |this, cx| this.set_row_hover(tab_id, ix, hovered, cx));
+                }
+            }),
+            on_mod_click: Rc::new(move |target, position, window, cx| {
+                if let Some(app) = weak5.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.open_mod_popup(target, position, window, cx);
+                        if this.mod_popup.is_some() {
+                            // Focus the popup so Esc closes it.
+                            window.focus(&this.mod_popup_focus, cx);
+                        }
+                    });
+                }
+            }),
+            on_automod: Rc::new(move |msg_id, action, _window, cx| {
+                if let Some(app) = weak6.upgrade() {
+                    app.update(cx, |this, cx| this.automod_action(msg_id, action, cx));
+                }
+            }),
+            on_name_click: Rc::new(move |login, window, cx| {
+                if let Some(app) = weak7.upgrade() {
+                    app.update(cx, |this, cx| this.insert_mention(login, window, cx));
+                }
+            }),
+        }
+    }
+}
 
-    let has_mod_popup = mod_popup.is_some();
-    let has_reply_target = reply_target.is_some();
-    let has_archive = archive.is_some();
-    let has_thread = thread.is_some();
-    let has_pasta = pasta.is_some();
+/// Colours derived from the theme for the chat rows and panels.
+#[derive(Clone, Copy)]
+struct ChatRowStyles {
+    alt_bg: Hsla,
+    border: Hsla,
+    link: Hsla,
+}
+
+impl ChatRowStyles {
+    fn new(colors: gpui_kit::component::theme::ThemeColor) -> Self {
+        // Slightly lighter background for every other message row.
+        let mut alt_bg = colors.background;
+        alt_bg.l = (alt_bg.l + 0.04).min(1.0);
+        Self {
+            alt_bg,
+            border: colors.border,
+            link: colors.link,
+        }
+    }
+}
+
+fn render_chat(args: ChatRenderArgs, cx: &mut Context<App>) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    let (status, reply_target) = {
+        let t = args.tab.read(cx);
+        (t.status.clone(), t.reply_target.clone())
+    };
+    let handlers = ChatHandlers::new(args.tab.clone(), cx);
+    let styles = ChatRowStyles::new(colors);
+    let show_escape = args.mod_popup.is_some()
+        || args.archive.is_some()
+        || args.thread.is_some()
+        || args.pasta.is_some()
+        || reply_target.is_some();
+
     v_flex()
         .size_full()
         .relative()
-        // Esc closes the moderation popup, the mentions archive or the
-        // thread panel, or stops replying. This is the input's Escape action
-        // captured on the way down: the focused message input would
-        // otherwise handle (and stop) it first.
-        .when(
-            has_mod_popup || has_archive || has_thread || has_pasta || has_reply_target,
-            |el| {
-                let weak = cx.weak_entity();
-                el.capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| {
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |this, cx| {
-                            if this.mod_popup.is_some() {
-                                this.close_mod_popup(window, cx);
-                            } else if this.pasta.is_some() {
-                                this.close_pasta(cx);
-                            } else if this.archive.is_some() {
-                                this.close_archive(cx);
-                            } else if this.thread.is_some() {
-                                this.close_thread(cx);
-                            } else {
-                                this.cancel_reply(cx);
-                            }
-                        });
-                    }
+        .when(show_escape, |el| {
+            el.capture_action(
+                cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
+                    this.close_topmost_overlay(window, cx);
                     cx.stop_propagation();
-                })
+                }),
+            )
+        })
+        .when(!status.is_empty(), |el| {
+            el.child(render_chat_status(&status, colors))
+        })
+        .child(render_message_list(&args, &handlers, styles, cx))
+        .child(render_composer(&args, reply_target, colors, cx))
+        .when(args.autocomplete_visible, |el| {
+            el.child(render_autocomplete_popup(
+                args.nick_list.clone(),
+                args.input_bounds.clone(),
+                cx,
+            ))
+        })
+        .children(render_thread_overlay(
+            args.thread,
+            args.hovered_row,
+            &handlers,
+            styles,
+            colors,
+            args.snapshot.user_colors.clone(),
+            cx,
+        ))
+        .children(render_archive_overlay(args.archive, styles, colors, cx))
+        .children(render_pasta_overlay(args.pasta, colors, cx))
+        .children(render_mod_overlay(
+            args.mod_popup,
+            &args.mod_popup_focus,
+            args.mod_timeout_input.as_ref(),
+            colors,
+            cx,
+        ))
+}
+
+/// Esc: closes the topmost overlay, or cancels an active reply.
+impl App {
+    fn close_topmost_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mod_popup.is_some() {
+            self.close_mod_popup(window, cx);
+        } else if self.pasta.is_some() {
+            self.close_pasta(cx);
+        } else if self.archive.is_some() {
+            self.close_archive(cx);
+        } else if self.thread.is_some() {
+            self.close_thread(cx);
+        } else {
+            self.cancel_reply(cx);
+        }
+    }
+}
+
+fn render_chat_status(status: &str, colors: gpui_kit::component::theme::ThemeColor) -> AnyElement {
+    h_flex()
+        .px_4()
+        .py_1()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(status.to_string()),
+        )
+        .into_any_element()
+}
+
+/// The scrolling transcript of message rows.
+fn render_message_list(
+    args: &ChatRenderArgs,
+    handlers: &ChatHandlers,
+    styles: ChatRowStyles,
+    cx: &mut Context<App>,
+) -> impl IntoElement {
+    let settings = config::settings();
+    let scroller = args.tab.read(cx).scroller.clone();
+    let rows = args.snapshot.rows.clone();
+    let user_colors = args.snapshot.user_colors.clone();
+    let hovered_row = args.hovered_row;
+    let mut list = div().flex_1();
+    if let Some(family) = settings.font_family.clone() {
+        list = list.font_family(family);
+    }
+    list.text_size(px(settings.font_size)).child(
+        // The list's element id carries the theme revision: when theme
+        // colours change, a fresh id makes the list rebuild its rows
+        // instead of reusing the cached ones.
+        MessageScroller::new(
+            ElementId::Name(format!("chat-list-{}", crate::theme::revision_id()).into()),
+            scroller,
+            {
+                let on_reply = handlers.on_reply.clone();
+                let on_thread = handlers.on_thread.clone();
+                let on_copy_send = handlers.on_copy_send.clone();
+                let on_row_hover = handlers.on_row_hover.clone();
+                let on_mod_click = handlers.on_mod_click.clone();
+                let on_name_click = handlers.on_name_click.clone();
+                let on_automod = handlers.on_automod.clone();
+                move |ix, _window, cx| {
+                    // Read the theme-revision entity so the list's row
+                    // cache re-renders this row when theme colours change.
+                    let _ = crate::theme::revision(cx).read(cx);
+                    rows.get(ix)
+                        .map(|row| {
+                            render_line(
+                                ix,
+                                hovered_row == Some(ix),
+                                row,
+                                &user_colors,
+                                styles.alt_bg,
+                                styles.border,
+                                styles.link,
+                                &on_reply,
+                                &on_thread,
+                                &on_copy_send,
+                                &on_row_hover,
+                                &on_mod_click,
+                                &on_name_click,
+                                &on_automod,
+                                cx,
+                            )
+                        })
+                        .unwrap_or_else(|| div().into_any_element())
+                }
             },
         )
-        .when(!status.is_empty(), |el| {
-            el.child(
-                h_flex().px_4().py_1().gap_2().child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(status.clone()),
-                ),
-            )
-        })
-        .child({
-            let settings = config::settings();
-            let mut list = div().flex_1();
-            if let Some(family) = settings.font_family.clone() {
-                list = list.font_family(family);
-            }
-            list.text_size(px(settings.font_size)).child(
-                // The list's element id carries the theme revision: when theme
-                // colours change, a fresh id makes the list rebuild its rows
-                // instead of reusing the cached ones.
-                MessageScroller::new(
-                    ElementId::Name(format!("chat-list-{}", crate::theme::revision_id()).into()),
-                    scroller,
-                    {
-                        let on_reply = on_reply.clone();
-                        let on_thread = on_thread.clone();
-                        let on_copy_send = on_copy_send.clone();
-                        let on_row_hover = on_row_hover.clone();
-                        let on_mod_click = on_mod_click.clone();
-                        let on_name_click = on_name_click.clone();
-                        let on_automod = on_automod.clone();
-                        let user_colors = user_colors.clone();
-                        move |ix, _window, cx| {
-                            // Read the theme-revision entity so the list's row
-                            // cache re-renders this row when theme colours change.
-                            let _ = crate::theme::revision(cx).read(cx);
-                            rows.get(ix)
-                                .map(|row| {
-                                    render_line(
-                                        ix,
-                                        hovered_row == Some(ix),
-                                        row,
-                                        &user_colors,
-                                        alt_bg,
-                                        border_color,
-                                        link_color,
-                                        &on_reply,
-                                        &on_thread,
-                                        &on_copy_send,
-                                        &on_row_hover,
-                                        &on_mod_click,
-                                        &on_name_click,
-                                        &on_automod,
-                                        cx,
-                                    )
-                                })
-                                .unwrap_or_else(|| div().into_any_element())
-                        }
-                    },
-                )
-                // Strip the scroller's row padding so the alternating background
-                // can span the full row width (padding is applied per line).
-                .with_row_style(
-                    StyleRefinement::default()
-                        .pt(px(0.0))
-                        .pb(px(0.0))
-                        .px(px(0.0)),
-                )
-                // No list inset above the first / below the last message (the
-                // scroller would otherwise pad them by 8px).
-                .with_list_style(StyleRefinement::default().pt(px(0.0)).pb(px(0.0))),
-            )
-        })
-        .child(
-            v_flex()
-                // Dropping image files onto the composer uploads them and
-                // pastes the resulting link into the message box.
-                .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
-                    style.bg(gpui_kit::hsla(0.6, 0.8, 0.5, 0.15))
-                })
-                .on_drop::<gpui_kit::ExternalPaths>({
-                    let weak = cx.weak_entity();
-                    move |paths, _, cx| {
-                        if let Some(app) = weak.upgrade() {
-                            let files: Vec<std::path::PathBuf> = paths
-                                .paths()
-                                .iter()
-                                .filter(|p| crate::upload::is_image_path(p))
-                                .cloned()
-                                .collect();
-                            if files.is_empty() {
-                                return;
-                            }
-                            app.update(cx, |this, cx| {
-                                for path in files {
-                                    this.upload_image_file(path, cx);
-                                }
-                            });
-                        }
-                    }
-                })
-                .when(uploads_in_flight > 0 || upload_error.is_some(), |el| {
-                    el.child(
-                        h_flex()
-                            .px_3()
-                            .pt_2()
-                            .gap_2()
-                            .items_center()
-                            .when(uploads_in_flight > 0, |el| {
-                                el.child(div().text_xs().text_color(colors.muted_foreground).child(
-                                    format!(
-                                        "Uploading image{}…",
-                                        if uploads_in_flight > 1 { "s" } else { "" }
-                                    ),
-                                ))
-                            })
-                            .when_some(upload_error.clone(), |el, err| {
-                                el.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(gpui_kit::hsla(0.0, 0.8, 0.5, 1.0))
-                                        .child(err),
-                                )
-                                .child(
-                                    div()
-                                        .id("dismiss-upload-error")
-                                        .px_1()
-                                        .rounded_sm()
-                                        .cursor_pointer()
-                                        .text_color(colors.muted_foreground)
-                                        .hover(|s| s.bg(colors.border))
-                                        .child("×")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.upload_error = None;
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
-                })
-                .when_some(reply_target, |el, target| {
-                    el.child(
-                        h_flex()
-                            .px_3()
-                            .pt_2()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child(format!(
-                                        "Replying to {}: {}",
-                                        target.display_name, target.body
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("cancel-reply")
-                                    .px_1()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .text_color(colors.muted_foreground)
-                                    .hover(|s| s.bg(colors.border))
-                                    .child("×")
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel_reply(cx))),
-                            ),
-                    )
-                })
-                .child(h_flex().p_2().gap_2().child({
-                    // Tab completes the popup's selected/first match; with no
-                    // popup open it opens the emote autocomplete for the word
-                    // being typed.
-                    let list = nick_list.clone();
-                    let input = message_input.clone();
-                    let bounds = input_bounds.clone();
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        // Measured on a borderless wrapper: `on_prepaint`
-                        // reports the children's bounds, which sit inside the
-                        // box's 1px border.
-                        .on_prepaint(move |b, _, _| bounds.set(b))
-                        .child(
-                        div()
-                            .size_full()
-                            .min_w_0()
-                            // One opaque surface shared with the autocomplete list
-                            // and a 1px dark border.
-                            .bg(composer_bg(cx))
-                            .border_1()
-                            .rounded(px(8.0))
-                            .border_color(composer_border(cx))
-                            .when(autocomplete_visible, |el| el.rounded_t(px(0.)))
-                            .capture_action(move |_: &IndentInline, window, cx| {
-                                let value = input.read(cx).value().to_string();
-                                let target = list.read(cx).delegate().target();
-                                if let Some((kind, name)) = target
-                                    && list.read(cx).delegate().is_active(&value)
-                                {
-                                    if crate::autocomplete::apply_completion(
-                                        &input, &value, kind, &name, window, cx,
-                                    ) {
-                                        list.update(cx, |list, _| list.delegate_mut().clear_bare());
-                                        cx.stop_propagation();
-                                    }
-                                    return;
-                                }
-                                // No popup: Tab on a word opens the emote list for it.
-                                if list.read(cx).delegate().is_active(&value) {
-                                    return;
-                                }
-                                let opened = list.update(cx, |list, cx| {
-                                    list.delegate_mut().begin_bare_emote(&value, cx)
-                                });
-                                if opened {
-                                    cx.stop_propagation();
-                                    window.dispatch_action(Box::new(MoveDown), cx);
-                                }
-                            })
-                            // Down moves through the popup's rows (wrapping), or
-                            // opens the popup for what is typed: selecting the
-                            // first match after Esc/Enter cleared it.
-                            .capture_action({
-                                let list = nick_list.clone();
-                                let input = message_input.clone();
-                                move |_: &MoveDown, window, cx| {
-                                    let shown = list.read(cx).delegate().visible_count(cx);
-                                    if shown > 0 {
-                                        let selected = list.read(cx).selected_index().map(|ix| ix.row);
-                                        let next = match selected {
-                                            Some(row) => (row + 1) % shown,
-                                            None => 0,
-                                        };
-                                        list.update(cx, |list, cx| {
-                                            list.set_selected_index(
-                                                Some(IndexPath::new(next)),
-                                                window,
-                                                cx,
-                                            );
-                                            list.scroll_to_selected_item(window, cx);
-                                            cx.notify();
-                                        });
-                                        cx.stop_propagation();
-                                        return;
-                                    }
-                                    // Closed (or dismissed): search for the text
-                                    // and highlight the first match.
-                                    let raw = input.read(cx).value().to_string();
-                                    if !list.read(cx).delegate().is_active(&raw) {
-                                        return;
-                                    }
-                                    let query = raw.trim().to_string();
-                                    let opened = list.update(cx, |list, cx| {
-                                        list.set_query(&query, window, cx);
-                                        let has_items = list.delegate().len() > 0;
-                                        list.set_selected_index(
-                                            has_items.then(IndexPath::default),
-                                            window,
-                                            cx,
-                                        );
-                                        cx.notify();
-                                        has_items
-                                    });
-                                    if opened {
-                                        cx.stop_propagation();
-                                    }
-                                }
-                            })
-                            // Up moves to the previous row; on the first row it
-                            // wraps to the last one.
-                            .capture_action({
-                                let list = nick_list.clone();
-                                move |_: &MoveUp, window, cx| {
-                                    let shown = list.read(cx).delegate().visible_count(cx);
-                                    if shown == 0 {
-                                        return;
-                                    }
-                                    let selected = list.read(cx).selected_index();
-                                    let at_first = match selected {
-                                        None => true,
-                                        Some(ix) => ix.row == 0 && ix.section == 0,
-                                    };
-                                    let next = if at_first {
-                                        shown - 1
-                                    } else {
-                                        selected.map(|ix| ix.row).unwrap_or(0).saturating_sub(1)
-                                    };
-                                    list.update(cx, |list, cx| {
-                                        list.set_selected_index(Some(IndexPath::new(next)), window, cx);
-                                        list.scroll_to_selected_item(window, cx);
-                                        cx.notify();
-                                    });
-                                    cx.stop_propagation();
-                                }
-                            })
-                            // Enter accepts the highlighted row; with nothing
-                            // highlighted it sends the message as usual.
-                            .capture_action({
-                                let list = nick_list.clone();
-                                move |_: &Enter, window, cx| {
-                                    let showing = list.read(cx).delegate().visible_count(cx) > 0;
-                                    if !showing || list.read(cx).selected_index().is_none() {
-                                        return;
-                                    }
-                                    list.update(cx, |list, cx| {
-                                        list.delegate_mut().confirm(false, window, cx);
-                                        cx.notify();
-                                    });
-                                    cx.stop_propagation();
-                                }
-                            })
-                            // Esc closes the popup (its rows are cleared; the
-                            // next keystroke or Down opens it again).
-                            .capture_action({
-                                let list = nick_list.clone();
-                                move |_: &Escape, window, cx| {
-                                    if list.read(cx).delegate().visible_count(cx) == 0 {
-                                        return;
-                                    }
-                                    list.update(cx, |list, cx| {
-                                        list.delegate_mut().cancel(window, cx);
-                                        cx.notify();
-                                    });
-                                    cx.stop_propagation();
-                                }
-                            })
-                            .child(
-                                Textarea::new(message_input)
-                                    .disabled(!authorized)
-                                    // The wrapper above owns the border and
-                                    // background; the text sits flush inside it.
-                                    .appearance(false)
-                                    // Completed emotes are atomic inline
-                                    // tokens, drawn as emote images.
-                                    .token({
-                                        let weak = cx.weak_entity();
-                                        move |ctx, _window, cx| render_input_token(ctx, &weak, cx)
-                                    })
-                                    // Pasting an image (or a copied image
-                                    // file) uploads it and inserts the
-                                    // link instead of pasting text. Pasting
-                                    // text that contains emote names turns those
-                                    // words into emote tokens (drawn as images).
-                                    .on_paste({
-                                        let weak = cx.weak_entity();
-                                        let input = message_input.clone();
-                                        move |item: &gpui_kit::ClipboardItem, window, cx| {
-                                            use gpui_kit::ClipboardEntry;
-                                            let Some(app) = weak.upgrade() else {
-                                                return false;
-                                            };
-                                            for entry in &item.entries {
-                                                match entry {
-                                                    ClipboardEntry::Image(img) => {
-                                                        let bytes = img.bytes.clone();
-                                                        let format = img.format;
-                                                        app.update(cx, |this, cx| {
-                                                            this.upload_image_bytes(bytes, format, cx);
-                                                        });
-                                                        return true;
-                                                    }
-                                                    ClipboardEntry::ExternalPaths(paths) => {
-                                                        let files: Vec<_> = paths
-                                                            .paths()
-                                                            .iter()
-                                                            .filter(|p| crate::upload::is_image_path(p))
-                                                            .cloned()
-                                                            .collect();
-                                                        if !files.is_empty() {
-                                                            app.update(cx, |this, cx| {
-                                                                for p in files {
-                                                                    this.upload_image_file(p, cx);
-                                                                }
-                                                            });
-                                                            return true;
-                                                        }
-                                                    }
-                                                    ClipboardEntry::String(_) => {}
-                                                }
-                                            }
-                                            // Plain text paste: only intercept it when
-                                            // the pasted text names emotes (so those
-                                            // words become emote tokens); otherwise let
-                                            // the input paste normally.
-                                            let Some(text) = item.text().filter(|t| !t.is_empty())
-                                            else {
-                                                return false;
-                                            };
-                                            let has_tokens = !crate::autocomplete::mention_words(&text)
-                                                .is_empty()
-                                                || {
-                                                    let this = app.read(cx);
-                                                    this.tabs.get(this.active).is_some_and(|tab| {
-                                                        let registry = &tab.read(cx).registry;
-                                                        !crate::autocomplete::emote_words(&text, &|w| {
-                                                            registry.by_name.contains_key(w)
-                                                        })
-                                                        .is_empty()
-                                                    })
-                                                };
-                                            if !has_tokens {
-                                                return false;
-                                            }
-                                            // The message box is multi-line: keep
-                                            // pasted line breaks as they are.
-                                            let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                                            app.update(cx, |this, cx| {
-                                                input.update(cx, |input, cx| {
-                                                    input.replace(text, window, cx);
-                                                });
-                                                // Turn emote words in the box into
-                                                // emote tokens (skipping words
-                                                // already in a token).
-                                                this.tokenize_emotes(&input, window, cx);
-                                            });
-                                            true
-                                        }
-                                    }),
-                            ),
-                        )
-                })),
+        // No scrollbar on the chat transcript.
+        .scrollbar(false)
+        // Strip the scroller's row padding so the alternating background
+        // can span the full row width (padding is applied per line).
+        .with_row_style(
+            StyleRefinement::default()
+                .pt(px(0.0))
+                .pb(px(0.0))
+                .px(px(0.0)),
         )
-        // The emote/user/reply autocomplete popup: a plain list under (or,
-        // near the bottom of the window, above) the message box. Rendered
-        // here rather than by the input's own list popup, which animates in.
-        .when(autocomplete_visible, |el| {
-            let bounds = input_bounds.get();
-            let list = nick_list.clone();
+        // No list inset above the first / below the last message (the
+        // scroller would otherwise pad them by 8px).
+        .with_list_style(StyleRefinement::default().pt(px(0.0)).pb(px(0.0))),
+    )
+}
+
+/// The composer: upload banner, reply banner, image drop target and message box.
+fn render_composer(
+    args: &ChatRenderArgs,
+    reply_target: Option<ReplyTarget>,
+    colors: gpui_kit::component::theme::ThemeColor,
+    cx: &mut Context<App>,
+) -> impl IntoElement {
+    v_flex()
+        // Dropping image files onto the composer uploads them and
+        // pastes the resulting link into the message box.
+        .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
+            style.bg(gpui_kit::hsla(0.6, 0.8, 0.5, 0.15))
+        })
+        .on_drop::<gpui_kit::ExternalPaths>({
             let weak = cx.weak_entity();
-            let panel = v_flex()
-                .occlude()
-                .w(bounds.size.width)
-                // Same surface as the box, 1px dark border, but no bottom
-                // border and no bottom round corners: the list attaches at
-                // its bottom edge.
-                .bg(composer_bg(cx))
-                .border_1()
-                .border_b_0()
-                .border_color(composer_border(cx))
-                .rounded(px(8.))
-                .rounded_b(px(0.))
-                // Keep the input focused while the popup is clicked.
-                .capture_any_mouse_down(|_, window, _| window.prevent_default())
-                .on_mouse_down_out(move |event: &MouseDownEvent, window, cx| {
-                    // Clicks in the message box itself leave the popup up.
-                    if bounds.contains(&event.position) {
+            move |paths, _, cx| {
+                if let Some(app) = weak.upgrade() {
+                    let files: Vec<std::path::PathBuf> = paths
+                        .paths()
+                        .iter()
+                        .filter(|p| crate::upload::is_image_path(p))
+                        .cloned()
+                        .collect();
+                    if files.is_empty() {
                         return;
                     }
+                    app.update(cx, |this, cx| {
+                        for path in files {
+                            this.upload_image_file(path, cx);
+                        }
+                    });
+                }
+            }
+        })
+        .when(
+            args.uploads_in_flight > 0 || args.upload_error.is_some(),
+            |el| {
+                el.child(render_upload_banner(
+                    args.uploads_in_flight,
+                    args.upload_error.clone(),
+                    colors,
+                    cx,
+                ))
+            },
+        )
+        .when_some(reply_target, |el, target| {
+            el.child(render_reply_banner(target, colors, cx))
+        })
+        .child(h_flex().p_2().gap_2().child(render_message_box(args, cx)))
+}
+
+fn render_upload_banner(
+    uploads_in_flight: usize,
+    upload_error: Option<String>,
+    colors: gpui_kit::component::theme::ThemeColor,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    h_flex()
+        .px_3()
+        .pt_2()
+        .gap_2()
+        .items_center()
+        .when(uploads_in_flight > 0, |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(format!(
+                        "Uploading image{}…",
+                        if uploads_in_flight > 1 { "s" } else { "" }
+                    )),
+            )
+        })
+        .when_some(upload_error, |el, err| {
+            el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(gpui_kit::hsla(0.0, 0.8, 0.5, 1.0))
+                    .child(err),
+            )
+            .child(
+                div()
+                    .id("dismiss-upload-error")
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(colors.muted_foreground)
+                    .hover(|s| s.bg(colors.border))
+                    .child("×")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.upload_error = None;
+                        cx.notify();
+                    })),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_reply_banner(
+    target: ReplyTarget,
+    colors: gpui_kit::component::theme::ThemeColor,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    h_flex()
+        .px_3()
+        .pt_2()
+        .gap_2()
+        .items_center()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(format!(
+                    "Replying to {}: {}",
+                    target.display_name, target.body
+                )),
+        )
+        .child(
+            div()
+                .id("cancel-reply")
+                .px_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(colors.muted_foreground)
+                .hover(|s| s.bg(colors.border))
+                .child("×")
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_reply(cx))),
+        )
+        .into_any_element()
+}
+
+/// The message box: borderless wrapper measuring the bounds, opaque surface,
+/// key bindings for the autocomplete, and the textarea.
+fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl IntoElement {
+    let message_input = args.message_input.clone();
+    let nick_list = args.nick_list.clone();
+    let input_bounds = args.input_bounds.clone();
+    div()
+        .flex_1()
+        .min_w_0()
+        // Measured on a borderless wrapper: `on_prepaint` reports the
+        // children's bounds, which sit inside the box's 1px border.
+        .on_prepaint(move |b, _, _| input_bounds.set(b))
+        .child(
+            render_message_box_inner(args, &nick_list, &message_input, cx).child(render_textarea(
+                &message_input,
+                args.authorized,
+                cx,
+            )),
+        )
+}
+
+/// The bordered message box surface with the autocomplete key bindings
+/// attached. The capture actions must sit on this element itself: dispatch
+/// walks the focused textarea's ancestors, so a sibling wrapper would never
+/// see them.
+fn render_message_box_inner(
+    args: &ChatRenderArgs,
+    nick_list: &Entity<ListState<NickDelegate<TextareaMode>>>,
+    message_input: &Entity<TextareaState>,
+    cx: &mut Context<App>,
+) -> Div {
+    // One surface shared with the autocomplete list and a 1px border, both
+    // straight from the theme. The height is the textarea's own (auto):
+    // `size_full()` would make the box exactly as tall as the textarea's
+    // minimum line height, and the border would then eat into the line and
+    // clip its top and bottom (emotes and text alike).
+    div()
+        .w_full()
+        .min_w_0()
+        .bg(cx.theme().secondary)
+        .border_1()
+        .rounded(px(8.0))
+        .border_color(cx.theme().border)
+        .when(args.autocomplete_visible, |el| el.rounded_t(px(0.)))
+        .capture_action({
+            let list = nick_list.clone();
+            let input = message_input.clone();
+            move |_: &IndentInline, window, cx| {
+                let value = input.read(cx).value().to_string();
+                let target = list.read(cx).delegate().target();
+                if let Some((kind, name)) = target
+                    && list.read(cx).delegate().is_active(&value)
+                {
+                    if crate::autocomplete::apply_completion(
+                        &input, &value, kind, &name, window, cx,
+                    ) {
+                        list.update(cx, |list, _| list.delegate_mut().clear_bare());
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                // No popup: Tab on a word opens the emote list for it.
+                if list.read(cx).delegate().is_active(&value) {
+                    return;
+                }
+                let opened = list.update(cx, |list, cx| {
+                    list.delegate_mut().begin_bare_emote(&value, cx)
+                });
+                if opened {
+                    cx.stop_propagation();
+                    window.dispatch_action(Box::new(MoveDown), cx);
+                }
+            }
+        })
+        // Down moves through the popup's rows (wrapping), or opens the popup
+        // for what is typed: selecting the first match after Esc/Enter cleared it.
+        .capture_action({
+            let list = nick_list.clone();
+            let input = message_input.clone();
+            move |_: &MoveDown, window, cx| {
+                let shown = list.read(cx).delegate().visible_count(cx);
+                if shown > 0 {
+                    let selected = list.read(cx).selected_index().map(|ix| ix.row);
+                    let next = match selected {
+                        Some(row) => (row + 1) % shown,
+                        None => 0,
+                    };
                     list.update(cx, |list, cx| {
-                        list.delegate_mut().cancel(window, cx);
+                        list.set_selected_index(Some(IndexPath::new(next)), window, cx);
+                        list.scroll_to_selected_item(window, cx);
                         cx.notify();
                     });
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |_, cx| cx.notify());
-                    }
-                })
-                .child(
-                    // Rows span the full inner width, like the message box's
-                    // interior: only vertical padding, no side inset.
-                    List::new(nick_list)
-                        .with_size(gpui_kit::component::Size::Medium)
-                        .max_h(rems(20.))
-                        .paddings(Edges {
-                            top: px(4.),
-                            bottom: px(4.),
-                            ..Edges::default()
-                        }),
-                );
-            el.child(
-                deferred(
-                    gpui_kit::base::Positioner::side(bounds)
-                        // Opens upward: the list's bottom edge joins the
-                        // box's top edge.
-                        .placement(gpui_kit::base::Placement::Top)
-                        .align(gpui_kit::base::Align::Start)
-                        // Overlap the box by 1px: the list's bottom edge sits
-                        // on the box's top border, hiding the seam.
-                        .offset(px(-1.))
-                        .child(panel),
-                )
-                .with_priority(gpui_kit::base::POPUP_PRIORITY),
-            )
+                    cx.stop_propagation();
+                    return;
+                }
+                // Closed (or dismissed): search for the text and highlight the
+                // first match.
+                let raw = input.read(cx).value().to_string();
+                if !list.read(cx).delegate().is_active(&raw) {
+                    return;
+                }
+                let query = raw.trim().to_string();
+                let opened = list.update(cx, |list, cx| {
+                    list.set_query(&query, window, cx);
+                    let has_items = list.delegate().len() > 0;
+                    list.set_selected_index(has_items.then(IndexPath::default), window, cx);
+                    cx.notify();
+                    has_items
+                });
+                if opened {
+                    cx.stop_propagation();
+                }
+            }
         })
-        .when_some(thread, |el, thread| {
-            let on_close: OnCloseFn = {
-                let weak = cx.weak_entity();
-                Rc::new(move |_window, cx| {
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |this, cx| this.close_thread(cx));
-                    }
-                })
-            };
-            let panel = render_thread_panel(
-                thread,
-                hovered_row,
-                user_colors.clone(),
-                alt_bg,
-                border_color,
-                link_color,
-                &on_reply,
-                &on_thread,
-                &on_copy_send,
-                &on_row_hover,
-                &on_mod_click,
-                &on_name_click,
-                &on_close,
-                &colors,
-                cx,
-            );
-            // Backdrop: a click anywhere outside the panel closes it.
-            let on_close_bg = on_close.clone();
-            el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .id("thread-backdrop")
-                    .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
-                        on_close_bg(window, cx);
-                    }),
-            )
+        // Up moves to the previous row; on the first row it wraps to the last.
+        .capture_action({
+            let list = nick_list.clone();
+            move |_: &MoveUp, window, cx| {
+                let shown = list.read(cx).delegate().visible_count(cx);
+                if shown == 0 {
+                    return;
+                }
+                let selected = list.read(cx).selected_index();
+                let at_first = match selected {
+                    None => true,
+                    Some(ix) => ix.row == 0 && ix.section == 0,
+                };
+                let next = if at_first {
+                    shown - 1
+                } else {
+                    selected.map(|ix| ix.row).unwrap_or(0).saturating_sub(1)
+                };
+                list.update(cx, |list, cx| {
+                    list.set_selected_index(Some(IndexPath::new(next)), window, cx);
+                    list.scroll_to_selected_item(window, cx);
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            }
+        })
+        // Enter accepts the highlighted row; with nothing highlighted it sends
+        // the message as usual.
+        .capture_action({
+            let list = nick_list.clone();
+            move |_: &Enter, window, cx| {
+                let showing = list.read(cx).delegate().visible_count(cx) > 0;
+                if !showing || list.read(cx).selected_index().is_none() {
+                    return;
+                }
+                list.update(cx, |list, cx| {
+                    list.delegate_mut().confirm(false, window, cx);
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            }
+        })
+        // Esc closes the popup (its rows are cleared; the next keystroke or
+        // Down opens it again).
+        .capture_action({
+            let list = nick_list.clone();
+            move |_: &Escape, window, cx| {
+                if list.read(cx).delegate().visible_count(cx) == 0 {
+                    return;
+                }
+                list.update(cx, |list, cx| {
+                    list.delegate_mut().cancel(window, cx);
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            }
+        })
+}
+
+fn render_textarea(
+    message_input: &Entity<TextareaState>,
+    authorized: bool,
+    cx: &mut Context<App>,
+) -> impl IntoElement {
+    Textarea::new(message_input)
+        .disabled(!authorized)
+        // The wrapper owns the border and background; the text sits flush
+        // inside it, with no inner padding.
+        .appearance(false)
+        .p_0()
+        // Completed emotes are atomic inline tokens, drawn as emote images.
+        .token({
+            let weak = cx.weak_entity();
+            move |ctx, _window, cx| render_input_token(ctx, &weak, cx)
+        })
+        // Pasting an image uploads it and inserts the link; pasting text that
+        // names emotes turns those words into emote tokens.
+        .on_paste({
+            let weak = cx.weak_entity();
+            let input = message_input.clone();
+            move |item: &gpui_kit::ClipboardItem, window, cx| {
+                handle_message_paste(&weak, &input, item, window, cx)
+            }
+        })
+}
+
+/// Handles a paste into the message box. Returns whether the paste was consumed.
+fn handle_message_paste(
+    weak: &gpui_kit::WeakEntity<App>,
+    input: &Entity<TextareaState>,
+    item: &gpui_kit::ClipboardItem,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> bool {
+    use gpui_kit::ClipboardEntry;
+    let Some(app) = weak.upgrade() else {
+        return false;
+    };
+    for entry in &item.entries {
+        match entry {
+            ClipboardEntry::Image(img) => {
+                let bytes = img.bytes.clone();
+                let format = img.format;
+                app.update(cx, |this, cx| {
+                    this.upload_image_bytes(bytes, format, cx);
+                });
+                return true;
+            }
+            ClipboardEntry::ExternalPaths(paths) => {
+                let files: Vec<_> = paths
+                    .paths()
+                    .iter()
+                    .filter(|p| crate::upload::is_image_path(p))
+                    .cloned()
+                    .collect();
+                if !files.is_empty() {
+                    app.update(cx, |this, cx| {
+                        for p in files {
+                            this.upload_image_file(p, cx);
+                        }
+                    });
+                    return true;
+                }
+            }
+            ClipboardEntry::String(_) => {}
+        }
+    }
+    // Plain text paste: only intercept it when the pasted text names emotes
+    // (so those words become emote tokens); otherwise let the input paste.
+    let Some(text) = item.text().filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    let has_tokens = !crate::autocomplete::mention_words(&text).is_empty() || {
+        let this = app.read(cx);
+        this.tabs.get(this.active).is_some_and(|tab| {
+            let registry = &tab.read(cx).registry;
+            !crate::autocomplete::emote_words(&text, &|w| registry.by_name.contains_key(w))
+                .is_empty()
+        })
+    };
+    if !has_tokens {
+        return false;
+    }
+    // The message box is multi-line: keep pasted line breaks as they are.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    app.update(cx, |this, cx| {
+        input.update(cx, |input, cx| {
+            input.replace(text, window, cx);
+        });
+        // Turn emote words in the box into emote tokens (skipping words
+        // already in a token).
+        this.tokenize_emotes(input, window, cx);
+    });
+    true
+}
+
+/// The autocomplete popup: a plain list attached to the message box.
+fn render_autocomplete_popup(
+    nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
+    input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let bounds = input_bounds.get();
+    let list = nick_list.clone();
+    let weak = cx.weak_entity();
+    let panel = v_flex()
+        .occlude()
+        .w(bounds.size.width)
+        // Same surface as the box, 1px border, but no bottom border and
+        // no bottom round corners: the list attaches at its bottom edge.
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_b_0()
+        .border_color(cx.theme().border)
+        .rounded(px(8.))
+        .rounded_b(px(0.))
+        // Keep the input focused while the popup is clicked.
+        .capture_any_mouse_down(|_, window, _| window.prevent_default())
+        .on_mouse_down_out(move |event: &MouseDownEvent, window, cx| {
+            // Clicks in the message box itself leave the popup up.
+            if bounds.contains(&event.position) {
+                return;
+            }
+            list.update(cx, |list, cx| {
+                list.delegate_mut().cancel(window, cx);
+                cx.notify();
+            });
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .child(
+            List::new(&nick_list)
+                .with_size(gpui_kit::component::Size::Medium)
+                .max_h(rems(20.))
+                .p_0(),
+        );
+    deferred(
+        gpui_kit::base::Positioner::side(bounds)
+            // Opens upward: the list's bottom edge joins the box's top edge.
+            .placement(gpui_kit::base::Placement::Top)
+            .align(gpui_kit::base::Align::Start)
+            // Overlap the box by 1px: the list's bottom edge sits on the box's
+            // top border, hiding the seam.
+            .offset(px(-1.))
+            .child(panel),
+    )
+    .with_priority(gpui_kit::base::POPUP_PRIORITY)
+    .into_any_element()
+}
+
+/// The reply thread panel and its click-outside backdrop.
+fn render_thread_overlay(
+    thread: Option<ThreadView>,
+    hovered_row: Option<usize>,
+    handlers: &ChatHandlers,
+    styles: ChatRowStyles,
+    colors: gpui_kit::component::theme::ThemeColor,
+    user_colors: Rc<std::collections::HashMap<String, String>>,
+    cx: &mut Context<App>,
+) -> Option<AnyElement> {
+    let thread = thread?;
+    let on_close: OnCloseFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |_window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.close_thread(cx));
+            }
+        })
+    };
+    let panel = render_thread_panel(
+        thread,
+        hovered_row,
+        user_colors,
+        styles.alt_bg,
+        styles.border,
+        styles.link,
+        &handlers.on_reply,
+        &handlers.on_thread,
+        &handlers.on_copy_send,
+        &handlers.on_row_hover,
+        &handlers.on_mod_click,
+        &handlers.on_name_click,
+        &on_close,
+        &colors,
+        cx,
+    );
+    let on_close_bg = on_close.clone();
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .id("thread-backdrop")
+            .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
+                on_close_bg(window, cx);
+            })
             .child(panel)
-        })
-        .when_some(archive, |el, archive| {
-            let on_close: OnCloseFn = {
-                let weak = cx.weak_entity();
-                Rc::new(move |_window, cx| {
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |this, cx| this.close_archive(cx));
-                    }
-                })
-            };
-            let on_open: OnOpenThreadFn = {
-                let weak = cx.weak_entity();
-                Rc::new(move |channel, target, window, cx| {
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.reply_from_archive(channel, target, window, cx)
-                        });
-                    }
-                })
-            };
-            let panel = render_archive_panel(
-                archive,
-                alt_bg,
-                border_color,
-                link_color,
-                &on_open,
-                &on_close,
-                &colors,
-                cx,
-            );
-            let on_close_bg = on_close.clone();
-            el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .id("archive-backdrop")
-                    .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
-                        on_close_bg(window, cx);
-                    }),
-            )
-            .child(panel)
-        })
-        .when_some(pasta, |el, pasta| {
-            let on_close: OnCloseFn = {
-                let weak = cx.weak_entity();
-                Rc::new(move |_window, cx| {
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |this, cx| this.close_pasta(cx));
-                    }
-                })
-            };
-            let on_pick: OnPickFn = {
-                let weak = cx.weak_entity();
-                Rc::new(move |text, window, cx| {
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |this, cx| this.paste_pasta(text, window, cx));
-                    }
-                })
-            };
-            let panel = render_pasta_popup(pasta, &on_pick, &on_close, &colors, cx);
-            let on_close_bg = on_close.clone();
-            el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .id("pasta-backdrop")
-                    .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
-                        on_close_bg(window, cx);
-                    }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(panel),
-            )
-        })
-        .when_some(mod_popup, |el, popup| {
-            let on_close: OnCloseFn = {
-                let weak = cx.weak_entity();
-                Rc::new(move |window, cx| {
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |this, cx| this.close_mod_popup(window, cx));
-                    }
-                })
-            };
-            let on_action: ModActionFn = {
-                let weak = cx.weak_entity();
-                Rc::new(move |action, window, cx| {
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.mod_action(action, cx);
-                            this.focus_message_input(window, cx);
-                        });
-                    }
-                })
-            };
-            let position = popup.position;
-            let panel = render_mod_popup(
-                popup,
-                &on_action,
-                &on_close,
-                mod_popup_focus,
-                mod_timeout_input.as_ref(),
-                &colors,
-            );
-            let on_close_bg = on_close.clone();
-            el.child(div().absolute().inset_0().id("mod-backdrop").on_mouse_down(
-                MouseButton::Left,
-                move |_: &MouseDownEvent, window, cx| {
-                    on_close_bg(window, cx);
-                },
-            ))
-            // Positioned at the click point in window coordinates and kept
-            // inside the window (flips/snaps when clicked near an edge).
-            .child(
-                deferred(anchored().position(position).snap_to_window().child(panel))
-                    .with_priority(gpui_kit::base::POPUP_PRIORITY),
-            )
-        })
+            .into_any_element(),
+    )
 }
 
 /// The Twitch chat command for a moderation action on a popup's message.
@@ -6036,8 +6012,13 @@ fn push_fragments(
                 height,
                 zero_width,
             } => {
-                // Emotes display at 32px height, keeping their aspect ratio.
-                let h = 32.0;
+                // Emotes display at their natural pixel height, capped at
+                // 32px (upscaling smaller ones), keeping their aspect ratio.
+                let h = if *height > 0 {
+                    (*height as f32).min(32.0)
+                } else {
+                    32.0
+                };
                 let w = if *height > 0 && *width > 0 {
                     h * (*width as f32) / (*height as f32)
                 } else {
@@ -6719,4 +6700,156 @@ mod tests {
             ]
         );
     }
+}
+
+/// The mentions archive panel and its click-outside backdrop.
+fn render_archive_overlay(
+    archive: Option<ArchiveView>,
+    styles: ChatRowStyles,
+    colors: gpui_kit::component::theme::ThemeColor,
+    cx: &mut Context<App>,
+) -> Option<AnyElement> {
+    let archive = archive?;
+    let on_close: OnCloseFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |_window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.close_archive(cx));
+            }
+        })
+    };
+    let on_open: OnOpenThreadFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |channel, target, window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| {
+                    this.reply_from_archive(channel, target, window, cx)
+                });
+            }
+        })
+    };
+    let panel = render_archive_panel(
+        archive,
+        styles.alt_bg,
+        styles.border,
+        styles.link,
+        &on_open,
+        &on_close,
+        &colors,
+        cx,
+    );
+    let on_close_bg = on_close.clone();
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .id("archive-backdrop")
+            .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
+                on_close_bg(window, cx);
+            })
+            .child(panel)
+            .into_any_element(),
+    )
+}
+
+/// The pasta popup, centered, and its click-outside backdrop.
+fn render_pasta_overlay(
+    pasta: Option<PastaView>,
+    colors: gpui_kit::component::theme::ThemeColor,
+    cx: &mut Context<App>,
+) -> Option<AnyElement> {
+    let pasta = pasta?;
+    let on_close: OnCloseFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |_window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.close_pasta(cx));
+            }
+        })
+    };
+    let on_pick: OnPickFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |text, window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.paste_pasta(text, window, cx));
+            }
+        })
+    };
+    let panel = render_pasta_popup(pasta, &on_pick, &on_close, &colors, cx);
+    let on_close_bg = on_close.clone();
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .id("pasta-backdrop")
+            .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
+                on_close_bg(window, cx);
+            })
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(panel),
+            )
+            .into_any_element(),
+    )
+}
+
+/// The moderation popup anchored at the click point, and its backdrop.
+fn render_mod_overlay(
+    mod_popup: Option<ModPopup>,
+    mod_popup_focus: &FocusHandle,
+    mod_timeout_input: Option<&Entity<InputState>>,
+    colors: gpui_kit::component::theme::ThemeColor,
+    cx: &mut Context<App>,
+) -> Option<AnyElement> {
+    let popup = mod_popup?;
+    let on_close: OnCloseFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| this.close_mod_popup(window, cx));
+            }
+        })
+    };
+    let on_action: ModActionFn = {
+        let weak = cx.weak_entity();
+        Rc::new(move |action, window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| {
+                    this.mod_action(action, cx);
+                    this.focus_message_input(window, cx);
+                });
+            }
+        })
+    };
+    let position = popup.position;
+    let panel = render_mod_popup(
+        popup,
+        &on_action,
+        &on_close,
+        mod_popup_focus,
+        mod_timeout_input,
+        &colors,
+    );
+    let on_close_bg = on_close.clone();
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .id("mod-backdrop")
+            .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
+                on_close_bg(window, cx);
+            })
+            // Positioned at the click point in window coordinates and kept
+            // inside the window (flips/snaps when clicked near an edge).
+            .child(
+                deferred(anchored().position(position).snap_to_window().child(panel))
+                    .with_priority(gpui_kit::base::POPUP_PRIORITY),
+            )
+            .into_any_element(),
+    )
 }

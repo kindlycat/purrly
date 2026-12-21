@@ -55,6 +55,10 @@ pub struct ChatLine {
     items: Vec<LineItem>,
     nowrap: bool,
     on_tag_click: Option<TagClickFn>,
+    /// Animated emote atoms are handed to the emote overlay (an uncached view
+    /// painted above the cached chat body) instead of being painted and paced
+    /// here: a line inside the cached body must not schedule its own redraw.
+    external_emotes: bool,
 }
 
 impl ChatLine {
@@ -64,6 +68,7 @@ impl ChatLine {
             items,
             nowrap: false,
             on_tag_click: None,
+            external_emotes: false,
         }
     }
 
@@ -75,7 +80,15 @@ impl ChatLine {
             items,
             nowrap: true,
             on_tag_click: None,
+            external_emotes: false,
         }
+    }
+
+    /// Hand the animated emote atoms to the emote overlay (see
+    /// [`paint_registered_emotes`]).
+    pub fn external_emotes(mut self, external: bool) -> Self {
+        self.external_emotes = external;
+        self
     }
 
     /// Called when a text item with a `tag` is clicked.
@@ -97,6 +110,7 @@ impl IntoElement for ChatLine {
             items: self.items,
             nowrap: self.nowrap,
             on_tag_click: self.on_tag_click,
+            external_emotes: self.external_emotes,
         }
     }
 }
@@ -106,6 +120,90 @@ pub struct ChatLineElement {
     items: Vec<LineItem>,
     nowrap: bool,
     on_tag_click: Option<TagClickFn>,
+    external_emotes: bool,
+}
+
+/// An animated emote atom registered by a [`ChatLine`] painted inside the
+/// cached chat body, for the emote overlay to keep animating.
+struct RegisteredEmote {
+    bounds: Bounds<Pixels>,
+    /// The clip region the line was painted in (the message list's viewport):
+    /// the overlay paints the emote clipped to it, like the line would.
+    clip: Bounds<Pixels>,
+    image: std::sync::Arc<RenderImage>,
+    /// Whether the atom is selected (the overlay repaints the highlight over
+    /// the emote).
+    selected: bool,
+}
+
+thread_local! {
+    static REGISTERED_EMOTES: RefCell<Vec<RegisteredEmote>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Clears the registered emote atoms at the start of a chat-body render pass;
+/// the lines painted in the pass re-register them.
+pub fn begin_emote_pass() {
+    REGISTERED_EMOTES.with(|list| list.borrow_mut().clear());
+}
+
+/// Paints every registered emote atom at its current frame and schedules the
+/// next redraw for the view being painted (the emote overlay, an uncached
+/// view above the cached chat body).
+pub fn paint_registered_emotes(window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::ActiveTheme as _;
+    let selection_color = cx.theme().colors.selection;
+    let now = std::time::Instant::now();
+    let elapsed = now.duration_since(animation_epoch());
+    let animate = window.is_window_active() && !cx.reduce_motion();
+    let mut next_change: Option<std::time::Duration> = None;
+    REGISTERED_EMOTES.with(|list| {
+        for emote in list.borrow().iter() {
+            // The list's viewport clip when the line was painted: the overlay
+            // sits above the tab bar and composer too, so it must clip the
+            // emote the way the line was clipped.
+            let visible = emote.bounds.intersect(&emote.clip);
+            if visible.size.width <= Pixels::ZERO || visible.size.height <= Pixels::ZERO {
+                continue;
+            }
+            let data = &emote.image;
+            let count = data.frame_count();
+            let (frame_ix, until) = if count <= 1 || !animate {
+                (0, None)
+            } else {
+                animation_frame(data, elapsed)
+            };
+            let image_bounds = ObjectFit::Contain.get_bounds(emote.bounds, data.size(frame_ix));
+            window.with_content_mask(Some(ContentMask { bounds: emote.clip }), |window| {
+                let _ = window.paint_image(
+                    emote.bounds,
+                    image_bounds,
+                    Corners::default(),
+                    data.clone(),
+                    frame_ix,
+                    false,
+                );
+                if emote.selected {
+                    window.paint_quad(PaintQuad {
+                        bounds: emote.bounds,
+                        background: selection_color.into(),
+                        corner_radii: Corners::default(),
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::default(),
+                    });
+                }
+            });
+            if let Some(until) = until {
+                next_change = Some(match next_change {
+                    Some(c) => c.min(until),
+                    None => until,
+                });
+            }
+        }
+    });
+    if let Some(until) = next_change {
+        schedule_animation_notify(now + until, window.current_view(), cx);
+    }
 }
 
 /// A text segment placed on the line.
@@ -753,41 +851,75 @@ impl Element for ChatLineElement {
         }
         let now = std::time::Instant::now();
         let elapsed = now.duration_since(animation_epoch());
-        // Emote animations only run while the window is active: otherwise a
-        // static frame is shown and no repaint is scheduled.
-        let animate = window.is_window_active();
+        // Emote animations only run while the window is active and motion is
+        // not reduced: otherwise a static frame is shown and no repaint is
+        // scheduled.
+        let animate = window.is_window_active() && !cx.reduce_motion();
+        // The visible region (clipped by the message list): atoms wholly
+        // outside it are skipped for animation timing so the list's overdraw
+        // does not keep off-screen emotes ticking.
+        let visible = window.content_mask().bounds;
         let mut next_change: Option<std::time::Duration> = None;
         for (atom_ix, atom) in prepaint.atoms.iter_mut().enumerate() {
             let bounds = &atom.bounds;
+            let selected = selected_atoms.get(atom_ix).copied().unwrap_or(false);
             match &mut atom.kind {
                 PreparedAtomKind::Image(data) => {
                     let count = data.frame_count();
-                    let (frame_ix, until) = if count <= 1 || !animate {
-                        (0, None)
+                    let on_screen = bounds.intersects(&visible);
+                    if self.external_emotes {
+                        // The emote overlay paints the animated atoms above the
+                        // cached body; lines here only hand them over (the
+                        // overlay also paints their selection highlight).
+                        if count > 1 && on_screen {
+                            REGISTERED_EMOTES.with(|list| {
+                                list.borrow_mut().push(RegisteredEmote {
+                                    bounds: *bounds,
+                                    clip: visible,
+                                    image: data.clone(),
+                                    selected,
+                                });
+                            });
+                            continue;
+                        }
+                        let image_bounds = ObjectFit::Contain.get_bounds(*bounds, data.size(0));
+                        let _ = window.paint_image(
+                            *bounds,
+                            image_bounds,
+                            Corners::default(),
+                            data.clone(),
+                            0,
+                            false,
+                        );
                     } else {
-                        animation_frame(data, elapsed)
-                    };
-                    let image_bounds = ObjectFit::Contain.get_bounds(*bounds, data.size(frame_ix));
-                    let _ = window.paint_image(
-                        *bounds,
-                        image_bounds,
-                        Corners::default(),
-                        data.clone(),
-                        frame_ix,
-                        false,
-                    );
-                    if let Some(until) = until {
-                        next_change = Some(match next_change {
-                            Some(c) => c.min(until),
-                            None => until,
-                        });
+                        let (frame_ix, until) = if count <= 1 || !animate || !on_screen {
+                            (0, None)
+                        } else {
+                            animation_frame(data, elapsed)
+                        };
+                        let image_bounds =
+                            ObjectFit::Contain.get_bounds(*bounds, data.size(frame_ix));
+                        let _ = window.paint_image(
+                            *bounds,
+                            image_bounds,
+                            Corners::default(),
+                            data.clone(),
+                            frame_ix,
+                            false,
+                        );
+                        if let Some(until) = until {
+                            next_change = Some(match next_change {
+                                Some(c) => c.min(until),
+                                None => until,
+                            });
+                        }
                     }
                 }
                 PreparedAtomKind::Element(element) => element.paint(window, cx),
             }
             // A selected image atom (emote, badge) is highlighted with the
             // selection colour, like selected text.
-            if selected_atoms.get(atom_ix).copied().unwrap_or(false) {
+            if selected {
                 window.paint_quad(PaintQuad {
                     bounds: *bounds,
                     background: selection_color.into(),
@@ -1033,29 +1165,76 @@ fn animation_epoch() -> std::time::Instant {
     *EPOCH.get_or_init(std::time::Instant::now)
 }
 
+/// Grid the animation clock is sampled on: emote frame delays are usually
+/// 40-100ms, so a ~30fps grid shows every frame at its native pace without
+/// scheduling a separate redraw per emote. Also the main CPU knob for
+/// animated emotes (each tick repaints the chat view).
+const MIN_ANIMATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+
 /// The frame to show at `elapsed` since the animation epoch and how long
 /// until the next frame is due.
+///
+/// Sampling is quantised to [`MIN_ANIMATION_INTERVAL`]: `elapsed` is snapped
+/// down to a grid so no frame is shown for less than that interval, and the
+/// returned wait is the time to the next grid boundary (not the emote's own
+/// frame boundary), so many emotes share the same redraw instead of each
+/// scheduling its own.
 fn animation_frame(
     data: &RenderImage,
     elapsed: std::time::Duration,
 ) -> (usize, Option<std::time::Duration>) {
     let count = data.frame_count();
-    let mut total = std::time::Duration::ZERO;
-    for i in 0..count {
-        total += std::time::Duration::from(data.delay(i));
-    }
-    if count == 0 || total.is_zero() {
+    let timeline = frame_timeline(data);
+    if count == 0 || timeline.total == 0 {
         return (0, None);
     }
-    let mut t = elapsed.as_nanos() % total.as_nanos();
-    for i in 0..count {
-        let d = std::time::Duration::from(data.delay(i)).as_nanos();
+    let grid = MIN_ANIMATION_INTERVAL.as_nanos();
+    let el = elapsed.as_nanos();
+    let snapped = (el / grid) * grid;
+    // Time to the next grid boundary is always in 1..=grid, never zero.
+    let until = std::time::Duration::from_nanos((grid - el % grid) as u64);
+    let mut t = snapped % timeline.total;
+    for (i, &d) in timeline.delays.iter().enumerate() {
         if t < d {
-            return (i, Some(std::time::Duration::from_nanos((d - t) as u64)));
+            return (i, Some(until));
         }
         t -= d;
     }
-    (count - 1, None)
+    (count - 1, Some(until))
+}
+
+/// Per-frame delays of a `RenderImage`, flattened and cached by image id:
+/// `delays[i]` is frame `i`'s duration, `total` the loop length. Avoids summing
+/// the delays of every animated emote on every paint.
+struct FrameTimeline {
+    delays: Vec<u128>,
+    total: u128,
+}
+
+fn frame_timeline(data: &RenderImage) -> std::sync::Arc<FrameTimeline> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<
+        Mutex<std::collections::HashMap<gpui_kit::ImageId, Arc<FrameTimeline>>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut cache) = cache.lock() {
+        if let Some(timeline) = cache.get(&data.id) {
+            return timeline.clone();
+        }
+        let delays: Vec<u128> = (0..data.frame_count())
+            .map(|i| std::time::Duration::from(data.delay(i)).as_nanos())
+            .collect();
+        let total = delays.iter().sum();
+        let timeline = Arc::new(FrameTimeline { delays, total });
+        cache.insert(data.id, timeline.clone());
+        return timeline;
+    }
+    // Lock poisoned: fall back to an uncached timeline rather than panic.
+    let delays: Vec<u128> = (0..data.frame_count())
+        .map(|i| std::time::Duration::from(data.delay(i)).as_nanos())
+        .collect();
+    let total = delays.iter().sum();
+    Arc::new(FrameTimeline { delays, total })
 }
 
 /// Requests a redraw of `view` at `deadline` (one pending timer at a time;

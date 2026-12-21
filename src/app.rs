@@ -143,6 +143,13 @@ pub struct App {
     /// within 400 ms of it counts as a double click (opens the streamer in
     /// the browser).
     last_tab_click: Option<(std::time::Instant, String)>,
+    /// The cached view holding the whole window content (title bar, chat list,
+    /// composer). Animation ticks only notify the emote overlay, so this view's
+    /// past output is reused instead of re-rendering the chat every tick.
+    body: Option<Entity<AppBody>>,
+    /// The uncached view that paints the animated emote atoms on top of the
+    /// cached body. Notified by the animation tick.
+    emote_overlay: Option<Entity<EmoteOverlay>>,
 }
 
 /// A tab's lines and user colours, converted for rendering.
@@ -310,7 +317,7 @@ impl App {
         // animations pause while it is not focused and resume on activation.
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
-            cx.notify();
+            this.changed(cx);
         })
         .detach();
 
@@ -597,7 +604,8 @@ impl App {
         .detach();
         // Re-render when the list's rows or selection change (searches are
         // started by the delegate, Cmd+R and the key captures).
-        cx.observe(&nick_list, |_, _, cx| cx.notify()).detach();
+        cx.observe(&nick_list, |this, _, cx| this.changed(cx))
+            .detach();
 
         // Cmd+1..9 switches to the tab with that index. Registered as a
         // global action listener so it works whatever holds focus.
@@ -770,6 +778,8 @@ impl App {
             notification_subscribed: std::collections::HashSet::new(),
             stream_subscribed: std::collections::HashSet::new(),
             last_tab_click: None,
+            body: None,
+            emote_overlay: None,
         };
 
         let channels = app.config.channels.clone();
@@ -1044,7 +1054,7 @@ impl App {
         for tab in &self.tabs {
             tab.update(cx, |tab, cx| tab.set_live(false, cx));
         }
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Marks the tab for `login` live or offline (the live dot).
@@ -1058,7 +1068,7 @@ impl App {
             return;
         };
         tab.update(cx, |tab, cx| tab.set_live(live, cx));
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Checks which open channels are currently streaming (Helix `/streams`,
@@ -1091,7 +1101,7 @@ impl App {
                         let is_live = live.iter().any(|l| l.eq_ignore_ascii_case(&login));
                         tab.update(cx, |tab, cx| tab.set_live(is_live, cx));
                     }
-                    cx.notify();
+                    this.changed(cx);
                 });
             });
         })
@@ -1262,7 +1272,7 @@ impl App {
                     cx,
                 )
             });
-            cx.notify();
+            self.changed(cx);
             return;
         };
         let broadcaster_id = tab.read(cx).broadcaster_id.clone();
@@ -1332,7 +1342,7 @@ impl App {
                                 });
                             }
                         }
-                        cx.notify();
+                        this.changed(cx);
                     });
                 }
             });
@@ -1424,7 +1434,7 @@ impl App {
                 self.config.login.clone(),
             );
         }
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Makes the tab at `idx` the active one and clears its unread-mention
@@ -1445,7 +1455,7 @@ impl App {
         let login = tab.read(cx).login.clone();
         self.config.last_channel = Some(login);
         self.config.save();
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Closes the tab at `idx`: stops its chat, removes it from the tab list
@@ -1466,7 +1476,7 @@ impl App {
             self.active = 0;
             self.config.last_channel = None;
             self.config.save();
-            cx.notify();
+            self.changed(cx);
             return;
         }
         self.active = active_tab
@@ -1478,7 +1488,7 @@ impl App {
         }
         self.mod_popup = None;
         self.config.save();
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Moves the tab at `from` to position `to` (drag-reordering the tab
@@ -1499,7 +1509,7 @@ impl App {
         }
         self.config.channels = self.tabs.iter().map(|t| t.read(cx).login.clone()).collect();
         self.config.save();
-        cx.notify();
+        self.changed(cx);
     }
 
     fn add_tab(&mut self, login: String, _window: &mut Window, cx: &mut Context<Self>) -> usize {
@@ -1576,7 +1586,7 @@ impl App {
                 && mention_sound_applies(tab_active, this.window_active)
             {
                 play_mention_sound();
-                cx.notify();
+                this.changed(cx);
             }
         })
         .detach();
@@ -1635,7 +1645,7 @@ impl App {
                             tokens.clone(),
                             login_user.clone(),
                         );
-                        cx.notify();
+                        this.changed(cx);
                     });
                 }
             });
@@ -1659,7 +1669,7 @@ impl App {
                         this.add_tab(value, window, cx);
                     }
                     this.channel_input = None;
-                    cx.notify();
+                    this.changed(cx);
                     window.close_dialog(cx);
                     this.focus_message_input(window, cx);
                 }
@@ -1688,7 +1698,7 @@ impl App {
                             }
                             this.channel_input = None;
                             this.focus_message_input(window, cx);
-                            cx.notify();
+                            this.changed(cx);
                         });
                     }
                     true
@@ -1719,7 +1729,7 @@ impl App {
         }
         self.select_tab(idx, cx);
         self.focus_message_input(window, cx);
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Returns keyboard focus to the message box after actions that take it
@@ -1738,12 +1748,12 @@ impl App {
             .unwrap_or_else(|| "image".into());
         if !crate::upload::is_image_path(&path) {
             self.upload_error = Some(format!("{name} is not an image"));
-            cx.notify();
+            self.changed(cx);
             return;
         }
         self.uploads_in_flight += 1;
         self.upload_error = None;
-        cx.notify();
+        self.changed(cx);
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
             let result = smol::unblock(move || crate::upload::upload_file(&path)).await;
@@ -1771,7 +1781,7 @@ impl App {
         let mime = format.mime_type();
         self.uploads_in_flight += 1;
         self.upload_error = None;
-        cx.notify();
+        self.changed(cx);
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
             let result =
@@ -1815,7 +1825,7 @@ impl App {
                                         input.set_value(new_value, window, cx)
                                     });
                                     this.focus_message_input(window, cx);
-                                    cx.notify();
+                                    this.changed(cx);
                                 });
                             }
                         });
@@ -1824,7 +1834,7 @@ impl App {
             }
             Err(e) => {
                 self.upload_error = Some(e);
-                cx.notify();
+                self.changed(cx);
             }
         }
     }
@@ -1911,7 +1921,7 @@ impl App {
             ChatCommand::Delete { msg_id } => {
                 let Some(helix) = self.helix_authed() else {
                     notice(&tab, "You must be signed in to delete messages.".into(), cx);
-                    cx.notify();
+                    self.changed(cx);
                     return;
                 };
                 let broadcaster_id = tab.read(cx).broadcaster_id.clone();
@@ -1960,7 +1970,7 @@ impl App {
             ChatCommand::Unban { user } => {
                 let Some(helix) = self.helix_authed() else {
                     notice(&tab, "You must be signed in to unban users.".into(), cx);
-                    cx.notify();
+                    self.changed(cx);
                     return;
                 };
                 let broadcaster_id = tab.read(cx).broadcaster_id.clone();
@@ -1999,7 +2009,7 @@ impl App {
                 .detach();
             }
         }
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Runs `/ban` (duration `None`) or `/timeout` (`Some(secs)`) for `user`
@@ -2016,7 +2026,7 @@ impl App {
             tab.update(cx, |tab, cx| {
                 tab.add_notice("You must be signed in to moderate.".into(), cx)
             });
-            cx.notify();
+            self.changed(cx);
             return;
         };
         let broadcaster_id = tab.read(cx).broadcaster_id.clone();
@@ -2061,7 +2071,7 @@ impl App {
             });
         })
         .detach();
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Picks up tokens refreshed on a background thread (a Helix 401 retry)
@@ -2084,7 +2094,7 @@ impl App {
         if let Some(tab) = self.tabs.get(self.active).cloned() {
             tab.read(cx).send(&text);
         }
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Messages mentioning the signed-in user in the active tab, latest first.
@@ -2132,7 +2142,7 @@ impl App {
                 cx.notify();
             });
         }
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Sets the active tab's reply target: the next sent message is a reply
@@ -2145,7 +2155,7 @@ impl App {
             });
         }
         self.focus_message_input(window, cx);
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Inserts `@name ` into the message box at the cursor (replacing any
@@ -2162,7 +2172,7 @@ impl App {
         let input = self.message_input.clone();
         self.tokenize_emotes(&input, window, cx);
         self.focus_message_input(window, cx);
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Cancels replying (the next message is sent normally).
@@ -2173,7 +2183,7 @@ impl App {
                 cx.notify();
             });
         }
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Opens the reply-thread popup for the thread rooted at `thread_id` in
@@ -2190,12 +2200,12 @@ impl App {
             scroll: gpui_kit::ScrollHandle::new(),
         });
         self.archive = None;
-        cx.notify();
+        self.changed(cx);
     }
 
     fn close_thread(&mut self, cx: &mut Context<Self>) {
         self.thread = None;
-        cx.notify();
+        self.changed(cx);
     }
 
     /// All recent mentions of the signed-in user across every tab, latest
@@ -2228,12 +2238,12 @@ impl App {
                 scroll: gpui_kit::ScrollHandle::new(),
             });
         }
-        cx.notify();
+        self.changed(cx);
     }
 
     fn close_archive(&mut self, cx: &mut Context<Self>) {
         self.archive = None;
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Opens the copypasta search popup for `query` and fetches its results.
@@ -2246,7 +2256,7 @@ impl App {
             error: None,
             scroll: gpui_kit::ScrollHandle::new(),
         });
-        cx.notify();
+        self.changed(cx);
         let weak = cx.weak_entity();
         let http = self.http.clone();
         cx.spawn(async move |_, cx| {
@@ -2267,7 +2277,7 @@ impl App {
                             Ok(items) => popup.items = items,
                             Err(e) => popup.error = Some(e),
                         }
-                        cx.notify();
+                        this.changed(cx);
                     });
                 }
             });
@@ -2277,7 +2287,7 @@ impl App {
 
     fn close_pasta(&mut self, cx: &mut Context<Self>) {
         self.pasta = None;
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Replaces every emote-named word and every `@name` mention in the
@@ -2366,7 +2376,7 @@ impl App {
             .update(cx, |input, cx| input.set_value(value, window, cx));
         self.pasta = None;
         self.focus_message_input(window, cx);
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Opens the moderation popup at `position` (window coordinates) for the
@@ -2406,7 +2416,7 @@ impl App {
         })
         .detach();
         self.mod_timeout_input = Some(input);
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Applies the custom timeout typed in the moderation popup's field
@@ -2427,7 +2437,7 @@ impl App {
         self.mod_popup = None;
         self.mod_timeout_input = None;
         self.focus_message_input(window, cx);
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Runs a moderation action on the message of the open popup by sending
@@ -2446,7 +2456,7 @@ impl App {
         // echoed message) fall back to the IRC chat command.
         if matches!(action, ModAction::Timeout(_) | ModAction::Ban) && popup.user_id.is_empty() {
             tab.read(cx).send(&moderation_command(action, &popup));
-            cx.notify();
+            self.changed(cx);
             return;
         }
         // A message not yet confirmed by Twitch (local echo, no real id) or
@@ -2457,7 +2467,7 @@ impl App {
             if !local_id {
                 tab.read(cx).send(&moderation_command(action, &popup));
             }
-            cx.notify();
+            self.changed(cx);
             return;
         };
         let weak = cx.weak_entity();
@@ -2508,7 +2518,7 @@ impl App {
             });
         })
         .detach();
-        cx.notify();
+        self.changed(cx);
     }
 
     /// A mention in the archive was clicked: switch to its tab and start
@@ -2531,7 +2541,7 @@ impl App {
         }
         self.archive = None;
         self.focus_message_input(window, cx);
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Records the hovered message row (from the row's hover listener).
@@ -2540,11 +2550,11 @@ impl App {
         if hovered {
             if self.hovered_row != next {
                 self.hovered_row = next;
-                cx.notify();
+                self.changed(cx);
             }
         } else if self.hovered_row == Some((tab, ix)) {
             self.hovered_row = None;
-            cx.notify();
+            self.changed(cx);
         }
     }
 
@@ -2585,7 +2595,7 @@ impl App {
         self.follows_popover_open = false;
         self.stop_eventsub(cx);
         self.reconnect_tabs(cx);
-        cx.notify();
+        self.changed(cx);
     }
 
     fn start_auth(&mut self, cx: &mut Context<Self>) {
@@ -2648,13 +2658,13 @@ impl App {
                                 this.auth_message = Some(format!("Auth failed: {e}"));
                             }
                         }
-                        cx.notify();
+                        this.changed(cx);
                     });
                 }
             });
         })
         .detach();
-        cx.notify();
+        self.changed(cx);
     }
 }
 
@@ -2691,6 +2701,132 @@ impl Render for TabDragPreview {
     }
 }
 
+/// The cached view holding the window content: title bar, chat panel and
+/// composer. GPUI reuses a cached view's last layout and paint while the view
+/// is not notified, so an animation tick (which only notifies
+/// [`EmoteOverlay`]) does not re-render, re-lay-out or repaint the chat rows.
+///
+/// It is notified when App state changes (`App::changed`) and observes the
+/// entities it shows directly (the channel tabs, the theme revision, the
+/// message input and the nick list).
+pub struct AppBody {
+    app: WeakEntity<App>,
+    /// The tabs currently observed for changes (new messages, live state).
+    observed_tabs: Vec<EntityId>,
+    /// Subscriptions keeping the observed tabs (and their scrollers) wired to
+    /// this view.
+    tab_subscriptions: Vec<Subscription>,
+}
+
+impl AppBody {
+    fn new(
+        app: WeakEntity<App>,
+        message_input: Entity<TextareaState>,
+        nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // The input's and the nick list's own notifications (typing, the
+        // autocomplete list) repaint the body.
+        cx.observe(&message_input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&nick_list, |_, _, cx| cx.notify()).detach();
+        // Theme changes repaint the body.
+        crate::theme::register_view(cx);
+        Self {
+            app,
+            observed_tabs: Vec::new(),
+            tab_subscriptions: Vec::new(),
+        }
+    }
+
+    /// (Re)wires the observation of the App's tabs: a tab notifies when a new
+    /// message arrives or its live state changes, and its scroller when the
+    /// list is reset/remapped.
+    fn observe_tabs(&mut self, tabs: Vec<Entity<ChatTab>>, cx: &mut Context<Self>) {
+        let ids: Vec<EntityId> = tabs.iter().map(|tab| tab.entity_id()).collect();
+        if ids == self.observed_tabs {
+            return;
+        }
+        self.tab_subscriptions.clear();
+        for tab in &tabs {
+            self.tab_subscriptions
+                .push(cx.observe(tab, |_, _, cx| cx.notify()));
+            let scroller = tab.read(cx).scroller.clone();
+            self.tab_subscriptions
+                .push(cx.observe(&scroller, |_, _, cx| cx.notify()));
+        }
+        self.observed_tabs = ids;
+    }
+}
+
+impl Render for AppBody {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.app.upgrade() else {
+            return div().size_full().into_any_element();
+        };
+        let tabs = app.read(cx).tabs.clone();
+        self.observe_tabs(tabs, cx);
+        // A fresh body render pass: the lines painted in it re-register their
+        // animated emote atoms for the overlay.
+        crate::chatline::begin_emote_pass();
+        app.update(cx, |app, app_cx| app.render_body(window, app_cx))
+            .into_any_element()
+    }
+}
+
+/// The uncached view painted above the cached [`AppBody`]: it repaints the
+/// animated emote atoms registered by the chat lines inside the body, paced
+/// by the animation clock. The animation tick notifies this view, not the
+/// body, so only the overlay re-renders.
+pub struct EmoteOverlay;
+
+impl Render for EmoteOverlay {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        canvas(
+            |_, _, _| {},
+            |_bounds, (), window, cx| {
+                crate::chatline::paint_registered_emotes(window, cx);
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
+impl App {
+    /// Notifies the views showing App state: the cached content view and, in
+    /// turn (as its ancestor), App itself.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(body) = &self.body {
+            body.update(cx, |_, cx| cx.notify());
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// The cached content view, created on first use.
+    fn body_entity(&mut self, cx: &mut Context<Self>) -> Entity<AppBody> {
+        if let Some(body) = &self.body {
+            return body.clone();
+        }
+        let weak = cx.weak_entity();
+        let message_input = self.message_input.clone();
+        let nick_list = self.nick_list.clone();
+        let body = cx.new(|cx| AppBody::new(weak, message_input, nick_list, cx));
+        self.body = Some(body.clone());
+        body
+    }
+
+    /// The emote overlay view, created on first use.
+    fn emote_overlay_entity(&mut self, cx: &mut Context<Self>) -> Entity<EmoteOverlay> {
+        if let Some(overlay) = &self.emote_overlay {
+            return overlay.clone();
+        }
+        let overlay = cx.new(|_| EmoteOverlay);
+        self.emote_overlay = Some(overlay.clone());
+        overlay
+    }
+}
+
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Auto-scrolling to new messages pauses while Option or Cmd is held
@@ -2722,7 +2858,7 @@ impl Render for App {
                         }
                         cx.update(|cx| {
                             if let Some(app) = weak.upgrade() {
-                                app.update(cx, |_this, cx| cx.notify());
+                                app.update(cx, |this, cx| this.changed(cx));
                             }
                         });
                     }
@@ -2737,6 +2873,142 @@ impl Render for App {
                 }
             }
         }
+        let colors = cx.theme().colors;
+
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        }
+
+        // The cached content view: reused on animation ticks (which only
+        // notify the emote overlay), re-rendered when App state changes
+        // (`App::changed`) or an observed entity notifies.
+        let body = self.body_entity(cx);
+        let overlay = self.emote_overlay_entity(cx);
+
+        // Popups sit above the emote overlay (so the overlay cannot paint
+        // over their backdrops) and are not cached: they are only shown while
+        // open, and an animation tick re-renders them cheaply.
+        let popups = self.render_popups(window, cx);
+
+        let tab_bar_height = self.titlebar_height.clone();
+        let click_height = tab_bar_height.clone();
+        let hover_height = tab_bar_height.clone();
+        let show_escape = self.mod_popup.is_some()
+            || self.archive.is_some()
+            || self.thread.is_some()
+            || self.pasta.is_some()
+            || self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| tab.read(cx).reply_target.is_some());
+        let mut root = v_flex()
+            .id("app-root")
+            .key_context(crate::settings::APP_KEY_CONTEXT)
+            .relative()
+            .size_full()
+            .text_color(colors.foreground)
+            .bg(colors.background);
+        if show_escape {
+            root = root.capture_action(cx.listener(
+                |this, _: &gpui_kit::base::input::Escape, window, cx| {
+                    this.close_topmost_overlay(window, cx);
+                    cx.stop_propagation();
+                },
+            ));
+        }
+        root.on_click(cx.listener(move |this, event: &ClickEvent, window, _cx| {
+            // Only the title bar's background zooms: a control under the
+            // pointer consumed the press (`titlebar_should_move` is set
+            // on mouse-down from the same check), so double-clicking a
+            // button or a tab does not maximise the window.
+            if event.click_count() >= 2
+                && this.titlebar_should_move
+                && event.position().y <= px(click_height.get())
+                && !window.default_prevented()
+            {
+                window.titlebar_double_click();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, window, _cx| {
+                // Controls (tabs, buttons) consume their press first.
+                this.titlebar_should_move =
+                    event.position.y <= px(tab_bar_height.get()) && !window.default_prevented();
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.titlebar_should_move = false;
+                if this.side_tab_drag.take().is_some() {
+                    // Persist the new width when the drag ends.
+                    let width = config::settings().side_tab_width;
+                    let mut config = config::Config::read_file();
+                    config.settings.side_tab_width = width;
+                    config.save();
+                    this.changed(cx);
+                }
+            }),
+        )
+        .on_mouse_move(
+            cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                // The tab bar's own mouse-move only fires while the pointer is
+                // over it; once the pointer leaves, clear the hovered tab so
+                // its close button disappears.
+                if this.hovered_tab.is_some()
+                    && matches!(
+                        config::settings().tab_bar_position.as_str(),
+                        "top" | "top_wrapped"
+                    )
+                    && event.position.y > px(hover_height.get())
+                {
+                    this.hovered_tab = None;
+                    this.changed(cx);
+                }
+                if let Some((start_x, start_width)) = this.side_tab_drag {
+                    // Drag the side tab bar's inner edge: the bar grows
+                    // when the pointer moves away from it (left bar:
+                    // rightwards; right bar: leftwards).
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        let dx = f32::from(event.position.x) - start_x;
+                        let delta = if config::settings().tab_bar_position == "left" {
+                            dx
+                        } else {
+                            -dx
+                        };
+                        let width = (start_width + delta).clamp(120.0, 480.0);
+                        let mut settings = config::settings();
+                        if (settings.side_tab_width - width).abs() > 0.5 {
+                            settings.side_tab_width = width;
+                            config::set_settings(settings);
+                            this.changed(cx);
+                        }
+                    }
+                    return;
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.titlebar_should_move = false;
+                    return;
+                }
+                if this.titlebar_should_move {
+                    this.titlebar_should_move = false;
+                    cx.stop_active_drag(window);
+                    window.start_window_move();
+                }
+            }),
+        )
+        .child(body.cached(StyleRefinement::default().size_full()))
+        .child(overlay)
+        .children(popups)
+    }
+}
+
+impl App {
+    /// Renders the window content (title bar, chat panel, composer) without
+    /// the popups: the content of the cached [`AppBody`] view. Popups and the
+    /// emote overlay are drawn over it by [`App::render`].
+    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors;
 
@@ -2751,8 +3023,6 @@ impl Render for App {
         // their press first (`default_prevented`). The strip's height is
         // measured each frame: 34 for the compact bar, more when the tabs
         // wrap onto several rows.
-        let tab_bar_height = self.titlebar_height.clone();
-
         let position = config::settings().tab_bar_position;
         let side = match position.as_str() {
             "left" => Some(true),
@@ -2843,99 +3113,7 @@ impl Render for App {
                     .into_any_element()
             }
         };
-
-        let click_height = tab_bar_height.clone();
-        let hover_height = tab_bar_height.clone();
-        v_flex()
-            .id("app-root")
-            .key_context(crate::settings::APP_KEY_CONTEXT)
-            .size_full()
-            .text_color(colors.foreground)
-            .bg(colors.background)
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, _cx| {
-                // Only the title bar's background zooms: a control under the
-                // pointer consumed the press (`titlebar_should_move` is set
-                // on mouse-down from the same check), so double-clicking a
-                // button or a tab does not maximise the window.
-                if event.click_count() >= 2
-                    && this.titlebar_should_move
-                    && event.position().y <= px(click_height.get())
-                    && !window.default_prevented()
-                {
-                    window.titlebar_double_click();
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, _cx| {
-                    // Controls (tabs, buttons) consume their press first.
-                    this.titlebar_should_move =
-                        event.position.y <= px(tab_bar_height.get()) && !window.default_prevented();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.titlebar_should_move = false;
-                    if this.side_tab_drag.take().is_some() {
-                        // Persist the new width when the drag ends.
-                        let width = config::settings().side_tab_width;
-                        let mut config = config::Config::read_file();
-                        config.settings.side_tab_width = width;
-                        config.save();
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_move(
-                cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
-                    // The tab bar's own mouse-move only fires while the pointer is
-                    // over it; once the pointer leaves, clear the hovered tab so
-                    // its close button disappears.
-                    if this.hovered_tab.is_some()
-                        && matches!(
-                            config::settings().tab_bar_position.as_str(),
-                            "top" | "top_wrapped"
-                        )
-                        && event.position.y > px(hover_height.get())
-                    {
-                        this.hovered_tab = None;
-                        cx.notify();
-                    }
-                    if let Some((start_x, start_width)) = this.side_tab_drag {
-                        // Drag the side tab bar's inner edge: the bar grows
-                        // when the pointer moves away from it (left bar:
-                        // rightwards; right bar: leftwards).
-                        if event.pressed_button == Some(MouseButton::Left) {
-                            let dx = f32::from(event.position.x) - start_x;
-                            let delta = if config::settings().tab_bar_position == "left" {
-                                dx
-                            } else {
-                                -dx
-                            };
-                            let width = (start_width + delta).clamp(120.0, 480.0);
-                            let mut settings = config::settings();
-                            if (settings.side_tab_width - width).abs() > 0.5 {
-                                settings.side_tab_width = width;
-                                config::set_settings(settings);
-                                cx.notify();
-                            }
-                        }
-                        return;
-                    }
-                    if event.pressed_button != Some(MouseButton::Left) {
-                        this.titlebar_should_move = false;
-                        return;
-                    }
-                    if this.titlebar_should_move {
-                        this.titlebar_should_move = false;
-                        cx.stop_active_drag(window);
-                        window.start_window_move();
-                    }
-                }),
-            )
-            .child(content)
-            .into_any_element()
+        content
     }
 }
 
@@ -3158,7 +3336,7 @@ impl App {
                     .position(|(l, r)| *r > *l && x >= *l && x <= *r);
                 if next != this.hovered_tab {
                     this.hovered_tab = next;
-                    cx.notify();
+                    this.changed(cx);
                 }
             }))
             .into_any_element()
@@ -3300,7 +3478,7 @@ impl App {
                             } else if this.hovered_tab == Some(i) {
                                 this.hovered_tab = None;
                             }
-                            cx.notify();
+                            this.changed(cx);
                         }
                     })),
             );
@@ -3492,7 +3670,7 @@ impl App {
                             } else if this.hovered_tab == Some(i) {
                                 this.hovered_tab = None;
                             }
-                            cx.notify();
+                            this.changed(cx);
                         }
                     }))
                     .drag_over::<DraggedTab>(|style, _, _, cx| {
@@ -3554,7 +3732,7 @@ impl App {
                         f32::from(event.position.x),
                         config::settings().side_tab_width,
                     ));
-                    cx.notify();
+                    this.changed(cx);
                 }),
             );
         v_flex()
@@ -3676,7 +3854,7 @@ impl App {
                 if let Some(app) = weak_open.upgrade() {
                     app.update(cx, |this, cx| {
                         this.account_popover_open = *open;
-                        cx.notify();
+                        this.changed(cx);
                     });
                 }
             })
@@ -3926,7 +4104,7 @@ impl App {
                         if *open {
                             this.refresh_follows_if_stale(cx);
                         }
-                        cx.notify();
+                        this.changed(cx);
                     });
                 }
             })
@@ -4041,7 +4219,7 @@ impl App {
                             }
                         }
                     }
-                    cx.notify();
+                    this.changed(cx);
                 });
             }
         })
@@ -4057,30 +4235,7 @@ impl App {
     ) -> AnyElement {
         let authorized = self.config.tokens.is_some();
         let tab_entity = tab_entity.clone();
-        let thread = self
-            .thread
-            .as_ref()
-            .filter(|t| t.channel == tab_entity.read(cx).login)
-            .map(|t| {
-                let lines = tab_entity.read(cx).thread_lines(&t.thread_id);
-                ThreadView {
-                    rows: Rc::new(lines.into_iter().map(LineRow::from).collect()),
-                    scroll: t.scroll.clone(),
-                }
-            });
         let snapshot = self.snapshot_for(&tab_entity, cx);
-        let archive = self.archive.as_ref().map(|a| ArchiveView {
-            rows: Rc::new(self.mention_archive_rows(cx)),
-            user_colors: snapshot.user_colors.clone(),
-            scroll: a.scroll.clone(),
-        });
-        let pasta = self.pasta.as_ref().map(|p| PastaView {
-            query: p.query.clone(),
-            items: Rc::new(p.items.clone()),
-            loading: p.loading,
-            error: p.error.clone(),
-            scroll: p.scroll.clone(),
-        });
         let hovered_row = self
             .hovered_row
             .filter(|(id, _)| *id == tab_entity.entity_id())
@@ -4096,12 +4251,6 @@ impl App {
                 message_input: self.message_input.clone(),
                 nick_list: self.nick_list.clone(),
                 authorized,
-                thread,
-                archive,
-                pasta,
-                mod_popup: self.mod_popup.clone(),
-                mod_popup_focus: self.mod_popup_focus.clone(),
-                mod_timeout_input: self.mod_timeout_input.clone(),
                 uploads_in_flight: self.uploads_in_flight,
                 upload_error: self.upload_error.clone(),
                 input_bounds: self.input_bounds.clone(),
@@ -4110,6 +4259,92 @@ impl App {
             cx,
         )
         .into_any_element()
+    }
+
+    /// The popups drawn over the chat body and the emote overlay: the
+    /// autocomplete list, the reply thread, the mentions archive, the
+    /// copypasta search and the moderation popup.
+    fn render_popups(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let colors = cx.theme().colors;
+        let styles = ChatRowStyles::new(colors);
+        let mut popups: Vec<AnyElement> = Vec::new();
+        let Some(tab_entity) = self.tabs.get(self.active).cloned() else {
+            return popups;
+        };
+        let snapshot = self.snapshot_for(&tab_entity, cx);
+        let hovered_row = self
+            .hovered_row
+            .filter(|(id, _)| *id == tab_entity.entity_id())
+            .map(|(_, ix)| ix);
+        let authorized = self.config.tokens.is_some();
+        let autocomplete_visible = authorized
+            && self.message_input.focus_handle(cx).is_focused(window)
+            && self.nick_list.read(cx).delegate().visible_count(cx) > 0;
+        if autocomplete_visible {
+            popups.push(render_autocomplete_popup(
+                self.nick_list.clone(),
+                self.input_bounds.clone(),
+                cx,
+            ));
+        }
+        let has_overlays = self.thread.is_some()
+            || self.archive.is_some()
+            || self.pasta.is_some()
+            || self.mod_popup.is_some();
+        if !has_overlays {
+            return popups;
+        }
+        let thread = self
+            .thread
+            .as_ref()
+            .filter(|t| t.channel == tab_entity.read(cx).login)
+            .map(|t| {
+                let lines = tab_entity.read(cx).thread_lines(&t.thread_id);
+                ThreadView {
+                    rows: Rc::new(lines.into_iter().map(LineRow::from).collect()),
+                    scroll: t.scroll.clone(),
+                }
+            });
+        let archive = self.archive.as_ref().map(|a| ArchiveView {
+            rows: Rc::new(self.mention_archive_rows(cx)),
+            user_colors: snapshot.user_colors.clone(),
+            scroll: a.scroll.clone(),
+        });
+        let pasta = self.pasta.as_ref().map(|p| PastaView {
+            query: p.query.clone(),
+            items: Rc::new(p.items.clone()),
+            loading: p.loading,
+            error: p.error.clone(),
+            scroll: p.scroll.clone(),
+        });
+        let handlers = ChatHandlers::new(tab_entity.clone(), cx);
+        if let Some(popup) = render_thread_overlay(
+            thread,
+            hovered_row,
+            &handlers,
+            styles,
+            colors,
+            snapshot.user_colors.clone(),
+            cx,
+        ) {
+            popups.push(popup);
+        }
+        if let Some(popup) = render_archive_overlay(archive, styles, colors, cx) {
+            popups.push(popup);
+        }
+        if let Some(popup) = render_pasta_overlay(pasta, colors, cx) {
+            popups.push(popup);
+        }
+        if let Some(popup) = render_mod_overlay(
+            self.mod_popup.clone(),
+            &self.mod_popup_focus,
+            self.mod_timeout_input.as_ref(),
+            colors,
+            cx,
+        ) {
+            popups.push(popup);
+        }
+        popups
     }
 }
 
@@ -4305,6 +4540,7 @@ fn render_input_token(
 fn render_clip_card(
     ix: usize,
     clip: &crate::preview::ClipInfo,
+    external_emotes: bool,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
     let colors = cx.theme().colors;
@@ -4348,9 +4584,12 @@ fn render_clip_card(
         .p_1p5()
         .bg(card_bg)
         .rounded(cx.theme().radius_lg)
-        .child(div().rounded(cx.theme().radius).overflow_hidden().child(
-            crate::chatline::ChatLine::new(("chat-clip-thumb", ix), vec![thumbnail]),
-        ))
+        .child(
+            div().rounded(cx.theme().radius).overflow_hidden().child(
+                crate::chatline::ChatLine::new(("chat-clip-thumb", ix), vec![thumbnail])
+                    .external_emotes(external_emotes),
+            ),
+        )
         .child(
             v_flex()
                 .text_sm()
@@ -4379,12 +4618,6 @@ struct ChatRenderArgs {
     message_input: Entity<TextareaState>,
     nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
     authorized: bool,
-    thread: Option<ThreadView>,
-    archive: Option<ArchiveView>,
-    pasta: Option<PastaView>,
-    mod_popup: Option<ModPopup>,
-    mod_popup_focus: FocusHandle,
-    mod_timeout_input: Option<Entity<InputState>>,
     uploads_in_flight: usize,
     upload_error: Option<String>,
     /// Bounds of the message box (measured each frame).
@@ -4489,53 +4722,15 @@ fn render_chat(args: ChatRenderArgs, cx: &mut Context<App>) -> impl IntoElement 
     };
     let handlers = ChatHandlers::new(args.tab.clone(), cx);
     let styles = ChatRowStyles::new(colors);
-    let show_escape = args.mod_popup.is_some()
-        || args.archive.is_some()
-        || args.thread.is_some()
-        || args.pasta.is_some()
-        || reply_target.is_some();
 
     v_flex()
         .size_full()
         .relative()
-        .when(show_escape, |el| {
-            el.capture_action(
-                cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
-                    this.close_topmost_overlay(window, cx);
-                    cx.stop_propagation();
-                }),
-            )
-        })
         .when(!status.is_empty(), |el| {
             el.child(render_chat_status(&status, colors))
         })
         .child(render_message_list(&args, &handlers, styles, cx))
         .child(render_composer(&args, reply_target, colors, cx))
-        .when(args.autocomplete_visible, |el| {
-            el.child(render_autocomplete_popup(
-                args.nick_list.clone(),
-                args.input_bounds.clone(),
-                cx,
-            ))
-        })
-        .children(render_thread_overlay(
-            args.thread,
-            args.hovered_row,
-            &handlers,
-            styles,
-            colors,
-            args.snapshot.user_colors.clone(),
-            cx,
-        ))
-        .children(render_archive_overlay(args.archive, styles, colors, cx))
-        .children(render_pasta_overlay(args.pasta, colors, cx))
-        .children(render_mod_overlay(
-            args.mod_popup,
-            &args.mod_popup_focus,
-            args.mod_timeout_input.as_ref(),
-            colors,
-            cx,
-        ))
 }
 
 /// Esc: closes the topmost overlay, or cancels an active reply.
@@ -4621,6 +4816,7 @@ fn render_message_list(
                                 &on_mod_click,
                                 &on_name_click,
                                 &on_automod,
+                                true,
                                 cx,
                             )
                         })
@@ -4738,7 +4934,7 @@ fn render_upload_banner(
                     .child("×")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.upload_error = None;
-                        cx.notify();
+                        this.changed(cx);
                     })),
             )
         })
@@ -5083,7 +5279,7 @@ fn render_autocomplete_popup(
                 cx.notify();
             });
             if let Some(app) = weak.upgrade() {
-                app.update(cx, |_, cx| cx.notify());
+                app.update(cx, |this, cx| this.changed(cx));
             }
         })
         .child(
@@ -5606,6 +5802,7 @@ fn render_thread_panel(
                 on_mod_click,
                 on_name_click,
                 &no_automod,
+                false,
                 cx,
             )
         })
@@ -6303,6 +6500,7 @@ fn message_body(
     row: &LineRow,
     row_style: &RowStyle,
     ctx: &LineCtx<'_>,
+    external_emotes: bool,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
     use crate::chatline::ChatLine;
@@ -6325,7 +6523,7 @@ fn message_body(
                         return None;
                     }
                     let clip = crate::preview::resolve_clip(url, cx)?;
-                    clip_preview = Some(render_clip_card(ix, &clip, cx));
+                    clip_preview = Some(render_clip_card(ix, &clip, external_emotes, cx));
                     return None;
                 }
                 if !settings.preview_images {
@@ -6355,30 +6553,38 @@ fn message_body(
     div()
         .flex_1()
         .min_w_0()
-        .child(ChatLine::new(("chat-line", ix), items).on_tag_click(
-            // Clicking the sender's name inserts a mention of them into
-            // the message box at the cursor.
-            move |tag, _pos, window, cx| {
-                if let Some(name) = tag.strip_prefix("name:") {
-                    cx.stop_propagation();
-                    on_name_click(name, window, cx);
-                }
-            },
-        ))
+        .child(
+            ChatLine::new(("chat-line", ix), items)
+                .external_emotes(external_emotes)
+                .on_tag_click(
+                    // Clicking the sender's name inserts a mention of them into
+                    // the message box at the cursor.
+                    move |tag, _pos, window, cx| {
+                        if let Some(name) = tag.strip_prefix("name:") {
+                            cx.stop_propagation();
+                            on_name_click(name, window, cx);
+                        }
+                    },
+                ),
+        )
         .when_some(clip_preview, |el, card| el.child(card))
         .when_some(preview, |el, (atom, url)| {
             // Clicking the preview opens the full-size image in its own
             // window; Esc closes it.
-            el.child(div().pt(px(2.0)).child(
-                ChatLine::new(("chat-preview", ix), vec![atom]).on_tag_click({
-                    let url = url.clone();
-                    move |tag, _pos, _window, cx| {
-                        if tag == url {
-                            crate::image_viewer::open(tag, cx);
-                        }
-                    }
-                }),
-            ))
+            el.child(
+                div().pt(px(2.0)).child(
+                    ChatLine::new(("chat-preview", ix), vec![atom])
+                        .external_emotes(external_emotes)
+                        .on_tag_click({
+                            let url = url.clone();
+                            move |tag, _pos, _window, cx| {
+                                if tag == url {
+                                    crate::image_viewer::open(tag, cx);
+                                }
+                            }
+                        }),
+                ),
+            )
         })
         .into_any_element()
 }
@@ -6479,6 +6685,7 @@ fn render_line(
     on_mod_click: &ModClickFn,
     on_name_click: &NameClickFn,
     on_automod: &AutoModActionFn,
+    external_emotes: bool,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
     let muted_color = cx.theme().colors.muted_foreground;
@@ -6603,7 +6810,7 @@ fn render_line(
                 .min_w_0()
                 .items_start()
                 .gap_1()
-                .child(message_body(ix, row, &style, &ctx, cx)),
+                .child(message_body(ix, row, &style, &ctx, external_emotes, cx)),
         )
         .children(buttons)
         .into_any_element()

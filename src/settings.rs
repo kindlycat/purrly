@@ -971,25 +971,20 @@ impl Render for SettingsWindow {
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::About => self.render_about(cx),
         };
+        // Three cells of equal width keep the title centred while the drag
+        // area stops short of the caption buttons: a control area under them
+        // would win Windows's caption hit-test over the buttons.
         let titlebar = h_flex()
-            .relative()
             .w_full()
             .h(px(TITLEBAR_HEIGHT))
             .items_center()
-            .justify_center()
             .bg(colors.tab_bar)
             .border_b_1()
             .border_color(colors.border)
-            // The label is centred in the bar and moves the window on Windows
-            // (a control area under the caption buttons would win the
-            // hit-test over them).
+            .child(crate::app::window_drag_area().flex_1().h_full())
             .child(
                 crate::app::window_drag_area()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
+                    .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1001,7 +996,14 @@ impl Render for SettingsWindow {
                             .child("Settings"),
                     ),
             )
-            .child(crate::app::WindowCaptionButtons);
+            .child(
+                h_flex()
+                    .flex_1()
+                    .h_full()
+                    .justify_end()
+                    .child(crate::app::window_drag_area().flex_1().h_full())
+                    .child(crate::app::WindowCaptionButtons),
+            );
         v_flex()
             .id("settings-root")
             .track_focus(&self.focus)

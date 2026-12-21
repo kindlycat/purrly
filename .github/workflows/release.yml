@@ -96,8 +96,13 @@ jobs:
           # generated config that inherits everything else from Packager.toml.
           # It is written in the repo root so relative paths (binaries, icons)
           # still resolve correctly.
+          #
+          # `name` is set explicitly to work around a cargo-packager 0.11.8 bug:
+          # when `name` is unset and `--config` is used, it tries to
+          # set_current_dir() the config *file*, failing with ENOTDIR.
           pack_version="${version%%-*}"
           {
+            echo "name = \"purrly\""
             echo "version = \"${pack_version}\""
             cat Packager.toml
           } > Packager.ci.toml

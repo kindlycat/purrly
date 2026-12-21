@@ -62,10 +62,7 @@ pub fn now_secs() -> u64 {
 
 /// Directory holding the cached emote sets (`*.json`) and images (`img/`).
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Library/Application Support/Purrly/emotes")
+    crate::config::data_dir().join("Purrly").join("emotes")
 }
 
 fn image_cache_dir() -> PathBuf {

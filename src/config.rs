@@ -356,14 +356,40 @@ pub struct Config {
     pub channel_ids: std::collections::HashMap<String, String>,
 }
 
+/// Per-user application data directory: `~/Library/Application Support` on
+/// macOS, `%APPDATA%` on Windows, `$XDG_DATA_HOME` (or `~/.local/share`)
+/// elsewhere.
+pub fn data_dir() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return home_dir().join("Library/Application Support");
+    }
+    if cfg!(target_os = "windows")
+        && let Some(dir) = std::env::var_os("APPDATA").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    home_dir().join(".local/share")
+}
+
+/// The user's home directory (`%USERPROFILE%` on Windows, `$HOME` elsewhere),
+/// falling back to the current directory so a missing variable is not fatal.
+fn home_dir() -> PathBuf {
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir);
+        }
+    }
+    PathBuf::from(".")
+}
+
 /// Moves data saved under the app's previous name (`poglet`) to the current
 /// location (`Purrly`), so login, channels, window geometry and emote caches
 /// carry over.
 pub fn migrate_legacy_data() {
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Library/Application Support");
+    let base = data_dir();
     let current = base.join("Purrly");
     let legacy = base.join("poglet");
     if !current.exists() && legacy.exists() {
@@ -372,11 +398,7 @@ pub fn migrate_legacy_data() {
 }
 
 pub fn config_path() -> PathBuf {
-    let dir = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Library/Application Support/Purrly");
-    dir.join("config.json")
+    data_dir().join("Purrly").join("config.json")
 }
 
 impl Config {

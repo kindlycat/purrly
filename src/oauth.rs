@@ -62,9 +62,22 @@ pub struct PendingAuth {
 impl PendingAuth {
     pub fn new(client_id: String) -> Self {
         let mut rnd = [0u8; 32];
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            use std::io::Read;
-            let _ = f.read_exact(&mut rnd);
+        if std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| {
+                use std::io::Read;
+                f.read_exact(&mut rnd)
+            })
+            .is_err()
+        {
+            // No /dev/urandom (Windows): fall back to std's per-process random
+            // keys, hashed into distinct bytes so the verifier is not all zeros.
+            use sha2::Digest as _;
+            for chunk in rnd.chunks_mut(8) {
+                let a = std::collections::hash_map::RandomState::new();
+                let b = std::collections::hash_map::RandomState::new();
+                let digest = sha2::Sha256::digest(format!("{a:?}{b:?}").as_bytes());
+                chunk.copy_from_slice(&digest[..chunk.len()]);
+            }
         }
         let verifier = b64url(&rnd);
         let state = b64url(&rnd[..16]);

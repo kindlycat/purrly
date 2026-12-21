@@ -13,7 +13,6 @@ use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPick
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::link::Link;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::theme::ThemeColor;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
@@ -33,6 +32,10 @@ enum Section {
 enum Shortcut {
     Reply,
     Mentions,
+    OpenStream,
+    Resync,
+    /// Modifier prefix for switching to tab N (`<prefix>-1` .. `<prefix>-9`).
+    TabPrefix,
 }
 
 pub struct SettingsWindow {
@@ -67,8 +70,15 @@ pub fn bind_shortcuts(cx: &mut App) {
         let mut kept = Vec::new();
         let mut replaced = false;
         for binding in map.bindings() {
+            // Namespaced actions (`purrly::SelectTab`) carry their namespace
+            // in `name()`; compare the bare type name so old bindings are
+            // actually removed when a shortcut changes.
             let name = binding.action().name();
-            if name == "ReplyMentions" || name == "ToggleMentions" {
+            let bare = name.rsplit("::").next().unwrap_or(name);
+            if matches!(
+                bare,
+                "ReplyMentions" | "ToggleMentions" | "OpenTabStream" | "ResyncEmotes" | "SelectTab"
+            ) {
                 replaced = true;
             } else {
                 kept.push(binding.clone());
@@ -90,24 +100,55 @@ pub fn bind_shortcuts(cx: &mut App) {
 
 fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
+    let context = gpui_kit::KeyBindingContextPredicate::parse(APP_KEY_CONTEXT)
+        .ok()
+        .map(std::rc::Rc::new);
+    let mut push = |keys: &str, action: Box<dyn Action>| {
+        let keys = keys.trim();
+        if keys.is_empty() {
+            return;
+        }
+        if let Ok(binding) = KeyBinding::load(keys, action, context.clone(), false, None, cx) {
+            bindings.push(binding);
+        }
+    };
     for (keys, action_name) in [
         (settings.shortcut_reply.as_str(), "reply"),
         (settings.shortcut_mentions.as_str(), "mentions"),
+        (settings.shortcut_open_stream.as_str(), "open-stream"),
+        (settings.shortcut_resync.as_str(), "resync"),
     ] {
-        let keys = keys.trim();
-        if keys.is_empty() {
-            continue;
-        }
-        let action: Box<dyn Action> = if action_name == "reply" {
-            Box::new(crate::ReplyMentions)
-        } else {
-            Box::new(crate::ToggleMentions)
+        let action: Box<dyn Action> = match action_name {
+            "reply" => Box::new(crate::ReplyMentions),
+            "mentions" => Box::new(crate::ToggleMentions),
+            "open-stream" => Box::new(crate::OpenTabStream),
+            _ => Box::new(crate::ResyncEmotes),
         };
-        let context = gpui_kit::KeyBindingContextPredicate::parse(APP_KEY_CONTEXT)
-            .ok()
-            .map(std::rc::Rc::new);
-        if let Ok(binding) = KeyBinding::load(keys, action, context, false, None, cx) {
-            bindings.push(binding);
+        push(keys, action);
+    }
+    // Switch to tab N: `<prefix>-1` .. `<prefix>-9`. The prefix is modifiers
+    // only (`control`/`cmd` normalized to the portable spellings).
+    let prefix: String = settings
+        .shortcut_tab
+        .trim()
+        .split('-')
+        .map(|part| {
+            let lower = part.to_ascii_lowercase();
+            match lower.as_str() {
+                "control" => "ctrl".to_string(),
+                "cmd" => "secondary".to_string(),
+                _ => lower,
+            }
+        })
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if !prefix.is_empty() {
+        for index in 1..=9 {
+            push(
+                &format!("{prefix}-{index}"),
+                Box::new(crate::SelectTab { index }),
+            );
         }
     }
     bindings
@@ -243,16 +284,19 @@ impl SettingsWindow {
     /// Applies `f` to the persisted settings and repaints the chat windows.
     fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
         let mut settings = config::settings();
-        let before = (
-            settings.shortcut_reply.clone(),
-            settings.shortcut_mentions.clone(),
-        );
+        let shortcuts = |s: &Settings| {
+            [
+                s.shortcut_reply.clone(),
+                s.shortcut_mentions.clone(),
+                s.shortcut_open_stream.clone(),
+                s.shortcut_resync.clone(),
+                s.shortcut_tab.clone(),
+            ]
+        };
+        let before = shortcuts(&settings);
         let theme_before = serde_json::to_string(&settings.theme).unwrap_or_default();
         f(&mut settings);
-        let after = (
-            settings.shortcut_reply.clone(),
-            settings.shortcut_mentions.clone(),
-        );
+        let after = shortcuts(&settings);
         let theme_after = serde_json::to_string(&settings.theme).unwrap_or_default();
         // Publish the new settings first: `Config::save` writes the shared
         // settings. The rest of the config is read without resetting the
@@ -318,14 +362,6 @@ impl SettingsWindow {
             .border_r_1()
             .border_color(colors.border)
             .bg(colors.sidebar)
-            .child(
-                div()
-                    .px_3()
-                    .pb_2()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Settings"),
-            )
             .child(item(Section::Appearance, "Appearance", IconName::Palette))
             .child(item(Section::Chat, "Chat", IconName::MessageSquare))
             .child(item(Section::Theme, "Theme", IconName::SwatchBook))
@@ -410,7 +446,6 @@ impl SettingsWindow {
 
         v_flex()
             .gap_4()
-            .child(section_title("Appearance", &colors))
             .child(
                 v_flex()
                     .gap_1()
@@ -463,19 +498,10 @@ impl SettingsWindow {
                         ),
                     ),
             )
-            .child(
-                Checkbox::new("alternating-rows")
-                    .label("Display messages with alternating background colors")
-                    .checked(settings.alternating_rows)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.alternating_rows = *checked);
-                    })),
-            )
             .into_any_element()
     }
 
     fn render_chat(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
         let settings = config::settings();
 
         let highlight_row = |id: &'static str,
@@ -506,13 +532,20 @@ impl SettingsWindow {
 
         v_flex()
             .gap_4()
-            .child(section_title("Chat", &colors))
             .child(
                 Checkbox::new("message-separators")
                     .label("Display messages with separator")
                     .checked(settings.message_separators)
                     .on_click(cx.listener(|this, checked: &bool, _window, cx| {
                         this.update_settings(cx, |s| s.message_separators = *checked);
+                    })),
+            )
+            .child(
+                Checkbox::new("alternating-rows")
+                    .label("Display messages with alternating background colors")
+                    .checked(settings.alternating_rows)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.alternating_rows = *checked);
                     })),
             )
             .child(
@@ -529,6 +562,14 @@ impl SettingsWindow {
                     .checked(settings.show_timestamp)
                     .on_click(cx.listener(|this, checked: &bool, _window, cx| {
                         this.update_settings(cx, |s| s.show_timestamp = *checked);
+                    })),
+            )
+            .child(
+                Checkbox::new("mention-sound")
+                    .label("Play sound on mention")
+                    .checked(settings.mention_sound)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.mention_sound = *checked);
                     })),
             )
             .child(highlight_row(
@@ -620,7 +661,6 @@ impl SettingsWindow {
             .collect();
         v_flex()
             .gap_3()
-            .child(section_title("Theme", &colors))
             .child(
                 div()
                     .text_xs()
@@ -675,7 +715,6 @@ impl SettingsWindow {
 
         v_flex()
             .gap_4()
-            .child(section_title("Shortcuts", &colors))
             .child(shortcut_row(
                 "Fast reply",
                 "Open the list of recent mentions to reply to",
@@ -685,6 +724,29 @@ impl SettingsWindow {
                 "Open mentions",
                 "Show or hide the mentions archive",
                 shortcut_button(Shortcut::Mentions, &settings.shortcut_mentions, "mentions"),
+            ))
+            .child(shortcut_row(
+                "Open stream in browser",
+                "Open the active tab's Twitch stream in the browser",
+                shortcut_button(
+                    Shortcut::OpenStream,
+                    &settings.shortcut_open_stream,
+                    "open-stream",
+                ),
+            ))
+            .child(shortcut_row(
+                "Reload emotes/badges",
+                "Drop the emote caches and reload emotes and badges",
+                shortcut_button(Shortcut::Resync, &settings.shortcut_resync, "resync"),
+            ))
+            .child(shortcut_row(
+                "Switch to tab",
+                "Modifier for switching to tab 1–9: press a modifier to record it",
+                shortcut_button(
+                    Shortcut::TabPrefix,
+                    &format!("{}-1", settings.shortcut_tab),
+                    "tab-prefix",
+                ),
             ))
             .child(
                 v_flex()
@@ -756,6 +818,43 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    /// A modifier press while capturing the tab-switch prefix: records the
+    /// held modifiers as `<prefix>` (so `<prefix>-1` .. `<prefix>-9` switch
+    /// tabs). Modifier keys arrive as `ModifiersChanged`, not `KeyDown`.
+    fn on_capture_modifiers(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.capturing != Some(Shortcut::TabPrefix) {
+            return false;
+        }
+        let m = event.modifiers;
+        let mut parts: Vec<&str> = Vec::new();
+        if m.control {
+            parts.push("ctrl");
+        }
+        if m.alt {
+            parts.push("alt");
+        }
+        if m.platform {
+            parts.push("secondary");
+        }
+        if m.shift {
+            parts.push("shift");
+        }
+        // Only record when a modifier is held (ignore the release to none).
+        if parts.is_empty() {
+            return true;
+        }
+        parts.sort_unstable();
+        let binding = parts.join("-");
+        self.update_settings(cx, |s| s.shortcut_tab = binding);
+        self.capturing = None;
+        cx.notify();
+        true
+    }
+
     /// A key press while capturing a shortcut: records the combination.
     fn on_capture_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let Some(shortcut) = self.capturing else {
@@ -766,13 +865,6 @@ impl SettingsWindow {
         if key == "escape" {
             self.capturing = None;
             cx.notify();
-            return true;
-        }
-        if [
-            "shift", "control", "alt", "platform", "cmd", "ctrl", "option",
-        ]
-        .contains(&key.as_str())
-        {
             return true;
         }
         let m = &event.keystroke.modifiers;
@@ -791,11 +883,26 @@ impl SettingsWindow {
         if m.shift {
             parts.push("shift");
         }
+        if [
+            "shift", "control", "alt", "platform", "cmd", "ctrl", "option",
+        ]
+        .contains(&key.as_str())
+        {
+            return true;
+        }
+        // The tab prefix is captured from modifier presses
+        // (`on_capture_modifiers`); ignore ordinary keys here.
+        if shortcut == Shortcut::TabPrefix {
+            return true;
+        }
         parts.push(&key);
         let binding = parts.join("-");
         match shortcut {
             Shortcut::Reply => self.update_settings(cx, |s| s.shortcut_reply = binding),
             Shortcut::Mentions => self.update_settings(cx, |s| s.shortcut_mentions = binding),
+            Shortcut::OpenStream => self.update_settings(cx, |s| s.shortcut_open_stream = binding),
+            Shortcut::Resync => self.update_settings(cx, |s| s.shortcut_resync = binding),
+            Shortcut::TabPrefix => unreachable!(),
         }
         self.capturing = None;
         cx.notify();
@@ -854,15 +961,6 @@ fn format_key_binding(binding: &str) -> String {
         .join(" ")
 }
 
-fn section_title(title: &'static str, colors: &ThemeColor) -> AnyElement {
-    div()
-        .text_lg()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.foreground)
-        .child(title)
-        .into_any_element()
-}
-
 impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
@@ -898,6 +996,13 @@ impl Render for SettingsWindow {
                     cx.stop_propagation();
                 }
             }))
+            .on_modifiers_changed(cx.listener(
+                |this, event: &ModifiersChangedEvent, _window, cx| {
+                    if this.on_capture_modifiers(event, cx) {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, _cx| {

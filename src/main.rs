@@ -104,27 +104,10 @@ fn main() {
             gpui_kit::init(cx);
             set_dock_icon();
 
-            // `secondary` is Cmd on macOS and Ctrl on Windows/Linux. It must
-            // be resolved with the platform OS, so these are loaded with
-            // `KeyBinding::load` (unlike `new`, which rejects `secondary`).
-            const TAB_KEYS: [&str; 9] = [
-                "secondary-1",
-                "secondary-2",
-                "secondary-3",
-                "secondary-4",
-                "secondary-5",
-                "secondary-6",
-                "secondary-7",
-                "secondary-8",
-                "secondary-9",
-            ];
-            // Ctrl+F5 re-downloads emote data and images.
             // Tab / Shift-Tab must not move focus between elements: the
             // Root-context binding shadows the base layer's focus traversal
             // (deeper contexts, like the message input's, still handle Tab).
             let mut bindings = vec![
-                load_binding("secondary-o", Box::new(OpenTabStream), None, cx),
-                KeyBinding::new("ctrl-f5", ResyncEmotes, None),
                 KeyBinding::new("tab", IgnoreTab, Some("Root")),
                 KeyBinding::new("shift-tab", IgnoreTab, Some("Root")),
             ];
@@ -135,16 +118,9 @@ fn main() {
             if cfg!(target_os = "macos") {
                 bindings.push(load_binding("secondary-q", Box::new(Quit), None, cx));
             }
-            for (i, key) in TAB_KEYS.iter().enumerate() {
-                bindings.push(load_binding(
-                    key,
-                    Box::new(SelectTab { index: i + 1 }),
-                    None,
-                    cx,
-                ));
-            }
             cx.bind_keys(bindings);
-            // Reply / mentions shortcuts are configurable and rebound live.
+            // Configurable shortcuts (reply, mentions, open stream, resync,
+            // tab switching) are bound from the settings and rebound live.
             settings::bind_shortcuts(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
             // A matched binding needs a handler: with one, Tab stops at the

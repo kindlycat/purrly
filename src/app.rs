@@ -73,6 +73,8 @@ pub struct App {
     /// Set on a title-bar press until the pointer moves: dragging the tab bar
     /// background moves the window.
     titlebar_should_move: bool,
+    /// Left/right tab bar resize drag: (pointer x at press, width at press).
+    side_tab_drag: Option<(f32, f32)>,
     /// Height of the title bar area in window pixels, measured each frame
     /// (34 for the compact/side bars; the wrapped tab strip grows taller).
     titlebar_height: Rc<std::cell::Cell<f32>>,
@@ -689,7 +691,7 @@ impl App {
             }
         });
 
-        // Ctrl+F5: drop the emote caches and reload emotes/badges for every
+        // F5: drop the emote caches and reload emotes/badges for every
         // open tab.
         let weak_resync = cx.weak_entity();
         gpui_kit::App::on_action(cx, move |_: &ResyncEmotes, cx: &mut gpui_kit::App| {
@@ -729,6 +731,7 @@ impl App {
             auth_message: None,
             pending_auth: None,
             titlebar_should_move: false,
+            side_tab_drag: None,
             titlebar_height: Rc::new(std::cell::Cell::new(TITLEBAR_HEIGHT)),
             hovered_tab: None,
             tab_spans: Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -1558,7 +1561,9 @@ impl App {
                     }
                 });
             }
-            if mention_sound_applies(tab_active, this.window_active) {
+            if config::settings().mention_sound
+                && mention_sound_applies(tab_active, this.window_active)
+            {
                 play_mention_sound();
                 cx.notify();
             }
@@ -2746,16 +2751,41 @@ impl Render for App {
 
         let body: AnyElement = if let Some(tab_entity) = self.tabs.get(self.active).cloned() {
             self.render_chat_panel(&tab_entity, window, cx)
-        } else {
+        } else if self.config.tokens.is_none() {
+            // First launch (not signed in): a centred Sign in button.
             div()
-                .flex_1()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Button::new("empty-sign-in")
+                        .primary()
+                        .label("Sign in")
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.account_popover_open = false;
+                            this.start_auth(cx);
+                        })),
+                )
+                .into_any_element()
+        } else {
+            // Signed in, no tabs: a centred "Add a channel" prompt that opens
+            // the add-channel dialog.
+            div()
+                .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
+                        .id("empty-add-channel")
+                        .cursor_pointer()
                         .text_color(colors.muted_foreground)
-                        .child("Add a channel to start chatting"),
+                        .hover(|el| el.text_color(colors.foreground))
+                        .child("Add a channel")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_new_channel_dialog(window, cx);
+                        })),
                 )
                 .into_any_element()
         };
@@ -2834,7 +2864,17 @@ impl Render for App {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.titlebar_should_move = false),
+                cx.listener(|this, _, _, cx| {
+                    this.titlebar_should_move = false;
+                    if this.side_tab_drag.take().is_some() {
+                        // Persist the new width when the drag ends.
+                        let width = config::settings().side_tab_width;
+                        let mut config = config::Config::read_file();
+                        config.settings.side_tab_width = width;
+                        config.save();
+                        cx.notify();
+                    }
+                }),
             )
             .on_mouse_move(
                 cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
@@ -2850,6 +2890,27 @@ impl Render for App {
                     {
                         this.hovered_tab = None;
                         cx.notify();
+                    }
+                    if let Some((start_x, start_width)) = this.side_tab_drag {
+                        // Drag the side tab bar's inner edge: the bar grows
+                        // when the pointer moves away from it (left bar:
+                        // rightwards; right bar: leftwards).
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            let dx = f32::from(event.position.x) - start_x;
+                            let delta = if config::settings().tab_bar_position == "left" {
+                                dx
+                            } else {
+                                -dx
+                            };
+                            let width = (start_width + delta).clamp(120.0, 480.0);
+                            let mut settings = config::settings();
+                            if (settings.side_tab_width - width).abs() > 0.5 {
+                                settings.side_tab_width = width;
+                                config::set_settings(settings);
+                                cx.notify();
+                            }
+                        }
+                        return;
                     }
                     if event.pressed_button != Some(MouseButton::Left) {
                         this.titlebar_should_move = false;
@@ -3461,9 +3522,34 @@ impl App {
                 })),
         );
         let left = config::settings().tab_bar_position == "left";
+        let width = config::settings().side_tab_width;
+        // Drag handle on the bar's inner edge (right edge for a left bar, left
+        // edge for a right bar) to resize it.
+        let handle = div()
+            .id("side-tabs-resize")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .when(left, |el| el.right_0())
+            .when(!left, |el| el.left_0())
+            .w(px(6.0))
+            .cursor_col_resize()
+            .hover(|el| el.bg(colors.accent.opacity(0.5)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.side_tab_drag = Some((
+                        f32::from(event.position.x),
+                        config::settings().side_tab_width,
+                    ));
+                    cx.notify();
+                }),
+            );
         v_flex()
             .id("side-tabs")
-            .w(px(180.0))
+            .relative()
+            .w(px(width))
             .h_full()
             .flex_shrink_0()
             .bg(colors.tab_bar)
@@ -3471,6 +3557,7 @@ impl App {
             .when(!left, |el| el.border_l_1())
             .border_color(colors.border)
             .child(scroll_area)
+            .child(handle)
             .into_any_element()
     }
 

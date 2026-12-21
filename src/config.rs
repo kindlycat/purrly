@@ -55,6 +55,15 @@ pub struct Settings {
     /// Shortcut that opens/closes the mentions archive.
     #[serde(default = "default_mentions_shortcut")]
     pub shortcut_mentions: String,
+    /// Shortcut that opens the active tab's stream in the browser.
+    #[serde(default = "default_open_stream_shortcut")]
+    pub shortcut_open_stream: String,
+    /// Shortcut that drops the emote caches and reloads emotes/badges.
+    #[serde(default = "default_resync_shortcut")]
+    pub shortcut_resync: String,
+    /// Modifier prefix for switching to tab N: `<prefix>-1` .. `<prefix>-9`.
+    #[serde(default = "default_tab_shortcut")]
+    pub shortcut_tab: String,
     /// Modifier that pauses auto-scrolling while held: "option", "cmd",
     /// "control" or "shift".
     #[serde(default = "default_pause_scroll_modifier")]
@@ -66,11 +75,17 @@ pub struct Settings {
     /// Show the time of day before each message.
     #[serde(default = "default_true")]
     pub show_timestamp: bool,
+    /// Play a notification sound when someone mentions the signed-in user.
+    #[serde(default = "default_true")]
+    pub mention_sound: bool,
     /// Where the channel tabs live: "top" (a single horizontal strip in the
     /// title bar), "top_wrapped" (wrapping rows of tabs below a row of app
     /// buttons), "left" or "right" (a vertical sidebar).
     #[serde(default = "default_tab_bar_position")]
     pub tab_bar_position: String,
+    /// Width of the left/right tab bar (logical pixels).
+    #[serde(default = "default_side_tab_width")]
+    pub side_tab_width: f32,
     /// Colour overrides for the app theme (`None`: the bundled palette).
     #[serde(default)]
     pub theme: ThemeOverrides,
@@ -206,11 +221,23 @@ fn default_reply_shortcut() -> String {
 fn default_mentions_shortcut() -> String {
     "secondary-m".to_string()
 }
+fn default_open_stream_shortcut() -> String {
+    "secondary-o".to_string()
+}
+fn default_resync_shortcut() -> String {
+    "f5".to_string()
+}
+fn default_tab_shortcut() -> String {
+    "secondary".to_string()
+}
 fn default_pause_scroll_modifier() -> String {
     "option".to_string()
 }
 fn default_tab_bar_position() -> String {
     "top".to_string()
+}
+fn default_side_tab_width() -> f32 {
+    180.0
 }
 
 impl Default for Settings {
@@ -229,10 +256,15 @@ impl Default for Settings {
             scrollback_lines: default_scrollback(),
             shortcut_reply: default_reply_shortcut(),
             shortcut_mentions: default_mentions_shortcut(),
+            shortcut_open_stream: default_open_stream_shortcut(),
+            shortcut_resync: default_resync_shortcut(),
+            shortcut_tab: default_tab_shortcut(),
             pause_scroll_modifier: default_pause_scroll_modifier(),
             mention_username_colors: true,
             show_timestamp: true,
+            mention_sound: true,
             tab_bar_position: default_tab_bar_position(),
+            side_tab_width: default_side_tab_width(),
             theme: ThemeOverrides::default(),
         }
     }
@@ -371,6 +403,21 @@ impl Config {
             if config.settings.shortcut_mentions == "cmd-m" {
                 config.settings.shortcut_mentions = default_mentions_shortcut();
             }
+        }
+        // The tab-switch prefix must be modifiers only (it becomes
+        // `<prefix>-1` .. `<prefix>-9`); an early version could save a full
+        // key combination like `ctrl-1` — reset those to the default.
+        let prefix_ok = |p: &str| {
+            !p.is_empty()
+                && p.split('-').all(|part| {
+                    matches!(
+                        part.to_ascii_lowercase().as_str(),
+                        "ctrl" | "control" | "alt" | "shift" | "secondary" | "cmd"
+                    )
+                })
+        };
+        if !prefix_ok(&config.settings.shortcut_tab) {
+            config.settings.shortcut_tab = default_tab_shortcut();
         }
         config
     }

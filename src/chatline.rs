@@ -157,7 +157,7 @@ pub fn paint_registered_emotes(window: &mut Window, cx: &mut App) {
     let selection_color = cx.theme().colors.selection;
     let now = std::time::Instant::now();
     let elapsed = now.duration_since(animation_epoch());
-    let animate = window.is_window_active() && !cx.reduce_motion();
+    let animate = crate::config::animate_emotes(window.is_window_active()) && !cx.reduce_motion();
     let mut next_change: Option<std::time::Duration> = None;
     REGISTERED_EMOTES.with(|list| {
         for emote in list.borrow().iter() {
@@ -888,7 +888,8 @@ impl Element for ChatLineElement {
         // Emote animations only run while the window is active and motion is
         // not reduced: otherwise a static frame is shown and no repaint is
         // scheduled.
-        let animate = window.is_window_active() && !cx.reduce_motion();
+        let animate =
+            crate::config::animate_emotes(window.is_window_active()) && !cx.reduce_motion();
         // The visible region (clipped by the message list): atoms wholly
         // outside it are skipped for animation timing so the list's overdraw
         // does not keep off-screen emotes ticking.

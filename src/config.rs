@@ -105,6 +105,13 @@ pub struct Settings {
     /// Skin tone applied to emoji that support tones: 0 (none) or 1..=5.
     #[serde(default)]
     pub emoji_tone: u8,
+    /// Animate emotes/emoji (GIF/WebP frames); unchecked shows a static frame.
+    #[serde(default = "default_true")]
+    pub animate_emotes: bool,
+    /// Only animate emotes while the window is focused (otherwise they run
+    /// the whole time the window is visible).
+    #[serde(default = "default_true")]
+    pub animate_when_focused: bool,
 }
 
 /// Theme colour overrides (`#rrggbb` each; `None` keeps the bundled
@@ -293,6 +300,8 @@ impl Default for Settings {
             beta_updates: true,
             emoji_style: default_emoji_style(),
             emoji_tone: 0,
+            animate_emotes: true,
+            animate_when_focused: true,
         }
     }
 }
@@ -316,6 +325,14 @@ pub fn set_settings(settings: Settings) {
     if let Ok(mut guard) = settings_cell().write() {
         *guard = settings;
     }
+}
+
+/// Whether emote/emoji animations should run in a window with the given
+/// focus state: gated by the "animate emotes" setting, then by "animate only
+/// when focused" when `focused` is false.
+pub fn animate_emotes(focused: bool) -> bool {
+    let s = settings();
+    s.animate_emotes && (!s.animate_when_focused || focused)
 }
 
 fn channel_ids_cell() -> &'static std::sync::RwLock<std::collections::HashMap<String, String>> {

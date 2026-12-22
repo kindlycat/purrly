@@ -152,7 +152,9 @@ impl Element for PanelImage {
         // every item, and scheduling a redraw for a hidden one would repaint
         // the whole panel for nothing.
         let on_screen = _bounds.intersects(&window.content_mask().bounds);
-        let animate = on_screen && window.is_window_active() && !cx.reduce_motion();
+        let animate = on_screen
+            && crate::config::animate_emotes(window.is_window_active())
+            && !cx.reduce_motion();
         let (frame, until) = if data.frame_count() <= 1 || !animate {
             (0, None)
         } else {

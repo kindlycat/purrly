@@ -337,11 +337,12 @@ async fn verify_checksum(file: &Path, checksum_url: &str) -> Result<(), String> 
 
 /// Stages the update and returns immediately. The caller must exit the app.
 fn install_windows(installer: &Path) -> Result<(), String> {
-    // Run the NSIS installer silently (`/S`); it waits for the running
-    // executable to be released before replacing it, so we quit afterwards.
-    // `currentUser` install mode needs no elevation.
+    // Run the NSIS installer silently (`/S`) and ask it to relaunch the app
+    // once installed (`/R`); it kills the running executable itself before
+    // replacing it, so we quit afterwards. `currentUser` install mode needs
+    // no elevation.
     std::process::Command::new(installer)
-        .arg("/S")
+        .args(["/S", "/R"])
         .spawn()
         .map_err(|e| format!("launch installer: {e}"))?;
     Ok(())

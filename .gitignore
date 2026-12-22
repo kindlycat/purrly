@@ -8,3 +8,6 @@
 # macOS
 .DS_Store
 !.env.example
+
+Packager.ci.toml
+/dist/

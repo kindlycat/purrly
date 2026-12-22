@@ -95,6 +95,9 @@ pub struct Settings {
     /// Proxy base URL (e.g. `https://ext.rte.net.ru:8443`).
     #[serde(default = "default_proxy_url")]
     pub proxy_url: String,
+    /// Include prerelease builds when checking for updates.
+    #[serde(default = "default_true")]
+    pub beta_updates: bool,
 }
 
 /// Theme colour overrides (`#rrggbb` each; `None` keeps the bundled
@@ -277,6 +280,7 @@ impl Default for Settings {
             theme: ThemeOverrides::default(),
             proxy_enabled: false,
             proxy_url: default_proxy_url(),
+            beta_updates: true,
         }
     }
 }
@@ -365,6 +369,11 @@ pub struct Config {
     /// user-by-login API call returns).
     #[serde(default)]
     pub channel_ids: std::collections::HashMap<String, String>,
+    /// Update version the user chose to ignore ("Ignore" on the startup
+    /// update notification), so it is not shown again; installing from the
+    /// About page still works.
+    #[serde(default)]
+    pub ignored_update: Option<String>,
 }
 
 /// Per-user application data directory: `~/Library/Application Support` on

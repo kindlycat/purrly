@@ -83,11 +83,34 @@ pub fn note_visible(resource: &gpui_kit::Resource) {
     SEEN.with(|seen| {
         seen.borrow_mut().insert(resource.clone(), now);
     });
+    if IN_PANEL.with(|p| p.get()) {
+        PANEL_SEEN.with(|seen| {
+            seen.borrow_mut().insert(resource.clone(), now);
+        });
+    }
+}
+
+// Whether the current prepaint/render is the emote panel's: `note_visible`
+// then also records the resource in the panel's own set, so the panel's
+// eviction pass (which runs while the cached chat body is not repainted)
+// can drop panel images without touching the chat body's on-screen ones.
+thread_local! {
+    static IN_PANEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks a scope (an emote-panel render/prepaint) as panel rendering; see
+/// [`IN_PANEL`].
+pub fn in_panel<R>(f: impl FnOnce() -> R) -> R {
+    let prev = IN_PANEL.with(|p| p.replace(true));
+    let out = f();
+    IN_PANEL.with(|p| p.set(prev));
+    out
 }
 
 /// Evicts every loaded image resource that has not been referenced for
 /// [`IMAGE_KEEP_ALIVE`]: its decoded `RenderImage` is dropped and its GPU tile
-/// becomes reclaimable.
+/// becomes reclaimable. The premultiplied copy (a separate asset keyed by the
+/// same resource) is dropped with it.
 pub fn evict_unseen_images(cx: &mut gpui_kit::App) {
     let now = now_ms();
     let keep_ms = IMAGE_KEEP_ALIVE.as_millis() as u64;
@@ -102,8 +125,236 @@ pub fn evict_unseen_images(cx: &mut gpui_kit::App) {
             false
         });
     });
+    let evicted_set: std::collections::HashSet<&gpui_kit::Resource> = evicted.iter().collect();
+    PANEL_SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        seen.retain(|resource, _| !evicted_set.contains(resource));
+    });
     for resource in evicted {
+        cx.remove_asset::<PremultipliedLoader>(&resource);
         gpui_kit::ImageSource::Resource(resource).remove_asset(cx);
+    }
+}
+
+/// Drops the decoded images the emote panel loaded that have not been
+/// referenced by the panel for [`IMAGE_KEEP_ALIVE`].
+///
+/// Only resources the panel itself noted are considered, so the cached chat
+/// body's on-screen images (which are not re-noted every frame) are left
+/// alone. Runs after every frame the App view draws while the panel is open
+/// (the panel lives in that view, not in the cached body, so the body's own
+/// eviction pass does not run while scrolling it).
+pub fn evict_unseen_panel_images(cx: &mut gpui_kit::App) {
+    let now = now_ms();
+    let keep_ms = IMAGE_KEEP_ALIVE.as_millis() as u64;
+    let mut evicted = Vec::new();
+    PANEL_SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        seen.retain(|resource, last_seen| {
+            if now.saturating_sub(*last_seen) <= keep_ms {
+                return true;
+            }
+            evicted.push(resource.clone());
+            false
+        });
+    });
+    for resource in evicted {
+        SEEN.with(|seen| seen.borrow_mut().remove(&resource));
+        cx.remove_asset::<PremultipliedLoader>(&resource);
+        gpui_kit::ImageSource::Resource(resource).remove_asset(cx);
+    }
+}
+
+thread_local! {
+    /// Resources the emote panel referenced, with the time of last reference.
+    static PANEL_SEEN: std::cell::RefCell<std::collections::HashMap<gpui_kit::Resource, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Whether the panel still tracks any image (so its eviction pass should keep
+/// running until they have all expired, e.g. after the panel is closed).
+pub fn has_panel_images() -> bool {
+    PANEL_SEEN.with(|seen| !seen.borrow().is_empty())
+}
+
+/// Arms a one-shot pass of [`evict_unseen_panel_images`] after the keep-alive
+/// window, so images the panel loaded that it no longer shows are still
+/// dropped when scrolling stops (and the view stops redrawing).
+pub fn arm_eviction(cx: &mut gpui_kit::App) {
+    let delay = IMAGE_KEEP_ALIVE + std::time::Duration::from_millis(250);
+    EVICT_TIMER.with(|slot| {
+        let now = std::time::Instant::now();
+        let deadline = now + delay;
+        let mut slot = slot.borrow_mut();
+        if let Some((d, _)) = &*slot
+            && *d <= deadline
+            && *d > now
+        {
+            return;
+        }
+        let task = cx.spawn(async move |cx| {
+            cx.background_executor().timer(delay).await;
+            cx.update(|cx| {
+                EVICT_TIMER.with(|slot| slot.borrow_mut().take());
+                cx.refresh_windows();
+            });
+        });
+        *slot = Some((deadline, task));
+    });
+}
+
+thread_local! {
+    /// Pending re-check timer for [`arm_eviction`] (deadline + task).
+    static EVICT_TIMER: std::cell::RefCell<Option<(std::time::Instant, gpui_kit::Task<()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// An image decoded and premultiplied once, cached by GPUI's asset system.
+///
+/// Decoding (and the premultiply pass) run on the background executor when
+/// the asset is first used, and the result lives in GPUI's asset cache like
+/// any other image: a caller that uses it from prepaint is notified when it
+/// is ready, and eviction drops the GPU tiles. `ImgResourceLoader` is the
+/// inner loader that does the actual decode; [`use_premultiplied`] is the
+/// convenience wrapper for callers.
+pub enum PremultipliedLoader {}
+
+impl gpui_kit::Asset for PremultipliedLoader {
+    type Source = gpui_kit::Resource;
+    type Output = Result<std::sync::Arc<gpui_kit::RenderImage>, gpui_kit::ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut gpui_kit::App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        let decoded = <gpui_kit::ImgResourceLoader as gpui_kit::Asset>::load(source, cx);
+        async move {
+            let data = decoded.await?;
+            Ok(premultiply_frames(&data))
+        }
+    }
+}
+
+/// Uses the premultiplied asset for `resource` from a prepaint/paint pass of
+/// the current view: decoding happens off the UI thread, and the view is
+/// notified when the image is ready. Returns `None` while loading (or on a
+/// decode error).
+pub fn use_premultiplied(
+    resource: &gpui_kit::Resource,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+    note_visible(resource);
+    match window.use_asset::<PremultipliedLoader>(resource, cx) {
+        Some(Ok(data)) => Some(data),
+        _ => None,
+    }
+}
+
+/// Builds a copy of `image` whose pixels have their colour multiplied by
+/// the alpha channel (GPUI stores and blends images as premultiplied BGRA),
+/// so a transparent texel becomes transparent black.
+///
+/// This matters at the edge of a sprite: GPUI samples images from a shared
+/// GPU atlas with bilinear filtering, and the default Apple renderer does
+/// not clamp the sample to the tile, so a sample at the sprite's edge can
+/// read half a texel into the neighbouring atlas tile. Twemoji and many
+/// WebP frames store arbitrary colour in fully transparent pixels (a
+/// "hidden" colour with alpha 0), so without premultiplication such a sample
+/// shows a bright fringe around the emote ("artifacts around some emotes").
+/// With premultiplied pixels a transparent texel contributes nothing.
+///
+/// Called once per image from [`PremultipliedLoader::load`] (on the
+/// background executor), not on the UI thread on every prepaint.
+///
+/// Every frame also gets a transparent border ([`IMAGE_PAD`] pixels wide).
+/// The GPU atlas packs images next to each other, and the Apple renderer's
+/// sprite shader samples the tile without clamping to the tile's texel
+/// centres: a sample at the sprite's edge half-reads the neighbouring atlas
+/// tile, showing a strip of whatever image sits next to it on the sides of
+/// the emote. With a transparent border that neighbour is transparent instead
+/// (and the transparent texels are premultiplied to 0, so they contribute
+/// nothing).
+fn premultiply_frames(
+    image: &std::sync::Arc<gpui_kit::RenderImage>,
+) -> std::sync::Arc<gpui_kit::RenderImage> {
+    // Frames are BGRA, the same byte order as `image::RgbaImage`.
+    let mut frames: smallvec::SmallVec<[image::Frame; 1]> = smallvec::SmallVec::new();
+    for index in 0..image.frame_count() {
+        let Some(bytes) = image.as_bytes(index) else {
+            continue;
+        };
+        let size = image.size(index);
+        let (w, h) = (size.width.0.max(0) as u32, size.height.0.max(0) as u32);
+        let mut data = bytes.to_vec();
+        for px in data.as_chunks_mut::<4>().0 {
+            let a = px[3] as u32;
+            if a != 255 {
+                px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+                px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+                px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+            }
+        }
+        let pad = IMAGE_PAD;
+        let mut padded = vec![0u8; (w + 2 * pad) as usize * (h + 2 * pad) as usize * 4];
+        for y in 0..h {
+            let src = &data[y as usize * w as usize * 4..(y as usize + 1) * w as usize * 4];
+            let dst_row = (y as usize + pad as usize) * (w + 2 * pad) as usize * 4;
+            let dst = dst_row + pad as usize * 4;
+            padded[dst..dst + src.len()].copy_from_slice(src);
+        }
+        let buffer = image::RgbaImage::from_raw(w + 2 * pad, h + 2 * pad, padded)
+            .expect("image frame buffer has the declared dimensions");
+        frames.push(image::Frame::from_parts(buffer, 0, 0, image.delay(index)));
+    }
+    if frames.is_empty() {
+        return image.clone();
+    }
+    std::sync::Arc::new(gpui_kit::RenderImage::new(frames))
+}
+
+/// Width of the transparent border [`premultiply_frames`] adds to every frame
+/// so the renderer's bilinear sampling at the sprite edge blends with
+/// transparent padding instead of the neighbouring atlas tile.
+pub const IMAGE_PAD: u32 = 2;
+
+/// Where to paint a premultiplied image so that it fills `bounds` (an
+/// `ObjectFit::Contain` box) at its intended size: the frame has an
+/// [`IMAGE_PAD`]-pixel transparent border on each side, so the painted rect
+/// (and the image bounds inside it) is expanded by that border. Returns the
+/// rect to pass as both `bounds` and `image_bounds` to `paint_image`.
+pub fn padded_bounds(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    frame: gpui_kit::Size<gpui_kit::DevicePixels>,
+) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    use gpui_kit::{Bounds, Point, Size, px};
+    let pad = IMAGE_PAD as f32;
+    let frame_w = frame.width.0.max(0) as f32;
+    let frame_h = frame.height.0.max(0) as f32;
+    let content_w = (frame_w - 2.0 * pad).max(1.0);
+    let content_h = (frame_h - 2.0 * pad).max(1.0);
+    // Where `ObjectFit::Contain` would put the unpadded image in `bounds`.
+    let (bw, bh) = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+    let (bx, by) = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
+    let ratio = content_w / content_h;
+    let (w, h) = if bw / bh > ratio {
+        (bh * ratio, bh)
+    } else {
+        (bw, bw / ratio)
+    };
+    let x = bx + (bw - w) / 2.0;
+    let y = by + (bh - h) / 2.0;
+    // The transparent border is `pad` source pixels wide: `grow` display pixels.
+    let grow = pad * (w / content_w);
+    Bounds {
+        origin: Point {
+            x: px(x - grow),
+            y: px(y - grow),
+        },
+        size: Size {
+            width: px(w + 2.0 * grow),
+            height: px(h + 2.0 * grow),
+        },
     }
 }
 
@@ -177,6 +428,33 @@ fn fnv1a(text: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// URL -> cached file path for emote images already on disk. Avoids a
+/// `PathBuf` allocation and a `stat` syscall per emote per frame.
+/// The URL to fetch for an emote image. Twitch's animated emotes serve the
+/// animated (GIF/WebP) file only under the `default` format; `static` is the
+/// still-frame variant. Everything else is returned unchanged.
+pub fn animated_url(url: &str) -> std::borrow::Cow<'_, str> {
+    // Twitch: `.../emoticons/v2/<id>/<format>/<theme>/<scale>` (e.g.
+    // `25/default/dark/2.0`). `default` returns the original upload, which is
+    // the animated GIF/WebP for animated emotes; `static` forces a still PNG.
+    const PREFIX: &str = "https://static-cdn.jtvnw.net/emoticons/v2/";
+    if let Some(rest) = url.strip_prefix(PREFIX)
+        && let Some((head, theme, scale)) = split3(rest)
+        && let Some((id, format)) = head.rsplit_once('/')
+        && format != "default"
+    {
+        return format!("{PREFIX}{id}/default/{theme}/{scale}").into();
+    }
+    url.into()
+}
+
+/// Splits `<a>/<b>/<c>`, where `<a>` may itself contain `/`.
+fn split3(rest: &str) -> Option<(&str, &str, &str)> {
+    let (head, c) = rest.rsplit_once('/')?;
+    let (a, b) = head.rsplit_once('/')?;
+    Some((a, b, c))
 }
 
 /// URL -> cached file path for emote images already on disk. Avoids a
@@ -276,7 +554,7 @@ pub fn image_source(url: &str, cx: &mut gpui_kit::App) -> gpui_kit::ImageSource 
 /// How many image downloads may run at once. Rendering a long emote list
 /// requests every image in one frame; without a cap they would all hit the
 /// CDN at the same time. The rest queue behind the permits.
-const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+const MAX_CONCURRENT_DOWNLOADS: usize = 15;
 
 fn download_permits() -> &'static tokio::sync::Semaphore {
     static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
@@ -548,5 +826,124 @@ mod tests {
                 .is_some_and(|p| p.file_name().and_then(|n| n.to_str()) == Some("ffz_769022_2"))
         );
         assert!(cached_image_path("https://cdn.frankerfacez.com/emote/../2").is_none());
+    }
+
+    #[test]
+    fn twitch_animated_url_uses_default_format() {
+        assert_eq!(
+            super::animated_url("https://static-cdn.jtvnw.net/emoticons/v2/25/static/dark/2.0"),
+            "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0"
+        );
+        assert_eq!(
+            super::animated_url("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0"),
+            "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0"
+        );
+        let ffz = "https://cdn.frankerfacez.com/emote/1/2";
+        assert_eq!(super::animated_url(ffz), ffz);
+    }
+
+    #[test]
+    fn padded_bounds_keeps_the_content_rect() {
+        use gpui_kit::{Bounds, DevicePixels, Point, Size, px};
+        // A 56x56 emote (padded to 60x60) shown in a 32x32 box: the content
+        // rect stays exactly the box, and the border grows outward by 2
+        // source pixels scaled to display (32/56 * 2 ≈ 1.14 px per side).
+        let bounds = Bounds {
+            origin: Point {
+                x: px(10.0),
+                y: px(20.0),
+            },
+            size: Size {
+                width: px(32.0),
+                height: px(32.0),
+            },
+        };
+        let frame = Size {
+            width: DevicePixels(60),
+            height: DevicePixels(60),
+        };
+        let out = super::padded_bounds(bounds, frame);
+        let grow = 2.0 * (32.0 / 56.0);
+        assert!((out.origin.x.as_f32() - (10.0 - grow)).abs() < 0.01);
+        assert!((out.origin.y.as_f32() - (20.0 - grow)).abs() < 0.01);
+        assert!((out.size.width.as_f32() - (32.0 + 2.0 * grow)).abs() < 0.01);
+        assert!((out.size.height.as_f32() - (32.0 + 2.0 * grow)).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod premultiply_tests {
+    use super::premultiply_frames;
+
+    /// A 1x1 BGRA frame with `(b, g, r, a)`.
+    fn one_pixel(bgra: [u8; 4]) -> std::sync::Arc<gpui_kit::RenderImage> {
+        let buffer = image::RgbaImage::from_raw(1, 1, bgra.to_vec()).unwrap();
+        let mut frames: smallvec::SmallVec<[image::Frame; 1]> = smallvec::SmallVec::new();
+        frames.push(image::Frame::new(buffer));
+        std::sync::Arc::new(gpui_kit::RenderImage::new(frames))
+    }
+
+    /// Pixel `(x, y)` of frame `frame_ix` as `[b, g, r, a]`.
+    fn pixel(
+        image: &std::sync::Arc<gpui_kit::RenderImage>,
+        frame_ix: usize,
+        x: usize,
+        y: usize,
+    ) -> [u8; 4] {
+        let size = image.size(frame_ix);
+        let w = size.width.0 as usize;
+        let bytes = image.as_bytes(frame_ix).unwrap();
+        let i = (y * w + x) * 4;
+        [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+    }
+
+    /// The pixel at the centre of `out` (i.e. inside the transparent border).
+    fn centre(image: &std::sync::Arc<gpui_kit::RenderImage>, x: usize, y: usize) -> [u8; 4] {
+        let pad = super::IMAGE_PAD as usize;
+        pixel(image, 0, x + pad, y + pad)
+    }
+
+    #[test]
+    fn premultiplies_bgra_by_alpha() {
+        // A "hidden" colour: opaque-ish white stored with alpha 0 -> transparent black.
+        let image = one_pixel([255, 255, 255, 0]);
+        assert_eq!(centre(&premultiply_frames(&image), 0, 0), [0, 0, 0, 0]);
+        // Premultiplied by half: 200 * 128 / 255 ≈ 100.
+        let image = one_pixel([200, 100, 50, 128]);
+        assert_eq!(
+            centre(&premultiply_frames(&image), 0, 0),
+            [100, 50, 25, 128]
+        );
+        // Opaque pixels are unchanged.
+        let image = one_pixel([10, 20, 30, 255]);
+        assert_eq!(centre(&premultiply_frames(&image), 0, 0), [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn adds_a_transparent_border_around_every_frame() {
+        let image = one_pixel([10, 20, 30, 255]);
+        let out = premultiply_frames(&image);
+        let pad = super::IMAGE_PAD;
+        let size = out.size(0);
+        assert_eq!(size.width.0, 1 + 2 * pad as i32);
+        assert_eq!(size.height.0, 1 + 2 * pad as i32);
+        // The original pixel is in the middle; every border pixel is transparent.
+        assert_eq!(centre(&out, 0, 0), [10, 20, 30, 255]);
+        let (w, h) = (size.width.0 as usize, size.height.0 as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if x < pad as usize
+                    || y < pad as usize
+                    || x >= w - pad as usize
+                    || y >= h - pad as usize
+                {
+                    assert_eq!(
+                        pixel(&out, 0, x, y),
+                        [0, 0, 0, 0],
+                        "border pixel ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 }

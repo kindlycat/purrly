@@ -12,6 +12,49 @@ use serde::{Deserialize, Serialize};
 /// How long a cached emote/badge set is considered fresh before re-fetching.
 const CACHE_TTL_SECS: u64 = 6 * 60 * 60;
 
+/// Where an emote comes from (what the chat tooltip shows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EmoteSource {
+    #[serde(rename = "7tv")]
+    SevenTv,
+    #[serde(rename = "bttv")]
+    Bttv,
+    #[serde(rename = "ffz")]
+    Ffz,
+    /// A Twitch emote (global, channel, sub, ...).
+    #[serde(rename = "twitch")]
+    Twitch,
+}
+
+impl EmoteSource {
+    /// The name shown in tooltips.
+    pub fn label(self) -> &'static str {
+        match self {
+            EmoteSource::SevenTv => "7TV",
+            EmoteSource::Bttv => "BetterTTV",
+            EmoteSource::Ffz => "FrankerFaceZ",
+            EmoteSource::Twitch => "Twitch",
+        }
+    }
+
+    /// The tooltip's source line, given the Twitch emote's set (`None` for
+    /// non-Twitch emotes and when the set is unknown): a Twitch emote shows
+    /// as `Twitch Global` or `Twitch <channel>`.
+    pub fn label_with_scope(self, scope: Option<&crate::twitch::TwitchEmoteScope>) -> String {
+        match (self, scope) {
+            (EmoteSource::Twitch, Some(crate::twitch::TwitchEmoteScope::Global)) => {
+                "Twitch Global".to_string()
+            }
+            (EmoteSource::Twitch, Some(crate::twitch::TwitchEmoteScope::Channel(channel)))
+                if !channel.is_empty() =>
+            {
+                format!("Twitch {channel}")
+            }
+            (source, _) => source.label().to_string(),
+        }
+    }
+}
+
 /// A third-party (7TV / BTTV / FFZ) emote as used by the chat renderer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Emote {
@@ -28,6 +71,82 @@ pub struct Emote {
     /// Zero-width emote: drawn over the preceding emote.
     #[serde(default)]
     pub zero_width: bool,
+    /// Which service the emote comes from. Caches written before this field
+    /// existed deserialize as `None`; the registry falls back to the URL.
+    #[serde(default)]
+    pub source: Option<EmoteSource>,
+}
+
+impl Emote {
+    /// The emote's source: the recorded one, or the one implied by its image
+    /// URL for old caches.
+    pub fn source(&self) -> EmoteSource {
+        self.source.unwrap_or_else(|| source_from_url(&self.url))
+    }
+}
+
+/// Guesses the emote source from its image host (for caches written before
+/// the source was recorded).
+pub fn source_from_url(url: &str) -> EmoteSource {
+    if url.contains("7tv.app") {
+        EmoteSource::SevenTv
+    } else if url.contains("betterttv") {
+        EmoteSource::Bttv
+    } else if url.contains("frankerfacez") {
+        EmoteSource::Ffz
+    } else {
+        EmoteSource::Twitch
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EmoteSource, source_from_url};
+    use crate::twitch::TwitchEmoteScope;
+
+    #[test]
+    fn twitch_label_names_its_emote_set() {
+        assert_eq!(
+            EmoteSource::Twitch.label_with_scope(Some(&TwitchEmoteScope::Global)),
+            "Twitch Global"
+        );
+        assert_eq!(
+            EmoteSource::Twitch.label_with_scope(Some(&TwitchEmoteScope::Channel("xqc".into()))),
+            "Twitch xqc"
+        );
+        // Unknown set (or non-Twitch source): the plain source name.
+        assert_eq!(EmoteSource::Twitch.label_with_scope(None), "Twitch");
+        assert_eq!(
+            EmoteSource::Twitch.label_with_scope(Some(&TwitchEmoteScope::Channel(String::new()))),
+            "Twitch"
+        );
+        assert_eq!(
+            EmoteSource::SevenTv.label_with_scope(Some(&TwitchEmoteScope::Global)),
+            "7TV"
+        );
+        assert_eq!(EmoteSource::Bttv.label_with_scope(None), "BetterTTV");
+        assert_eq!(EmoteSource::Ffz.label_with_scope(None), "FrankerFaceZ");
+    }
+
+    #[test]
+    fn guesses_source_from_image_host() {
+        assert_eq!(
+            source_from_url("https://cdn.7tv.app/emote/1/2x.webp"),
+            EmoteSource::SevenTv
+        );
+        assert_eq!(
+            source_from_url("https://cdn.betterttv.net/emote/1/2x.webp"),
+            EmoteSource::Bttv
+        );
+        assert_eq!(
+            source_from_url("https://cdn.frankerfacez.com/emote/1/2"),
+            EmoteSource::Ffz
+        );
+        assert_eq!(
+            source_from_url("https://static-cdn.jtvnw.net/emoticons/v2/1/default/dark/2.0"),
+            EmoteSource::Twitch
+        );
+    }
 }
 
 #[derive(Serialize, Deserialize)]

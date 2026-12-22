@@ -43,6 +43,9 @@ pub enum LineItem {
         /// When set, clicking the image calls the line's `on_tag_click`
         /// callback with this tag (e.g. a preview opens the image viewer).
         tag: Option<SharedString>,
+        /// When set, hovering the atom shows this tooltip (emote name and
+        /// source, or emoji shortcode and category).
+        tooltip: Option<crate::emote_tip::EmoteTip>,
     },
 }
 
@@ -172,10 +175,10 @@ pub fn paint_registered_emotes(window: &mut Window, cx: &mut App) {
             } else {
                 animation_frame(data, elapsed)
             };
-            let image_bounds = ObjectFit::Contain.get_bounds(emote.bounds, data.size(frame_ix));
+            let image_bounds = crate::image_cache::padded_bounds(emote.bounds, data.size(frame_ix));
             window.with_content_mask(Some(ContentMask { bounds: emote.clip }), |window| {
                 let _ = window.paint_image(
-                    emote.bounds,
+                    image_bounds,
                     image_bounds,
                     Corners::default(),
                     data.clone(),
@@ -552,6 +555,10 @@ struct ElementState {
     /// The selected text (with emote names) as of the last paint; read by
     /// the selection's copy callback.
     copy_text: Rc<RefCell<String>>,
+    /// The atom whose tooltip this line last reported to
+    /// [`crate::emote_tip`] (kept across frames so the line only clears the
+    /// tooltip it owns).
+    reported_tip: Rc<RefCell<Option<crate::emote_tip::TipTarget>>>,
 }
 
 /// Prepared per-segment text layouts and their selection runs.
@@ -573,6 +580,7 @@ impl Element for ChatLineElement {
         Rc<RefCell<LayoutCache>>,
         TextSelectionHandle,
         Rc<RefCell<String>>,
+        Rc<RefCell<Option<crate::emote_tip::TipTarget>>>,
     );
     type PrepaintState = PreparedState;
 
@@ -598,7 +606,7 @@ impl Element for ChatLineElement {
         let items = self.items.clone();
         let key_items = layout_key(&items, Pixels::ZERO, font_size, line_height, scale);
 
-        let (handle, cache, copy_text) = window.with_element_state(
+        let (handle, cache, copy_text, reported_tip) = window.with_element_state(
             global_id.expect("ChatLine must have a stable element id"),
             |retained: Option<ElementState>, window| {
                 let retained = retained.unwrap_or_else(|| {
@@ -616,6 +624,7 @@ impl Element for ChatLineElement {
                         },
                         cache: Rc::new(RefCell::new(LayoutCache::default())),
                         copy_text,
+                        reported_tip: Rc::new(RefCell::new(None)),
                     }
                 });
                 (
@@ -623,6 +632,7 @@ impl Element for ChatLineElement {
                         retained.selection.handle.clone(),
                         retained.cache.clone(),
                         retained.copy_text.clone(),
+                        retained.reported_tip.clone(),
                     ),
                     retained,
                 )
@@ -672,7 +682,7 @@ impl Element for ChatLineElement {
             }
         });
 
-        (layout_id, (cache, handle, copy_text))
+        (layout_id, (cache, handle, copy_text, reported_tip))
     }
 
     fn prepaint(
@@ -748,13 +758,11 @@ impl Element for ChatLineElement {
                 let bounds = Bounds::new(atom_origin, size(atom_w, atom_h));
                 let copy_text = text.clone();
                 if let ImageSource::Resource(resource) = source {
-                    crate::image_cache::note_visible(resource);
-                    // Decoded through the asset system (which notifies the
-                    // view when loading finishes); skipped until loaded. We
-                    // paint it ourselves so animation frames are paced by the
-                    // image's own delays.
-                    if let Some(Ok(data)) =
-                        window.use_asset::<gpui_kit::ImgResourceLoader>(resource, cx)
+                    // Decoded and premultiplied through the asset system (which
+                    // notifies the view when loading finishes); skipped until
+                    // loaded. We paint it ourselves so animation frames are
+                    // paced by the image's own delays.
+                    if let Some(data) = crate::image_cache::use_premultiplied(resource, window, cx)
                     {
                         atoms.push(PreparedAtom {
                             item_ix: atom.item_ix,
@@ -791,9 +799,34 @@ impl Element for ChatLineElement {
             cx,
         );
 
+        // The hoverable atoms of this line (emote / emoji atoms with a
+        // tooltip), in window coordinates. The tooltip itself is requested in
+        // prepaint by the emote overlay view (`emote_tip::paint`): GPUI
+        // collects tooltip requests for the frame during prepaint and draws
+        // them before the element paint pass, so a request made while
+        // painting would be a frame late.
+        let tooltips: Rc<Vec<crate::emote_tip::TipTarget>> = Rc::new(
+            atoms
+                .iter()
+                .filter_map(|atom| {
+                    let LineItem::Atom {
+                        tooltip: Some(tip), ..
+                    } = self.items.get(atom.item_ix)?
+                    else {
+                        return None;
+                    };
+                    Some(crate::emote_tip::TipTarget {
+                        bounds: atom.bounds,
+                        tip: tip.clone(),
+                    })
+                })
+                .collect(),
+        );
         PreparedState {
             handle: handle.clone(),
             copy_text: request_layout.2.clone(),
+            reported_tip: request_layout.3.clone(),
+            tooltips,
             segments,
             atoms,
             hitbox,
@@ -883,9 +916,9 @@ impl Element for ChatLineElement {
                             });
                             continue;
                         }
-                        let image_bounds = ObjectFit::Contain.get_bounds(*bounds, data.size(0));
+                        let image_bounds = crate::image_cache::padded_bounds(*bounds, data.size(0));
                         let _ = window.paint_image(
-                            *bounds,
+                            image_bounds,
                             image_bounds,
                             Corners::default(),
                             data.clone(),
@@ -899,9 +932,9 @@ impl Element for ChatLineElement {
                             animation_frame(data, elapsed)
                         };
                         let image_bounds =
-                            ObjectFit::Contain.get_bounds(*bounds, data.size(frame_ix));
+                            crate::image_cache::padded_bounds(*bounds, data.size(frame_ix));
                         let _ = window.paint_image(
-                            *bounds,
+                            image_bounds,
                             image_bounds,
                             Corners::default(),
                             data.clone(),
@@ -934,6 +967,17 @@ impl Element for ChatLineElement {
         if let Some(until) = next_change {
             schedule_animation_notify(now + until, view_id, cx);
         }
+
+        // Emote/emoji tooltips: while the pointer rests on an atom with a
+        // tooltip, report it to the shared hover state; moving off the atom
+        // clears it. (The line paints its atoms itself, so it cannot use a
+        // div's `.tooltip()`.)
+        crate::emote_tip::track_hover(
+            prepaint.tooltips.clone(),
+            Some(prepaint.hitbox.clone()),
+            prepaint.reported_tip.clone(),
+            window,
+        );
 
         // Clickable text: links (click opens the URL) and tagged text (e.g.
         // the nickname: click calls `on_tag_click`). Pointer cursor on hover.
@@ -1135,6 +1179,10 @@ fn selected_copy_text(
 pub struct PreparedState {
     handle: TextSelectionHandle,
     copy_text: Rc<RefCell<String>>,
+    reported_tip: Rc<RefCell<Option<crate::emote_tip::TipTarget>>>,
+    /// The atoms whose tooltips this line owns (see
+    /// [`crate::emote_tip`]), in window coordinates.
+    tooltips: Rc<Vec<crate::emote_tip::TipTarget>>,
     segments: Vec<PreparedSegment>,
     atoms: Vec<PreparedAtom>,
     hitbox: Hitbox,

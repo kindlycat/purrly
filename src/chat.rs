@@ -35,6 +35,11 @@ pub enum Fragment {
         height: u32,
         /// A 7TV zero-width emote, drawn over the preceding emote.
         zero_width: bool,
+        /// Which service the emote comes from (shown in its tooltip).
+        source: crate::emotes::EmoteSource,
+        /// For Twitch emotes, the set they come from (global or a channel),
+        /// shown in the tooltip as `Twitch Global` / `Twitch <channel>`.
+        scope: Option<crate::twitch::TwitchEmoteScope>,
     },
     /// A unicode emoji (from a `:shortcode:` or typed raw), shown as an
     /// image from the selected emoji set or as its glyph (native style).
@@ -1011,10 +1016,14 @@ fn split_text_emotes(text: &str, registry: &EmoteRegistry, out: &mut Vec<Fragmen
                     registry.zero_width.contains(token) && strip_space_before_emote(out);
                 out.push(Fragment::Emote {
                     name: token.to_string(),
-                    url: emote.images.url_2x.clone(),
+                    url: crate::image_cache::animated_url(&emote.images.url_2x).into_owned(),
                     width,
                     height,
                     zero_width,
+                    source: registry
+                        .source_of(token)
+                        .unwrap_or(crate::emotes::EmoteSource::Twitch),
+                    scope: registry.twitch_scope_of(token).cloned(),
                 });
                 continue;
             }
@@ -1270,11 +1279,22 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
         // A known emote uses the registry's image; an emote from a channel
         // we have not loaded (e.g. someone else's sub emote) is fetched by
         // its id from the Twitch CDN.
-        let (name, url) = match registry.by_id.get(&id) {
-            Some(emote) => (emote.name.clone(), emote.images.url_2x.clone()),
+        let (name, url, source, scope) = match registry.by_id.get(&id) {
+            Some(emote) => (
+                emote.name.clone(),
+                crate::image_cache::animated_url(&emote.images.url_2x).into_owned(),
+                registry
+                    .source_of(&emote.name)
+                    .unwrap_or(crate::emotes::EmoteSource::Twitch),
+                registry.twitch_scope_of(&emote.name).cloned(),
+            ),
+            // An emote from a channel we have not loaded (another channel's
+            // sub emote): the registry does not know its set.
             None => (
                 text.clone(),
                 format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
+                crate::emotes::EmoteSource::Twitch,
+                None,
             ),
         };
         let (width, height) = registry.dims.get(&name).copied().unwrap_or((0, 0));
@@ -1290,6 +1310,8 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
             width,
             height,
             zero_width,
+            source,
+            scope,
         });
         cursor = end + 1;
     }
@@ -1702,9 +1724,19 @@ pub fn start(
                         tab.update(cx, |tab, cx| {
                             let mut registry = EmoteRegistry::default();
                             insert_sets(&mut registry, &sets);
-                            registry.insert_emotes(twitch_emotes.global.clone());
-                            registry.insert_emotes(twitch_emotes.channel.clone());
-                            registry.insert_emotes(twitch_emotes.own.clone());
+                            use crate::twitch::TwitchEmoteScope;
+                            registry.insert_emotes_scoped(
+                                twitch_emotes.global.clone(),
+                                TwitchEmoteScope::Global,
+                            );
+                            registry.insert_emotes_scoped(
+                                twitch_emotes.channel.clone(),
+                                TwitchEmoteScope::Channel(channel.clone()),
+                            );
+                            registry.insert_emotes_scoped(
+                                twitch_emotes.own.clone(),
+                                TwitchEmoteScope::Channel(twitch_emotes.own_login.clone()),
+                            );
                             tab.twitch_emotes = twitch_emotes;
                             for chunk in badges {
                                 registry.insert_badges(chunk);
@@ -1951,5 +1983,99 @@ mod tests {
         assert_eq!(&s[2..3], ":");
         assert!(s[..2].chars().all(|c| c.is_ascii_digit()));
         assert!(s[3..].chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn emote_fragments_carry_their_source() {
+        use crate::emotes::{Emote, EmoteSource};
+        let mut registry = EmoteRegistry::default();
+        registry.insert_third_party(vec![Emote {
+            id: "1".into(),
+            name: "Kappa7".into(),
+            url: "https://cdn.7tv.app/emote/1/2x.webp".into(),
+            width: 0,
+            height: 0,
+            zero_width: false,
+            source: Some(EmoteSource::SevenTv),
+        }]);
+        registry.insert_emotes_scoped(
+            vec![crate::twitch::Emote {
+                id: "25".into(),
+                name: "Kappa".into(),
+                images: crate::twitch::EmoteImages {
+                    url_2x: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0".into(),
+                },
+                emote_type: String::new(),
+                emote_set_id: String::new(),
+            }],
+            crate::twitch::TwitchEmoteScope::Global,
+        );
+        let mut out = Vec::new();
+        split_text_emotes("Kappa Kappa7", &registry, &mut out);
+        let sources: Vec<EmoteSource> = out
+            .into_iter()
+            .filter_map(|f| match f {
+                Fragment::Emote { source, .. } => Some(source),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sources, vec![EmoteSource::Twitch, EmoteSource::SevenTv]);
+    }
+
+    #[test]
+    fn twitch_emote_fragments_carry_their_twitch_set() {
+        use crate::emotes::{Emote, EmoteSource};
+        use crate::twitch::TwitchEmoteScope;
+        let mut registry = EmoteRegistry::default();
+        registry.insert_emotes_scoped(
+            vec![crate::twitch::Emote {
+                id: "25".into(),
+                name: "Kappa".into(),
+                images: crate::twitch::EmoteImages {
+                    url_2x: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0".into(),
+                },
+                emote_type: String::new(),
+                emote_set_id: String::new(),
+            }],
+            TwitchEmoteScope::Global,
+        );
+        registry.insert_emotes_scoped(
+            vec![crate::twitch::Emote {
+                id: "99".into(),
+                name: "subhype".into(),
+                images: crate::twitch::EmoteImages {
+                    url_2x: "https://static-cdn.jtvnw.net/emoticons/v2/99/default/dark/2.0".into(),
+                },
+                emote_type: "subscriptions".into(),
+                emote_set_id: "1".into(),
+            }],
+            TwitchEmoteScope::Channel("xqc".into()),
+        );
+        registry.insert_third_party(vec![Emote {
+            id: "1".into(),
+            name: "Kappa7".into(),
+            url: "https://cdn.7tv.app/emote/1/2x.webp".into(),
+            width: 0,
+            height: 0,
+            zero_width: false,
+            source: Some(EmoteSource::SevenTv),
+        }]);
+        let mut out = Vec::new();
+        split_text_emotes("Kappa subhype Kappa7", &registry, &mut out);
+        let scopes: Vec<Option<TwitchEmoteScope>> = out
+            .into_iter()
+            .filter_map(|f| match f {
+                Fragment::Emote { scope, .. } => Some(scope),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            scopes,
+            vec![
+                Some(TwitchEmoteScope::Global),
+                Some(TwitchEmoteScope::Channel("xqc".into())),
+                None,
+            ]
+        );
     }
 }

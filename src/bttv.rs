@@ -48,6 +48,7 @@ fn parse_emotes(raw: Vec<BttvRawEmote>) -> Vec<Emote> {
             // BTTV does not report the image size; displayed square.
             width: 0,
             height: 0,
+            source: Some(crate::emotes::EmoteSource::Bttv),
         })
         .collect()
 }

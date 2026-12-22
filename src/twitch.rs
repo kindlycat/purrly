@@ -94,6 +94,17 @@ pub struct BadgeVersion {
     pub image_url_4x: String,
 }
 
+/// Which Twitch emote set a Twitch emote belongs to: Twitch's global set, or
+/// a channel's own set (sub/follower emotes; the live channel or the signed-in
+/// user's own channel). Shown in the emote tooltip ("Twitch Global" /
+/// "Twitch <channel>").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TwitchEmoteScope {
+    Global,
+    /// The channel whose emote set this is, by login (empty when unknown).
+    Channel(String),
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct EmoteRegistry {
     pub by_name: HashMap<String, Emote>,
@@ -104,19 +115,30 @@ pub struct EmoteRegistry {
     pub dims: HashMap<String, (u32, u32)>,
     /// Third-party zero-width emotes (drawn over the preceding emote), by name.
     pub zero_width: std::collections::HashSet<String>,
+    /// Where each emote comes from (7TV / BTTV / FFZ / Twitch), by name.
+    pub sources: HashMap<String, crate::emotes::EmoteSource>,
+    /// For Twitch emotes: which Twitch set they belong to (global or a
+    /// channel), by name. Absent for third-party emotes.
+    pub twitch_scope: HashMap<String, TwitchEmoteScope>,
 }
 
 impl EmoteRegistry {
-    pub fn insert_emotes(&mut self, emotes: Vec<Emote>) {
+    /// Inserts Twitch emotes that all belong to `scope` (Twitch's global set,
+    /// or one channel's own set).
+    pub fn insert_emotes_scoped(&mut self, emotes: Vec<Emote>, scope: TwitchEmoteScope) {
         for e in emotes {
             // Twitch does not send emote dimensions; take the aspect ratio
             // from the cached image when it is on disk (third-party sets
             // carry their own, see `insert_third_party`).
+            let e_url = crate::image_cache::animated_url(&e.images.url_2x);
             if !self.dims.contains_key(&e.name)
-                && let Some(dims) = crate::image_cache::image_dims(&e.images.url_2x)
+                && let Some(dims) = crate::image_cache::image_dims(&e_url)
             {
                 self.dims.insert(e.name.clone(), dims);
             }
+            self.sources
+                .insert(e.name.clone(), crate::emotes::EmoteSource::Twitch);
+            self.twitch_scope.insert(e.name.clone(), scope.clone());
             self.by_id.insert(e.id.clone(), e.clone());
             self.by_name.insert(e.name.clone(), e);
         }
@@ -129,8 +151,8 @@ impl EmoteRegistry {
         if let Some(dims) = self.dims.get(name) {
             return Some(*dims);
         }
-        let url = &self.by_name.get(name)?.images.url_2x;
-        crate::image_cache::image_dims(url)
+        let url = crate::image_cache::animated_url(&self.by_name.get(name)?.images.url_2x);
+        crate::image_cache::image_dims(&url)
     }
 
     /// Inserts third-party (7TV / BTTV / FFZ) emotes, keeping their source
@@ -143,6 +165,8 @@ impl EmoteRegistry {
             if e.zero_width {
                 self.zero_width.insert(e.name.clone());
             }
+            self.sources.insert(e.name.clone(), e.source());
+            self.twitch_scope.remove(&e.name);
             let emote = Emote {
                 id: e.id,
                 name: e.name.clone(),
@@ -171,6 +195,8 @@ impl EmoteRegistry {
         } else {
             self.zero_width.remove(&e.name);
         }
+        self.sources.insert(e.name.clone(), e.source());
+        self.twitch_scope.remove(&e.name);
         let emote = Emote {
             id: e.id,
             name: e.name.clone(),
@@ -182,6 +208,22 @@ impl EmoteRegistry {
         self.by_name.insert(emote.name.clone(), emote);
     }
 
+    /// Which Twitch emote set `name` belongs to (global / a channel), when it
+    /// is a known Twitch emote.
+    pub fn twitch_scope_of(&self, name: &str) -> Option<&TwitchEmoteScope> {
+        self.twitch_scope.get(name)
+    }
+
+    /// Where emote `name` comes from; falls back to the image host when no
+    /// source was recorded (e.g. a registry built before sources were kept).
+    pub fn source_of(&self, name: &str) -> Option<crate::emotes::EmoteSource> {
+        if let Some(source) = self.sources.get(name) {
+            return Some(*source);
+        }
+        let url = &self.by_name.get(name)?.images.url_2x;
+        Some(crate::emotes::source_from_url(url))
+    }
+
     /// Removes a third-party emote (e.g. pulled from a 7TV emote set) when
     /// `id` still belongs to it (a same-named emote from another source is
     /// left alone).
@@ -191,6 +233,8 @@ impl EmoteRegistry {
             self.by_name.remove(name);
             self.dims.remove(name);
             self.zero_width.remove(name);
+            self.sources.remove(name);
+            self.twitch_scope.remove(name);
         }
     }
 

@@ -4788,7 +4788,6 @@ fn render_clip_card(
         height: px(h),
         overlay: false,
         text: None,
-        fallback: None,
         tag: None,
     };
     let views = match clip.view_count {
@@ -6245,7 +6244,6 @@ fn line_items(
             height: px(18.0),
             overlay: false,
             text: None,
-            fallback: None,
             tag: None,
         });
     }
@@ -6467,25 +6465,52 @@ fn push_fragments(
                 } else {
                     h
                 };
-                // A zero-width emote overlays the emote before it; the
-                // whitespace between them was hidden for display but belongs
-                // to the message text, so it is kept when copying.
-                let copy_text = if *zero_width {
-                    format!(" {name}")
-                } else {
-                    name.clone()
+                // Without an image URL, or when its image is not available
+                // locally yet / never downloaded (e.g. the emote set could not
+                // be fetched because of connection problems), show the emote's
+                // plain name as text instead of an empty atom. Overlay spacing
+                // is kept as-is so the copy text matches the message.
+                let source = crate::image_cache::image_source(url, cx);
+                let has_image = match &source {
+                    gpui_kit::ImageSource::Resource(resource) => match resource {
+                        gpui_kit::Resource::Uri(_) => crate::image_cache::is_cached(url),
+                        _ => true,
+                    },
+                    gpui_kit::ImageSource::Render(_) | gpui_kit::ImageSource::Image(_) => true,
+                    gpui_kit::ImageSource::Custom(_) => false,
                 };
-                items.push(LineItem::Atom {
-                    source: crate::image_cache::image_source(url, cx),
-                    width: px(w),
-                    height: px(h),
-                    overlay: *zero_width,
-                    text: Some(copy_text.into()),
-                    // The name also labels the emote when its image cannot be
-                    // loaded (e.g. the emote set failed to download offline).
-                    fallback: Some(name.clone().into()),
-                    tag: None,
-                })
+                if !url.is_empty() && has_image {
+                    // A zero-width emote overlays the emote before it; the
+                    // whitespace between them was hidden for display but belongs
+                    // to the message text, so it is kept when copying.
+                    let copy_text = if *zero_width {
+                        format!(" {name}")
+                    } else {
+                        name.clone()
+                    };
+                    items.push(LineItem::Atom {
+                        source,
+                        width: px(w),
+                        height: px(h),
+                        overlay: *zero_width,
+                        text: Some(copy_text.into()),
+                        tag: None,
+                    })
+                } else {
+                    let text = if *zero_width {
+                        format!(" {name}")
+                    } else {
+                        name.clone()
+                    };
+                    items.push(LineItem::Text {
+                        text: text.into(),
+                        color: message_color,
+                        bold: false,
+                        tabular: false,
+                        link: None,
+                        tag: None,
+                    })
+                }
             }
         }
     }
@@ -6791,7 +6816,6 @@ fn message_body(
                     height: px(h),
                     overlay: false,
                     text: None,
-                    fallback: None,
                     // Clicking the preview opens the full-size viewer window
                     // (handled by on_tag_click).
                     tag: Some(url.clone().into()),

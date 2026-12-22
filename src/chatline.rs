@@ -40,10 +40,6 @@ pub enum LineItem {
         /// The text the atom copies as when selected (an emote's name); `None`
         /// for images that copy as nothing (badges, previews).
         text: Option<SharedString>,
-        /// Text to draw in place of the image when it cannot be loaded (an
-        /// emote's name); `None` for badges and previews, which draw nothing
-        /// until their image arrives.
-        fallback: Option<SharedString>,
         /// When set, clicking the image calls the line's `on_tag_click`
         /// callback with this tag (e.g. a preview opens the image viewer).
         tag: Option<SharedString>,
@@ -746,88 +742,26 @@ impl Element for ChatLineElement {
         // Atoms.
         let mut atoms: Vec<PreparedAtom> = Vec::new();
         for atom in layout.atoms.iter() {
-            if let Some(LineItem::Atom {
-                source,
-                text,
-                fallback,
-                ..
-            }) = self.items.get(atom.item_ix)
-            {
+            if let Some(LineItem::Atom { source, text, .. }) = self.items.get(atom.item_ix) {
                 let (atom_w, atom_h) = (atom.width, atom.height);
                 let atom_origin = point(origin.x + atom.x, origin.y + atom.y);
                 let bounds = Bounds::new(atom_origin, size(atom_w, atom_h));
                 let copy_text = text.clone();
-                // An emote whose image could not be loaded (e.g. the emote set
-                // could not be fetched because of connection problems, so no
-                // URL is known) draws its name as text instead of an empty
-                // atom. Badges and previews have no `fallback` and stay as
-                // they were.
-                use gpui_kit::component::ActiveTheme as _;
-                let prepare_fallback =
-                    |window: &mut Window, cx: &mut App, atoms: &mut Vec<PreparedAtom>| {
-                        let Some(label) = fallback.clone() else {
-                            return;
-                        };
-                        let color = self
-                            .items
-                            .iter()
-                            .find_map(|item| match item {
-                                LineItem::Text { color, .. } => Some(*color),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| cx.theme().colors.foreground);
-                        let mut element = div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(atom_w)
-                            .h(atom_h)
-                            .child(
-                                div()
-                                    .font_family(cx.theme().font_family.clone())
-                                    .text_size(px(13.0))
-                                    .text_color(color)
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .child(label),
-                            )
-                            .into_any_element();
-                        element.layout_as_root(size(atom_w, atom_h).into(), window, cx);
-                        element.prepaint_at(atom_origin, window, cx);
-                        atoms.push(PreparedAtom {
-                            item_ix: atom.item_ix,
-                            bounds,
-                            text: text.clone(),
-                            kind: PreparedAtomKind::Element(element),
-                        });
-                    };
                 if let ImageSource::Resource(resource) = source {
                     crate::image_cache::note_visible(resource);
                     // Decoded through the asset system (which notifies the
                     // view when loading finishes); skipped until loaded. We
                     // paint it ourselves so animation frames are paced by the
                     // image's own delays.
-                    match window.use_asset::<gpui_kit::ImgResourceLoader>(resource, cx) {
-                        Some(Ok(data)) => {
-                            atoms.push(PreparedAtom {
-                                item_ix: atom.item_ix,
-                                bounds,
-                                text: copy_text,
-                                kind: PreparedAtomKind::Image(data),
-                            });
-                        }
-                        Some(Err(_)) => prepare_fallback(window, cx, &mut atoms),
-                        None => {
-                            // Still loading; the asset loader repaints when it
-                            // lands and the image then takes over. While the
-                            // download is in flight show the name, unless the
-                            // image is already available on disk.
-                            if let gpui_kit::Resource::Uri(uri) = resource
-                                && !crate::image_cache::is_cached(uri.as_ref())
-                            {
-                                prepare_fallback(window, cx, &mut atoms);
-                            }
-                        }
+                    if let Some(Ok(data)) =
+                        window.use_asset::<gpui_kit::ImgResourceLoader>(resource, cx)
+                    {
+                        atoms.push(PreparedAtom {
+                            item_ix: atom.item_ix,
+                            bounds,
+                            text: copy_text,
+                            kind: PreparedAtomKind::Image(data),
+                        });
                     }
                     continue;
                 }

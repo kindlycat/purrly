@@ -89,6 +89,12 @@ pub struct Settings {
     /// Colour overrides for the app theme (`None`: the bundled palette).
     #[serde(default)]
     pub theme: ThemeOverrides,
+    /// Route 7TV/BTTV/FFZ API, CDN and WebSocket traffic through the proxy.
+    #[serde(default)]
+    pub proxy_enabled: bool,
+    /// Proxy base URL (e.g. `https://ext.rte.net.ru:8443`).
+    #[serde(default = "default_proxy_url")]
+    pub proxy_url: String,
 }
 
 /// Theme colour overrides (`#rrggbb` each; `None` keeps the bundled
@@ -239,6 +245,9 @@ fn default_tab_bar_position() -> String {
 fn default_side_tab_width() -> f32 {
     180.0
 }
+pub fn default_proxy_url() -> String {
+    crate::proxy::DEFAULT_URL.to_string()
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -266,6 +275,8 @@ impl Default for Settings {
             tab_bar_position: default_tab_bar_position(),
             side_tab_width: default_side_tab_width(),
             theme: ThemeOverrides::default(),
+            proxy_enabled: false,
+            proxy_url: default_proxy_url(),
         }
     }
 }

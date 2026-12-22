@@ -17,6 +17,7 @@ mod irc;
 mod oauth;
 mod pasta;
 mod preview;
+mod proxy;
 mod recent;
 mod settings;
 mod seventv;
@@ -149,6 +150,7 @@ fn main() {
             // Load the config (and with it the shared settings) before the
             // theme is built, so theme colour overrides are applied.
             let config_before_theme = config::Config::load();
+            proxy::apply(&config_before_theme.settings);
             let _ = &config_before_theme;
             // Catppuccin Frappé (base #303446), loaded from the bundled theme
             // file, with any user colour overrides from the settings applied.

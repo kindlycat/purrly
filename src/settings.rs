@@ -23,6 +23,7 @@ enum Section {
     Appearance,
     Chat,
     Theme,
+    Proxy,
     Shortcuts,
     About,
 }
@@ -44,6 +45,7 @@ pub struct SettingsWindow {
     mention_picker: Entity<ColorPickerState>,
     own_picker: Entity<ColorPickerState>,
     scrollback_input: Entity<InputState>,
+    proxy_input: Entity<InputState>,
     /// One colour picker per theme slot: (slot key, label, picker).
     theme_pickers: Vec<(&'static str, &'static str, Entity<ColorPickerState>)>,
     /// Which shortcut (if any) is waiting for a key combination to be pressed.
@@ -241,6 +243,25 @@ impl SettingsWindow {
         )
         .detach();
 
+        let proxy_url = config::settings().proxy_url;
+        let proxy_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::proxy::DEFAULT_URL));
+        proxy_input.update(cx, |state, cx| {
+            state.set_value(proxy_url, window, cx);
+        });
+        cx.subscribe_in(
+            &proxy_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if let InputEvent::Change = event {
+                    let text = input.read(cx).value().to_string();
+                    if text != config::settings().proxy_url {
+                        this.update_settings(cx, |s| s.proxy_url = text);
+                    }
+                }
+            },
+        )
+        .detach();
+
         // Theme colour pickers: each starts at the override when set, else
         // the theme's current colour.
         let mut overrides = config::settings().theme;
@@ -275,6 +296,7 @@ impl SettingsWindow {
             mention_picker,
             own_picker,
             scrollback_input,
+            proxy_input,
             theme_pickers,
             capturing: None,
             titlebar_should_move: false,
@@ -315,6 +337,7 @@ impl SettingsWindow {
             let cx_app: &mut App = cx;
             cx_app.defer(crate::theme::apply);
         }
+        crate::proxy::apply(&config::settings());
         // Re-render this window (controls are controlled: they show the
         // values read back from the settings) and the chat windows.
         cx.notify();
@@ -365,6 +388,7 @@ impl SettingsWindow {
             .child(item(Section::Appearance, "Appearance", IconName::Palette))
             .child(item(Section::Chat, "Chat", IconName::MessageSquare))
             .child(item(Section::Theme, "Theme", IconName::SwatchBook))
+            .child(item(Section::Proxy, "Proxy", IconName::Globe))
             .child(item(Section::Shortcuts, "Shortcuts", IconName::Keyboard))
             .child(item(Section::About, "About", IconName::Info))
             .into_any_element()
@@ -671,6 +695,65 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    fn render_proxy(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let settings = config::settings();
+        let valid = crate::proxy::is_valid_base(&settings.proxy_url);
+        let is_default = settings.proxy_url.trim() == crate::proxy::DEFAULT_URL;
+        v_flex()
+            .gap_4()
+            .child(
+                Checkbox::new("proxy-enabled")
+                    .label("Enable proxy")
+                    .checked(settings.proxy_enabled)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.proxy_enabled = *checked);
+                    })),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child("Route 7TV, BetterTTV and FrankerFaceZ requests through the proxy."),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().text_sm().child("Proxy address"))
+                    .child(
+                        div()
+                            .w(px(320.0))
+                            .child(Input::new(&self.proxy_input).xsmall()),
+                    )
+                    .when(!is_default, |el| {
+                        el.child(
+                            Button::new(ElementId::Name("proxy-reset".into()))
+                                .ghost()
+                                .xsmall()
+                                .label("Reset")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let value = crate::proxy::DEFAULT_URL.to_string();
+                                    this.proxy_input.update(cx, |state, cx| {
+                                        state.set_value(value.clone(), window, cx);
+                                    });
+                                    this.update_settings(cx, |s| s.proxy_url = value);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(!valid, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.danger)
+                        .child("Must be an http:// or https:// URL with a host and no path."),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_shortcuts(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let settings = config::settings();
@@ -968,6 +1051,7 @@ impl Render for SettingsWindow {
             Section::Appearance => self.render_appearance(cx),
             Section::Chat => self.render_chat(cx),
             Section::Theme => self.render_theme(cx),
+            Section::Proxy => self.render_proxy(cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::About => self.render_about(cx),
         };

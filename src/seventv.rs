@@ -216,7 +216,8 @@ fn events_session(
     tx: &async_channel::Sender<SetUpdate>,
 ) -> SessionOutcome {
     use tungstenite::Message;
-    let (mut ws, _resp) = match tungstenite::connect(EVENTS_URL) {
+    let url = crate::proxy::ws_rewrite(EVENTS_URL).unwrap_or_else(|| EVENTS_URL.to_string());
+    let (mut ws, _resp) = match tungstenite::connect(&url) {
         Ok(c) => c,
         Err(_) => return SessionOutcome::Lost,
     };

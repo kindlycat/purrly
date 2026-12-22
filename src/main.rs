@@ -23,6 +23,7 @@ mod settings;
 mod seventv;
 mod theme;
 mod twitch;
+mod updater;
 mod upload;
 
 use gpui_kit::*;

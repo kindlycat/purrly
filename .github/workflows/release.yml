@@ -164,12 +164,6 @@ jobs:
           done
           ls -la "${prefix}".*
 
-      - name: Remove DMG signature
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          find . -name '*.dmg' -print -exec codesign --remove-signature {} \;
-
       - uses: actions/upload-artifact@v4
         with:
           name: purrly-${{ matrix.label }}

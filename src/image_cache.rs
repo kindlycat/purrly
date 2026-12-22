@@ -285,6 +285,28 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
     .detach();
 }
 
+/// Whether `url`'s image is already available locally (in memory or the
+/// on-disk image cache), without starting a download. Returns false for URLs
+/// that are not CDN-cached (e.g. arbitrary remote images), so callers only
+/// use it to decide emote fallbacks.
+pub fn is_cached(url: &str) -> bool {
+    if resolved_images()
+        .lock()
+        .ok()
+        .is_some_and(|m| m.contains_key(url))
+    {
+        return true;
+    }
+    let Some(path) = cached_image_path(url) else {
+        return false;
+    };
+    let file_name = path.file_name().and_then(|n| n.to_str());
+    match cached_image_names().lock().ok() {
+        Some(guard) if guard.is_some() => guard.as_ref().unwrap().contains(file_name.unwrap_or("")),
+        _ => path.exists(),
+    }
+}
+
 fn claim_download(url: &str) -> Option<()> {
     use std::collections::HashSet;
     use std::sync::Mutex;

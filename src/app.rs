@@ -4788,6 +4788,7 @@ fn render_clip_card(
         height: px(h),
         overlay: false,
         text: None,
+        fallback: None,
         tag: None,
     };
     let views = match clip.view_count {
@@ -6244,6 +6245,7 @@ fn line_items(
             height: px(18.0),
             overlay: false,
             text: None,
+            fallback: None,
             tag: None,
         });
     }
@@ -6479,6 +6481,9 @@ fn push_fragments(
                     height: px(h),
                     overlay: *zero_width,
                     text: Some(copy_text.into()),
+                    // The name also labels the emote when its image cannot be
+                    // loaded (e.g. the emote set failed to download offline).
+                    fallback: Some(name.clone().into()),
                     tag: None,
                 })
             }
@@ -6786,6 +6791,7 @@ fn message_body(
                     height: px(h),
                     overlay: false,
                     text: None,
+                    fallback: None,
                     // Clicking the preview opens the full-size viewer window
                     // (handled by on_tag_click).
                     tag: Some(url.clone().into()),

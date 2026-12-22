@@ -142,7 +142,15 @@ pub fn ws_rewrite(url: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Serializes tests that touch the global proxy base, so one test's
+    /// temporary base cannot leak into another running in parallel.
+    fn base_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
     fn with_base<T>(base: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _guard = base_lock().lock().unwrap_or_else(|e| e.into_inner());
         let prev = base_cell().write().unwrap().clone();
         *base_cell().write().unwrap() = base.map(str::to_string);
         let out = f();
@@ -227,6 +235,7 @@ mod tests {
 
     #[test]
     fn apply_respects_enabled_and_validity() {
+        let _guard = base_lock().lock().unwrap_or_else(|e| e.into_inner());
         let mut s = Settings {
             proxy_enabled: true,
             proxy_url: "https://ext.rte.net.ru:8443/".into(),

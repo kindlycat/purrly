@@ -1,9 +1,8 @@
 //! Inline previews for links in chat messages: direct image links
 //! (by extension), Imgur pages, 7TV emote pages, and any other link whose
 //! response is an image (`Content-Type: image/*`, discovered in the
-//! background) are shown as an image below the message, like FrankerFaceZ
-//! does; Twitch clip links get a card with the thumbnail, streamer, game,
-//! clipper and view count.
+//! background) are shown as an image below the message; Twitch clip links
+//! get a card with the thumbnail, streamer, game, clipper and view count.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};

@@ -60,6 +60,7 @@ fn parse_emote(e: &FfzRawEmote) -> Option<Emote> {
         width: e.width,
         height: e.height,
         zero_width: false,
+        source: Some(crate::emotes::EmoteSource::Ffz),
     })
 }
 

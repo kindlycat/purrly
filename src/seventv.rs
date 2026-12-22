@@ -90,6 +90,7 @@ fn raw_to_emote(e: SevenTvRawEmote) -> Option<Emote> {
         width,
         height,
         zero_width,
+        source: Some(crate::emotes::EmoteSource::SevenTv),
     })
 }
 

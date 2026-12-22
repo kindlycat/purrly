@@ -9,6 +9,7 @@ mod command;
 mod config;
 mod emoji;
 mod emote_panel;
+mod emote_tip;
 mod emotes;
 mod eventsub;
 mod ffz;

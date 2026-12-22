@@ -72,9 +72,10 @@ pub struct Settings {
     /// ordinary message colour).
     #[serde(default = "default_true")]
     pub mention_username_colors: bool,
-    /// Show the time of day before each message.
-    #[serde(default = "default_true")]
-    pub show_timestamp: bool,
+    /// Timestamp format shown before each message (`off` hides it); see
+    /// `chat::TimestampFormat.
+    #[serde(default = "default_timestamp_format")]
+    pub timestamp_format: String,
     /// Play a notification sound when someone mentions the signed-in user.
     #[serde(default = "default_true")]
     pub mention_sound: bool,
@@ -265,6 +266,9 @@ fn default_side_tab_width() -> f32 {
 fn default_emoji_style() -> String {
     "twitter".to_string()
 }
+fn default_timestamp_format() -> String {
+    "hh_mm".to_string()
+}
 pub fn default_proxy_url() -> String {
     crate::proxy::DEFAULT_URL.to_string()
 }
@@ -290,7 +294,7 @@ impl Default for Settings {
             shortcut_tab: default_tab_shortcut(),
             pause_scroll_modifier: default_pause_scroll_modifier(),
             mention_username_colors: true,
-            show_timestamp: true,
+            timestamp_format: default_timestamp_format(),
             mention_sound: true,
             tab_bar_position: default_tab_bar_position(),
             side_tab_width: default_side_tab_width(),

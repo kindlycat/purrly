@@ -7052,12 +7052,15 @@ fn line_items(
     );
 
     let mut items: Vec<LineItem> = Vec::new();
-    // The message's time of day (HH:MM), muted grey, before the badges.
-    if row.ts != 0 && config::settings().show_timestamp {
+    // The message's time of day in the configured format, muted grey,
+    // before the badges.
+    let timestamp_format =
+        crate::chat::TimestampFormat::from_key(&config::settings().timestamp_format);
+    if row.ts != 0 && timestamp_format != crate::chat::TimestampFormat::Disabled {
         let time_color = readable_on(cx.theme().colors.muted_foreground, row_bg);
         // Plain proportional text, like Chatterino: no fixed column.
         items.push(LineItem::Text {
-            text: format!("{} ", chat::format_time(row.ts)).into(),
+            text: format!("{} ", chat::format_time_with(row.ts, timestamp_format)).into(),
             color: time_color,
             bold: false,
             tabular: true,

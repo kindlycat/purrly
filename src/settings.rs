@@ -24,7 +24,7 @@ enum Section {
     Appearance,
     Chat,
     Theme,
-    Emoji,
+    Emotes,
     Proxy,
     Shortcuts,
     About,
@@ -394,7 +394,11 @@ impl SettingsWindow {
             .child(item(Section::Appearance, "Appearance", IconName::Palette))
             .child(item(Section::Chat, "Chat", IconName::MessageSquare))
             .child(item(Section::Theme, "Theme", IconName::SwatchBook))
-            .child(item(Section::Emoji, "Emoji", IconName::FaceSlightlySmiling))
+            .child(item(
+                Section::Emotes,
+                "Emotes",
+                IconName::FaceSlightlySmiling,
+            ))
             .child(item(Section::Proxy, "Proxy", IconName::Globe))
             .child(item(Section::Shortcuts, "Shortcuts", IconName::Keyboard))
             .child(item(Section::About, "About", IconName::Info))
@@ -702,7 +706,7 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    fn render_emoji(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_emotes(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let settings = config::settings();
 
@@ -754,6 +758,22 @@ impl SettingsWindow {
 
         v_flex()
             .gap_4()
+            .child(
+                Checkbox::new("animate-emotes")
+                    .label("Animate emotes")
+                    .checked(settings.animate_emotes)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.animate_emotes = *checked);
+                    })),
+            )
+            .child(
+                Checkbox::new("animate-when-focused")
+                    .label("Animate only when Purrly is focused")
+                    .checked(settings.animate_when_focused)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.animate_when_focused = *checked);
+                    })),
+            )
             .child(
                 v_flex()
                     .gap_1()
@@ -1326,7 +1346,7 @@ impl Render for SettingsWindow {
             Section::Appearance => self.render_appearance(cx),
             Section::Chat => self.render_chat(cx),
             Section::Theme => self.render_theme(cx),
-            Section::Emoji => self.render_emoji(cx),
+            Section::Emotes => self.render_emotes(cx),
             Section::Proxy => self.render_proxy(cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::About => self.render_about(cx),

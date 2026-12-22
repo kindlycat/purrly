@@ -460,7 +460,8 @@ impl Element for Preview {
                 until: None,
             };
         };
-        let animate = window.is_window_active() && !cx.reduce_motion();
+        let animate =
+            crate::config::animate_emotes(window.is_window_active()) && !cx.reduce_motion();
         let (frame, until) = if data.frame_count() <= 1 || !animate {
             (0, None)
         } else {

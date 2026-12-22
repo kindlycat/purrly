@@ -592,14 +592,6 @@ impl SettingsWindow {
                     })),
             )
             .child(
-                Checkbox::new("show-timestamp")
-                    .label("Show message timestamp")
-                    .checked(settings.show_timestamp)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.show_timestamp = *checked);
-                    })),
-            )
-            .child(
                 Checkbox::new("mention-sound")
                     .label("Play sound on mention")
                     .checked(settings.mention_sound)
@@ -648,6 +640,39 @@ impl SettingsWindow {
                             .child(Input::new(&self.scrollback_input).xsmall()),
                     ),
             )
+            .child({
+                let current = crate::chat::TimestampFormat::from_key(&settings.timestamp_format);
+                let weak = cx.weak_entity();
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_sm().child("Message timestamp format"))
+                    .child(
+                        Button::new("timestamp-format")
+                            .ghost()
+                            .xsmall()
+                            .label(current.label())
+                            .dropdown_menu(move |menu, _window, _cx| {
+                                let mut menu = menu;
+                                for format in crate::chat::TimestampFormat::ALL {
+                                    let weak = weak.clone();
+                                    menu = menu.item(PopupMenuItem::new(format.label()).on_click(
+                                        move |_, _, cx| {
+                                            if let Some(app) = weak.upgrade() {
+                                                app.update(cx, |this, cx| {
+                                                    this.update_settings(cx, |s| {
+                                                        s.timestamp_format =
+                                                            format.key().to_string()
+                                                    });
+                                                });
+                                            }
+                                        },
+                                    ));
+                                }
+                                menu
+                            }),
+                    )
+            })
             .into_any_element()
     }
 

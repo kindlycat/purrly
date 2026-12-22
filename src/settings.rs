@@ -24,6 +24,7 @@ enum Section {
     Appearance,
     Chat,
     Theme,
+    Emoji,
     Proxy,
     Shortcuts,
     About,
@@ -393,6 +394,7 @@ impl SettingsWindow {
             .child(item(Section::Appearance, "Appearance", IconName::Palette))
             .child(item(Section::Chat, "Chat", IconName::MessageSquare))
             .child(item(Section::Theme, "Theme", IconName::SwatchBook))
+            .child(item(Section::Emoji, "Emoji", IconName::FaceSlightlySmiling))
             .child(item(Section::Proxy, "Proxy", IconName::Globe))
             .child(item(Section::Shortcuts, "Shortcuts", IconName::Keyboard))
             .child(item(Section::About, "About", IconName::Info))
@@ -697,6 +699,83 @@ impl SettingsWindow {
                     .child("Colour overrides on top of the bundled Catppuccin Frappé palette"),
             )
             .children(rows)
+            .into_any_element()
+    }
+
+    fn render_emoji(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let settings = config::settings();
+
+        let current_style = crate::emoji::Style::from_key(&settings.emoji_style);
+        let weak = cx.weak_entity();
+        let style = Button::new("emoji-style")
+            .ghost()
+            .xsmall()
+            .label(current_style.label())
+            .dropdown_menu(move |menu, _window, _cx| {
+                let mut menu = menu;
+                for style in crate::emoji::Style::ALL {
+                    let weak = weak.clone();
+                    menu =
+                        menu.item(PopupMenuItem::new(style.label()).on_click(move |_, _, cx| {
+                            if let Some(app) = weak.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    this.update_settings(cx, |s| {
+                                        s.emoji_style = style.key().to_string()
+                                    });
+                                });
+                            }
+                        }));
+                }
+                menu
+            });
+
+        let current_tone = settings.emoji_tone;
+        let tone = h_flex().gap_2().items_center().children((0u8..=5).map(|t| {
+            let active = t == current_tone;
+            let weak = cx.weak_entity();
+            // The neutral option (0) shows the base hand (yellow), the
+            // others the same hand in each skin tone.
+            let glyph = crate::emoji::shortcode("wave")
+                .map(|e| crate::emoji::resolve_glyph(e, t))
+                .unwrap_or_default();
+            Button::new(ElementId::Name(format!("emoji-tone-{t}").into()))
+                .xsmall()
+                .when(active, |b| b.primary())
+                .label(glyph)
+                .on_click(move |_, _, cx| {
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| {
+                            this.update_settings(cx, |s| s.emoji_tone = t);
+                        });
+                    }
+                })
+        }));
+
+        v_flex()
+            .gap_4()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child("Emoji set"),
+                    )
+                    .child(style),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child("Skin tone"),
+                    )
+                    .child(tone),
+            )
             .into_any_element()
     }
 
@@ -1247,6 +1326,7 @@ impl Render for SettingsWindow {
             Section::Appearance => self.render_appearance(cx),
             Section::Chat => self.render_chat(cx),
             Section::Theme => self.render_theme(cx),
+            Section::Emoji => self.render_emoji(cx),
             Section::Proxy => self.render_proxy(cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::About => self.render_about(cx),

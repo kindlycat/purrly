@@ -36,6 +36,14 @@ pub enum Fragment {
         /// A 7TV zero-width emote, drawn over the preceding emote.
         zero_width: bool,
     },
+    /// A unicode emoji (from a `:shortcode:` or typed raw), shown as an
+    /// image from the selected emoji set or as its glyph (native style).
+    Emoji {
+        /// The unified hex code (base emoji), e.g. `1f44b`.
+        code: &'static str,
+        /// The skin tone applied (0 = base form, 1..=5 = tone variants).
+        tone: u8,
+    },
 }
 
 /// Maximum number of chat lines kept per tab (older lines are dropped):
@@ -218,6 +226,35 @@ pub struct ChatTab {
     /// Bumped whenever `lines` or `user_colors` change, so views can cache
     /// their per-frame snapshots of them.
     pub version: u64,
+    /// Bumped whenever the emote/badge registry changes (cached sets
+    /// installed, live 7TV update), so views showing the emote set can
+    /// reload it.
+    pub registry_version: u64,
+    /// Twitch's own emote lists for this tab, kept apart from the registry so
+    /// the emote panel can group them by source (global, the channel's sub
+    /// emotes, the signed-in user's own channel sub emotes).
+    pub twitch_emotes: TwitchEmoteSets,
+    /// Whether we are subscribed to this channel (USERSTATE `subscriber`),
+    /// `None` until known.
+    pub subscribed: Option<bool>,
+    /// The emote set ids our account can use (USERSTATE / GLOBALUSERSTATE
+    /// `emote-sets`): the emote sets of every channel we are subscribed to,
+    /// our own channel's, and Twitch's global/legacy sets.
+    pub my_emote_sets: Vec<String>,
+}
+
+/// Twitch's emote sets as fetched for a tab.
+#[derive(Debug, Clone, Default)]
+pub struct TwitchEmoteSets {
+    /// The Twitch global emotes.
+    pub global: Vec<crate::twitch::Emote>,
+    /// The active channel's own emotes (its sub emotes and follower set).
+    pub channel: Vec<crate::twitch::Emote>,
+    /// The signed-in user's own channel emotes; empty when their channel is
+    /// the active one (then they are in `channel`).
+    pub own: Vec<crate::twitch::Emote>,
+    /// The signed-in user's channel login, the name of the `own` set.
+    pub own_login: String,
 }
 
 impl ChatTab {
@@ -249,6 +286,10 @@ impl ChatTab {
             unread_mentions: false,
             live: false,
             version: 0,
+            registry_version: 0,
+            twitch_emotes: TwitchEmoteSets::default(),
+            subscribed: None,
+            my_emote_sets: Vec::new(),
             scroller,
         }
     }
@@ -334,6 +375,7 @@ impl ChatTab {
     /// with it (messages that arrived before it loaded only had plain text).
     pub fn set_registry(&mut self, registry: EmoteRegistry, cx: &mut Context<Self>) {
         self.registry = registry;
+        self.registry_version = self.registry_version.wrapping_add(1);
         self.rerender_lines(cx);
     }
 
@@ -355,6 +397,7 @@ impl ChatTab {
         insert_sets(&mut self.registry, &sets);
         self.cached_third_party = sets;
         insert_cached_badges(&mut self.registry, broadcaster_id);
+        self.registry_version = self.registry_version.wrapping_add(1);
         self.rerender_lines(cx);
     }
 
@@ -420,6 +463,7 @@ impl ChatTab {
             line.fragments = rendered.fragments;
         }
         self.version = self.version.wrapping_add(1);
+        self.registry_version = self.registry_version.wrapping_add(1);
         for notice in notices {
             self.push_system(notice, now_millis(), cx);
         }
@@ -935,7 +979,8 @@ impl ChatTab {
 }
 
 /// Splits a plain text span into fragments, turning whitespace-delimited
-/// words that name a known emote (7TV and Twitch) into emote fragments.
+/// words that name a known emote (7TV and Twitch) into emote fragments, and
+/// `:shortcode:` tokens (like `:point_right:`) into their unicode emoji.
 fn split_text_emotes(text: &str, registry: &EmoteRegistry, out: &mut Vec<Fragment>) {
     let mut rest = text;
     let mut plain = String::new();
@@ -973,6 +1018,14 @@ fn split_text_emotes(text: &str, registry: &EmoteRegistry, out: &mut Vec<Fragmen
                 });
                 continue;
             }
+            if has_shortcode(token) {
+                split_shortcodes(token, &mut plain, out);
+                continue;
+            }
+            if has_raw_emoji(token) {
+                split_raw_emoji(token, &mut plain, out);
+                continue;
+            }
             if let Some((text, login, rest)) = split_mention(token) {
                 if !plain.is_empty() {
                     out.push(Fragment::Text(std::mem::take(&mut plain)));
@@ -1003,6 +1056,86 @@ fn split_text_emotes(text: &str, registry: &EmoteRegistry, out: &mut Vec<Fragmen
     if !plain.is_empty() {
         out.push(Fragment::Text(plain));
     }
+}
+
+/// Whether `token` contains any known `:shortcode:`.
+fn has_shortcode(token: &str) -> bool {
+    token
+        .match_indices(':')
+        .any(|(i, _)| crate::emoji::shortcode_at(&token[i..]).is_some())
+}
+
+/// Splits `token` into plain text and emoji fragments, replacing known
+/// `:shortcode:` occurrences with emoji fragments (unknown ones stay text).
+fn split_shortcodes(token: &str, plain: &mut String, out: &mut Vec<Fragment>) {
+    let mut rest = token;
+    while let Some(i) = rest.find(':') {
+        plain.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if let Some((len, emoji)) = crate::emoji::shortcode_at(rest) {
+            if !plain.is_empty() {
+                out.push(Fragment::Text(std::mem::take(plain)));
+            }
+            out.push(Fragment::Emoji {
+                code: emoji.code,
+                tone: crate::config::settings().emoji_tone,
+            });
+            rest = &rest[len..];
+        } else {
+            plain.push(':');
+            rest = &rest[1..];
+        }
+    }
+    plain.push_str(rest);
+}
+
+/// Whether `token` contains a raw unicode emoji.
+fn has_raw_emoji(token: &str) -> bool {
+    let mut rest = token;
+    while let Some(c) = rest.chars().next() {
+        if crate::emoji::parse_raw(rest).is_some() {
+            return true;
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    false
+}
+
+/// Splits `token` into plain text and emoji fragments, recognising raw
+/// unicode emoji in the text.
+fn split_raw_emoji(token: &str, plain: &mut String, out: &mut Vec<Fragment>) {
+    let mut rest = token;
+    while !rest.is_empty() {
+        if let Some((emoji, tone, len)) = crate::emoji::parse_raw(rest) {
+            if !plain.is_empty() {
+                out.push(Fragment::Text(std::mem::take(plain)));
+            }
+            // A toned raw emoji keeps its own tone; a base one takes the
+            // configured skin tone (when the emoji supports tones).
+            let tone = if tone == 0 {
+                crate::config::settings().emoji_tone
+            } else {
+                tone
+            };
+            out.push(Fragment::Emoji {
+                code: emoji.code,
+                tone,
+            });
+            rest = &rest[emoji_len_bytes(rest, len)..];
+        } else {
+            let c = rest.chars().next().unwrap();
+            plain.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+}
+
+/// The byte length of the first `len` chars of `text`.
+fn emoji_len_bytes(text: &str, len: usize) -> usize {
+    text.char_indices()
+        .nth(len)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len())
 }
 
 /// Splits an `@name` mention off the start of `token`: returns the mention
@@ -1309,6 +1442,18 @@ pub fn mentions(text: &str, login: &str) -> bool {
     lower[start..] == me
 }
 
+/// The channel-scoped third-party emote sets (FFZ, BTTV, 7TV) cached on
+/// disk for `broadcaster_id`: the channel's own emotes as used by chat.
+pub fn channel_emote_sets(
+    broadcaster_id: &str,
+) -> (
+    Vec<crate::emotes::Emote>,
+    Vec<crate::emotes::Emote>,
+    Vec<crate::emotes::Emote>,
+) {
+    cached_channel_third_party(broadcaster_id)
+}
+
 fn cached_channel_third_party(broadcaster_id: &str) -> ThirdPartySets {
     (
         crate::emotes::cached_set(&format!("ffz_room_{broadcaster_id}.json")),
@@ -1475,10 +1620,9 @@ pub fn start(
                 // Twitch native emotes and badges for this channel, plus
                 // the signed-in user's own channel emotes (usable in every
                 // channel). All requests run concurrently.
-                let user_id = [user.id.clone()];
                 let (twitch_emotes, badges) = futures::join!(
                     async {
-                        let (global, channel_e, own, sets) = futures::join!(
+                        let (global, channel_e, own) = futures::join!(
                             helix.global_emotes(),
                             helix.channel_emotes(&broadcaster_id),
                             async {
@@ -1486,19 +1630,21 @@ pub fn start(
                                 // our locally echoed messages are matched by name.
                                 match helix.current_user().await {
                                     Ok(Some(me)) if me.id != broadcaster_id => {
-                                        helix.channel_emotes(&me.id).await.unwrap_or_default()
+                                        let emotes =
+                                            helix.channel_emotes(&me.id).await.unwrap_or_default();
+                                        (emotes, me.login)
                                     }
-                                    _ => Vec::new(),
+                                    _ => (Vec::new(), String::new()),
                                 }
                             },
-                            helix.emote_sets(&user_id),
                         );
-                        [
-                            global.unwrap_or_default(),
-                            channel_e.unwrap_or_default(),
+                        let (own, own_login) = own;
+                        TwitchEmoteSets {
+                            global: global.unwrap_or_default(),
+                            channel: channel_e.unwrap_or_default(),
                             own,
-                            sets.unwrap_or_default(),
-                        ]
+                            own_login,
+                        }
                     },
                     async {
                         let channel_id = broadcaster_id.clone();
@@ -1556,9 +1702,10 @@ pub fn start(
                         tab.update(cx, |tab, cx| {
                             let mut registry = EmoteRegistry::default();
                             insert_sets(&mut registry, &sets);
-                            for chunk in twitch_emotes {
-                                registry.insert_emotes(chunk);
-                            }
+                            registry.insert_emotes(twitch_emotes.global.clone());
+                            registry.insert_emotes(twitch_emotes.channel.clone());
+                            registry.insert_emotes(twitch_emotes.own.clone());
+                            tab.twitch_emotes = twitch_emotes;
                             for chunk in badges {
                                 registry.insert_badges(chunk);
                             }
@@ -1642,7 +1789,21 @@ pub fn start(
                                 }
                                 cx.notify();
                             }
-                            IrcEvent::SelfState { color, badges } => {
+                            IrcEvent::SelfState {
+                                color,
+                                badges,
+                                subscriber,
+                                emote_sets,
+                            } => {
+                                if let Some(subscriber) = subscriber {
+                                    tab.subscribed = Some(subscriber);
+                                }
+                                if let Some(sets) = emote_sets
+                                    && tab.my_emote_sets != sets
+                                {
+                                    tab.my_emote_sets = sets;
+                                    tab.registry_version = tab.registry_version.wrapping_add(1);
+                                }
                                 if let Some(color) = color {
                                     tab.my_color = Some(color.clone());
                                     if let Some(me) = tab.me.clone() {
@@ -1744,7 +1905,42 @@ pub fn start(
 
 #[cfg(test)]
 mod tests {
-    use super::format_time;
+    use super::{Fragment, format_time, split_text_emotes};
+    use crate::twitch::EmoteRegistry;
+
+    fn text_of(text: &str) -> String {
+        crate::emoji::ensure_test_catalogue();
+        let mut out = Vec::new();
+        split_text_emotes(text, &EmoteRegistry::default(), &mut out);
+        out.into_iter()
+            .map(|f| match f {
+                Fragment::Text(t) => t,
+                Fragment::Emoji { code, tone } => {
+                    let emoji = crate::emoji::by_code(code).unwrap();
+                    crate::emoji::resolve_glyph(emoji, tone)
+                }
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shortcodes_become_glyphs() {
+        assert_eq!(text_of(":point_right:"), "👉");
+        assert_eq!(text_of("hi :point_right:, look"), "hi 👉, look");
+        assert_eq!(text_of("a:thumbsup:b :point_right:"), "a👍b 👉");
+        // Unknown and malformed shortcodes stay as typed; no infinite loop.
+        assert_eq!(text_of(":nope: :::: leftover:"), ":nope: :::: leftover:");
+        assert_eq!(text_of("12:30:45"), "12:30:45");
+    }
+
+    #[test]
+    fn raw_emoji_and_mixed_text() {
+        assert_eq!(text_of("hi 👉 there"), "hi 👉 there");
+        assert_eq!(text_of("👋🏻 waving"), "👋🏻 waving");
+        assert_eq!(text_of(":wave:👋"), "👋👋");
+        assert_eq!(text_of("🇺🇸 flag"), "🇺🇸 flag");
+    }
 
     #[test]
     fn format_time_is_hh_mm_with_leading_zeros() {

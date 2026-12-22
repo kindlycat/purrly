@@ -78,13 +78,19 @@ pub enum IrcEvent {
     /// Our own user's state (from USERSTATE / GLOBALUSERSTATE): the chat
     /// colour and badges Twitch would attach to our messages. `badges` is the
     /// channel-specific list from USERSTATE; `GLOBALUSERSTATE` carries only
-    /// the account's global badges, so it leaves them `None`.
+    /// the account's global badges, so it leaves them `None`. `subscriber` is
+    /// whether we are subscribed to the channel (USERSTATE only).
+    /// `emote_sets` lists the emote sets our account can use (the emote set
+    /// ids of every channel we are subscribed to, our own channel's, and the
+    /// global/legacy Twitch sets); `None` when the tag is absent.
     /// An announcement sent with `/announce` (`USERNOTICE` with
     /// `msg-id=announcement`).
     Announcement(Announcement),
     SelfState {
         color: Option<String>,
         badges: Option<Vec<(String, String)>>,
+        subscriber: Option<bool>,
+        emote_sets: Option<Vec<String>>,
     },
     Disconnected(String),
 }
@@ -547,6 +553,14 @@ pub fn handle_line(raw: &str) -> Option<IrcEvent> {
                 .map(|s| s.to_string()),
             badges: (command == "USERSTATE")
                 .then(|| parse_badges(tags.get("badges").copied().unwrap_or(""))),
+            subscriber: (command == "USERSTATE")
+                .then(|| tags.get("subscriber").is_some_and(|v| *v == "1")),
+            emote_sets: tags.get("emote-sets").map(|list| {
+                list.split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            }),
         }),
         _ => None,
     }
@@ -724,6 +738,45 @@ mod tests {
             Some(IrcEvent::Announcement(a)) => {
                 assert_eq!(a.announcement_color, "PRIMARY");
                 assert_eq!(a.text, "");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_userstate_subscriber_and_emote_sets() {
+        let raw = "@color=#B0FFA8;subscriber=1;emote-sets=0,42,4206;badges=moderator/1 :tmi.twitch.tv USERSTATE #chan";
+        match handle_line(raw) {
+            Some(IrcEvent::SelfState {
+                subscriber,
+                emote_sets,
+                badges,
+                ..
+            }) => {
+                assert_eq!(subscriber, Some(true));
+                assert_eq!(
+                    emote_sets,
+                    Some(vec!["0".to_string(), "42".to_string(), "4206".to_string()])
+                );
+                assert_eq!(
+                    badges,
+                    Some(vec![("moderator".to_string(), "1".to_string())])
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // GLOBALUSERSTATE has no channel-specific subscriber flag.
+        let raw = "@color=;emote-sets=0,42 :tmi.twitch.tv GLOBALUSERSTATE";
+        match handle_line(raw) {
+            Some(IrcEvent::SelfState {
+                subscriber,
+                emote_sets,
+                badges,
+                ..
+            }) => {
+                assert_eq!(subscriber, None);
+                assert_eq!(emote_sets, Some(vec!["0".to_string(), "42".to_string()]));
+                assert_eq!(badges, None);
             }
             other => panic!("unexpected: {other:?}"),
         }

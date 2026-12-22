@@ -68,6 +68,13 @@ pub struct Emote {
     pub id: String,
     pub name: String,
     pub images: EmoteImages,
+    /// Twitch's emote type (`subscriptions`, `follower`, `globals`, `smilies`,
+    /// `rewards`, ...); empty for third-party emotes.
+    #[serde(default)]
+    pub emote_type: String,
+    /// The Twitch emote set the emote belongs to; empty for third-party emotes.
+    #[serde(default)]
+    pub emote_set_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -140,6 +147,8 @@ impl EmoteRegistry {
                 id: e.id,
                 name: e.name.clone(),
                 images: EmoteImages { url_2x: e.url },
+                emote_type: String::new(),
+                emote_set_id: String::new(),
             };
             self.by_id.insert(emote.id.clone(), emote.clone());
             self.by_name.insert(emote.name.clone(), emote);
@@ -166,6 +175,8 @@ impl EmoteRegistry {
             id: e.id,
             name: e.name.clone(),
             images: EmoteImages { url_2x: e.url },
+            emote_type: String::new(),
+            emote_set_id: String::new(),
         };
         self.by_id.insert(emote.id.clone(), emote.clone());
         self.by_name.insert(emote.name.clone(), emote);
@@ -555,19 +566,6 @@ impl Helix {
                 "{API}/chat/emotes?broadcaster_id={broadcaster_id}"
             ))
             .await?;
-        Ok(data.data)
-    }
-
-    pub async fn emote_sets(&self, ids: &[String]) -> Result<Vec<Emote>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let q = ids
-            .iter()
-            .map(|id| format!("emote_set_id={}", crate::oauth::urlencode(id)))
-            .collect::<Vec<_>>()
-            .join("&");
-        let data: Data<Vec<Emote>> = self.get_json(&format!("{API}/chat/emotes/set?{q}")).await?;
         Ok(data.data)
     }
 

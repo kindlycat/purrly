@@ -59,6 +59,15 @@ type OnThreadFn = Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>;
 type OnOpenThreadFn = Rc<dyn Fn(String, ReplyTarget, &mut Window, &mut gpui_kit::App)>;
 type OnRowHoverFn = Rc<dyn Fn(usize, bool, &mut Window, &mut gpui_kit::App)>;
 
+/// Key the emote panel's item list is cached under: the channel tab and its
+/// registry version, the panel tab, and the emoji style and tone.
+type EmoteItemsKey = (
+    Option<(EntityId, u64, crate::emote_panel::EmoteTab)>,
+    String,
+    u8,
+    u64,
+);
+
 pub struct App {
     config: Config,
     http: Arc<dyn HttpClient>,
@@ -119,6 +128,22 @@ pub struct App {
     account_popover_open: bool,
     /// Whether the followed-live-channels popover (heart icon) is open.
     follows_popover_open: bool,
+    /// Whether the emote panel popover (face icon in the message box) is open.
+    emote_panel_open: bool,
+    /// The emote panel's selected tab.
+    emote_tab: crate::emote_panel::EmoteTab,
+    /// The emote panel's search text field.
+    emote_search: Option<Entity<InputState>>,
+    /// The emote panel's full item list for the selected tab, loaded when the
+    /// panel opens or the tab changes (searching filters it without touching
+    /// disk).
+    emote_items: Vec<crate::emote_panel::PanelItem>,
+    /// The (channel tab, its registry version, panel tab, emoji style, emoji
+    /// tone) `emote_items` was loaded for; re-loaded when any changes (or when
+    /// the panel is reopened).
+    emote_items_key: Option<EmoteItemsKey>,
+    /// Scroll position of the emote panel's item grid.
+    emote_scroll: gpui_kit::ScrollHandle,
     follows: FollowsState,
     /// Scroll position of the vertical tab strip (when the tabs are on a side).
     side_tab_scroll: gpui_kit::ScrollHandle,
@@ -386,6 +411,25 @@ impl App {
         let emote_image: EmoteImageFn = {
             let weak_app = weak_app.clone();
             Rc::new(move |cx: &mut gpui_kit::App, name: &str| {
+                // An emoji suggestion (`:name:`): its image from the selected
+                // set, or none for the native style (the row shows the
+                // glyph text instead).
+                if let Some(emoji) = name
+                    .strip_prefix(':')
+                    .and_then(|n| n.strip_suffix(':'))
+                    .and_then(crate::emoji::shortcode)
+                {
+                    let settings = crate::config::settings();
+                    let style = crate::emoji::Style::from_key(&settings.emoji_style);
+                    return crate::emoji::variant_image_url(emoji, settings.emoji_tone, style).map(
+                        |url| {
+                            (
+                                crate::image_cache::image_source(&url, cx),
+                                size(px(24.0), px(24.0)),
+                            )
+                        },
+                    );
+                }
                 let entity = weak_app.upgrade()?;
                 let (url, dims) = {
                     let this = entity.read(cx);
@@ -568,6 +612,26 @@ impl App {
                         }
                     }
                     let value = raw.trim().to_string();
+                    // A typed `:shortcode:` or raw unicode emoji becomes an
+                    // emoji token (rendered as the emoji image/glyph). Done
+                    // after the change event returns, since the input is
+                    // mid-update here.
+                    let has_emoji = !crate::emoji::find_shortcodes(&raw).is_empty()
+                        || !crate::emoji::find_raw(&raw).is_empty();
+                    if has_emoji {
+                        let input = this.message_input.clone();
+                        let weak = cx.weak_entity();
+                        cx.spawn_in(window, async move |_, cx| {
+                            _ = cx.update(|window, cx| {
+                                if let Some(app) = weak.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.tokenize_emotes(&input, window, cx);
+                                    });
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                     let list = this.nick_list.clone();
                     cx.spawn_in(window, async move |_, cx| {
                         _ = cx.update(|window, cx| {
@@ -607,6 +671,35 @@ impl App {
         // started by the delegate, Cmd+R and the key captures).
         cx.observe(&nick_list, |this, _, cx| this.changed(cx))
             .detach();
+
+        // Text typed before the emoji catalogue loaded (e.g. `:point_right:`
+        // right at startup) is turned into emoji tokens once it arrives.
+        {
+            let weak = cx.weak_entity();
+            let input = message_input.clone();
+            let loaded = crate::emoji::on_catalogue_loaded();
+            cx.spawn(async move |_, cx| {
+                while loaded.recv().await.is_ok() {
+                    cx.update(|cx| {
+                        if let Some(app) = weak.upgrade() {
+                            app.update(cx, |this, cx| {
+                                this.emote_items_key = None;
+                                for window in cx.windows() {
+                                    let _ = window.update(cx, |_, window, cx| {
+                                        app.update(cx, |this, cx| {
+                                            if !input.read(cx).value().is_empty() {
+                                                this.tokenize_emotes(&input, window, cx);
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
 
         // Cmd+1..9 switches to the tab with that index. Registered as a
         // global action listener so it works whatever holds focus.
@@ -770,6 +863,12 @@ impl App {
             upload_error: None,
             account_popover_open: false,
             follows_popover_open: false,
+            emote_panel_open: false,
+            emote_tab: crate::emote_panel::EmoteTab::default(),
+            emote_search: None,
+            emote_items: Vec::new(),
+            emote_items_key: None,
+            emote_scroll: gpui_kit::ScrollHandle::new(),
             follows: FollowsState::default(),
             side_tab_scroll: gpui_kit::ScrollHandle::new(),
             eventsub_user_id: None,
@@ -1908,6 +2007,10 @@ impl App {
     /// a reply target is set). Twitch echoes the message back over IRC (with
     /// its real id and tags), which is what adds it to the transcript.
     fn send_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        // A `:shortcode:` still in the text (e.g. typed just before Enter,
+        // before the deferred tokenizer ran) goes out as the unicode symbol.
+        let replaced = crate::emoji::replace_shortcodes(text, crate::config::settings().emoji_tone);
+        let text = replaced.as_str();
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -2150,6 +2253,7 @@ impl App {
 
     /// Copies the message text and sends it in the active tab.
     fn copy_and_send(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = crate::emoji::replace_shortcodes(&text, crate::config::settings().emoji_tone);
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
         // Sends as a plain message, not as a reply.
         if let Some(tab) = self.tabs.get(self.active).cloned() {
@@ -2362,15 +2466,13 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         use gpui_kit::component::input::InlineToken;
-        let Some(tab) = self.tabs.get(self.active) else {
-            return;
-        };
         let text = input.read(cx).value().to_string();
-        // (range, token): emote names and `@name` mentions. Each token's text
-        // equals the text it replaces, so replacing one range does not shift
-        // the ranges of the others.
+        // (range, token): emote names, `@name` mentions, emoji shortcodes and
+        // raw unicode emoji. Emoji shortcodes are replaced by their glyph
+        // text, so ranges are applied back-to-front (later replacements can
+        // change the length of the text before them).
         let mut tokens: Vec<(std::ops::Range<usize>, InlineToken)> = Vec::new();
-        {
+        if let Some(tab) = self.tabs.get(self.active) {
             let registry = &tab.read(cx).registry;
             for (range, word) in
                 crate::autocomplete::emote_words(&text, &|w| registry.by_name.contains_key(w))
@@ -2384,6 +2486,31 @@ impl App {
                 InlineToken::new(format!("mention:{name}"), format!("@{name}")),
             ));
         }
+        // Emoji: `:shortcode:` tokens become their (toned) glyph text, raw
+        // emoji keep their glyph text.
+        let tone = crate::config::settings().emoji_tone;
+        for (range, emoji) in crate::emoji::find_shortcodes(&text) {
+            let glyph = crate::emoji::resolve_glyph(emoji, tone);
+            tokens.push((
+                range,
+                InlineToken::new(format!("emoji:{}", emoji.code), glyph),
+            ));
+        }
+        for (range, emoji, raw_tone) in crate::emoji::find_raw(&text) {
+            let original_text = text[range.clone()].to_string();
+            let tone_applied = if raw_tone == 0 { tone } else { raw_tone };
+            // A base-form raw emoji takes the configured tone (so the text
+            // sent carries it); an explicit tone in the text stays as is.
+            let token_text = if tone_applied != raw_tone {
+                crate::emoji::resolve_glyph(emoji, tone_applied)
+            } else {
+                original_text
+            };
+            tokens.push((
+                range,
+                InlineToken::new(format!("emoji:{}:{tone_applied}", emoji.code), token_text),
+            ));
+        }
         if tokens.is_empty() {
             return;
         }
@@ -2394,7 +2521,12 @@ impl App {
             .iter()
             .map(|span| span.range())
             .collect();
+        // Apply back-to-front so a replacement that changes the text length
+        // does not shift the ranges still to be replaced.
+        tokens.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+        let original = text.clone();
         let mut changed = false;
+        let mut new_selection = selection;
         for (range, token) in tokens {
             let overlaps = existing
                 .iter()
@@ -2402,13 +2534,25 @@ impl App {
             if overlaps {
                 continue;
             }
+            let delta = token.text().len() as isize - original[range.clone()].len() as isize;
+            let old_end = range.end;
             input.update(cx, |input, cx| {
                 let _ = input.replace_range_with_token(range, token, window, cx);
             });
+            if delta != 0 {
+                let shift = |pos: usize| -> usize {
+                    if pos >= old_end {
+                        (pos as isize + delta).max(0) as usize
+                    } else {
+                        pos
+                    }
+                };
+                new_selection = shift(new_selection.start)..shift(new_selection.end);
+            }
             changed = true;
         }
         if changed {
-            input.update(cx, |input, cx| input.set_selected_range(selection, cx));
+            input.update(cx, |input, cx| input.set_selected_range(new_selection, cx));
         }
     }
 
@@ -3112,7 +3256,8 @@ impl Render for App {
         let tab_bar_height = self.titlebar_height.clone();
         let click_height = tab_bar_height.clone();
         let hover_height = tab_bar_height.clone();
-        let show_escape = self.mod_popup.is_some()
+        let show_escape = self.emote_panel_open
+            || self.mod_popup.is_some()
             || self.archive.is_some()
             || self.thread.is_some()
             || self.pasta.is_some()
@@ -4430,6 +4575,358 @@ impl App {
             .into_any_element()
     }
 
+    /// Loads the emote panel's full item list for `tab` (unfiltered; the
+    /// search filters it while rendering). Items carry the section they belong
+    /// to: the emote source (7TV, FrankerFaceZ, BetterTTV, Twitch) or the name
+    /// of the channel whose sub emotes they are; sections follow each other in
+    /// that fixed order.
+    fn load_emote_panel_items(
+        &mut self,
+        tab: crate::emote_panel::EmoteTab,
+        cx: &mut Context<Self>,
+    ) -> Vec<crate::emote_panel::PanelItem> {
+        use crate::emote_panel::PanelItem;
+
+        // Indices `0..len` with `first` (when in range) leading.
+        fn active_index_first(first: usize, len: usize) -> Vec<usize> {
+            let mut order: Vec<usize> = (0..len).collect();
+            if first < len {
+                order.swap(0, first);
+            }
+            order
+        }
+
+        // Adds one section: its emotes sorted by name, each name once.
+        fn push_section(
+            items: &mut Vec<PanelItem>,
+            section: &str,
+            emotes: impl IntoIterator<Item = (String, String)>,
+        ) {
+            let mut list: Vec<(String, String)> = emotes.into_iter().collect();
+            list.sort_by_key(|(name, _)| name.to_lowercase());
+            let mut seen = std::collections::HashSet::new();
+            for (name, url) in list {
+                if !seen.insert(name.to_lowercase()) {
+                    continue;
+                }
+                items.push(PanelItem {
+                    name: name.clone(),
+                    image: Some(url),
+                    text: name,
+                    search: String::new(),
+                    section: section.to_string(),
+                });
+            }
+        }
+        let third_party = |e: crate::emotes::Emote| (e.name, e.url);
+        let twitch_url = |e: &crate::twitch::Emote| (e.name.clone(), e.images.url_2x.clone());
+
+        match tab {
+            crate::emote_panel::EmoteTab::Emoji => {
+                let settings = crate::config::settings();
+                let tone = settings.emoji_tone;
+                let style = crate::emoji::Style::from_key(&settings.emoji_style);
+                crate::emoji::all()
+                    .iter()
+                    .map(|e| crate::emote_panel::emoji_item(e, tone, style))
+                    .collect()
+            }
+            crate::emote_panel::EmoteTab::Channel => {
+                let Some(tab_entity) = self.tabs.get(self.active) else {
+                    return Vec::new();
+                };
+                let broadcaster_id = {
+                    let t = tab_entity.read(cx);
+                    t.broadcaster_id
+                        .clone()
+                        .or_else(|| config::channel_id(&t.login))
+                };
+                let Some(id) = broadcaster_id else {
+                    return Vec::new();
+                };
+                // Channel-scoped third-party sets: (FFZ, BTTV, 7TV).
+                let (ffz, bttv, seven) = crate::chat::channel_emote_sets(&id);
+                let mut items = Vec::new();
+                push_section(&mut items, "7TV", seven.into_iter().map(third_party));
+                push_section(&mut items, "FrankerFaceZ", ffz.into_iter().map(third_party));
+                push_section(&mut items, "BetterTTV", bttv.into_iter().map(third_party));
+                items
+            }
+            crate::emote_panel::EmoteTab::Mine => {
+                // Sub emotes we can use: the channel's subscription-type
+                // emotes whose emote set is one of our account's emote sets.
+                // With no emote-set list yet (not connected), fall back to the
+                // channel's `subscriber` flag for the channel open right now.
+                fn my_subs(
+                    channel: &[crate::twitch::Emote],
+                    my_sets: &std::collections::HashSet<&str>,
+                    subscribed: Option<bool>,
+                ) -> Vec<crate::twitch::Emote> {
+                    channel
+                        .iter()
+                        .filter(|e| e.emote_type == "subscriptions")
+                        .filter(|e| {
+                            if my_sets.is_empty() {
+                                subscribed == Some(true)
+                            } else {
+                                my_sets.contains(e.emote_set_id.as_str())
+                            }
+                        })
+                        .cloned()
+                        .collect()
+                }
+
+                let my_sets: std::collections::HashSet<String> = self
+                    .tabs
+                    .iter()
+                    .flat_map(|t| t.read(cx).my_emote_sets.clone())
+                    .collect();
+                let my_sets: std::collections::HashSet<&str> =
+                    my_sets.iter().map(String::as_str).collect();
+                // Every open channel, the active one first, then the rest.
+                let active = self.active;
+                let order: Vec<usize> = active_index_first(active, self.tabs.len());
+                let mut items = Vec::new();
+                let mut seen_channels = std::collections::HashSet::new();
+                let mut own: Option<(String, Vec<crate::twitch::Emote>)> = None;
+                for ix in order {
+                    let t = self.tabs[ix].read(cx);
+                    if own.is_none() && !t.twitch_emotes.own.is_empty() {
+                        own = Some((
+                            t.twitch_emotes.own_login.clone(),
+                            t.twitch_emotes.own.clone(),
+                        ));
+                    }
+                    let subs = my_subs(
+                        &t.twitch_emotes.channel,
+                        &my_sets,
+                        if ix == active { t.subscribed } else { None },
+                    );
+                    if subs.is_empty() || !seen_channels.insert(t.login.to_lowercase()) {
+                        continue;
+                    }
+                    push_section(&mut items, &t.login.clone(), subs.iter().map(twitch_url));
+                }
+                // The user's own channel sub emotes, when their channel is not
+                // one of the open tabs.
+                if let Some((login, emotes)) = own
+                    && !login.is_empty()
+                    && seen_channels.insert(login.to_lowercase())
+                {
+                    let subs = my_subs(&emotes, &my_sets, None);
+                    push_section(&mut items, &login, subs.iter().map(twitch_url));
+                }
+                items
+            }
+            crate::emote_panel::EmoteTab::Global => {
+                let mut items = Vec::new();
+                // Twitch's global emotes (from the active tab's Twitch sets).
+                if let Some(tab_entity) = self.tabs.get(self.active) {
+                    let global = tab_entity.read(cx).twitch_emotes.global.clone();
+                    push_section(&mut items, "Twitch", global.iter().map(twitch_url));
+                }
+                for (section, file) in [
+                    ("7TV", "7tv_global.json"),
+                    ("FrankerFaceZ", "ffz_global.json"),
+                    ("BetterTTV", "bttv_global.json"),
+                ] {
+                    push_section(
+                        &mut items,
+                        section,
+                        crate::emotes::cached_set(file).into_iter().map(third_party),
+                    );
+                }
+                items
+            }
+        }
+    }
+
+    /// Inserts an emote name or emoji into the message box at the cursor (as
+    /// an emote token when it names a channel emote), then refocuses it.
+    fn pick_emote(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        let is_emote = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.read(cx).registry.by_name.contains_key(text));
+        let needs_leading_space = is_emote && !text.starts_with(':') && {
+            let input = self.message_input.read(cx);
+            let sel = input.selected_range();
+            let before = &input.value().to_string()[..sel.start.min(input.value().len())];
+            !before.is_empty() && !before.ends_with(char::is_whitespace)
+        };
+        if is_emote {
+            let insert = if needs_leading_space {
+                format!(" {text}")
+            } else {
+                text.to_string()
+            };
+            self.message_input
+                .update(cx, |input, cx| input.replace(insert.clone(), window, cx));
+            let input = self.message_input.clone();
+            self.tokenize_emotes(&input, window, cx);
+        } else {
+            self.message_input
+                .update(cx, |input, cx| input.replace(text.to_string(), window, cx));
+            // A picked emoji glyph becomes an emoji token (drawn as its
+            // image), like one typed or completed.
+            if !crate::emoji::find_raw(text).is_empty() {
+                let input = self.message_input.clone();
+                self.tokenize_emotes(&input, window, cx);
+            }
+        }
+        self.focus_message_input(window, cx);
+        self.changed(cx);
+    }
+}
+/// The emote panel: the face icon in the message box opens a searchable grid
+/// of the channel's emotes, the user's/global emotes and emoji. Drawn as a
+/// deferred layer above the emote overlay (like the autocomplete popup),
+/// anchored above the message box.
+fn render_emote_panel_overlay(
+    app: &mut App,
+    window: &mut Window,
+    colors: gpui_kit::component::theme::ThemeColor,
+    cx: &mut Context<App>,
+) -> Option<AnyElement> {
+    if !app.emote_panel_open {
+        // Dropping the key makes the next open reload the list.
+        app.emote_items_key = None;
+        return None;
+    }
+    let bounds = app.input_bounds.get();
+    let mut created = false;
+    if app.emote_search.is_none() {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search emotes…"));
+        cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
+            if let InputEvent::Change = ev {
+                // The app is being updated here (`this` is already borrowed),
+                // so notify it directly instead of going through `update`.
+                this.changed(cx);
+            }
+        })
+        .detach();
+        app.emote_search = Some(input);
+        created = true;
+    }
+    if created && let Some(search) = app.emote_search.clone() {
+        // Focus the search field as soon as the panel first opens.
+        search.update(cx, |input, cx| input.focus(window, cx));
+    }
+    let search = app.emote_search.clone().unwrap();
+    let query = search.read(cx).value().to_string();
+    let query_lower = query.trim().to_lowercase();
+    let tab = app.emote_tab;
+    let settings = crate::config::settings();
+    let emoji_style = settings.emoji_style.clone();
+    let emoji_tone = settings.emoji_tone;
+    let channel = app
+        .tabs
+        .get(app.active)
+        .map(|t| (t.entity_id(), t.read(cx).registry_version));
+    let key = channel.map(|(id, version)| (id, version, tab));
+    // The emoji tab's items depend on the style and tone too, so refresh
+    // them when those settings change (checked on every render).
+    let item_key = (
+        key,
+        emoji_style.clone(),
+        emoji_tone,
+        crate::emoji::version(),
+    );
+    if created || app.emote_items_key.as_ref() != Some(&item_key) {
+        // Load the list when the channel or panel tab changed (it reads the
+        // cached emote sets from disk, so it is not done every frame); the
+        // search filters it below.
+        app.emote_items = app.load_emote_panel_items(tab, cx);
+        app.emote_items_key = Some(item_key);
+    }
+    let items: Vec<_> = app
+        .emote_items
+        .iter()
+        .filter(|item| item.matches(&query_lower))
+        .cloned()
+        .collect();
+    let scroll = app.emote_scroll.clone();
+
+    let weak_close = cx.weak_entity();
+    let on_close: OnCloseFn = std::rc::Rc::new(move |_window, cx| {
+        if let Some(app) = weak_close.upgrade() {
+            app.update(cx, |this, cx| {
+                this.emote_panel_open = false;
+                this.changed(cx);
+            });
+        }
+    });
+    let weak_tab = cx.weak_entity();
+    let on_tab: crate::emote_panel::OnTabFn = std::rc::Rc::new(move |t, window, cx| {
+        if let Some(app) = weak_tab.upgrade() {
+            app.update(cx, |this, cx| {
+                this.emote_tab = t;
+                this.emote_items_key = None;
+                this.emote_scroll = gpui_kit::ScrollHandle::new();
+                if let Some(search) = this.emote_search.clone() {
+                    search.update(cx, |input, cx| {
+                        input.set_value(String::new(), window, cx);
+                    });
+                }
+                this.changed(cx);
+            });
+        }
+    });
+    let weak_pick = cx.weak_entity();
+    let on_pick: OnPickFn = std::rc::Rc::new(move |text, window, cx| {
+        if let Some(app) = weak_pick.upgrade() {
+            app.update(cx, |this, cx| {
+                this.pick_emote(text, window, cx);
+            });
+        }
+    });
+    let weak_tone = cx.weak_entity();
+    let on_tone: crate::emote_panel::OnToneFn = std::rc::Rc::new(move |tone, _window, cx| {
+        if let Some(app) = weak_tone.upgrade() {
+            app.update(cx, |this, cx| {
+                let mut settings = crate::config::settings();
+                settings.emoji_tone = tone;
+                crate::config::set_settings(settings.clone());
+                let mut config = crate::config::Config::read_file();
+                config.settings = settings;
+                config.save();
+                this.emote_items_key = None;
+                this.changed(cx);
+            });
+        }
+    });
+
+    let panel = crate::emote_panel::render_panel(
+        tab,
+        &query,
+        &items,
+        &search,
+        &scroll,
+        &colors,
+        &on_tab,
+        &on_pick,
+        &on_close,
+        Some(&on_tone),
+        bounds,
+        cx,
+    );
+    Some(
+        deferred(
+            gpui_kit::base::Positioner::side(bounds)
+                .placement(gpui_kit::base::Placement::Top)
+                .align(gpui_kit::base::Align::End)
+                .offset(px(4.))
+                .child(panel),
+        )
+        .with_priority(gpui_kit::base::POPUP_PRIORITY)
+        .into_any_element(),
+    )
+}
+
+impl App {
     /// Fetches the followed-live list on popover open unless it was fetched
     /// within [`FOLLOWS_FRESH`] (so reopening does not hit the API).
     fn refresh_follows_if_stale(&mut self, cx: &mut Context<Self>) {
@@ -4538,6 +5035,7 @@ impl App {
                 input_bounds: self.input_bounds.clone(),
                 autocomplete_visible,
             },
+            window,
             cx,
         )
         .into_any_element()
@@ -4568,6 +5066,9 @@ impl App {
                 self.input_bounds.clone(),
                 cx,
             ));
+        }
+        if let Some(popup) = render_emote_panel_overlay(self, window, colors, cx) {
+            popups.push(popup);
         }
         let has_overlays = self.thread.is_some()
             || self.archive.is_some()
@@ -4677,6 +5178,42 @@ fn render_input_token(
             .when_some(color, |el, c| el.text_color(c))
             .when(selected, |el| el.bg(cx.theme().selection))
             .child(ctx.token().text().to_string())
+            .into_any_element();
+    }
+    // An emoji token (`emoji:<code>` or `emoji:<code>:<tone>`): drawn as its
+    // set image (or its glyph in the native style), one line tall.
+    if let Some(rest) = ctx.token().id().strip_prefix("emoji:") {
+        let (code, tone) = match rest.split_once(':') {
+            Some((code, tone)) => (code, tone.parse::<u8>().unwrap_or(0)),
+            None => (rest, crate::config::settings().emoji_tone),
+        };
+        let emoji = crate::emoji::by_code(code);
+        let glyph = emoji
+            .map(|e| crate::emoji::resolve_glyph(e, tone))
+            .unwrap_or_else(|| crate::emoji::glyph(code));
+        let style = crate::emoji::Style::from_key(&crate::config::settings().emoji_style);
+        let url = emoji.and_then(|e| crate::emoji::variant_image_url(e, tone, style));
+        let selected = ctx.is_selected();
+        let size = f32::from(line_height).max(12.0);
+        let inner: AnyElement = match url {
+            Some(url) => gpui::img(crate::image_cache::image_source(&url, cx))
+                .id(("input-emoji-img", ctx.range().start))
+                .w(px(size))
+                .h(px(size))
+                .object_fit(gpui_kit::ObjectFit::Contain)
+                .into_any_element(),
+            None => div().text_size(px(size)).child(glyph).into_any_element(),
+        };
+        return div()
+            .id(("input-emoji-token", ctx.range().start))
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(line_height)
+            .w(px(size))
+            .rounded(cx.theme().radius)
+            .when(selected, |el| el.bg(cx.theme().selection))
+            .child(inner)
             .into_any_element();
     }
     // Which emote image(s) this token draws, and how: a zero-width emote
@@ -5004,7 +5541,11 @@ impl ChatRowStyles {
     }
 }
 
-fn render_chat(args: ChatRenderArgs, cx: &mut Context<App>) -> impl IntoElement {
+fn render_chat(
+    args: ChatRenderArgs,
+    window: &mut Window,
+    cx: &mut Context<App>,
+) -> impl IntoElement {
     let colors = cx.theme().colors;
     let (status, reply_target) = {
         let t = args.tab.read(cx);
@@ -5019,14 +5560,18 @@ fn render_chat(args: ChatRenderArgs, cx: &mut Context<App>) -> impl IntoElement 
         .when(!status.is_empty(), |el| {
             el.child(render_chat_status(&status, colors))
         })
-        .child(render_message_list(&args, &handlers, styles, cx))
-        .child(render_composer(&args, reply_target, colors, cx))
+        .child(render_message_list(&args, &handlers, styles, window, cx))
+        .child(render_composer(&args, reply_target, colors, window, cx))
 }
 
 /// Esc: closes the topmost overlay, or cancels an active reply.
 impl App {
     fn close_topmost_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mod_popup.is_some() {
+        if self.emote_panel_open {
+            self.emote_panel_open = false;
+            self.focus_message_input(window, cx);
+            self.changed(cx);
+        } else if self.mod_popup.is_some() {
             self.close_mod_popup(window, cx);
         } else if self.pasta.is_some() {
             self.close_pasta(cx);
@@ -5059,6 +5604,7 @@ fn render_message_list(
     args: &ChatRenderArgs,
     handlers: &ChatHandlers,
     styles: ChatRowStyles,
+    _window: &mut Window,
     cx: &mut Context<App>,
 ) -> impl IntoElement {
     let settings = config::settings();
@@ -5141,6 +5687,7 @@ fn render_composer(
     args: &ChatRenderArgs,
     reply_target: Option<ReplyTarget>,
     colors: gpui_kit::component::theme::ThemeColor,
+    window: &mut Window,
     cx: &mut Context<App>,
 ) -> impl IntoElement {
     v_flex()
@@ -5184,7 +5731,12 @@ fn render_composer(
         .when_some(reply_target, |el, target| {
             el.child(render_reply_banner(target, colors, cx))
         })
-        .child(h_flex().p_2().gap_2().child(render_message_box(args, cx)))
+        .child(
+            h_flex()
+                .p_2()
+                .gap_2()
+                .child(render_message_box(args, window, cx)),
+        )
 }
 
 fn render_upload_banner(
@@ -5275,7 +5827,11 @@ fn render_reply_banner(
 
 /// The message box: borderless wrapper measuring the bounds, opaque surface,
 /// key bindings for the autocomplete, and the textarea.
-fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl IntoElement {
+fn render_message_box(
+    args: &ChatRenderArgs,
+    _window: &mut Window,
+    cx: &mut Context<App>,
+) -> impl IntoElement {
     let message_input = args.message_input.clone();
     let nick_list = args.nick_list.clone();
     let input_bounds = args.input_bounds.clone();
@@ -5286,11 +5842,44 @@ fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl Into
         // children's bounds, which sit inside the box's 1px border.
         .on_prepaint(move |b, _, _| input_bounds.set(b))
         .child(
-            render_message_box_inner(args, &nick_list, &message_input, cx).child(render_textarea(
-                &message_input,
-                args.authorized,
-                cx,
-            )),
+            render_message_box_inner(args, &nick_list, &message_input, cx)
+                // The textarea keeps the full box width; the editor wraps
+                // every line 20pt short of the box edge (its 10pt right
+                // padding plus a 10pt wrap margin), which leaves the column
+                // for the emote button free at any number of lines.
+                .child(div().flex_1().min_w_0().child(render_textarea(
+                    &message_input,
+                    args.authorized,
+                    cx,
+                )))
+                .child(
+                    // Vertically centered on the first text line (the line
+                    // box starts at the textarea's 8px inner top padding and
+                    // is 20pt tall; the 16pt button has 2pt above its icon).
+                    // 4pt from the right border: the icon keeps its right
+                    // padding.
+                    div().absolute().right(px(4.0)).top(px(10.0)).child(
+                        Button::new("emote-panel-toggle")
+                            .ghost()
+                            .xsmall()
+                            .size(px(16.0))
+                            .icon(gpui_kit::component::Icon::new(
+                                gpui_kit::assets::IconName::FaceSlightlySmiling,
+                            ))
+                            .tooltip("Emotes")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.emote_panel_open = !this.emote_panel_open;
+                                if this.emote_panel_open {
+                                    if let Some(search) = this.emote_search.clone() {
+                                        search.update(cx, |input, cx| input.focus(window, cx));
+                                    }
+                                } else {
+                                    this.focus_message_input(window, cx);
+                                }
+                                this.changed(cx);
+                            })),
+                    ),
+                ),
         )
 }
 
@@ -5309,7 +5898,8 @@ fn render_message_box_inner(
     // `size_full()` would make the box exactly as tall as the textarea's
     // minimum line height, and the border would then eat into the line and
     // clip its top and bottom (emotes and text alike).
-    div()
+    h_flex()
+        .relative()
         .w_full()
         .min_w_0()
         .bg(cx.theme().secondary)
@@ -5519,14 +6109,17 @@ fn handle_message_paste(
     let Some(text) = item.text().filter(|t| !t.is_empty()) else {
         return false;
     };
-    let has_tokens = !crate::autocomplete::mention_words(&text).is_empty() || {
-        let this = app.read(cx);
-        this.tabs.get(this.active).is_some_and(|tab| {
-            let registry = &tab.read(cx).registry;
-            !crate::autocomplete::emote_words(&text, &|w| registry.by_name.contains_key(w))
-                .is_empty()
-        })
-    };
+    let has_tokens = !crate::autocomplete::mention_words(&text).is_empty()
+        || !crate::emoji::find_shortcodes(&text).is_empty()
+        || !crate::emoji::find_raw(&text).is_empty()
+        || {
+            let this = app.read(cx);
+            this.tabs.get(this.active).is_some_and(|tab| {
+                let registry = &tab.read(cx).registry;
+                !crate::autocomplete::emote_words(&text, &|w| registry.by_name.contains_key(w))
+                    .is_empty()
+            })
+        };
     if !has_tokens {
         return false;
     }
@@ -6570,6 +7163,67 @@ fn push_fragments(
                         link: None,
                         tag: None,
                     })
+                }
+            }
+            Fragment::Emoji { code, tone } => {
+                let Some(emoji) = crate::emoji::by_code(code) else {
+                    items.push(LineItem::Text {
+                        text: crate::emoji::glyph(code).into(),
+                        color: message_color,
+                        bold: false,
+                        tabular: false,
+                        link: None,
+                        tag: None,
+                    });
+                    continue;
+                };
+                let glyph = crate::emoji::resolve_glyph(emoji, *tone);
+                let style = crate::emoji::Style::from_key(&crate::config::settings().emoji_style);
+                // Native style (or an emoji without an image): draw the
+                // unicode glyph as text, like the emote panel does.
+                let Some(url) = crate::emoji::variant_image_url(emoji, *tone, style) else {
+                    items.push(LineItem::Text {
+                        text: glyph.into(),
+                        color: message_color,
+                        bold: false,
+                        tabular: false,
+                        link: None,
+                        tag: None,
+                    });
+                    continue;
+                };
+                let source = crate::image_cache::image_source(&url, cx);
+                let has_image = match &source {
+                    gpui_kit::ImageSource::Resource(resource) => match resource {
+                        gpui_kit::Resource::Uri(_) => crate::image_cache::is_cached(&url),
+                        _ => true,
+                    },
+                    gpui_kit::ImageSource::Render(_) | gpui_kit::ImageSource::Image(_) => true,
+                    gpui_kit::ImageSource::Custom(_) => false,
+                };
+                if has_image {
+                    // Emoji images are square and drawn at 1.5× the chat font
+                    // size (the FFZ convention), so they scale with the text.
+                    let h = (crate::config::settings().font_size * 1.5).max(8.0);
+                    items.push(LineItem::Atom {
+                        source,
+                        width: px(h),
+                        height: px(h),
+                        overlay: false,
+                        text: Some(glyph.into()),
+                        tag: None,
+                    })
+                } else {
+                    // Until the image lands (or if it never does), fall back
+                    // to the glyph so the message is readable.
+                    items.push(LineItem::Text {
+                        text: glyph.into(),
+                        color: message_color,
+                        bold: false,
+                        tabular: false,
+                        link: None,
+                        tag: None,
+                    });
                 }
             }
         }

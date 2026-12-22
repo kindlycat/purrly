@@ -1161,7 +1161,7 @@ pub enum PreparedAtomKind {
     Element(AnyElement),
 }
 
-fn animation_epoch() -> std::time::Instant {
+pub(crate) fn animation_epoch() -> std::time::Instant {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     *EPOCH.get_or_init(std::time::Instant::now)
 }
@@ -1180,7 +1180,7 @@ const MIN_ANIMATION_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// returned wait is the time to the next grid boundary (not the emote's own
 /// frame boundary), so many emotes share the same redraw instead of each
 /// scheduling its own.
-fn animation_frame(
+pub(crate) fn animation_frame(
     data: &RenderImage,
     elapsed: std::time::Duration,
 ) -> (usize, Option<std::time::Duration>) {
@@ -1240,7 +1240,11 @@ fn frame_timeline(data: &RenderImage) -> std::sync::Arc<FrameTimeline> {
 
 /// Requests a redraw of `view` at `deadline` (one pending timer at a time;
 /// an earlier deadline replaces a later one).
-fn schedule_animation_notify(deadline: std::time::Instant, view: EntityId, cx: &mut App) {
+pub(crate) fn schedule_animation_notify(
+    deadline: std::time::Instant,
+    view: EntityId,
+    cx: &mut App,
+) {
     use std::cell::RefCell;
     use std::time::Instant;
     thread_local! {

@@ -137,6 +137,14 @@ pub fn cached_image_path(url: &str) -> Option<PathBuf> {
         let hash = fnv1a(url);
         return Some(image_cache_dir().join(format!("twitch_{hash:016x}.img")));
     }
+    if let Some(rest) = url.strip_prefix("https://cdn2.frankerfacez.com/static/emoji/images/") {
+        // Emoji set images (`<style>/<code>.png`): keep the style in the name.
+        let flat = rest.replace('/', "_");
+        if flat.is_empty() || flat.contains("..") || flat.contains('\\') {
+            return None;
+        }
+        return Some(image_cache_dir().join(format!("emoji_{flat}")));
+    }
     let (prefix, rest) = if let Some(rest) = url.strip_prefix("https://cdn.7tv.app/emote/") {
         ("", rest)
     } else if let Some(rest) = url.strip_prefix("https://cdn.betterttv.net/emote/") {
@@ -146,16 +154,19 @@ pub fn cached_image_path(url: &str) -> Option<PathBuf> {
         ("ffz_", rest)
     };
     let (id, file) = rest.split_once('/')?;
+    // FFZ animated URLs have two path segments: `<id>/animated/<scale>`.
+    // Flatten them into one file name (`ffz_<id>_animated_<scale>`); the
+    // image format is guessed from the bytes, so no extension is needed.
+    let flat = file.replace('/', "_");
     if id.is_empty()
-        || file.is_empty()
-        || id.contains('/')
-        || file.contains('/')
+        || flat.is_empty()
         || id.contains("..")
         || file.contains("..")
+        || flat.contains('\\')
     {
         return None;
     }
-    Some(image_cache_dir().join(format!("{prefix}{id}_{file}")))
+    Some(image_cache_dir().join(format!("{prefix}{id}_{flat}")))
 }
 
 /// FNV-1a 64-bit hash, used for cache file names derived from URLs.
@@ -262,28 +273,78 @@ pub fn image_source(url: &str, cx: &mut gpui_kit::App) -> gpui_kit::ImageSource 
     source
 }
 
-/// Starts one background download for `url` (at most one per URL per
-/// session), caching the file on disk and repainting when it lands.
+/// How many image downloads may run at once. Rendering a long emote list
+/// requests every image in one frame; without a cap they would all hit the
+/// CDN at the same time. The rest queue behind the permits.
+const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+
+fn download_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS))
+}
+
+/// Starts one background download for `url` (at most one at a time per
+/// session), caching the file on disk and repainting when it lands. Requests
+/// wait for one of [`MAX_CONCURRENT_DOWNLOADS`] permits before fetching.
+/// A failed download releases its claim and retries after a delay: a URL must
+/// not stay stuck because one request happened to fail (e.g. while offline).
 fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
-    if claim_download(url).is_none() {
-        return;
-    }
     let Some(path) = cached_image_path(url) else {
         return;
     };
+    if claim_download(url).is_none() {
+        return;
+    }
     let http = cx.http_client();
     let url_owned = url.to_string();
     cx.spawn(async move |cx| {
-        if download_to(&http, &url_owned, &path).await.is_ok() {
-            if let Ok(mut map) = resolved_images().lock() {
-                map.insert(url_owned, path);
+        let result = {
+            let Ok(_permit) = download_permits().acquire().await else {
+                release_download(&url_owned);
+                return;
+            };
+            // Bound the whole transfer: a stalled connection must not hold a
+            // permit (and so block the download queue) forever.
+            let download = download_to(&http, &url_owned, &path);
+            let timeout = cx.background_executor().timer(DOWNLOAD_TIMEOUT);
+            futures_lite::future::or(
+                async {
+                    timeout.await;
+                    Err(anyhow!("image download timed out"))
+                },
+                download,
+            )
+            .await
+        };
+        match result {
+            Ok(()) => {
+                if let Ok(mut map) = resolved_images().lock() {
+                    map.insert(url_owned.clone(), path);
+                }
+                release_download(&url_owned);
+                // Repaint so the refreshed file is picked up by the image loader.
+                cx.update(|cx| cx.refresh_windows());
             }
-            // Repaint so the refreshed file is picked up by the image loader.
-            cx.update(|cx| cx.refresh_windows());
+            Err(_) => {
+                // Release the claim so a later attempt can retry (the next
+                // window refresh re-runs `image_source` on the visible cells),
+                // and schedule such a refresh so a failure does not stick
+                // until the user interacts again.
+                release_download(&url_owned);
+                cx.background_executor().timer(DOWNLOAD_RETRY_DELAY).await;
+                cx.update(|cx| cx.refresh_windows());
+            }
         }
     })
     .detach();
 }
+
+/// Delay before a failed image download is retried (triggered by a window
+/// refresh so the visible cells call `image_source` again).
+const DOWNLOAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Upper bound for one image download (connection + body).
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether `url`'s image is already available locally (in memory or the
 /// on-disk image cache), without starting a download. Returns false for URLs
@@ -317,6 +378,18 @@ fn claim_download(url: &str) -> Option<()> {
         .map(|mut set| set.insert(url.to_string()))
         .unwrap_or(true);
     inserted.then_some(())
+}
+
+/// Releases the in-flight claim on `url`, so a later `image_source` call may
+/// download it again.
+fn release_download(url: &str) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static IN_FLIGHT: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut set) = in_flight.lock() {
+        set.remove(url);
+    }
 }
 
 async fn download_to(http: &Arc<dyn HttpClient>, url: &str, path: &PathBuf) -> Result<()> {
@@ -456,4 +529,24 @@ pub fn fetch_image_bytes(
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cached_image_path;
+
+    #[test]
+    fn caches_ffz_animated_urls() {
+        let path = cached_image_path("https://cdn.frankerfacez.com/emote/769460/animated/2")
+            .expect("animated FFZ emote must be cacheable");
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("ffz_769460_animated_2")
+        );
+        assert!(
+            cached_image_path("https://cdn.frankerfacez.com/emote/769022/2")
+                .is_some_and(|p| p.file_name().and_then(|n| n.to_str()) == Some("ffz_769022_2"))
+        );
+        assert!(cached_image_path("https://cdn.frankerfacez.com/emote/../2").is_none());
+    }
 }

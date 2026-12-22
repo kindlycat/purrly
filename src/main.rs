@@ -7,6 +7,8 @@ mod chat;
 mod chatline;
 mod command;
 mod config;
+mod emoji;
+mod emote_panel;
 mod emotes;
 mod eventsub;
 mod ffz;
@@ -65,6 +67,7 @@ gpui_kit::assets::icon_assets!(
         Copy,
         Archive,
         MessageCircleReply,
+        FaceSlightlySmiling,
         Cog,
         MessageSquare,
         Keyboard,
@@ -152,6 +155,9 @@ fn main() {
             // theme is built, so theme colour overrides are applied.
             let config_before_theme = config::Config::load();
             proxy::apply(&config_before_theme.settings);
+            // Load the emoji catalogue (disk cache now, refreshed from the
+            // network in the background).
+            emoji::init(cx);
             let _ = &config_before_theme;
             // Catppuccin Frappé (base #303446), loaded from the bundled theme
             // file, with any user colour overrides from the settings applied.

@@ -13,9 +13,12 @@
 // resource in the executable as the app icon either way.
 IDI_ICON1 ICON "AppIcon.ico"
 
+// The version numbers come from Cargo.toml via build.rs; do not hardcode them
+// here. PURRLY_FILE_VERSION is "maj,min,patch,build" (four integers),
+// PURRLY_PRODUCT_VERSION is the full version string (e.g. "0.1.0-beta.2").
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,0,2
- PRODUCTVERSION 0,1,0,2
+ FILEVERSION PURRLY_FILE_VERSION
+ PRODUCTVERSION PURRLY_FILE_VERSION
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -28,11 +31,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Purrly"
             VALUE "FileDescription", "A Twitch chat desktop app"
-            VALUE "FileVersion", "0.1.0-beta.2"
+            VALUE "FileVersion", PURRLY_PRODUCT_VERSION
             VALUE "InternalName", "purrly"
             VALUE "OriginalFilename", "purrly.exe"
             VALUE "ProductName", "Purrly"
-            VALUE "ProductVersion", "0.1.0-beta.2"
+            VALUE "ProductVersion", PURRLY_PRODUCT_VERSION
         END
     END
     BLOCK "VarFileInfo"

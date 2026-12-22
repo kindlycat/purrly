@@ -215,7 +215,10 @@ mod tests {
             with_base(Some(base), || ws_rewrite("wss://events.7tv.io/v3")),
             Some("wss://ext.rte.net.ru:8443/7tv-proxy".to_string())
         );
-        assert_eq!(with_base(None, || ws_rewrite("wss://events.7tv.io/v3")), None);
+        assert_eq!(
+            with_base(None, || ws_rewrite("wss://events.7tv.io/v3")),
+            None
+        );
         assert_eq!(
             with_base(Some(base), || ws_rewrite("wss://example.com/v3")),
             None

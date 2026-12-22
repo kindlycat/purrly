@@ -244,7 +244,8 @@ impl SettingsWindow {
         .detach();
 
         let proxy_url = config::settings().proxy_url;
-        let proxy_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::proxy::DEFAULT_URL));
+        let proxy_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::proxy::DEFAULT_URL));
         proxy_input.update(cx, |state, cx| {
             state.set_value(proxy_url, window, cx);
         });

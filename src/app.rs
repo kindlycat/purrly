@@ -923,7 +923,7 @@ impl App {
         // Refresh an expired token before opening the EventSub session, so
         // subscriptions are not created with a stale token.
         self.refresh_expired_tokens();
-        let Some(tokens) = self.config.tokens.clone() else {
+        let Some(tokens) = self.sync_tokens() else {
             self.clear_live(cx);
             return;
         };
@@ -994,7 +994,7 @@ impl App {
                 // dropped WebSocket) are stale: they linger as
                 // `websocket_disconnected` and count against the client's
                 // subscription limit, so delete the ones not for this session.
-                if let Some(tokens) = self.config.tokens.clone() {
+                if let Some(tokens) = self.sync_tokens() {
                     let http = self.http.clone();
                     let sid = session_id.clone();
                     cx.spawn(async move |_, _cx| {
@@ -1175,8 +1175,7 @@ impl App {
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let (Some(tokens), Some(user_id)) =
-            (self.config.tokens.clone(), self.eventsub_user_id.clone())
+        let (Some(tokens), Some(user_id)) = (self.sync_tokens(), self.eventsub_user_id.clone())
         else {
             return;
         };
@@ -1230,8 +1229,7 @@ impl App {
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let (Some(tokens), Some(user_id)) =
-            (self.config.tokens.clone(), self.eventsub_user_id.clone())
+        let (Some(tokens), Some(user_id)) = (self.sync_tokens(), self.eventsub_user_id.clone())
         else {
             return;
         };
@@ -1274,7 +1272,7 @@ impl App {
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(tokens) = self.config.tokens.clone() else {
+        let Some(tokens) = self.sync_tokens() else {
             return;
         };
         let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
@@ -1372,7 +1370,7 @@ impl App {
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
-                        this.reload_refreshed_tokens();
+                        this.sync_tokens();
                         match result {
                             Ok(()) => {
                                 let status = match action {
@@ -1411,8 +1409,8 @@ impl App {
     /// refreshes the token (from the saved tokens, persisting the new ones to
     /// the config file) and retries once, so actions taken after the access
     /// token's ~1 hour lifetime still work. `None` when signed out.
-    fn helix_authed(&self) -> Option<crate::twitch::Helix> {
-        let tokens = self.config.tokens.clone()?;
+    fn helix_authed(&mut self) -> Option<crate::twitch::Helix> {
+        let tokens = self.sync_tokens()?;
         let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
         Some(
             crate::twitch::Helix::new(
@@ -1429,7 +1427,7 @@ impl App {
     /// Returns `true` when a usable (unexpired) token is available afterwards,
     /// `false` when the tokens are expired and refreshing them failed.
     fn refresh_expired_tokens(&mut self) -> bool {
-        let Some(tokens) = self.config.tokens.clone() else {
+        let Some(tokens) = self.sync_tokens() else {
             return false;
         };
         if tokens.expires_at > crate::oauth::now_secs() + 60 {
@@ -1456,7 +1454,7 @@ impl App {
     /// (Twitch rejected them, e.g. a revoked token). Returns `true` when fresh
     /// tokens were obtained and saved.
     fn force_refresh_tokens(&mut self) -> bool {
-        let Some(tokens) = self.config.tokens.clone() else {
+        let Some(tokens) = self.sync_tokens() else {
             return false;
         };
         let Some(refresh_token) = tokens.refresh_token.as_deref() else {
@@ -1648,7 +1646,7 @@ impl App {
         })
         .detach();
         let client_id = oauth::CLIENT_ID.to_string();
-        let tokens = self.config.tokens.clone();
+        let tokens = self.sync_tokens();
         let login_user = self.config.login.clone();
         self.tabs.push(tab.clone());
         let idx = self.tabs.len() - 1;
@@ -2007,7 +2005,7 @@ impl App {
                     }
                     cx.update(|cx| {
                         if let Some(app) = weak.upgrade() {
-                            app.update(cx, |this, _| this.reload_refreshed_tokens());
+                            app.update(cx, |this, _| this.sync_tokens());
                         }
                     });
                 })
@@ -2059,7 +2057,7 @@ impl App {
                     }
                     cx.update(|cx| {
                         if let Some(app) = weak.upgrade() {
-                            app.update(cx, |this, _| this.reload_refreshed_tokens());
+                            app.update(cx, |this, _| this.sync_tokens());
                         }
                     });
                 })
@@ -2123,7 +2121,7 @@ impl App {
             }
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
-                    app.update(cx, |this, _| this.reload_refreshed_tokens());
+                    app.update(cx, |this, _| this.sync_tokens());
                 }
             });
         })
@@ -2133,15 +2131,21 @@ impl App {
 
     /// Picks up tokens refreshed on a background thread (a Helix 401 retry)
     /// into the in-memory config, so later actions and the account menu see
-    /// the new access token instead of the stale one.
-    fn reload_refreshed_tokens(&mut self) {
-        let Some(saved) = Config::read_file().tokens else {
-            return;
-        };
-        if self.config.tokens.as_ref().map(|t| &t.access_token) != Some(&saved.access_token) {
-            crate::preview::set_helix_auth(oauth::CLIENT_ID, Some(saved.access_token.as_str()));
-            self.config.tokens = Some(saved);
+    /// the new access token instead of the stale one. Only a strictly newer
+    /// pair on disk wins, so an in-memory sign-out is not undone. Returns the
+    /// current tokens, or `None` when signed out.
+    fn sync_tokens(&mut self) -> Option<crate::oauth::Tokens> {
+        let on_disk = Config::read_file().tokens;
+        let newer = Config::newer_tokens(self.config.tokens.as_ref(), on_disk.as_ref());
+        if newer.as_ref().map(|t| t.expires_at) > self.config.tokens.as_ref().map(|t| t.expires_at)
+        {
+            crate::preview::set_helix_auth(
+                oauth::CLIENT_ID,
+                newer.as_ref().map(|t| t.access_token.as_str()),
+            );
+            self.config.tokens = newer;
         }
+        self.config.tokens.clone()
     }
 
     /// Copies the message text and sends it in the active tab.
@@ -2570,7 +2574,7 @@ impl App {
             .await;
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
-                    app.update(cx, |this, _| this.reload_refreshed_tokens());
+                    app.update(cx, |this, _| this.sync_tokens());
                 }
             });
         })

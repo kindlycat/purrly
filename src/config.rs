@@ -469,19 +469,54 @@ impl Config {
     }
 
     pub fn save(&self) {
-        let path = config_path();
+        self.save_to(&config_path());
+    }
+
+    /// [`save`] against an explicit config path (used by tests).
+    fn save_to(&self, path: &std::path::Path) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        // Settings are owned by the settings window (it saves them straight
-        // to the file and updates the shared copy). A long-lived `Config`
-        // (the chat window's) would otherwise write back the settings it
-        // loaded at startup and undo changes made since.
+        // A long-lived `Config` (the chat window's) is a snapshot from
+        // startup, but several fields are written straight to the file by
+        // other owners: the settings window (and the side-tab drag) own
+        // `settings`, the background updater owns `last_update_check`, the
+        // update notification owns `ignored_update`, the chat tabs own
+        // `channel_ids`, and the background token refresh owns `tokens`.
+        // Re-read the file and keep the newer value of each so a stale save
+        // does not undo those changes.
+        let on_disk = Self::read_from(path);
         let mut config = self.clone();
         config.settings = settings();
-        if let Ok(json) = serde_json::to_vec_pretty(&config) {
-            let _ = std::fs::write(&path, json);
+        config.last_update_check = self.last_update_check.or(on_disk.last_update_check);
+        config.ignored_update = self.ignored_update.clone().or(on_disk.ignored_update);
+        for (login, id) in on_disk.channel_ids {
+            config.channel_ids.entry(login).or_insert(id);
         }
+        config.tokens = Self::newer_tokens(self.tokens.as_ref(), on_disk.tokens.as_ref());
+        if let Ok(json) = serde_json::to_vec_pretty(&config) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    /// The fresher of two token pairs: the one with the later expiry. A
+    /// `None` in `current` is a sign-out and wins over anything on disk.
+    pub fn newer_tokens(
+        current: Option<&crate::oauth::Tokens>,
+        on_disk: Option<&crate::oauth::Tokens>,
+    ) -> Option<crate::oauth::Tokens> {
+        match (current, on_disk) {
+            (None, _) => None,
+            (Some(cur), Some(disk)) if disk.expires_at > cur.expires_at => Some(disk.clone()),
+            (Some(cur), _) => Some(cur.clone()),
+        }
+    }
+
+    fn read_from(path: &std::path::Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
     }
 
     pub fn add_channel(&mut self, login: &str) {
@@ -493,5 +528,113 @@ impl Config {
             self.channels.push(login.clone());
         }
         self.last_channel = Some(login);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_save_keeps_file_owned_fields() {
+        let path =
+            std::env::temp_dir().join(format!("purrly-stale-save-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // Long-lived app config loaded at startup (nothing recorded yet,
+        // but signed in with the old token pair).
+        let mut stale = Config {
+            login: Some("kindlycat".into()),
+            tokens: Some(tokens("new-access", 1_000)),
+            ..Default::default()
+        };
+        std::fs::write(&path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
+        // Other owners write straight to the file: the updater records a
+        // check, the update notification ignores a version, a chat tab
+        // remembers a broadcaster id and the token refresh rotates the
+        // tokens.
+        let mut on_disk: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        on_disk.last_update_check = Some(1_700_000_000);
+        on_disk.ignored_update = Some("0.2.0".into());
+        on_disk
+            .channel_ids
+            .insert("c_a_k_e".into(), "43899589".into());
+        on_disk.tokens = Some(tokens("new-access", 2_000_000_000));
+        std::fs::write(&path, serde_json::to_vec_pretty(&on_disk).unwrap()).unwrap();
+        // The stale clone saves after changing an unrelated field.
+        stale.display_name = Some("KindlyCat".into());
+        stale.save_to(&path);
+        let saved: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.last_update_check, Some(1_700_000_000));
+        assert_eq!(saved.ignored_update.as_deref(), Some("0.2.0"));
+        assert_eq!(
+            saved.channel_ids.get("c_a_k_e").map(String::as_str),
+            Some("43899589")
+        );
+        assert_eq!(
+            saved.tokens.as_ref().map(|t| t.access_token.as_str()),
+            Some("new-access")
+        );
+        assert_eq!(saved.login.as_deref(), Some("kindlycat"));
+        assert_eq!(saved.display_name.as_deref(), Some("KindlyCat"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn tokens(access: &str, expires_at: u64) -> crate::oauth::Tokens {
+        crate::oauth::Tokens {
+            access_token: access.into(),
+            refresh_token: Some(format!("refresh-{access}")),
+            expires_at,
+            scopes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stale_save_keeps_rotated_tokens_but_honours_sign_out() {
+        let path = std::env::temp_dir().join(format!("purrly-tokens-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut stale = Config {
+            tokens: Some(tokens("old", 1_000)),
+            ..Default::default()
+        };
+        std::fs::write(&path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
+        // A background refresh rotated the tokens on disk (later expiry).
+        let mut rotated: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        rotated.tokens = Some(tokens("new", 2_000));
+        std::fs::write(&path, serde_json::to_vec_pretty(&rotated).unwrap()).unwrap();
+        // The stale clone saves after changing an unrelated field.
+        stale.display_name = Some("KindlyCat".into());
+        stale.save_to(&path);
+        let saved: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved.tokens.as_ref().map(|t| t.access_token.as_str()),
+            Some("new")
+        );
+        // Signing out clears the tokens even though the file still has them.
+        stale.tokens = None;
+        stale.save_to(&path);
+        let saved: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved.tokens.is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn newer_tokens_picks_later_expiry_and_respects_sign_out() {
+        let cur = tokens("cur", 1_000);
+        let disk = tokens("disk", 2_000);
+        assert_eq!(
+            Config::newer_tokens(Some(&cur), Some(&disk)).map(|t| t.access_token),
+            Some("disk".into())
+        );
+        assert_eq!(
+            Config::newer_tokens(Some(&disk), Some(&cur)).map(|t| t.access_token),
+            Some("disk".into())
+        );
+        // No in-memory tokens (signed out) stays signed out.
+        assert!(Config::newer_tokens(None, Some(&disk)).is_none());
+        // Nothing on disk keeps the in-memory pair.
+        assert_eq!(
+            Config::newer_tokens(Some(&cur), None).map(|t| t.access_token),
+            Some("cur".into())
+        );
     }
 }

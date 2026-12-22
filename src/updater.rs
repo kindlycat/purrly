@@ -88,6 +88,37 @@ fn client() -> &'static reqwest::Client {
     })
 }
 
+/// Seconds between automatic update checks.
+pub const CHECK_INTERVAL_SECS: u64 = 60 * 60;
+
+/// Whether an automatic check is due: true when there has been no previous
+/// check or the last one is at least [`CHECK_INTERVAL_SECS`] ago. `now` and
+/// `last` are unix seconds; a clock that went backwards counts as due.
+pub fn check_due(now: u64, last: Option<u64>) -> bool {
+    match last {
+        None => true,
+        Some(last) => now.saturating_sub(last) >= CHECK_INTERVAL_SECS || last > now,
+    }
+}
+
+/// Records the current time as the last automatic check in the config file.
+pub fn record_check() {
+    let _ = record_check_at(&crate::config::config_path());
+}
+
+/// [`record_check`] against an explicit config path (used by tests).
+fn record_check_at(path: &Path) -> std::io::Result<()> {
+    let mut config: crate::config::Config = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    config.last_update_check = Some(crate::emotes::now_secs());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(&config)?)
+}
+
 /// The release asset label for this build (matches the release workflow).
 fn platform_label() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -394,6 +425,32 @@ mod tests {
         assert!(is_ignored("0.2.0"));
         assert!(!is_ignored("0.2.1"));
         assert!(!is_ignored("0.3.0"));
+    }
+
+    #[test]
+    fn record_check_persists_and_throttles() {
+        let path =
+            std::env::temp_dir().join(format!("purrly-debounce-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        record_check_at(&path).unwrap();
+        let config: crate::config::Config =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let stored = config.last_update_check;
+        assert!(stored.is_some());
+        let now = crate::emotes::now_secs();
+        assert!(!check_due(now, stored));
+        assert!(check_due(now + CHECK_INTERVAL_SECS, stored));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn check_is_throttled_to_an_hour() {
+        let now = 1_000_000;
+        assert!(check_due(now, None));
+        assert!(!check_due(now, Some(now)));
+        assert!(!check_due(now, Some(now - 3599)));
+        assert!(check_due(now, Some(now - 3600)));
+        assert!(check_due(now, Some(now + 100)));
     }
 
     #[test]

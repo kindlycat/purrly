@@ -374,6 +374,10 @@ pub struct Config {
     /// About page still works.
     #[serde(default)]
     pub ignored_update: Option<String>,
+    /// Unix seconds of the last automatic update check, used to throttle the
+    /// hourly check across restarts.
+    #[serde(default)]
+    pub last_update_check: Option<u64>,
 }
 
 /// Per-user application data directory: `~/Library/Application Support` on

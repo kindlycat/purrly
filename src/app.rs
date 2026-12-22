@@ -853,12 +853,23 @@ impl App {
         }
         cx.spawn(async move |weak, cx| {
             loop {
-                let include_beta = config::settings().beta_updates;
-                let ignored = config::Config::read_file().ignored_update;
-                let result = smol::unblock(move || {
-                    crate::updater::check_excluding(include_beta, ignored.as_deref())
-                })
-                .await;
+                let last = config::Config::read_file().last_update_check;
+                let due = crate::updater::check_due(crate::emotes::now_secs(), last);
+                let result = if due {
+                    let include_beta = config::settings().beta_updates;
+                    let ignored = config::Config::read_file().ignored_update;
+                    smol::unblock(move || {
+                        crate::updater::check_excluding(include_beta, ignored.as_deref())
+                    })
+                    .await
+                } else {
+                    Ok(None)
+                };
+                if due {
+                    // Even a failed check counts, so a blocked network does not
+                    // retry every launch.
+                    let _ = smol::unblock(crate::updater::record_check).await;
+                }
                 let Ok(Some(release)) = result else {
                     // Stop when the window has been closed.
                     if weak.upgrade().is_none() {

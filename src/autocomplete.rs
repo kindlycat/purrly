@@ -173,8 +173,9 @@ pub fn token_range(text: &str, kind: TokenKind) -> Option<Range<usize>> {
 /// Applies a completion to the input. Emote completions become an atomic
 /// inline token whose text is the emote name (drawn as the emote image);
 /// mention completions become an atomic token `@name` (drawn in the user's
-/// chat colour). Everything is followed by a space. Returns whether the input
-/// changed.
+/// chat colour). A `:name:` emoji suggestion completes to its (toned) glyph
+/// as plain text — the same unicode a pick in the emote panel sends. Everything
+/// is followed by a space. Returns whether the input changed.
 pub fn apply_completion<M>(
     input: &Entity<InputBaseState<M>>,
     value: &str,
@@ -190,6 +191,22 @@ where
     let Some(range) = token_range(value, kind) else {
         return false;
     };
+    // Emoji shortcode suggestions (`:point_right:`) are text, not emote
+    // tokens: replace them with the glyph so the message box's tokenizer
+    // turns it into an emoji token (drawn as the emoji image).
+    if kind == TokenKind::Emote
+        && let Some(emoji) = name
+            .strip_prefix(':')
+            .and_then(|n| n.strip_suffix(':'))
+            .and_then(crate::emoji::shortcode)
+    {
+        let glyph = crate::emoji::resolve_glyph(emoji, crate::config::settings().emoji_tone);
+        input.update(cx, |input, cx| {
+            input.input_set_selected_range(range, cx);
+            input.input_replace(format!("{glyph} ").into(), window, cx);
+        });
+        return true;
+    }
     let token = match kind {
         TokenKind::Emote | TokenKind::BareEmote => {
             InlineToken::new(name.to_string(), name.to_string())
@@ -536,7 +553,12 @@ where
                     .collect()
             }
             Some((TokenKind::BareEmote, prefix)) => emote_matches(&self.emotes, &prefix, cx),
-            Some((TokenKind::Emote, prefix)) => emote_matches(&self.emotes, &prefix, cx),
+            Some((TokenKind::Emote, prefix)) => {
+                let mut names = emote_matches(&self.emotes, &prefix, cx);
+                names.extend(emoji_matches(&prefix));
+                names.truncate(50);
+                names
+            }
             None => Vec::new(),
         };
         cx.notify();
@@ -592,6 +614,15 @@ where
                             .h(sz.height)
                             .object_fit(ObjectFit::Contain),
                     );
+                } else if let Some(emoji) = name
+                    .strip_prefix(':')
+                    .and_then(|n| n.strip_suffix(':'))
+                    .and_then(crate::emoji::shortcode)
+                {
+                    // Native emoji style: show the glyph in the row.
+                    let glyph =
+                        crate::emoji::resolve_glyph(emoji, crate::config::settings().emoji_tone);
+                    row = row.child(div().text_lg().child(glyph));
                 }
                 Some(ListItem::new(ix.row).child(row.child(name)))
             }
@@ -683,6 +714,26 @@ fn emote_matches(emotes: &CandidatesFn, prefix: &str, cx: &App) -> Vec<String> {
     });
     names.truncate(50);
     names
+}
+
+/// Emoji shortcode suggestions for a `:prefix` query, as `:name:` strings.
+fn emoji_matches(prefix: &str) -> Vec<String> {
+    let prefix = prefix.to_lowercase();
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, &'static crate::emoji::Emoji)> = crate::emoji::all()
+        .iter()
+        .filter_map(|e| {
+            let name = e.names.iter().find(|n| n.starts_with(&prefix))?;
+            Some(((*name).to_string(), e))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.truncate(25);
+    out.into_iter()
+        .map(|(name, _)| format!(":{name}:"))
+        .collect()
 }
 
 #[cfg(test)]

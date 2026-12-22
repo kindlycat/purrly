@@ -98,6 +98,13 @@ pub struct Settings {
     /// Include prerelease builds when checking for updates.
     #[serde(default = "default_true")]
     pub beta_updates: bool,
+    /// Which emoji image set is used: "native", "twitter", "google",
+    /// "openmoji" or "blob".
+    #[serde(default = "default_emoji_style")]
+    pub emoji_style: String,
+    /// Skin tone applied to emoji that support tones: 0 (none) or 1..=5.
+    #[serde(default)]
+    pub emoji_tone: u8,
 }
 
 /// Theme colour overrides (`#rrggbb` each; `None` keeps the bundled
@@ -248,6 +255,9 @@ fn default_tab_bar_position() -> String {
 fn default_side_tab_width() -> f32 {
     180.0
 }
+fn default_emoji_style() -> String {
+    "twitter".to_string()
+}
 pub fn default_proxy_url() -> String {
     crate::proxy::DEFAULT_URL.to_string()
 }
@@ -281,6 +291,8 @@ impl Default for Settings {
             proxy_enabled: false,
             proxy_url: default_proxy_url(),
             beta_updates: true,
+            emoji_style: default_emoji_style(),
+            emoji_tone: 0,
         }
     }
 }

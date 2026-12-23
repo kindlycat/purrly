@@ -596,6 +596,9 @@ where
                 ListItem::new(ix.row)
                     .h(px(MENTION_ROW_HEIGHT))
                     .overflow_hidden()
+                    // Inset rounded row: the selection fill must not bleed
+                    // past the popup panel's rounded corners.
+                    .rounded(px(6.))
                     .items_center()
                     .child(div().min_w_0().child(row)),
             );
@@ -624,13 +627,17 @@ where
                         crate::emoji::resolve_glyph(emoji, crate::config::settings().emoji_tone);
                     row = row.child(div().text_lg().child(glyph));
                 }
-                Some(ListItem::new(ix.row).child(row.child(name)))
+                Some(
+                    ListItem::new(ix.row)
+                        .rounded(px(6.))
+                        .child(row.child(name)),
+                )
             }
             _ => {
                 // A nickname is drawn in the user's chat colour, when known.
                 let color = (self.user_color)(cx, &name);
                 Some(
-                    ListItem::new(ix.row).child(
+                    ListItem::new(ix.row).rounded(px(6.)).child(
                         div()
                             .when_some(color, |el, c| el.text_color(c))
                             .child(format!("@{name}")),

@@ -6539,7 +6539,9 @@ fn render_autocomplete_popup(
             List::new(&nick_list)
                 .with_size(gpui_kit::component::Size::Medium)
                 .max_h(rems(20.))
-                .p_0(),
+                // Inset the rows: the selected row's fill is rounded and must
+                // stay inside the panel's rounded corners.
+                .p_1(),
         );
     deferred(
         gpui_kit::base::Positioner::side(bounds)

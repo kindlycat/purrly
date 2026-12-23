@@ -44,7 +44,8 @@ pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
                 .flatten()
         });
         let display = display.or_else(|| cx.primary_display());
-        let image_size = image_dimensions(&bytes);
+        let image_size =
+            crate::image_cache::image_dimensions(&bytes).map(|(w, h)| (w as f32, h as f32));
         let window_bounds = Bounds::centered(
             display.as_ref().map(|d| d.id()),
             viewer_window_size(image_size, display.as_deref()),
@@ -119,24 +120,6 @@ fn viewer_window_size(
     let content_w = (img_w * fit).max(min_w.min(max_w));
     let content_h = (img_h * fit).max(min_h.min(max_h));
     size(px(content_w), px(content_h + TITLEBAR_HEIGHT))
-}
-
-/// The image's pixel size as drawn, that is with its EXIF orientation applied.
-fn image_dimensions(bytes: &[u8]) -> Option<(f32, f32)> {
-    use image::ImageDecoder as _;
-    use image::metadata::Orientation as O;
-
-    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_decoder()
-        .ok()?;
-    let (w, h) = decoder.dimensions();
-    let (w, h) = (w as f32, h as f32);
-    Some(match decoder.orientation() {
-        Ok(O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH) => (h, w),
-        _ => (w, h),
-    })
 }
 
 /// A copy of `image` turned by 90 degrees, all its animation frames included.

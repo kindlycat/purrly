@@ -5,19 +5,21 @@
 //! get a card with the thumbnail, streamer, game, clipper and view count.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use gpui_kit::http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request, http,
 };
 
+use crate::image_cache::FetchError;
+
 /// Maximum size of a preview, in logical pixels (aspect ratio is kept).
 const MAX_WIDTH: f32 = 300.0;
 const MAX_HEIGHT: f32 = 250.0;
 
-const IMAGE_EXTENSIONS: [&str; 8] = [
-    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".jfif", ".avif",
-];
+const IMAGE_EXTENSIONS: [&str; 7] = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".jfif"];
 
 /// A URL that is known (from the link itself) to point at an image: by
 /// extension, or one of the supported page hosts. Returns the image URL.
@@ -216,18 +218,66 @@ async fn fetch_clip(helix: &crate::twitch::Helix, slug: &str) -> anyhow::Result<
     }))
 }
 
-/// `url -> Some((width, height))` once known; `None` when the fetch failed.
-type SizeCache = Mutex<HashMap<String, Option<(u32, u32)>>>;
+/// How long a lookup that failed for a passing reason waits before the next try.
+const RETRY: Duration = Duration::from_secs(30);
 
-fn sizes() -> &'static SizeCache {
-    static SIZES: OnceLock<SizeCache> = OnceLock::new();
-    SIZES.get_or_init(|| Mutex::new(HashMap::new()))
+/// A looked-up answer, or when to ask again.
+#[derive(Debug, Clone)]
+enum Lookup<T> {
+    Known(T),
+    RetryAfter(Instant),
+}
+
+impl<T: Clone> Lookup<T> {
+    fn new(result: Result<T, FetchError>, permanent: T) -> Self {
+        match result {
+            Ok(value) => Self::Known(value),
+            Err(FetchError::Permanent) => Self::Known(permanent),
+            Err(FetchError::Transient) => Self::RetryAfter(Instant::now() + RETRY),
+        }
+    }
+
+    /// `Some(Some(_))` when the answer is known, `Some(None)` while waiting to
+    /// retry, `None` when it is time to ask (again).
+    fn current(&self, now: Instant) -> Option<Option<T>> {
+        match self {
+            Self::Known(value) => Some(Some(value.clone())),
+            Self::RetryAfter(at) => (now < *at).then_some(None),
+        }
+    }
+}
+
+/// A downloaded preview: its file and pixel size.
+#[derive(Debug, Clone)]
+struct ImageFile {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+}
+
+/// `url -> file`; a known `None` is a link that cannot be previewed.
+type FileCache = Mutex<HashMap<String, Lookup<Option<ImageFile>>>>;
+
+fn files() -> &'static FileCache {
+    static FILES: OnceLock<FileCache> = OnceLock::new();
+    FILES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Forgets the previews whose files were deleted, so they download again.
+pub fn forget(removed: &[PathBuf]) {
+    if let Ok(mut files) = files().lock() {
+        files.retain(|_, lookup| {
+            !matches!(lookup, Lookup::Known(Some(file)) if removed.contains(&file.path))
+        });
+    }
 }
 
 /// `url -> Some(image_url)` when a link that does not look like an image by
 /// its URL turned out to serve an image; `None` when it did not.
-fn probed() -> &'static Mutex<HashMap<String, Option<String>>> {
-    static PROBED: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+type ProbeCache = Mutex<HashMap<String, Lookup<Option<String>>>>;
+
+fn probed() -> &'static ProbeCache {
+    static PROBED: OnceLock<ProbeCache> = OnceLock::new();
     PROBED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -259,12 +309,13 @@ pub fn resolve_preview_url(url: &str, cx: &mut gpui_kit::App) -> Option<String> 
         return Some(image_url);
     }
     if let Ok(probed) = probed().lock()
-        && let Some(known) = probed.get(url)
+        && let Some(known) = probed.get(url).and_then(|l| l.current(Instant::now()))
     {
-        return known.clone();
+        return known.flatten();
     }
     // Not known to be an image by its URL: check its content type once.
-    if claim(url) {
+    let key = format!("probe:{url}");
+    if claim(&key) {
         let http = cx.http_client();
         let url = url.to_string();
         cx.spawn(async move |cx| {
@@ -273,14 +324,11 @@ pub fn resolve_preview_url(url: &str, cx: &mut gpui_kit::App) -> Option<String> 
                 .background_executor()
                 .spawn(async move { probe_image(&http, &url_for_fetch).await })
                 .await;
-            let image_url = match result {
-                Ok(is_image) => is_image.then(|| url.clone()),
-                Err(_) => None,
-            };
+            let image_url = result.map(|is_image| is_image.then(|| url.clone()));
             if let Ok(mut probed) = probed().lock() {
-                probed.insert(url.clone(), image_url);
+                probed.insert(url.clone(), Lookup::new(image_url, None));
             }
-            release(&url);
+            release(&key);
             cx.update(|cx| cx.refresh_windows());
         })
         .detach();
@@ -289,16 +337,18 @@ pub fn resolve_preview_url(url: &str, cx: &mut gpui_kit::App) -> Option<String> 
 }
 
 /// Whether `url` answers with an `image/*` content type (following
-/// redirects).
-async fn probe_image(http: &Arc<dyn HttpClient>, url: &str) -> anyhow::Result<bool> {
+/// redirects). Only the headers are read.
+async fn probe_image(http: &Arc<dyn HttpClient>, url: &str) -> Result<bool, FetchError> {
     let req = Request::builder()
         .method(http::Method::GET)
         .uri(url)
         .follow_redirects(RedirectPolicy::FollowAll)
-        .body(AsyncBody::empty())?;
-    let resp = http.send(req).await?;
+        .extension(crate::http::HeadersOnly)
+        .body(AsyncBody::empty())
+        .map_err(|_| FetchError::Permanent)?;
+    let resp = http.send(req).await.map_err(|_| FetchError::Transient)?;
     if !resp.status().is_success() {
-        return Ok(false);
+        return Err(crate::image_cache::status_error(resp.status()));
     }
     let is_image = resp
         .headers()
@@ -308,35 +358,57 @@ async fn probe_image(http: &Arc<dyn HttpClient>, url: &str) -> anyhow::Result<bo
     Ok(is_image)
 }
 
-/// The display size for a preview image (scaled down to fit within
-/// [`MAX_WIDTH`] × [`MAX_HEIGHT`], never upscaled). Returns `None` while the
-/// image's dimensions are being fetched (a redraw is triggered when they
-/// arrive) and when the image could not be loaded.
-pub fn preview_size(url: &str, cx: &mut gpui_kit::App) -> Option<(f32, f32)> {
-    if let Ok(sizes) = sizes().lock()
-        && let Some(known) = sizes.get(url)
+/// The state of an image preview.
+pub enum Preview {
+    Loading,
+    /// The downloaded file, and the size to show it at: scaled down to fit
+    /// within [`MAX_WIDTH`] × [`MAX_HEIGHT`], never upscaled.
+    Ready {
+        path: PathBuf,
+        width: f32,
+        height: f32,
+    },
+    Failed,
+}
+
+/// The preview of the image at `url`, downloading it on first use (a redraw is
+/// triggered when it arrives).
+pub fn preview(url: &str, cx: &mut gpui_kit::App) -> Preview {
+    if let Ok(files) = files().lock()
+        && let Some(known) = files.get(url).and_then(|l| l.current(Instant::now()))
     {
-        return known.map(fit);
+        return match known.flatten() {
+            Some(file) => {
+                let (width, height) = fit((file.width, file.height));
+                Preview::Ready {
+                    path: file.path,
+                    width,
+                    height,
+                }
+            }
+            None => Preview::Failed,
+        };
     }
     // Start one fetch per URL.
-    if claim(url) {
+    let key = format!("file:{url}");
+    if claim(&key) {
         let http = cx.http_client();
         let url = url.to_string();
         cx.spawn(async move |cx| {
             let url_for_fetch = url.clone();
-            let fetch = cx
+            let file = cx
                 .background_executor()
-                .spawn(async move { fetch_dimensions(&http, &url_for_fetch).await });
-            let dims = fetch.await.ok();
-            if let Ok(mut sizes) = sizes().lock() {
-                sizes.insert(url.clone(), dims);
+                .spawn(async move { load_file(&http, &url_for_fetch).await })
+                .await;
+            if let Ok(mut files) = files().lock() {
+                files.insert(url.clone(), Lookup::new(file.map(Some), None));
             }
-            release(&url);
+            release(&key);
             cx.update(|cx| cx.refresh_windows());
         })
         .detach();
     }
-    None
+    Preview::Loading
 }
 
 fn fit((width, height): (u32, u32)) -> (f32, f32) {
@@ -348,27 +420,54 @@ fn fit((width, height): (u32, u32)) -> (f32, f32) {
     (w * scale, h * scale)
 }
 
-async fn fetch_dimensions(http: &Arc<dyn HttpClient>, url: &str) -> anyhow::Result<(u32, u32)> {
-    let req = Request::builder()
-        .method(http::Method::GET)
-        .uri(url)
-        .follow_redirects(RedirectPolicy::FollowAll)
-        .body(AsyncBody::empty())?;
-    let resp = http.send(req).await?;
-    if !resp.status().is_success() {
-        return Err(anyhow::anyhow!("HTTP {}", resp.status()));
+/// The preview file for `url`: the one on disk while it is fresh, else a new
+/// download (falling back to the old file when that fails).
+async fn load_file(http: &Arc<dyn HttpClient>, url: &str) -> Result<ImageFile, FetchError> {
+    let path = crate::image_cache::preview_path(url);
+    let read = |path: &PathBuf| {
+        let bytes = std::fs::read(path).ok()?;
+        let (width, height) = crate::image_cache::image_dimensions(&bytes)?;
+        Some(ImageFile {
+            path: path.clone(),
+            width,
+            height,
+        })
+    };
+    let cached = read(&path);
+    if let Some(file) = &cached
+        && !crate::image_cache::preview_is_stale(&path)
+    {
+        return Ok(file.clone());
     }
-    let mut body = resp.into_body();
-    use futures_lite::io::AsyncReadExt as _;
-    let mut bytes = Vec::new();
-    body.read_to_end(&mut bytes).await?;
-    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()?;
-    Ok(reader.into_dimensions()?)
+    let downloaded = async {
+        let bytes = crate::image_cache::download_image(http, url).await?;
+        let (width, height) =
+            crate::image_cache::image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
+        let path =
+            crate::image_cache::store_preview(url, &bytes).map_err(|_| FetchError::Transient)?;
+        Ok(ImageFile {
+            path,
+            width,
+            height,
+        })
+    }
+    .await;
+    downloaded.or_else(|error| cached.ok_or(error))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::clip_slug;
+    use super::{FetchError, Instant, Lookup, RETRY, clip_slug};
+
+    #[test]
+    fn retries_passing_failures_after_a_delay() {
+        let now = Instant::now();
+        let permanent = Lookup::new(Err(FetchError::Permanent), None::<u8>);
+        assert_eq!(permanent.current(now + RETRY * 2), Some(Some(None)));
+        let transient = Lookup::new(Err(FetchError::Transient), None::<u8>);
+        assert_eq!(transient.current(now), Some(None));
+        assert_eq!(transient.current(now + RETRY * 2), None);
+    }
 
     #[test]
     fn formats_clip_dates() {

@@ -5794,10 +5794,10 @@ fn render_message_list(
     let rows = args.snapshot.rows.clone();
     let user_colors = args.snapshot.user_colors.clone();
     let hovered_row = args.hovered_row;
-    let mut list = div().flex_1();
-    if let Some(family) = settings.font_family.clone() {
-        list = list.font_family(family);
-    }
+    // The font family is inherited from the window root (the theme's UI font,
+    // set from the font family setting); only the message text size is the
+    // chat-specific setting.
+    let list = div().flex_1();
     list.text_size(px(settings.font_size)).child(
         // The list's element id carries the theme revision: when theme
         // colours change, a fresh id makes the list rebuild its rows

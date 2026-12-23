@@ -120,6 +120,10 @@ pub struct App {
     pending_window: Option<crate::config::WindowGeometry>,
     /// The debounce timer task for saving the window geometry.
     window_save_task: Option<gpui_kit::Task<()>>,
+    /// Set while a preset moves the window: bounds reported until then are
+    /// not saved, so a clamped or in-between position does not overwrite the
+    /// preset.
+    ignore_bounds_until: Option<std::time::Instant>,
     /// Number of image uploads in flight (shown in the composer status).
     uploads_in_flight: usize,
     /// Last upload error, shown in the composer status until dismissed.
@@ -364,13 +368,14 @@ impl App {
         // settles, so dragging/resizing does not write the config on every
         // frame).
         cx.observe_window_bounds(window, |this, window, cx| {
+            if this
+                .ignore_bounds_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+            {
+                return;
+            }
             if let WindowBounds::Windowed(bounds) = window.window_bounds() {
-                this.pending_window = Some(crate::config::WindowGeometry {
-                    x: bounds.origin.x.as_f32(),
-                    y: bounds.origin.y.as_f32(),
-                    width: bounds.size.width.as_f32(),
-                    height: bounds.size.height.as_f32(),
-                });
+                this.pending_window = Some(crate::window_place::current(window, bounds, cx));
                 this.window_save_task = Some(cx.spawn(async move |weak, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(500))
@@ -855,6 +860,15 @@ impl App {
             });
         });
 
+        // Switch to the next or previous settings preset.
+        CHAT_APP.with(|app| *app.borrow_mut() = Some(cx.weak_entity()));
+        gpui_kit::App::on_action(cx, |_: &crate::NextPreset, cx: &mut gpui_kit::App| {
+            run_preset_op(cx, PresetOp::Next);
+        });
+        gpui_kit::App::on_action(cx, |_: &crate::PreviousPreset, cx: &mut gpui_kit::App| {
+            run_preset_op(cx, PresetOp::Previous);
+        });
+
         crate::theme::register_view(cx);
         // Theme colours are read when each message row is rendered: drop the
         // chat lists' cached rows so existing messages repaint with the new
@@ -898,6 +912,7 @@ impl App {
             window_active: window.is_window_active(),
             pending_window: None,
             window_save_task: None,
+            ignore_bounds_until: None,
             uploads_in_flight: 0,
             upload_error: None,
             account_popover_open: false,
@@ -2541,6 +2556,63 @@ impl App {
         cx.notify();
     }
 
+    /// Changes the presets and applies the resulting settings and window
+    /// geometry. Use [`run_preset_op`].
+    fn apply_preset_op(&mut self, op: PresetOp, window: &mut Window, cx: &mut Context<Self>) {
+        // Save the geometry of the preset being left, including a move still
+        // waiting for its debounce, or one never recorded with a monitor.
+        self.window_save_task = None;
+        let unrecorded = self
+            .config
+            .window
+            .as_ref()
+            .is_none_or(|g| g.display.is_none());
+        let mut geometry = self.pending_window.take();
+        if geometry.is_none()
+            && unrecorded
+            && let WindowBounds::Windowed(bounds) = window.window_bounds()
+        {
+            geometry = Some(crate::window_place::current(window, bounds, cx));
+        }
+        if let Some(geometry) = geometry {
+            self.config.window = Some(geometry);
+            self.config.save();
+        }
+
+        let previous_window = self.config.window.clone();
+        let saved = Config::update_presets(|config| match op {
+            PresetOp::Add => config.add_preset(),
+            PresetOp::Select(index) => config.switch_preset(index),
+            PresetOp::Next => config.next_preset(),
+            PresetOp::Previous => config.previous_preset(),
+            PresetOp::Delete(index) => config.delete_preset(index),
+        });
+        self.config.settings = saved.settings;
+        self.config.window = saved.window;
+        self.config.presets = saved.presets;
+        self.config.active_preset = saved.active_preset;
+
+        self.always_on_top = self.config.settings.always_on_top;
+        set_window_always_on_top(window, self.always_on_top);
+        self.side_tab_drag = None;
+        // Deferred: its change callbacks update this view.
+        cx.defer(crate::theme::apply);
+
+        // A fullscreen or maximized window keeps its geometry. (macOS calls
+        // any window filling the screen "zoomed", so only fullscreen counts.)
+        let fixed = window.is_fullscreen() || (!cfg!(target_os = "macos") && window.is_maximized());
+        if self.config.window != previous_window
+            && !fixed
+            && let Some(geometry) = &self.config.window
+        {
+            self.ignore_bounds_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+            crate::window_place::apply(geometry, window, cx);
+        }
+        self.changed(cx);
+        cx.refresh_windows();
+    }
+
     /// Opens the copypasta search popup for `query` and fetches its results.
     fn open_pasta_popup(&mut self, query: String, cx: &mut Context<Self>) {
         let query = query.trim().to_string();
@@ -3040,6 +3112,39 @@ pub(crate) fn window_drag_area() -> Div {
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn window_drag_area() -> Div {
     div()
+}
+
+/// A change to the settings presets.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PresetOp {
+    Add,
+    Select(usize),
+    Next,
+    Previous,
+    Delete(usize),
+}
+
+thread_local! {
+    /// The chat window's view, which carries out preset operations (it owns
+    /// the window geometry and the pin state).
+    static CHAT_APP: std::cell::RefCell<Option<gpui_kit::WeakEntity<App>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs a preset operation once the current update has finished, then brings
+/// an open settings window up to date.
+pub(crate) fn run_preset_op(cx: &mut gpui_kit::App, op: PresetOp) {
+    cx.defer(move |cx| {
+        let Some(app) = CHAT_APP.with(|app| app.borrow().as_ref().and_then(|a| a.upgrade())) else {
+            return;
+        };
+        let handle = app.read_with(cx, |this, _| this.window_handle);
+        let _ = handle.update(cx, |_, window, cx| {
+            app.update(cx, |this, cx| this.apply_preset_op(op, window, cx));
+        });
+        // After the deferred theme change, which the colour pickers read.
+        cx.defer(crate::settings::presets_changed);
+    });
 }
 
 /// Toggles whether the window floats above all other (non-topmost) windows.

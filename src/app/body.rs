@@ -203,7 +203,7 @@ impl App {
                         .primary()
                         .label("Sign in")
                         .on_click(cx.listener(|this, _, _window, cx| {
-                            this.account_popover_open = false;
+                            this.popups.account_open = false;
                             this.start_auth(cx);
                         })),
                 )
@@ -232,7 +232,7 @@ impl App {
 
         // With no channel open there is no chat to hold the status bar, but
         // signing in still has to report there.
-        let body = match &self.auth_notice {
+        let body = match &self.auth.notice {
             Some(notice) if self.tabs.is_empty() => {
                 let rows = vec![auth_status_row(notice)];
                 v_flex()

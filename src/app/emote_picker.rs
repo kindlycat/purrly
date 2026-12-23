@@ -6,6 +6,26 @@ use gpui_kit::*;
 use super::{App, OnCloseFn, OnPickFn};
 use crate::config;
 
+/// The emote panel.
+pub(super) struct EmotePicker {
+    /// Whether the emote panel popover (face icon in the message box) is open.
+    pub(super) open: bool,
+    /// The emote panel's selected tab.
+    pub(super) tab: crate::ui::emote_panel::EmoteTab,
+    /// The emote panel's search text field.
+    pub(super) search: Option<Entity<InputState>>,
+    /// The emote panel's full item list for the selected tab, loaded when the
+    /// panel opens or the tab changes (searching filters it without touching
+    /// disk).
+    pub(super) items: Vec<crate::ui::emote_panel::PanelItem>,
+    /// The (channel tab, its registry version, panel tab, emoji style, emoji
+    /// tone) `items` was loaded for; re-loaded when any changes (or when
+    /// the panel is reopened).
+    pub(super) items_key: Option<EmoteItemsKey>,
+    /// Scroll position of the emote panel's item grid.
+    pub(super) scroll: gpui_kit::ScrollHandle,
+}
+
 /// Key the emote panel's item list is cached under: the channel tab and its
 /// registry version, the panel tab, and the emoji style and tone.
 pub(super) type EmoteItemsKey = (
@@ -20,7 +40,7 @@ impl App {
     /// channel that owns them, from the shared account emote store. Used by
     /// the emote panel's "My emotes" tab.
     fn my_sub_emote_groups(&self) -> Vec<(String, Vec<crate::twitch::Emote>)> {
-        let account = self.account_emotes.borrow();
+        let account = self.auth.account_emotes.borrow();
         let Some(account) = account.as_deref() else {
             return Vec::new();
         };
@@ -159,7 +179,7 @@ impl App {
             crate::ui::emote_panel::EmoteTab::Global => {
                 let mut items = Vec::new();
                 // Twitch's global emotes (from the shared account store).
-                if let Some(account) = self.account_emotes.borrow().as_deref() {
+                if let Some(account) = self.auth.account_emotes.borrow().as_deref() {
                     let global = account.global.clone();
                     push_section(
                         &mut items,
@@ -250,14 +270,14 @@ pub(super) fn render_emote_panel_overlay(
     colors: gpui_kit::component::theme::ThemeColor,
     cx: &mut Context<App>,
 ) -> Option<AnyElement> {
-    if !app.emote_panel_open {
+    if !app.emote_picker.open {
         // Dropping the key makes the next open reload the list.
-        app.emote_items_key = None;
+        app.emote_picker.items_key = None;
         return None;
     }
     let bounds = app.input_bounds.get();
     let mut created = false;
-    if app.emote_search.is_none() {
+    if app.emote_picker.search.is_none() {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search emotes…"));
         cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
             if let InputEvent::Change = ev {
@@ -267,17 +287,17 @@ pub(super) fn render_emote_panel_overlay(
             }
         })
         .detach();
-        app.emote_search = Some(input);
+        app.emote_picker.search = Some(input);
         created = true;
     }
-    if created && let Some(search) = app.emote_search.clone() {
+    if created && let Some(search) = app.emote_picker.search.clone() {
         // Focus the search field as soon as the panel first opens.
         search.update(cx, |input, cx| input.focus(window, cx));
     }
-    let search = app.emote_search.clone().unwrap();
+    let search = app.emote_picker.search.clone().unwrap();
     let query = search.read(cx).value().to_string();
     let query_lower = query.trim().to_lowercase();
-    let tab = app.emote_tab;
+    let tab = app.emote_picker.tab;
     let settings = crate::config::settings();
     let emoji_style = settings.emoji_style.clone();
     let emoji_tone = settings.emoji_tone;
@@ -294,23 +314,24 @@ pub(super) fn render_emote_panel_overlay(
         emoji_tone,
         crate::emotes::emoji::version(),
     );
-    if created || app.emote_items_key.as_ref() != Some(&item_key) {
+    if created || app.emote_picker.items_key.as_ref() != Some(&item_key) {
         // Load the list when the channel or panel tab changed (it reads the
         // cached emote sets from disk, so it is not done every frame); the
         // search filters it below.
-        app.emote_items = app.load_emote_panel_items(tab, cx);
-        app.emote_items_key = Some(item_key);
+        app.emote_picker.items = app.load_emote_panel_items(tab, cx);
+        app.emote_picker.items_key = Some(item_key);
     }
     // Filter by reference: the panel only needs the items' fields for the
     // cells it renders. Cloning the whole list (strings, tooltips) on every
     // render — including on each scroll and animation tick — was wasteful
     // for a channel's multi-thousand-emote set.
     let items: Vec<&crate::ui::emote_panel::PanelItem> = app
-        .emote_items
+        .emote_picker
+        .items
         .iter()
         .filter(|item| item.matches(&query_lower))
         .collect();
-    let scroll = app.emote_scroll.clone();
+    let scroll = app.emote_picker.scroll.clone();
 
     let weak_close = cx.weak_entity();
     let on_close: OnCloseFn = std::rc::Rc::new(move |window, cx| {
@@ -324,10 +345,10 @@ pub(super) fn render_emote_panel_overlay(
     let on_tab: crate::ui::emote_panel::OnTabFn = std::rc::Rc::new(move |t, window, cx| {
         if let Some(app) = weak_tab.upgrade() {
             app.update(cx, |this, cx| {
-                this.emote_tab = t;
-                this.emote_items_key = None;
-                this.emote_scroll = gpui_kit::ScrollHandle::new();
-                if let Some(search) = this.emote_search.clone() {
+                this.emote_picker.tab = t;
+                this.emote_picker.items_key = None;
+                this.emote_picker.scroll = gpui_kit::ScrollHandle::new();
+                if let Some(search) = this.emote_picker.search.clone() {
                     search.update(cx, |input, cx| {
                         input.set_value(String::new(), window, cx);
                     });
@@ -354,7 +375,7 @@ pub(super) fn render_emote_panel_overlay(
                 let mut config = crate::config::Config::read_file();
                 config.settings = settings;
                 config.save();
-                this.emote_items_key = None;
+                this.emote_picker.items_key = None;
                 this.changed(cx);
             });
         }
@@ -401,7 +422,7 @@ impl App {
     /// Closes the emote panel and dismisses its hover tooltip (the panel is
     /// gone, so no mouse move would report the pointer leaving the cell).
     pub(super) fn close_emote_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.emote_panel_open = false;
+        self.emote_picker.open = false;
         self.focus_message_input(window, cx);
         self.changed(cx);
     }

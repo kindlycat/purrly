@@ -123,9 +123,9 @@ impl App {
                 message_input: self.message_input.clone(),
                 nick_list: self.nick_list.clone(),
                 authorized,
-                uploads_in_flight: self.uploads.len(),
-                upload_error: self.upload_error.clone(),
-                auth_notice: self.auth_notice.clone(),
+                uploads_in_flight: self.uploads.in_flight.len(),
+                upload_error: self.uploads.error.clone(),
+                auth_notice: self.auth.notice.clone(),
                 http: self.http.clone(),
                 input_bounds: self.input_bounds.clone(),
                 autocomplete_visible,
@@ -202,9 +202,9 @@ impl ChatHandlers {
                 if let Some(app) = weak5.upgrade() {
                     app.update(cx, |this, cx| {
                         this.open_mod_popup(target, position, window, cx);
-                        if this.mod_popup.is_some() {
+                        if this.popups.moderation.is_some() {
                             // Focus the popup so Esc closes it.
-                            window.focus(&this.mod_popup_focus, cx);
+                            window.focus(&this.popups.moderation_focus, cx);
                         }
                     });
                 }

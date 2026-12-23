@@ -145,11 +145,11 @@ fn render_message_box(
                             ))
                             .tooltip("Emotes")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if this.emote_panel_open {
+                                if this.emote_picker.open {
                                     this.close_emote_panel(window, cx);
                                 } else {
-                                    this.emote_panel_open = true;
-                                    if let Some(search) = this.emote_search.clone() {
+                                    this.emote_picker.open = true;
+                                    if let Some(search) = this.emote_picker.search.clone() {
                                         search.update(cx, |input, cx| input.focus(window, cx));
                                     }
                                     this.changed(cx);

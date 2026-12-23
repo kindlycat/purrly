@@ -198,11 +198,11 @@ impl App {
 
         Popover::new("follows-popover")
             .anchor(Anchor::TopRight)
-            .open(self.follows_popover_open)
+            .open(self.popups.follows_open)
             .on_open_change(move |open: &bool, _, cx| {
                 if let Some(app) = weak_open.upgrade() {
                     app.update(cx, |this, cx| {
-                        this.follows_popover_open = *open;
+                        this.popups.follows_open = *open;
                         if *open {
                             this.refresh_follows_if_stale(cx);
                         }

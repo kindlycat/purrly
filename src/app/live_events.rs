@@ -10,6 +10,21 @@ use super::account::refresh_saved_tokens;
 use crate::chat::ChatTab;
 use crate::twitch::oauth;
 
+/// EventSub subsystem state (one WebSocket session for all topics: AutoMod
+/// review, chat notifications, stream online/offline).
+pub(super) struct LiveEvents {
+    /// The signed-in user's id.
+    pub(super) user_id: Option<String>,
+    /// The current session id.
+    pub(super) session: Option<String>,
+    /// The generation of the running listener (bumped to stop it on sign-out /
+    /// re-sign-in).
+    pub(super) generation: u64,
+    /// Channels (broadcaster ids) and event types subscribed to in the current
+    /// EventSub session.
+    pub(super) subscribed: std::collections::HashSet<(String, &'static str)>,
+}
+
 /// What to do with an AutoMod-held message (the header buttons).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum AutoModAction {
@@ -26,23 +41,23 @@ impl App {
     /// generation so the running listener exits, and clears the session.
     /// `start_eventsub` opens a fresh session.
     pub(super) fn stop_eventsub(&mut self, cx: &mut Context<Self>) {
-        self.eventsub_gen = self.eventsub_gen.wrapping_add(1);
-        self.eventsub_user_id = None;
-        self.eventsub_session = None;
-        self.subscribed.clear();
+        self.live_events.generation = self.live_events.generation.wrapping_add(1);
+        self.live_events.user_id = None;
+        self.live_events.session = None;
+        self.live_events.subscribed.clear();
         self.clear_live(cx);
     }
 
     /// Starts the EventSub listener (when signed in with a token that has
     /// the needed scopes): resolves the user id and connects to EventSub;
-    /// the listener stops when superseded (`eventsub_gen` changes) or the
+    /// the listener stops when superseded (`LiveEvents::generation` changes) or the
     /// app is dropped. Covers all EventSub topics for the open tabs.
     pub(super) fn start_eventsub(&mut self, cx: &mut Context<Self>) {
-        self.eventsub_gen = self.eventsub_gen.wrapping_add(1);
-        let generation = self.eventsub_gen;
-        self.eventsub_user_id = None;
-        self.eventsub_session = None;
-        self.subscribed.clear();
+        self.live_events.generation = self.live_events.generation.wrapping_add(1);
+        let generation = self.live_events.generation;
+        self.live_events.user_id = None;
+        self.live_events.session = None;
+        self.live_events.subscribed.clear();
         // Refresh an expired token before opening the EventSub session, so
         // subscriptions are not created with a stale token.
         let Some(expired) = self.expired_tokens() else {
@@ -54,7 +69,7 @@ impl App {
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
-                        if this.eventsub_gen == generation {
+                        if this.live_events.generation == generation {
                             this.adopt_tokens(fresh.as_ref());
                             this.open_eventsub(generation, cx);
                         }
@@ -90,10 +105,10 @@ impl App {
                     return false;
                 };
                 app.update(cx, |this, _| {
-                    if this.eventsub_gen != generation {
+                    if this.live_events.generation != generation {
                         return;
                     }
-                    this.eventsub_user_id = Some(me.id.clone());
+                    this.live_events.user_id = Some(me.id.clone());
                 });
                 true
             });
@@ -108,7 +123,7 @@ impl App {
                     };
                     let mut ours = false;
                     app.update(cx, |this, cx| {
-                        if this.eventsub_gen != generation {
+                        if this.live_events.generation != generation {
                             return;
                         }
                         ours = true;
@@ -135,8 +150,8 @@ impl App {
         use crate::twitch::eventsub::{CHANNEL_TOPICS, Event, MODERATOR_TOPICS};
         match event {
             Event::Session(session_id) => {
-                self.eventsub_session = Some(session_id.clone());
-                self.subscribed.clear();
+                self.live_events.session = Some(session_id.clone());
+                self.live_events.subscribed.clear();
                 // Subscriptions from earlier sessions (a previous run or a
                 // dropped WebSocket) are stale: they linger as
                 // `websocket_disconnected` and count against the client's
@@ -256,7 +271,7 @@ impl App {
         if logins.is_empty() {
             return;
         }
-        let generation = self.eventsub_gen;
+        let generation = self.live_events.generation;
         cx.spawn(async move |weak, cx| {
             let Ok(live) = helix.live_streams(&logins).await else {
                 return;
@@ -266,7 +281,7 @@ impl App {
                     return;
                 };
                 app.update(cx, |this, cx| {
-                    if this.eventsub_gen != generation {
+                    if this.live_events.generation != generation {
                         return;
                     }
                     for tab in &this.tabs {
@@ -290,13 +305,17 @@ impl App {
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let (Some(helix), Some(user_id)) = (self.helix_authed(), self.eventsub_user_id.clone())
+        let (Some(helix), Some(user_id)) = (self.helix_authed(), self.live_events.user_id.clone())
         else {
             return;
         };
         for broadcaster_id in broadcaster_ids {
             for &(topic, version) in topics {
-                if !self.subscribed.insert((broadcaster_id.clone(), topic)) {
+                if !self
+                    .live_events
+                    .subscribed
+                    .insert((broadcaster_id.clone(), topic))
+                {
                     continue;
                 }
                 let helix = helix.clone();
@@ -329,7 +348,7 @@ impl App {
         else {
             return;
         };
-        let (Some(helix), Some(user_id)) = (self.helix_authed(), self.eventsub_user_id.clone())
+        let (Some(helix), Some(user_id)) = (self.helix_authed(), self.live_events.user_id.clone())
         else {
             tab.update(cx, |tab, cx| {
                 tab.add_notice(

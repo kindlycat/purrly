@@ -19,11 +19,11 @@ impl App {
         // Refresh before reconnecting so an expired access token does not
         // make every IRC session fail with `Login authentication failed`.
         let Some(expired) = self.expired_tokens() else {
-            self.reconnect_task = None;
+            self.auth.reconnect_task = None;
             self.restart_tabs(self.config.tokens.clone(), cx);
             return;
         };
-        self.reconnect_task = Some(cx.spawn(async move |weak, cx| {
+        self.auth.reconnect_task = Some(cx.spawn(async move |weak, cx| {
             let fresh = smol::unblock(move || oauth::force_fresh(oauth::CLIENT_ID, expired)).await;
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
@@ -46,7 +46,7 @@ impl App {
                 oauth::CLIENT_ID.to_string(),
                 tokens.clone(),
                 self.config.login.clone(),
-                self.account_emotes.clone(),
+                self.auth.account_emotes.clone(),
             );
         }
         self.changed(cx);
@@ -59,7 +59,7 @@ impl App {
             return;
         }
         self.active = idx;
-        self.mod_popup = None;
+        self.popups.moderation = None;
         let tab = self.tabs[idx].clone();
         tab.update(cx, |tab, cx| {
             if tab.unread_mentions {
@@ -81,7 +81,7 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
-        self.hovered_tab = None;
+        self.titlebar.hovered_tab = None;
         let active_tab = self.tabs.get(self.active).cloned();
         let tab = self.tabs.remove(idx);
         tab.update(cx, |tab, _| tab.close());
@@ -101,7 +101,7 @@ impl App {
             let login = tab.read(cx).login.clone();
             self.config.last_channel = Some(login);
         }
-        self.mod_popup = None;
+        self.popups.moderation = None;
         self.config.save();
         self.changed(cx);
     }
@@ -113,7 +113,7 @@ impl App {
         if from >= n || to >= n || from == to {
             return;
         }
-        self.hovered_tab = None;
+        self.titlebar.hovered_tab = None;
         let active_tab = self.tabs.get(self.active).cloned();
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
@@ -166,7 +166,7 @@ impl App {
                 // notifications (announcements) and stream online/offline
                 // events when the EventSub session is up, and check
                 // whether it is live right away.
-                if let Some(session) = this.eventsub_session.clone()
+                if let Some(session) = this.live_events.session.clone()
                     && let Some(id) = tab.read(cx).broadcaster_id.clone()
                 {
                     this.subscribe(crate::twitch::eventsub::CHANNEL_TOPICS, &[id], &session, cx);
@@ -180,7 +180,7 @@ impl App {
                 // broadcaster), so Twitch never gets a subscription it
                 // would reject with 403.
                 if tab.read(cx).can_moderate()
-                    && let Some(session) = this.eventsub_session.clone()
+                    && let Some(session) = this.live_events.session.clone()
                     && let Some(id) = tab.read(cx).broadcaster_id.clone()
                 {
                     this.subscribe(
@@ -206,7 +206,7 @@ impl App {
                 });
             }
             if config::settings().mention_sound
-                && mention_sound_applies(tab_active, this.window_active)
+                && mention_sound_applies(tab_active, this.window.active)
             {
                 play_mention_sound(config::settings().mention_sound_volume);
                 this.changed(cx);
@@ -258,7 +258,7 @@ impl App {
                         } else if this.config.tokens.is_some() {
                             // Expired and unrefreshable: prompt to sign in
                             // again rather than silently failing in chat.
-                            this.auth_notice = Some(AuthNotice::SessionExpired);
+                            this.auth.notice = Some(AuthNotice::SessionExpired);
                         }
                         for tab in &tabs {
                             chat::start(
@@ -268,7 +268,7 @@ impl App {
                                 client_id.clone(),
                                 fresh.clone(),
                                 login_user.clone(),
-                                this.account_emotes.clone(),
+                                this.auth.account_emotes.clone(),
                             );
                         }
                         this.changed(cx);
@@ -340,10 +340,10 @@ impl App {
         }
         let login = self.tabs[idx].read(cx).login.clone();
         let now = std::time::Instant::now();
-        let double = self.last_tab_click.as_ref().is_some_and(|(t, l)| {
+        let double = self.titlebar.last_tab_click.as_ref().is_some_and(|(t, l)| {
             *l == login && now.duration_since(*t) < std::time::Duration::from_millis(400)
         });
-        self.last_tab_click = if double {
+        self.titlebar.last_tab_click = if double {
             None
         } else {
             Some((now, login.clone()))

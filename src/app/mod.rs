@@ -40,22 +40,25 @@ use crate::config::{self, Config};
 use crate::platform::window::{
     TITLEBAR_HEIGHT, WINDOW_CAPTION_INSET, WindowCaptionButtons, set_window_always_on_top,
 };
-use crate::twitch::oauth::{self, PendingAuth};
+use crate::twitch::oauth;
 use crate::ui::autocomplete::{
     CandidatesFn, EmoteImageFn, MentionItem, MentionPickedFn, MentionRowFn, NickDelegate,
 };
+use account::AuthState;
 use archive::{ArchivePopup, ArchiveView, render_archive_overlay};
 use body::{AppBody, EmoteOverlay};
 use chat_view::{ChatHandlers, ChatRowStyles, ChatSnapshot, LineRow};
+use compose::Uploads;
 use composer_view::render_autocomplete_popup;
 use contrast::readable_on;
-use emote_picker::{EmoteItemsKey, render_emote_panel_overlay};
+use emote_picker::{EmotePicker, render_emote_panel_overlay};
 use follows::FollowsState;
+use live_events::LiveEvents;
 use message_row::line_items;
 use moderation::{ModPopup, render_mod_overlay};
 use pasta_popup::{PastaPopup, PastaView, render_pasta_overlay};
 use presets::{CHAT_APP, PresetOp, run_preset_op};
-use status_bar::AuthNotice;
+use tab_bar::TitlebarState;
 use thread::{THREAD_ROW_OFFSET, ThreadPopup, ThreadView, render_thread_overlay};
 
 type OnCloseFn = Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>;
@@ -73,114 +76,27 @@ pub struct App {
     /// Bounds of the message box in window coordinates, measured each frame;
     /// the autocomplete popup is positioned against them.
     input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
-    /// Sign-in progress or trouble, shown in the status bar.
-    auth_notice: Option<AuthNotice>,
-    pending_auth: Option<PendingAuth>,
-    /// Set on a title-bar press until the pointer moves: dragging the tab bar
-    /// background moves the window.
-    titlebar_should_move: bool,
-    /// Left/right tab bar resize drag: (pointer x at press, width at press).
-    side_tab_drag: Option<(f32, f32)>,
-    /// Height of the title bar area in window pixels, measured each frame
-    /// (34 for the compact/side bars; the wrapped tab strip grows taller).
-    titlebar_height: Rc<std::cell::Cell<f32>>,
-    /// Top-strip mode: the tab whose close button is showing on hover, and
-    /// the horizontal spans of the TabBar tabs (window coordinates).
-    hovered_tab: Option<usize>,
-    tab_spans: Rc<std::cell::RefCell<Vec<(f32, f32)>>>,
-    /// The reply-thread popup, when open.
-    thread: Option<ThreadPopup>,
-    /// The mentions archive panel, when open.
-    archive: Option<ArchivePopup>,
-    /// The copypasta search popup (`/pasta <query>`), when open.
-    pasta: Option<PastaPopup>,
-    /// The moderation popup (Cmd+click on a message), when open.
-    mod_popup: Option<ModPopup>,
-    /// Focus handle of the moderation popup (focused while it is open, so
-    /// Esc closes it).
-    mod_popup_focus: FocusHandle,
-    /// Custom-timeout text field of the moderation popup, created while the
-    /// popup is open.
-    mod_timeout_input: Option<Entity<InputState>>,
     /// Cached per-tab render snapshot (rows + user colours), rebuilt only
     /// when the tab's lines or user colours change — not every frame.
     snapshot: Option<(EntityId, Rc<ChatSnapshot>)>,
     /// The message row currently under the mouse (tab entity, snapshot row
     /// index); only that row renders its hover action buttons.
     hovered_row: Option<(EntityId, usize)>,
-    /// Whether the window is the active (key) window.
-    window_active: bool,
-    /// Window geometry waiting to be saved (the save is debounced while the
-    /// window is being moved or resized).
-    pending_window: Option<crate::config::WindowGeometry>,
-    /// The debounce timer task for saving the window geometry.
-    window_save_task: Option<gpui_kit::Task<()>>,
-    /// Set while a preset moves the window: bounds reported until then are
-    /// not saved, so a clamped or in-between position does not overwrite the
-    /// preset.
-    ignore_bounds_until: Option<std::time::Instant>,
-    /// Image uploads in flight, by id (shown in the status bar). Dropping a
-    /// task cancels its upload.
-    uploads: Vec<(u64, Task<()>)>,
-    next_upload_id: u64,
-    /// Last upload error, shown in the status bar until dismissed.
-    upload_error: Option<String>,
-    /// Handle of this chat window (the action handlers in `App::new` have no
-    /// `Window` of their own and look it up through this).
-    window_handle: AnyWindowHandle,
-    /// Whether the window is pinned above all other windows (title bar pin
-    /// button).
-    always_on_top: bool,
-    /// Whether the account menu popover (person icon in the tab bar) is open.
-    account_popover_open: bool,
-    /// Whether the followed-live-channels popover (heart icon) is open.
-    follows_popover_open: bool,
-    /// Whether the emote panel popover (face icon in the message box) is open.
-    emote_panel_open: bool,
-    /// The emote panel's selected tab.
-    emote_tab: crate::ui::emote_panel::EmoteTab,
-    /// The emote panel's search text field.
-    emote_search: Option<Entity<InputState>>,
-    /// The emote panel's full item list for the selected tab, loaded when the
-    /// panel opens or the tab changes (searching filters it without touching
-    /// disk).
-    emote_items: Vec<crate::ui::emote_panel::PanelItem>,
-    /// The (channel tab, its registry version, panel tab, emoji style, emoji
-    /// tone) `emote_items` was loaded for; re-loaded when any changes (or when
-    /// the panel is reopened).
-    emote_items_key: Option<EmoteItemsKey>,
-    /// Scroll position of the emote panel's item grid.
-    emote_scroll: gpui_kit::ScrollHandle,
     follows: FollowsState,
-    /// The signed-in account's Twitch emotes (global + every emote usable
-    /// across all channels), loaded once per login and shared by every tab.
-    /// `None` (inner option) when signed out or not loaded yet.
-    account_emotes: crate::chat::AccountEmotesHandle,
-    /// Bumped on every account-emote reload / clear so in-flight fetches for
-    /// a previous account (or before sign-out) are dropped.
-    account_emotes_gen: u64,
-    /// Scroll position of the vertical tab strip (when the tabs are on a side).
-    side_tab_scroll: gpui_kit::ScrollHandle,
-    /// EventSub subsystem (one WebSocket session for all topics: AutoMod
-    /// review, chat notifications, stream online/offline): the signed-in
-    /// user's id, the current session id, and the generation of the running
-    /// listener (bumped to stop it on sign-out / re-sign-in).
-    eventsub_user_id: Option<String>,
-    eventsub_session: Option<String>,
-    eventsub_gen: u64,
-    /// Waits for an expired token's refresh before reconnecting the tabs;
-    /// replaced (cancelled) by a later reconnect.
-    reconnect_task: Option<Task<()>>,
-    /// Whether a token that chat rejected is being replaced.
-    replacing_tokens: bool,
-    /// Channels (broadcaster ids) and event types subscribed to in the current
-    /// EventSub session.
-    subscribed: std::collections::HashSet<(String, &'static str)>,
-
-    /// Open time and channel of the last second-click on a tab; a click
-    /// within 400 ms of it counts as a double click (opens the streamer in
-    /// the browser).
-    last_tab_click: Option<(std::time::Instant, String)>,
+    /// The title bar and tab strips: pointer state and measurements.
+    titlebar: TitlebarState,
+    /// The native window: focus, pinning and the geometry waiting to be saved.
+    window: WindowState,
+    /// The popups and popovers that may be open over the chat.
+    popups: Popups,
+    /// The emote panel.
+    emote_picker: EmotePicker,
+    /// Image uploads.
+    uploads: Uploads,
+    /// The EventSub session.
+    live_events: LiveEvents,
+    /// Signing in, token refreshes and the account's emotes.
+    auth: AuthState,
     /// The cached view holding the whole window content (title bar, chat list,
     /// composer). Animation ticks only notify the emote overlay, so this view's
     /// past output is reused instead of re-rendering the chat every tick.
@@ -188,6 +104,49 @@ pub struct App {
     /// The uncached view that paints the animated emote atoms on top of the
     /// cached body. Notified by the animation tick.
     emote_overlay: Option<Entity<EmoteOverlay>>,
+}
+
+/// The native window: focus, pinning and the geometry waiting to be saved.
+struct WindowState {
+    /// Whether the window is the active (key) window.
+    active: bool,
+    /// Window geometry waiting to be saved (the save is debounced while the
+    /// window is being moved or resized).
+    pending_geometry: Option<crate::config::WindowGeometry>,
+    /// The debounce timer task for saving the window geometry.
+    save_task: Option<gpui_kit::Task<()>>,
+    /// Set while a preset moves the window: bounds reported until then are
+    /// not saved, so a clamped or in-between position does not overwrite the
+    /// preset.
+    ignore_bounds_until: Option<std::time::Instant>,
+    /// Handle of this chat window (the action handlers in `App::new` have no
+    /// `Window` of their own and look it up through this).
+    handle: AnyWindowHandle,
+    /// Whether the window is pinned above all other windows (title bar pin
+    /// button).
+    always_on_top: bool,
+}
+
+/// The popups and popovers that may be open over the chat.
+struct Popups {
+    /// The reply-thread popup, when open.
+    thread: Option<ThreadPopup>,
+    /// The mentions archive panel, when open.
+    archive: Option<ArchivePopup>,
+    /// The copypasta search popup (`/pasta <query>`), when open.
+    pasta: Option<PastaPopup>,
+    /// The moderation popup (Cmd+click on a message), when open.
+    moderation: Option<ModPopup>,
+    /// Focus handle of the moderation popup (focused while it is open, so
+    /// Esc closes it).
+    moderation_focus: FocusHandle,
+    /// Custom-timeout text field of the moderation popup, created while the
+    /// popup is open.
+    timeout_input: Option<Entity<InputState>>,
+    /// Whether the account menu popover (person icon in the tab bar) is open.
+    account_open: bool,
+    /// Whether the followed-live-channels popover (heart icon) is open.
+    follows_open: bool,
 }
 
 impl App {
@@ -221,7 +180,7 @@ impl App {
         // Re-render when the window is activated or deactivated: emote
         // animations pause while it is not focused and resume on activation.
         cx.observe_window_activation(window, |this, window, cx| {
-            this.window_active = window.is_window_active();
+            this.window.active = window.is_window_active();
             this.changed(cx);
         })
         .detach();
@@ -231,22 +190,23 @@ impl App {
         // frame).
         cx.observe_window_bounds(window, |this, window, cx| {
             if this
+                .window
                 .ignore_bounds_until
                 .is_some_and(|until| std::time::Instant::now() < until)
             {
                 return;
             }
             if let WindowBounds::Windowed(bounds) = window.window_bounds() {
-                this.pending_window =
+                this.window.pending_geometry =
                     Some(crate::platform::window_place::current(window, bounds, cx));
-                this.window_save_task = Some(cx.spawn(async move |weak, cx| {
+                this.window.save_task = Some(cx.spawn(async move |weak, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(500))
                         .await;
                     cx.update(|cx| {
                         if let Some(app) = weak.upgrade() {
                             app.update(cx, |this, _| {
-                                if let Some(geometry) = this.pending_window.take() {
+                                if let Some(geometry) = this.window.pending_geometry.take() {
                                     this.config.window = Some(geometry);
                                     this.config.save();
                                 }
@@ -552,7 +512,7 @@ impl App {
                     cx.update(|cx| {
                         let Some(app) = weak.upgrade() else { return };
                         let windows = app.update(cx, |this, cx| {
-                            this.emote_items_key = None;
+                            this.emote_picker.items_key = None;
                             cx.windows()
                         });
                         for window in windows {
@@ -652,7 +612,7 @@ impl App {
         gpui_kit::App::on_action(cx, move |_: &ToggleMentions, cx: &mut gpui_kit::App| {
             if let Some(app) = weak_archive.upgrade() {
                 let opened = app.update(cx, |this, cx| {
-                    let was_open = this.archive.is_some();
+                    let was_open = this.popups.archive.is_some();
                     this.toggle_archive(cx);
                     !was_open
                 });
@@ -682,7 +642,7 @@ impl App {
                     crate::emotes::clear_cache();
                     // Drop the account's Twitch emotes and reload them fresh;
                     // reload_account_emotes applies the new set to every tab.
-                    *this.account_emotes.borrow_mut() = None;
+                    *this.auth.account_emotes.borrow_mut() = None;
                     this.reconnect_tabs(cx);
                     this.reload_account_emotes(cx);
                 });
@@ -702,7 +662,7 @@ impl App {
                     let Some(app) = weak.upgrade() else {
                         return;
                     };
-                    let handle = app.read_with(cx, |this, _| this.window_handle);
+                    let handle = app.read_with(cx, |this, _| this.window.handle);
                     let _ = handle.update(cx, |_, window, cx| {
                         app.update(cx, |this, cx| this.toggle_always_on_top(window, cx));
                     });
@@ -750,49 +710,63 @@ impl App {
             message_input,
             nick_list,
             input_bounds: Rc::new(std::cell::Cell::new(Bounds::default())),
-            auth_notice: None,
-            pending_auth: None,
-            titlebar_should_move: false,
-            side_tab_drag: None,
-            titlebar_height: Rc::new(std::cell::Cell::new(TITLEBAR_HEIGHT)),
-            hovered_tab: None,
-            tab_spans: Rc::new(std::cell::RefCell::new(Vec::new())),
-            thread: None,
-            archive: None,
-            pasta: None,
-            mod_popup: None,
-            mod_popup_focus: cx.focus_handle(),
-            mod_timeout_input: None,
             snapshot: None,
             hovered_row: None,
-            window_active: window.is_window_active(),
-            pending_window: None,
-            window_save_task: None,
-            ignore_bounds_until: None,
-            uploads: Vec::new(),
-            next_upload_id: 0,
-            upload_error: None,
-            account_popover_open: false,
-            always_on_top: false,
-            window_handle: window.window_handle(),
-            follows_popover_open: false,
-            emote_panel_open: false,
-            emote_tab: crate::ui::emote_panel::EmoteTab::default(),
-            emote_search: None,
-            emote_items: Vec::new(),
-            emote_items_key: None,
-            emote_scroll: gpui_kit::ScrollHandle::new(),
             follows: FollowsState::default(),
-            account_emotes: Default::default(),
-            account_emotes_gen: 0,
-            side_tab_scroll: gpui_kit::ScrollHandle::new(),
-            eventsub_user_id: None,
-            eventsub_session: None,
-            eventsub_gen: 0,
-            reconnect_task: None,
-            replacing_tokens: false,
-            subscribed: std::collections::HashSet::new(),
-            last_tab_click: None,
+            titlebar: TitlebarState {
+                should_move: false,
+                side_tab_drag: None,
+                height: Rc::new(std::cell::Cell::new(TITLEBAR_HEIGHT)),
+                hovered_tab: None,
+                tab_spans: Rc::new(std::cell::RefCell::new(Vec::new())),
+                side_tab_scroll: gpui_kit::ScrollHandle::new(),
+                last_tab_click: None,
+            },
+            window: WindowState {
+                active: window.is_window_active(),
+                pending_geometry: None,
+                save_task: None,
+                ignore_bounds_until: None,
+                handle: window.window_handle(),
+                always_on_top: false,
+            },
+            popups: Popups {
+                thread: None,
+                archive: None,
+                pasta: None,
+                moderation: None,
+                moderation_focus: cx.focus_handle(),
+                timeout_input: None,
+                account_open: false,
+                follows_open: false,
+            },
+            emote_picker: EmotePicker {
+                open: false,
+                tab: crate::ui::emote_panel::EmoteTab::default(),
+                search: None,
+                items: Vec::new(),
+                items_key: None,
+                scroll: gpui_kit::ScrollHandle::new(),
+            },
+            uploads: Uploads {
+                in_flight: Vec::new(),
+                next_id: 0,
+                error: None,
+            },
+            live_events: LiveEvents {
+                user_id: None,
+                session: None,
+                generation: 0,
+                subscribed: std::collections::HashSet::new(),
+            },
+            auth: AuthState {
+                notice: None,
+                pending: None,
+                account_emotes: Default::default(),
+                account_emotes_gen: 0,
+                reconnect_task: None,
+                replacing_tokens: false,
+            },
             body: None,
             emote_overlay: None,
         };
@@ -858,8 +832,8 @@ impl App {
 
         // Bring the window above normal windows if it was pinned when last
         // saved.
-        app.always_on_top = config::settings().always_on_top;
-        if app.always_on_top {
+        app.window.always_on_top = config::settings().always_on_top;
+        if app.window.always_on_top {
             set_window_always_on_top(window, true);
         }
 
@@ -921,7 +895,7 @@ impl Render for App {
         // page decoded in memory. Only panel-noted images are considered (the
         // cached chat body is not repainted while the panel scrolls, so its
         // on-screen images would otherwise look unreferenced).
-        if self.emote_panel_open || crate::images::cache::has_panel_images() {
+        if self.emote_picker.open || crate::images::cache::has_panel_images() {
             cx.defer(crate::images::cache::evict_unseen_panel_images);
             // Scrolling stops between pages and only static emotes may be on
             // screen (no animation ticks), so schedule a follow-up pass for
@@ -936,14 +910,14 @@ impl Render for App {
         // open, and an animation tick re-renders them cheaply.
         let popups = self.render_popups(window, cx);
 
-        let tab_bar_height = self.titlebar_height.clone();
+        let tab_bar_height = self.titlebar.height.clone();
         let click_height = tab_bar_height.clone();
         let hover_height = tab_bar_height.clone();
-        let show_escape = self.emote_panel_open
-            || self.mod_popup.is_some()
-            || self.archive.is_some()
-            || self.thread.is_some()
-            || self.pasta.is_some()
+        let show_escape = self.emote_picker.open
+            || self.popups.moderation.is_some()
+            || self.popups.archive.is_some()
+            || self.popups.thread.is_some()
+            || self.popups.pasta.is_some()
             || self
                 .tabs
                 .get(self.active)
@@ -972,11 +946,11 @@ impl Render for App {
         }
         root.on_click(cx.listener(move |this, event: &ClickEvent, window, _cx| {
             // Only the title bar's background zooms: a control under the
-            // pointer consumed the press (`titlebar_should_move` is set
+            // pointer consumed the press (`should_move` is set
             // on mouse-down from the same check), so double-clicking a
             // button or a tab does not maximise the window.
             if event.click_count() >= 2
-                && this.titlebar_should_move
+                && this.titlebar.should_move
                 && event.position().y <= px(click_height.get())
                 && !window.default_prevented()
             {
@@ -993,15 +967,15 @@ impl Render for App {
                     return;
                 }
                 // Controls (tabs, buttons) consume their press first.
-                this.titlebar_should_move =
+                this.titlebar.should_move =
                     event.position.y <= px(tab_bar_height.get()) && !window.default_prevented();
             }),
         )
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
-                this.titlebar_should_move = false;
-                if this.side_tab_drag.take().is_some() {
+                this.titlebar.should_move = false;
+                if this.titlebar.side_tab_drag.take().is_some() {
                     // Persist the new width when the drag ends.
                     let width = config::settings().side_tab_width;
                     let mut config = config::Config::read_file();
@@ -1016,17 +990,17 @@ impl Render for App {
                 // The tab bar's own mouse-move only fires while the pointer is
                 // over it; once the pointer leaves, clear the hovered tab so
                 // its close button disappears.
-                if this.hovered_tab.is_some()
+                if this.titlebar.hovered_tab.is_some()
                     && matches!(
                         config::settings().tab_bar_position.as_str(),
                         "top" | "top_wrapped"
                     )
                     && event.position.y > px(hover_height.get())
                 {
-                    this.hovered_tab = None;
+                    this.titlebar.hovered_tab = None;
                     this.changed(cx);
                 }
-                if let Some((start_x, start_width)) = this.side_tab_drag {
+                if let Some((start_x, start_width)) = this.titlebar.side_tab_drag {
                     // Drag the side tab bar's inner edge: the bar grows
                     // when the pointer moves away from it (left bar:
                     // rightwards; right bar: leftwards).
@@ -1048,14 +1022,14 @@ impl Render for App {
                     return;
                 }
                 if event.pressed_button != Some(MouseButton::Left) {
-                    this.titlebar_should_move = false;
+                    this.titlebar.should_move = false;
                     return;
                 }
                 if cfg!(target_os = "windows") {
                     return;
                 }
-                if this.titlebar_should_move {
-                    this.titlebar_should_move = false;
+                if this.titlebar.should_move {
+                    this.titlebar.should_move = false;
                     cx.stop_active_drag(window);
                     window.start_window_move();
                 }
@@ -1116,14 +1090,15 @@ impl App {
         if let Some(popup) = render_emote_panel_overlay(self, window, colors, cx) {
             popups.push(popup);
         }
-        let has_overlays = self.thread.is_some()
-            || self.archive.is_some()
-            || self.pasta.is_some()
-            || self.mod_popup.is_some();
+        let has_overlays = self.popups.thread.is_some()
+            || self.popups.archive.is_some()
+            || self.popups.pasta.is_some()
+            || self.popups.moderation.is_some();
         if !has_overlays {
             return popups;
         }
         let thread = self
+            .popups
             .thread
             .as_ref()
             .filter(|t| t.channel == tab_entity.read(cx).login)
@@ -1144,12 +1119,12 @@ impl App {
                     scroll: t.scroll.clone(),
                 }
             });
-        let archive = self.archive.as_ref().map(|a| ArchiveView {
+        let archive = self.popups.archive.as_ref().map(|a| ArchiveView {
             rows: Rc::new(self.mention_archive_rows(cx)),
             user_colors: snapshot.user_colors.clone(),
             scroll: a.scroll.clone(),
         });
-        let pasta = self.pasta.as_ref().map(|p| PastaView {
+        let pasta = self.popups.pasta.as_ref().map(|p| PastaView {
             query: p.query.clone(),
             items: Rc::new(p.items.clone()),
             loading: p.loading,
@@ -1175,9 +1150,9 @@ impl App {
             popups.push(popup);
         }
         if let Some(popup) = render_mod_overlay(
-            self.mod_popup.clone(),
-            &self.mod_popup_focus,
-            self.mod_timeout_input.as_ref(),
+            self.popups.moderation.clone(),
+            &self.popups.moderation_focus,
+            self.popups.timeout_input.as_ref(),
             colors,
             cx,
         ) {
@@ -1188,15 +1163,15 @@ impl App {
 
     /// Esc: closes the topmost overlay, or cancels an active reply.
     fn close_topmost_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.emote_panel_open {
+        if self.emote_picker.open {
             self.close_emote_panel(window, cx);
-        } else if self.mod_popup.is_some() {
+        } else if self.popups.moderation.is_some() {
             self.close_mod_popup(window, cx);
-        } else if self.pasta.is_some() {
+        } else if self.popups.pasta.is_some() {
             self.close_pasta(cx);
-        } else if self.archive.is_some() {
+        } else if self.popups.archive.is_some() {
             self.close_archive(cx);
-        } else if self.thread.is_some() {
+        } else if self.popups.thread.is_some() {
             self.close_thread(cx);
         } else {
             self.cancel_reply(cx);

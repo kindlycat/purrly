@@ -252,8 +252,9 @@ enum ModAction {
 
 type ModClickFn = OnModTargetFn;
 /// Called when the sender's name is clicked: inserts a mention of that login
-/// into the message box at the cursor.
-type NameClickFn = OnPickFn;
+/// into the message box at the cursor, or starts a reply to the message when
+/// Shift is held.
+type NameClickFn = Rc<dyn Fn(&str, ReplyTarget, bool, &mut Window, &mut gpui_kit::App)>;
 
 /// What to do with an AutoMod-held message (the header buttons).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5854,9 +5855,15 @@ impl ChatHandlers {
                     app.update(cx, |this, cx| this.automod_action(msg_id, action, cx));
                 }
             }),
-            on_name_click: Rc::new(move |login, window, cx| {
+            on_name_click: Rc::new(move |login, reply_target, shift, window, cx| {
                 if let Some(app) = weak7.upgrade() {
-                    app.update(cx, |this, cx| this.insert_mention(login, window, cx));
+                    app.update(cx, |this, cx| {
+                        if shift {
+                            this.start_reply(reply_target, window, cx);
+                        } else {
+                            this.insert_mention(login, window, cx);
+                        }
+                    });
                 }
             }),
         }
@@ -7265,9 +7272,10 @@ fn line_items(
     // name (the whole message is the sender's emote).
     let message_color = if row.action { name_color } else { text_color };
     // The sender's name is clickable: clicking it inserts a mention of them
-    // into the message box at the cursor (`name:<display name>` tags it for
-    // `on_name_click`). The `: ` (or space for `/me`) after it is separate so
-    // only the name itself is clickable.
+    // into the message box at the cursor (the tag `name:<display
+    // name>` carries the message id and text for Shift+click, which starts a
+    // reply, and is handled by `on_name_click`). The `: ` (or space for `/me`)
+    // after it is separate so only the name itself is clickable.
     if row.login.is_empty() {
         items.push(LineItem::Text {
             text: if row.action {
@@ -7290,8 +7298,16 @@ fn line_items(
             tabular: false,
             link: None,
             // The display name (with its original casing) is what gets
-            // mentioned when the name is clicked.
-            tag: Some(format!("name:{}", row.display_name).into()),
+            // mentioned when the name is clicked; the message id and body
+            // follow (separated by `\u{1f}`, which cannot occur in chat
+            // text) for Shift+click to reply.
+            tag: Some(
+                format!(
+                    "name:{}\u{1f}{}\u{1f}{}",
+                    row.display_name, row.id, row.text
+                )
+                .into(),
+            ),
         });
         items.push(LineItem::Text {
             text: if row.action { " " } else { ": " }.into(),
@@ -7919,11 +7935,21 @@ fn message_body(
                 .external_emotes(external_emotes)
                 .on_tag_click(
                     // Clicking the sender's name inserts a mention of them into
-                    // the message box at the cursor.
-                    move |tag, _pos, window, cx| {
-                        if let Some(name) = tag.strip_prefix("name:") {
+                    // the message box at the cursor; Shift+click starts a reply
+                    // to their message instead.
+                    move |tag, _pos, modifiers, window, cx| {
+                        if let Some(rest) = tag.strip_prefix("name:") {
+                            let mut parts = rest.splitn(3, '\u{1f}');
+                            let name = parts.next().unwrap_or_default().to_string();
+                            let id = parts.next().unwrap_or_default().to_string();
+                            let body = parts.next().unwrap_or_default().to_string();
                             cx.stop_propagation();
-                            on_name_click(name, window, cx);
+                            let target = ReplyTarget {
+                                id,
+                                display_name: name.clone(),
+                                body,
+                            };
+                            on_name_click(&name, target, modifiers.shift, window, cx);
                         }
                     },
                 ),
@@ -7938,7 +7964,7 @@ fn message_body(
                         .external_emotes(external_emotes)
                         .on_tag_click({
                             let url = url.clone();
-                            move |tag, _pos, _window, cx| {
+                            move |tag, _pos, _modifiers, _window, cx| {
                                 if tag == url {
                                     crate::image_viewer::open(tag, cx);
                                 }

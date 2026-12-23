@@ -50,8 +50,8 @@ pub enum LineItem {
 }
 
 /// Called when a text item tagged with a tag is clicked: the tag, the click
-/// position and the window.
-pub type TagClickFn = Rc<dyn Fn(&str, Point<Pixels>, &mut Window, &mut App)>;
+/// position, the modifier keys held and the window.
+pub type TagClickFn = Rc<dyn Fn(&str, Point<Pixels>, Modifiers, &mut Window, &mut App)>;
 
 pub struct ChatLine {
     id: ElementId,
@@ -97,7 +97,7 @@ impl ChatLine {
     /// Called when a text item with a `tag` is clicked.
     pub fn on_tag_click(
         mut self,
-        on_tag_click: impl Fn(&str, Point<Pixels>, &mut Window, &mut App) + 'static,
+        on_tag_click: impl Fn(&str, Point<Pixels>, Modifiers, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_tag_click = Some(Rc::new(on_tag_click));
         self
@@ -1098,15 +1098,18 @@ impl Element for ChatLineElement {
                         cx.open_url(&url);
                     }
                     Hit::Tag(tag) => {
-                        if mod_click || event.modifiers.shift {
+                        if mod_click {
                             return;
                         }
+                        // Shift+click can start (or extend) a text selection
+                        // drag, so only treat it as a click when nothing is
+                        // selected; the tag callback decides what Shift does.
                         if gpui_kit::base::TextSelection::has_selection(window, cx) {
                             return;
                         }
                         if let Some(on_tag_click) = &on_tag_click {
                             cx.stop_propagation();
-                            on_tag_click(&tag, event.position, window, cx);
+                            on_tag_click(&tag, event.position, event.modifiers, window, cx);
                         }
                     }
                 }

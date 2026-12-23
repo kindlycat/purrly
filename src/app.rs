@@ -151,6 +151,13 @@ pub struct App {
     /// Scroll position of the emote panel's item grid.
     emote_scroll: gpui_kit::ScrollHandle,
     follows: FollowsState,
+    /// The signed-in account's Twitch emotes (global + every emote usable
+    /// across all channels), loaded once per login and shared by every tab.
+    /// `None` (inner option) when signed out or not loaded yet.
+    account_emotes: crate::chat::AccountEmotesHandle,
+    /// Bumped on every account-emote reload / clear so in-flight fetches for
+    /// a previous account (or before sign-out) are dropped.
+    account_emotes_gen: u64,
     /// Scroll position of the vertical tab strip (when the tabs are on a side).
     side_tab_scroll: gpui_kit::ScrollHandle,
     /// EventSub subsystem (one WebSocket session for all topics: AutoMod
@@ -820,7 +827,11 @@ impl App {
             if let Some(app) = weak_resync.upgrade() {
                 app.update(cx, |this, cx| {
                     crate::emotes::clear_cache();
+                    // Drop the account's Twitch emotes and reload them fresh;
+                    // reload_account_emotes applies the new set to every tab.
+                    *this.account_emotes.borrow_mut() = None;
                     this.reconnect_tabs(cx);
+                    this.reload_account_emotes(cx);
                 });
             }
         });
@@ -899,6 +910,8 @@ impl App {
             emote_items_key: None,
             emote_scroll: gpui_kit::ScrollHandle::new(),
             follows: FollowsState::default(),
+            account_emotes: Default::default(),
+            account_emotes_gen: 0,
             side_tab_scroll: gpui_kit::ScrollHandle::new(),
             eventsub_user_id: None,
             eventsub_session: None,
@@ -960,6 +973,10 @@ impl App {
         // connections; per-channel topics are subscribed as each tab's
         // broadcaster id becomes known.
         app.start_eventsub(cx);
+
+        // Load the signed-in account's Twitch emotes once; they are shared by
+        // every tab (and re-applied to tabs already started above).
+        app.reload_account_emotes(cx);
 
         // Silent check for a newer release; a notice pops up in the top-right
         // corner only when one is available and not ignored.
@@ -1557,6 +1574,65 @@ impl App {
         )
     }
 
+    /// Fetches the signed-in account's Twitch emotes (global + every emote
+    /// usable across all channels) into `self.account_emotes` and applies
+    /// them to every open tab. Nothing happens when signed out; an in-flight
+    /// fetch is invalidated when the account changes (sign-out / re-login /
+    /// another reload) by the generation counter.
+    fn reload_account_emotes(&mut self, cx: &mut Context<Self>) {
+        self.account_emotes_gen = self.account_emotes_gen.wrapping_add(1);
+        let generation = self.account_emotes_gen;
+        let Some(helix) = self.helix_authed() else {
+            return;
+        };
+        cx.spawn(async move |weak, cx| {
+            let data = async {
+                let me = helix
+                    .current_user()
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
+                crate::chat::AccountEmotes::load(&helix, &me.id).await
+            }
+            .await;
+            let Ok(emotes) = data else {
+                return;
+            };
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        if this.account_emotes_gen != generation || this.config.tokens.is_none() {
+                            return;
+                        }
+                        *this.account_emotes.borrow_mut() = Some(Arc::new(emotes));
+                        this.apply_account_emotes_to_tabs(cx);
+                        this.changed(cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Drops the account's Twitch emotes (sign-out / auth failure) and
+    /// re-applies the empty store to every tab, so emotes from the previous
+    /// account stop rendering and completing.
+    fn clear_account_emotes(&mut self, cx: &mut Context<Self>) {
+        self.account_emotes_gen = self.account_emotes_gen.wrapping_add(1);
+        if self.account_emotes.borrow_mut().take().is_some() {
+            self.apply_account_emotes_to_tabs(cx);
+        }
+    }
+
+    /// Re-applies `self.account_emotes` to every open tab's registry.
+    fn apply_account_emotes_to_tabs(&mut self, cx: &mut Context<Self>) {
+        let account = self.account_emotes.borrow().clone();
+        for tab in self.tabs.clone() {
+            tab.update(cx, |tab, cx| {
+                tab.apply_account_emotes(account.as_deref(), cx)
+            });
+        }
+    }
+
     /// Refreshes an expired saved token and persists it. Runs on a background
     /// thread (the Helix refresher), so it reads/writes the config file.
     /// Returns `true` when a usable (unexpired) token is available afterwards,
@@ -1622,6 +1698,7 @@ impl App {
                 oauth::CLIENT_ID.to_string(),
                 tokens.clone(),
                 self.config.login.clone(),
+                self.account_emotes.clone(),
             );
         }
         self.changed(cx);
@@ -1759,6 +1836,7 @@ impl App {
                     crate::preview::set_helix_auth(oauth::CLIENT_ID, None);
                     this.auth_message = Some("Session expired — sign in again".into());
                     this.stop_eventsub(cx);
+                    this.clear_account_emotes(cx);
                     this.reconnect_tabs(cx);
                 }
                 return;
@@ -1834,6 +1912,7 @@ impl App {
                             client_id.clone(),
                             tokens.clone(),
                             login_user.clone(),
+                            this.account_emotes.clone(),
                         );
                         this.changed(cx);
                     });
@@ -2862,6 +2941,7 @@ impl App {
         };
         self.follows_popover_open = false;
         self.stop_eventsub(cx);
+        self.clear_account_emotes(cx);
         self.reconnect_tabs(cx);
         self.changed(cx);
     }
@@ -2920,7 +3000,12 @@ impl App {
                                 // so sending works without reopening them.
                                 // EventSub starts in parallel with IRC.
                                 this.start_eventsub(cx);
+                                // The signed-in account may differ from any
+                                // previous one: drop the old account's emotes
+                                // and load the new account's.
+                                this.clear_account_emotes(cx);
                                 this.reconnect_tabs(cx);
+                                this.reload_account_emotes(cx);
                             }
                             Err(e) => {
                                 this.auth_message = Some(format!("Auth failed: {e}"));
@@ -4742,6 +4827,17 @@ impl App {
             .into_any_element()
     }
 
+    /// The account's usable Twitch sub emotes, grouped by the login of the
+    /// channel that owns them, from the shared account emote store. Used by
+    /// the emote panel's "My emotes" tab.
+    fn my_sub_emote_groups(&self) -> Vec<(String, Vec<crate::twitch::Emote>)> {
+        let account = self.account_emotes.borrow();
+        let Some(account) = account.as_deref() else {
+            return Vec::new();
+        };
+        crate::chat::my_sub_emote_groups(&account.mine, &account.mine_logins)
+    }
+
     /// Loads the emote panel's full item list for `tab` (unfiltered; the
     /// search filters it while rendering). Items carry the section they belong
     /// to: the emote source (7TV, FrankerFaceZ, BetterTTV, Twitch) or the name
@@ -4753,15 +4849,6 @@ impl App {
         cx: &mut Context<Self>,
     ) -> Vec<crate::emote_panel::PanelItem> {
         use crate::emote_panel::PanelItem;
-
-        // Indices `0..len` with `first` (when in range) leading.
-        fn active_index_first(first: usize, len: usize) -> Vec<usize> {
-            let mut order: Vec<usize> = (0..len).collect();
-            if first < len {
-                order.swap(0, first);
-            }
-            order
-        }
 
         // Adds one section: its emotes sorted by name, each name once.
         // `scope` is the Twitch emote set for Twitch sections (global or a
@@ -4854,88 +4941,37 @@ impl App {
                 items
             }
             crate::emote_panel::EmoteTab::Mine => {
-                // Sub emotes we can use: the channel's subscription-type
-                // emotes whose emote set is one of our account's emote sets.
-                // With no emote-set list yet (not connected), fall back to the
-                // channel's `subscriber` flag for the channel open right now.
-                fn my_subs(
-                    channel: &[crate::twitch::Emote],
-                    my_sets: &std::collections::HashSet<&str>,
-                    subscribed: Option<bool>,
-                ) -> Vec<crate::twitch::Emote> {
-                    channel
-                        .iter()
-                        .filter(|e| e.emote_type == "subscriptions")
-                        .filter(|e| {
-                            if my_sets.is_empty() {
-                                subscribed == Some(true)
-                            } else {
-                                my_sets.contains(e.emote_set_id.as_str())
-                            }
-                        })
-                        .cloned()
-                        .collect()
-                }
-
-                let my_sets: std::collections::HashSet<String> = self
+                // The account's usable sub emotes across all channels
+                // (`/chat/emotes/user`), grouped by the owning channel, the
+                // active one first.
+                let active_login = self
                     .tabs
-                    .iter()
-                    .flat_map(|t| t.read(cx).my_emote_sets.clone())
-                    .collect();
-                let my_sets: std::collections::HashSet<&str> =
-                    my_sets.iter().map(String::as_str).collect();
-                // Every open channel, the active one first, then the rest.
-                let active = self.active;
-                let order: Vec<usize> = active_index_first(active, self.tabs.len());
+                    .get(self.active)
+                    .map(|t| t.read(cx).login.to_lowercase());
+                let mut groups = self.my_sub_emote_groups();
+                groups.sort_by_key(|(login, _)| {
+                    (
+                        Some(login.to_lowercase()) != active_login,
+                        login.to_lowercase(),
+                    )
+                });
                 let mut items = Vec::new();
-                let mut seen_channels = std::collections::HashSet::new();
-                let mut own: Option<(String, Vec<crate::twitch::Emote>)> = None;
-                for ix in order {
-                    let t = self.tabs[ix].read(cx);
-                    if own.is_none() && !t.twitch_emotes.own.is_empty() {
-                        own = Some((
-                            t.twitch_emotes.own_login.clone(),
-                            t.twitch_emotes.own.clone(),
-                        ));
-                    }
-                    let subs = my_subs(
-                        &t.twitch_emotes.channel,
-                        &my_sets,
-                        if ix == active { t.subscribed } else { None },
-                    );
-                    if subs.is_empty() || !seen_channels.insert(t.login.to_lowercase()) {
-                        continue;
-                    }
-                    push_section(
-                        &mut items,
-                        &t.login.clone(),
-                        crate::emotes::EmoteSource::Twitch,
-                        Some(crate::twitch::TwitchEmoteScope::Channel(t.login.clone())),
-                        subs.iter().map(twitch_url),
-                    );
-                }
-                // The user's own channel sub emotes, when their channel is not
-                // one of the open tabs.
-                if let Some((login, emotes)) = own
-                    && !login.is_empty()
-                    && seen_channels.insert(login.to_lowercase())
-                {
-                    let subs = my_subs(&emotes, &my_sets, None);
+                for (login, emotes) in groups {
                     push_section(
                         &mut items,
                         &login,
                         crate::emotes::EmoteSource::Twitch,
                         Some(crate::twitch::TwitchEmoteScope::Channel(login.clone())),
-                        subs.iter().map(twitch_url),
+                        emotes.iter().map(twitch_url),
                     );
                 }
                 items
             }
             crate::emote_panel::EmoteTab::Global => {
                 let mut items = Vec::new();
-                // Twitch's global emotes (from the active tab's Twitch sets).
-                if let Some(tab_entity) = self.tabs.get(self.active) {
-                    let global = tab_entity.read(cx).twitch_emotes.global.clone();
+                // Twitch's global emotes (from the shared account store).
+                if let Some(account) = self.account_emotes.borrow().as_deref() {
+                    let global = account.global.clone();
                     push_section(
                         &mut items,
                         "Twitch",

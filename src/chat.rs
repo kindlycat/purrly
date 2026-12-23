@@ -252,18 +252,66 @@ pub struct ChatTab {
     pub my_emote_sets: Vec<String>,
 }
 
-/// Twitch's emote sets as fetched for a tab.
+/// The Twitch emotes available to the signed-in account, loaded once per
+/// login and shared by every tab (Helix `/chat/emotes/global` +
+/// `/chat/emotes/user`).
+#[derive(Debug, Clone, Default)]
+pub struct AccountEmotes {
+    /// Twitch's global emotes (includes the legacy smiley emotes that
+    /// `/chat/emotes/user` does not return).
+    pub global: Vec<crate::twitch::Emote>,
+    /// Every emote available to the account across all channels
+    /// (`/chat/emotes/user`): globals, own channel, and the sub emotes of
+    /// every channel they are subscribed to, filtered by tier.
+    pub mine: Vec<crate::twitch::Emote>,
+    /// Owner id -> channel login, for the emotes in `mine` (tooltips and
+    /// per-channel grouping in the emote panel).
+    pub mine_logins: std::collections::HashMap<String, String>,
+}
+
+impl AccountEmotes {
+    /// The channel login for an emote owner id, when known.
+    pub fn owner_login(&self, owner_id: &str) -> Option<&str> {
+        self.mine_logins.get(owner_id).map(String::as_str)
+    }
+
+    /// Inserts the account's Twitch emotes into `registry`: globals scoped
+    /// `Global`, then the account-wide emotes scoped by their owner's channel
+    /// login (empty scope when the owner is unknown).
+    pub fn apply_to(&self, registry: &mut crate::twitch::EmoteRegistry) {
+        use crate::twitch::TwitchEmoteScope;
+        registry.insert_emotes_scoped(self.global.clone(), TwitchEmoteScope::Global);
+        for e in &self.mine {
+            if e.emote_type == "globals"
+                || matches!(
+                    registry.twitch_scope_of(&e.name),
+                    Some(TwitchEmoteScope::Global)
+                )
+            {
+                continue;
+            }
+            let scope = match self.owner_login(&e.owner_id) {
+                Some(login) => TwitchEmoteScope::Channel(login.to_string()),
+                None => TwitchEmoteScope::Channel(String::new()),
+            };
+            registry.insert_emotes_scoped(vec![e.clone()], scope);
+        }
+    }
+}
+
+/// Shared handle to the signed-in account's Twitch emotes. Owned by `App`;
+/// tabs clone the handle so their async loaders can read the latest store
+/// when they finish (the account's emotes may arrive before or after the
+/// channel's own emotes).
+pub type AccountEmotesHandle =
+    std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<AccountEmotes>>>>;
+
+/// The active channel's own Twitch emotes (its sub emotes and follower set),
+/// fetched per tab; the account-wide emotes live in [`AccountEmotes`].
 #[derive(Debug, Clone, Default)]
 pub struct TwitchEmoteSets {
-    /// The Twitch global emotes.
-    pub global: Vec<crate::twitch::Emote>,
-    /// The active channel's own emotes (its sub emotes and follower set).
+    /// The channel's own emotes (its sub emotes and follower set).
     pub channel: Vec<crate::twitch::Emote>,
-    /// The signed-in user's own channel emotes; empty when their channel is
-    /// the active one (then they are in `channel`).
-    pub own: Vec<crate::twitch::Emote>,
-    /// The signed-in user's channel login, the name of the `own` set.
-    pub own_login: String,
 }
 
 impl ChatTab {
@@ -438,6 +486,28 @@ impl ChatTab {
         insert_sets(&mut self.registry, &sets);
         self.cached_third_party = sets;
         insert_cached_badges(&mut self.registry, broadcaster_id);
+        self.registry_version = self.registry_version.wrapping_add(1);
+        self.rerender_lines(cx);
+    }
+
+    /// Rebuilds the tab's Twitch emotes in the registry from the account's
+    /// shared emotes (`account`, `None` when signed out) and this channel's
+    /// own set: the previous Twitch emotes are dropped, third-party emotes and
+    /// badges stay. Re-renders the transcript when the registry changed.
+    pub fn apply_account_emotes(
+        &mut self,
+        account: Option<&AccountEmotes>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::twitch::TwitchEmoteScope;
+        self.registry.remove_twitch_emotes();
+        self.registry.insert_emotes_scoped(
+            self.twitch_emotes.channel.clone(),
+            TwitchEmoteScope::Channel(self.login.clone()),
+        );
+        if let Some(account) = account {
+            account.apply_to(&mut self.registry);
+        }
         self.registry_version = self.registry_version.wrapping_add(1);
         self.rerender_lines(cx);
     }
@@ -1601,6 +1671,36 @@ pub fn mentions(text: &str, login: &str) -> bool {
     lower[start..] == me
 }
 
+/// Groups the account's usable subscription emotes (the `subscriptions`
+/// entries of `mine`, from Helix `/chat/emotes/user`) by the login of the
+/// channel that owns them (`owner_id` resolved through `logins`). Each group
+/// is `(login, emotes)`; emotes whose owner unknown get a group keyed by the
+/// owner id (or `""`). Used by the emote panel's "My emotes" tab.
+pub fn my_sub_emote_groups(
+    mine: &[crate::twitch::Emote],
+    logins: &std::collections::HashMap<String, String>,
+) -> Vec<(String, Vec<crate::twitch::Emote>)> {
+    let mut groups: Vec<(String, Vec<crate::twitch::Emote>)> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in mine.iter().filter(|e| e.emote_type == "subscriptions") {
+        let login = logins
+            .get(&e.owner_id)
+            .cloned()
+            .unwrap_or_else(|| e.owner_id.clone());
+        match index.get(&login) {
+            Some(&ix) => groups[ix].1.push(e.clone()),
+            None => {
+                index.insert(login.clone(), groups.len());
+                groups.push((login, vec![e.clone()]));
+            }
+        }
+    }
+    // A stable order (the caller may reorder, e.g. putting the active
+    // channel first).
+    groups.sort_by_key(|(login, _)| login.to_lowercase());
+    groups
+}
+
 /// The channel-scoped third-party emote sets (FFZ, BTTV, 7TV) cached on
 /// disk for `broadcaster_id`: the channel's own emotes as used by chat.
 pub fn channel_emote_sets(
@@ -1671,6 +1771,39 @@ fn cached_third_party(broadcaster_id: Option<&str>) -> ThirdPartySets {
     sets
 }
 
+impl AccountEmotes {
+    /// Fetches the account's Twitch emotes: `/chat/emotes/global` (which
+    /// includes the legacy smiley emotes `/chat/emotes/user` omits) and
+    /// `/chat/emotes/user` (every emote the account can use across all
+    /// channels), then resolves the emote owners' ids to channel logins for
+    /// tooltips and grouping.
+    pub async fn load(helix: &Helix, user_id: &str) -> anyhow::Result<Self> {
+        let (global, mine) =
+            futures::join!(helix.global_emotes(), helix.user_emotes(user_id, None),);
+        let mine = mine.unwrap_or_default();
+        let owner_ids: Vec<String> = {
+            let mut ids: Vec<String> = mine
+                .iter()
+                .filter(|e| e.emote_type != "globals")
+                .map(|e| e.owner_id.clone())
+                .filter(|id| !id.is_empty())
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        let mine_logins = match helix.users_by_ids(&owner_ids).await {
+            Ok(users) => users.into_iter().map(|(id, u)| (id, u.login)).collect(),
+            Err(_) => std::collections::HashMap::new(),
+        };
+        Ok(Self {
+            global: global.unwrap_or_default(),
+            mine,
+            mine_logins,
+        })
+    }
+}
+
 /// Spawn the IRC connection and API loading for a tab. Returns a task that
 /// feeds events into the entity.
 pub fn start(
@@ -1680,6 +1813,7 @@ pub fn start(
     client_id: String,
     tokens: Option<Tokens>,
     login: Option<String>,
+    account_emotes: AccountEmotesHandle,
 ) {
     tab.update(cx, |tab, cx| {
         let channel = tab.login.clone();
@@ -1700,12 +1834,16 @@ pub fn start(
         if !tab.cached_third_party.2.is_empty() {
             let mut cached = registry_from_third_party(&tab.cached_third_party);
             insert_cached_badges(&mut cached, tab.broadcaster_id.as_deref());
+            if let Some(account) = account_emotes.borrow().as_deref() {
+                account.apply_to(&mut cached);
+            }
             tab.set_registry(cached, cx);
         } else {
             let broadcaster_id = tab
                 .broadcaster_id
                 .clone()
                 .or_else(|| crate::config::channel_id(&tab.login));
+            let account_emotes = account_emotes.clone();
             cx.spawn(async move |weak, cx| {
                 let sets = smol::unblock(move || {
                     let sets = cached_third_party(broadcaster_id.as_deref());
@@ -1720,6 +1858,8 @@ pub fn start(
                             if tab.cached_third_party.2.is_empty() {
                                 tab.cached_third_party = sets.0;
                                 tab.set_registry(sets.1, cx);
+                                let account = account_emotes.borrow().clone();
+                                tab.apply_account_emotes(account.as_deref(), cx);
                             }
                         });
                     }
@@ -1776,33 +1916,16 @@ pub fn start(
                 let Some(user) = user else { return };
                 let broadcaster_id = user.id.clone();
 
-                // Twitch native emotes and badges for this channel, plus
-                // the signed-in user's own channel emotes (usable in every
-                // channel). All requests run concurrently.
+                // Twitch native emotes for this channel and its badges. The
+                // account-wide Twitch emotes come from the shared
+                // `account_emotes` store instead of being fetched per tab.
                 let (twitch_emotes, badges) = futures::join!(
                     async {
-                        let (global, channel_e, own) = futures::join!(
-                            helix.global_emotes(),
-                            helix.channel_emotes(&broadcaster_id),
-                            async {
-                                // Our own sub emotes are usable anywhere, and
-                                // our locally echoed messages are matched by name.
-                                match helix.current_user().await {
-                                    Ok(Some(me)) if me.id != broadcaster_id => {
-                                        let emotes =
-                                            helix.channel_emotes(&me.id).await.unwrap_or_default();
-                                        (emotes, me.login)
-                                    }
-                                    _ => (Vec::new(), String::new()),
-                                }
-                            },
-                        );
-                        let (own, own_login) = own;
                         TwitchEmoteSets {
-                            global: global.unwrap_or_default(),
-                            channel: channel_e.unwrap_or_default(),
-                            own,
-                            own_login,
+                            channel: helix
+                                .channel_emotes(&broadcaster_id)
+                                .await
+                                .unwrap_or_default(),
                         }
                     },
                     async {
@@ -1863,17 +1986,18 @@ pub fn start(
                             insert_sets(&mut registry, &sets);
                             use crate::twitch::TwitchEmoteScope;
                             registry.insert_emotes_scoped(
-                                twitch_emotes.global.clone(),
-                                TwitchEmoteScope::Global,
-                            );
-                            registry.insert_emotes_scoped(
                                 twitch_emotes.channel.clone(),
                                 TwitchEmoteScope::Channel(channel.clone()),
                             );
-                            registry.insert_emotes_scoped(
-                                twitch_emotes.own.clone(),
-                                TwitchEmoteScope::Channel(twitch_emotes.own_login.clone()),
-                            );
+                            // The account-wide Twitch emotes (globals and every
+                            // emote the account can use across all channels) come
+                            // from the shared store, not from a per-tab fetch.
+                            // Read the latest store (it may have loaded while
+                            // this channel's request was in flight).
+                            let account = account_emotes.borrow().clone();
+                            if let Some(account) = account.as_deref() {
+                                account.apply_to(&mut registry);
+                            }
                             tab.twitch_emotes = twitch_emotes;
                             for chunk in badges {
                                 registry.insert_badges(chunk);
@@ -2181,7 +2305,7 @@ mod tests {
                     url_2x: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0".into(),
                 },
                 emote_type: String::new(),
-                emote_set_id: String::new(),
+                owner_id: String::new(),
             }],
             crate::twitch::TwitchEmoteScope::Global,
         );
@@ -2210,7 +2334,7 @@ mod tests {
                     url_2x: "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0".into(),
                 },
                 emote_type: String::new(),
-                emote_set_id: String::new(),
+                owner_id: String::new(),
             }],
             TwitchEmoteScope::Global,
         );
@@ -2222,7 +2346,7 @@ mod tests {
                     url_2x: "https://static-cdn.jtvnw.net/emoticons/v2/99/default/dark/2.0".into(),
                 },
                 emote_type: "subscriptions".into(),
-                emote_set_id: "1".into(),
+                owner_id: String::new(),
             }],
             TwitchEmoteScope::Channel("xqc".into()),
         );
@@ -2250,6 +2374,49 @@ mod tests {
                 Some(TwitchEmoteScope::Global),
                 Some(TwitchEmoteScope::Channel("xqc".into())),
                 None,
+            ]
+        );
+    }
+
+    #[test]
+    fn my_sub_emote_groups_groups_by_owner_login() {
+        fn emote(name: &str, kind: &str, owner: &str) -> crate::twitch::Emote {
+            crate::twitch::Emote {
+                id: name.into(),
+                name: name.into(),
+                images: crate::twitch::EmoteImages {
+                    url_2x: String::new(),
+                },
+                emote_type: kind.into(),
+                owner_id: owner.into(),
+            }
+        }
+        let mine = vec![
+            emote("subA", "subscriptions", "100"),
+            emote("subB", "subscriptions", "200"),
+            emote("subC", "subscriptions", "100"),
+            emote("global", "globals", ""),
+            emote("follower", "follower", "200"),
+        ];
+        let logins: std::collections::HashMap<String, String> = [
+            ("100".to_string(), "alpha".to_string()),
+            ("200".to_string(), "beta".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let groups = super::my_sub_emote_groups(&mine, &logins);
+        let summary: Vec<(String, Vec<String>)> = groups
+            .into_iter()
+            .map(|(login, es)| (login, es.into_iter().map(|e| e.name).collect()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "alpha".to_string(),
+                    vec!["subA".to_string(), "subC".to_string()]
+                ),
+                ("beta".to_string(), vec!["subB".to_string()]),
             ]
         );
     }

@@ -72,9 +72,9 @@ pub struct Emote {
     /// `rewards`, ...); empty for third-party emotes.
     #[serde(default)]
     pub emote_type: String,
-    /// The Twitch emote set the emote belongs to; empty for third-party emotes.
+    /// The ID of the broadcaster who owns the emote; empty when unknown.
     #[serde(default)]
-    pub emote_set_id: String,
+    pub owner_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -172,7 +172,7 @@ impl EmoteRegistry {
                 name: e.name.clone(),
                 images: EmoteImages { url_2x: e.url },
                 emote_type: String::new(),
-                emote_set_id: String::new(),
+                owner_id: String::new(),
             };
             self.by_id.insert(emote.id.clone(), emote.clone());
             self.by_name.insert(emote.name.clone(), emote);
@@ -202,7 +202,7 @@ impl EmoteRegistry {
             name: e.name.clone(),
             images: EmoteImages { url_2x: e.url },
             emote_type: String::new(),
-            emote_set_id: String::new(),
+            owner_id: String::new(),
         };
         self.by_id.insert(emote.id.clone(), emote.clone());
         self.by_name.insert(emote.name.clone(), emote);
@@ -222,6 +222,28 @@ impl EmoteRegistry {
         }
         let url = &self.by_name.get(name)?.images.url_2x;
         Some(crate::emotes::source_from_url(url))
+    }
+
+    /// Removes every Twitch emote (global, account-wide and channel sets),
+    /// keeping third-party emotes and badges. Used to rebuild the Twitch part
+    /// of the registry from the account store and the channel's own set when
+    /// the account's emotes change (login / logout / F5).
+    pub fn remove_twitch_emotes(&mut self) {
+        let names: Vec<String> = self
+            .by_name
+            .iter()
+            .filter(|(name, _)| self.source_of(name) == Some(crate::emotes::EmoteSource::Twitch))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in names {
+            if let Some(e) = self.by_name.remove(&name) {
+                self.by_id.remove(&e.id);
+            }
+            self.dims.remove(&name);
+            self.zero_width.remove(&name);
+            self.sources.remove(&name);
+            self.twitch_scope.remove(&name);
+        }
     }
 
     /// Removes a third-party emote (e.g. pulled from a 7TV emote set) when
@@ -581,6 +603,25 @@ impl Helix {
         Ok(data.data.into_iter().next())
     }
 
+    /// Looks up users by id (Helix `/users?id=...`, up to 100 per call),
+    /// returning id -> user. Used to resolve emote owner ids to channel logins.
+    pub async fn users_by_ids(&self, ids: &[String]) -> Result<HashMap<String, User>> {
+        let mut out = HashMap::new();
+        for chunk in ids.chunks(100) {
+            let q = chunk
+                .iter()
+                .map(|id| format!("id={}", crate::oauth::urlencode(id)))
+                .collect::<Vec<_>>()
+                .join("&");
+            let url = format!("{API}/users?{q}");
+            let data: Data<Vec<User>> = self.get_json(&url).await?;
+            for user in data.data {
+                out.insert(user.id.clone(), user);
+            }
+        }
+        Ok(out)
+    }
+
     /// Metadata for one clip, by its slug (id).
     pub async fn clip(&self, slug: &str) -> Result<Option<Clip>> {
         let url = format!("{API}/clips?id={}", crate::oauth::urlencode(slug));
@@ -611,6 +652,74 @@ impl Helix {
             ))
             .await?;
         Ok(data.data)
+    }
+
+    /// Emotes available to `user_id` across all channels (Helix
+    /// `/chat/emotes/user`): Twitch's global emotes, the user's own channel
+    /// emotes, and the sub emotes of every channel they are subscribed to
+    /// (filtered by tier). Paginated; the image URL is built from the
+    /// response's `template` (the items carry no image fields). `broadcaster_id`
+    /// adds that broadcaster's follower emotes to the first page when the user
+    /// follows them.
+    pub async fn user_emotes(
+        &self,
+        user_id: &str,
+        broadcaster_id: Option<&str>,
+    ) -> Result<Vec<Emote>> {
+        #[derive(Debug, Deserialize)]
+        struct UserEmote {
+            id: String,
+            name: String,
+            #[serde(default)]
+            emote_type: String,
+            #[serde(default)]
+            owner_id: String,
+        }
+        #[derive(Debug, Deserialize)]
+        struct Page {
+            data: Vec<UserEmote>,
+            template: String,
+            #[serde(default)]
+            pagination: Pagination,
+        }
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..50 {
+            let mut url = format!(
+                "{API}/chat/emotes/user?user_id={}",
+                crate::oauth::urlencode(user_id)
+            );
+            if let Some(bc) = broadcaster_id {
+                url.push_str(&format!("&broadcaster_id={}", crate::oauth::urlencode(bc)));
+            }
+            if let Some(c) = &cursor {
+                url.push_str(&format!("&after={}", crate::oauth::urlencode(c)));
+            }
+            let page: Page = self.get_json(&url).await?;
+            for e in page.data {
+                // Build the 2x CDN URL from the template: `static` (the
+                // renderer upgrades static to the animated `default` when
+                // available), dark theme, 2x scale.
+                let url_2x = page
+                    .template
+                    .replace("{{id}}", &e.id)
+                    .replace("{{format}}", "static")
+                    .replace("{{theme_mode}}", "dark")
+                    .replace("{{scale}}", "2.0");
+                out.push(Emote {
+                    id: e.id,
+                    name: e.name,
+                    images: EmoteImages { url_2x },
+                    emote_type: e.emote_type,
+                    owner_id: e.owner_id,
+                });
+            }
+            cursor = page.pagination.cursor.filter(|c| !c.is_empty());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub async fn global_badges(&self) -> Result<Vec<BadgeSet>> {

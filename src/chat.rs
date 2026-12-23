@@ -201,10 +201,40 @@ pub struct AutoModInfo {
     pub status: AutoModStatus,
 }
 
+/// State of the tab's chat connection, shown in the status bar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConnectionState {
+    Connecting,
+    Connected,
+    /// Just recovered from a drop; turns into `Connected` shortly after.
+    Reconnected,
+    Disconnected(String),
+}
+
+/// The recent-messages fetch, as far as the status bar cares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RecentFetch {
+    /// Nothing to report: loaded, or the first attempts are still running.
+    Idle,
+    /// Asked for again by the user after a failure.
+    Retrying,
+    Failed,
+}
+
+/// How long the "Reconnected" state is shown.
+const RECONNECTED_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub struct ChatTab {
     pub login: String,
     pub broadcaster_id: Option<String>,
-    pub status: String,
+    pub connection: ConnectionState,
+    /// The connection was lost and has not come back yet.
+    dropped: bool,
+    /// A message was refused because the connection was down.
+    pub unsent: bool,
+    pub recent: RecentFetch,
+    /// Clears the "Reconnected" state; dropping it cancels the timer.
+    reconnected_task: Option<Task<()>>,
     pub lines: Vec<Line>,
     /// Stream index of `lines[0]`: how many lines have been dropped from the
     /// front of the transcript so far. Keeps a line's position (and so the
@@ -348,7 +378,11 @@ impl ChatTab {
         Self {
             login,
             broadcaster_id: None,
-            status: "connecting…".into(),
+            connection: ConnectionState::Connecting,
+            dropped: false,
+            unsent: false,
+            recent: RecentFetch::Idle,
+            reconnected_task: None,
             lines: Vec::new(),
             line_base: 0,
             nicknames: Vec::new(),
@@ -378,7 +412,11 @@ impl ChatTab {
         }
     }
 
-    pub fn send(&mut self, text: &str) {
+    /// Returns whether the message was sent; see [`Self::refuse_while_dropped`].
+    pub fn send(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.refuse_while_dropped(cx) {
+            return false;
+        }
         let text = self.prepare_outgoing(text);
         if let Some(irc) = &self.irc {
             irc.send(text.clone());
@@ -389,6 +427,17 @@ impl ChatTab {
         if Self::is_chat_message(&text) {
             self.last_sent_message = Some(text);
         }
+        true
+    }
+
+    /// The IRC client drops messages sent while it waits to reconnect, so
+    /// after a drop they are refused, and the status bar says so.
+    fn refuse_while_dropped(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.dropped {
+            self.unsent = true;
+            cx.notify();
+        }
+        self.dropped
     }
 
     /// Nudges an immediate repeat of the last sent message so Twitch's
@@ -435,7 +484,10 @@ impl ChatTab {
     }
 
     /// Sends `text` as a reply to the message with id `reply_to`.
-    pub fn send_reply(&mut self, text: &str, reply_to: &str) {
+    pub fn send_reply(&mut self, text: &str, reply_to: &str, cx: &mut Context<Self>) -> bool {
+        if self.refuse_while_dropped(cx) {
+            return false;
+        }
         let text = self.prepare_outgoing(text);
         if let Some(irc) = &self.irc {
             irc.send_reply(text.clone(), reply_to.to_string());
@@ -443,6 +495,7 @@ impl ChatTab {
         if Self::is_chat_message(&text) {
             self.last_sent_message = Some(text);
         }
+        true
     }
 
     /// Remembers the chat colour a message's sender chose, so mentions of
@@ -1108,8 +1161,85 @@ impl ChatTab {
         root.into_iter().chain(replies).cloned().collect()
     }
 
+    /// Marks the connection as up, announcing it for a moment when it comes
+    /// back after a drop.
+    fn set_connected(&mut self, cx: &mut Context<Self>) {
+        self.unsent = false;
+        if !std::mem::take(&mut self.dropped) {
+            self.connection = ConnectionState::Connected;
+            return;
+        }
+        self.connection = ConnectionState::Reconnected;
+        self.reconnected_task = Some(cx.spawn(async move |weak, cx| {
+            smol::Timer::after(RECONNECTED_NOTICE).await;
+            cx.update(|cx| {
+                if let Some(tab) = weak.upgrade() {
+                    tab.update(cx, |tab, cx| {
+                        tab.connection = ConnectionState::Connected;
+                        cx.notify();
+                    });
+                }
+            });
+        }));
+    }
+
+    /// Retries a lost connection now instead of waiting out the backoff.
+    pub fn reconnect_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(irc) = &self.irc {
+            irc.reconnect();
+            self.connection = ConnectionState::Connecting;
+            cx.notify();
+        }
+    }
+
+    /// Fetches the channel's recent messages and merges them in. Always a new
+    /// fetch: one left over from the previous connection may predate a drop.
+    fn fetch_recent(&mut self, http: Arc<dyn HttpClient>, cx: &mut Context<Self>) {
+        let channel = self.login.clone();
+        self.recent_task = Some(cx.spawn(async move |weak_tab, cx| {
+            // Right after a reconnect the network may not be fully back, so
+            // retry failures.
+            let mut delays = RECENT_RETRY_DELAYS_SECS.iter();
+            let lines = loop {
+                match crate::recent::fetch(&http, &channel, 800).await {
+                    Ok(lines) => break Some(lines),
+                    Err(err) => {
+                        eprintln!("recent messages #{channel}: {err:#}");
+                        let Some(&secs) = delays.next() else {
+                            break None;
+                        };
+                        smol::Timer::after(std::time::Duration::from_secs(secs)).await;
+                    }
+                }
+            };
+            cx.update(|cx| {
+                if let Some(tab) = weak_tab.upgrade() {
+                    tab.update(cx, |tab, cx| {
+                        match lines {
+                            Some(lines) => {
+                                tab.recent = RecentFetch::Idle;
+                                tab.merge_recent(&lines, cx);
+                            }
+                            None => tab.recent = RecentFetch::Failed,
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        }));
+    }
+
+    /// Loads the recent messages again after a failure.
+    pub fn retry_recent(&mut self, http: Arc<dyn HttpClient>, cx: &mut Context<Self>) {
+        self.recent = RecentFetch::Retrying;
+        self.fetch_recent(http, cx);
+        cx.notify();
+    }
+
     pub fn close(&mut self) {
+        self.reconnected_task = None;
         self.recent_task = None;
+        self.recent = RecentFetch::Idle;
         self.seventv_task = None;
         if let Some(irc) = &self.irc {
             irc.close();
@@ -1854,7 +1984,8 @@ pub fn start(
         let events = irc.events.clone();
         let recent_http = http.clone();
         tab.irc = Some(irc);
-        tab.status = "connecting…".into();
+        tab.connection = ConnectionState::Connecting;
+        tab.reconnected_task = None;
         tab.me = login.as_ref().map(|l| l.to_lowercase());
         // Install the disk-cached third-party emote sets and badges right
         // away, so recent messages render with emotes and emote autocomplete
@@ -2088,42 +2219,11 @@ pub fn start(
                     if let Some(tab) = weak.upgrade() {
                         tab.update(cx, |tab, cx| match ev {
                             IrcEvent::Connected => {
-                                // Clear the status: "connecting…" disappears
-                                // once connected.
-                                tab.status = String::new();
+                                tab.set_connected(cx);
                                 // Prepopulate the transcript with recent
                                 // messages (and catch up after a reconnect).
-                                // Always start a new fetch: one left over from
-                                // the previous connection may predate the drop.
-                                let channel = tab.login.clone();
-                                let http = recent_http.clone();
-                                tab.recent_task = Some(cx.spawn(async move |weak_tab, cx| {
-                                    // Right after a reconnect the network may
-                                    // not be fully back, so retry failures.
-                                    let mut delays = RECENT_RETRY_DELAYS_SECS.iter();
-                                    let lines = loop {
-                                        match crate::recent::fetch(&http, &channel, 800).await {
-                                            Ok(lines) => break lines,
-                                            Err(err) => {
-                                                eprintln!("recent messages #{channel}: {err:#}");
-                                                let Some(&secs) = delays.next() else {
-                                                    return;
-                                                };
-                                                smol::Timer::after(std::time::Duration::from_secs(
-                                                    secs,
-                                                ))
-                                                .await;
-                                            }
-                                        }
-                                    };
-                                    cx.update(|cx| {
-                                        if let Some(tab) = weak_tab.upgrade() {
-                                            tab.update(cx, |tab, cx| {
-                                                tab.merge_recent(&lines, cx);
-                                            });
-                                        }
-                                    });
-                                }));
+                                tab.recent = RecentFetch::Idle;
+                                tab.fetch_recent(recent_http.clone(), cx);
                                 cx.notify();
                             }
                             IrcEvent::SelfState {
@@ -2163,7 +2263,9 @@ pub fn start(
                                 }
                             }
                             IrcEvent::Disconnected(reason) => {
-                                tab.status = format!("disconnected: {reason}, reconnecting…");
+                                tab.dropped = true;
+                                tab.reconnected_task = None;
+                                tab.connection = ConnectionState::Disconnected(reason);
                                 cx.notify();
                             }
                             IrcEvent::Message(msg) => {

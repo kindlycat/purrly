@@ -149,6 +149,27 @@ pub fn begin_emote_pass() {
     REGISTERED_EMOTES.with(|list| list.borrow_mut().clear());
 }
 
+/// Hides the already registered emotes behind an element painted over the
+/// bottom of their lines: the overlay draws above the whole chat body, so it
+/// has to clip them itself. Call while painting the covering element; lines
+/// painted after it (in panels above it) are not affected.
+pub fn cover_emotes(cover: Bounds<Pixels>) {
+    REGISTERED_EMOTES.with(|list| {
+        for emote in list.borrow_mut().iter_mut() {
+            emote.clip = clip_above(emote.clip, cover);
+        }
+    });
+}
+
+/// `clip` cut off at the top of `cover`, if the two overlap.
+fn clip_above(mut clip: Bounds<Pixels>, cover: Bounds<Pixels>) -> Bounds<Pixels> {
+    let overlap = clip.intersect(&cover);
+    if overlap.size.width > Pixels::ZERO && overlap.size.height > Pixels::ZERO {
+        clip.size.height = (cover.top() - clip.top()).max(Pixels::ZERO);
+    }
+    clip
+}
+
 /// Paints every registered emote atom at its current frame and schedules the
 /// next redraw for the view being painted (the emote overlay, an uncached
 /// view above the cached chat body).
@@ -1403,6 +1424,22 @@ mod tests {
 
     fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui_kit::Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn covered_emotes_are_clipped_at_the_cover() {
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            gpui_kit::Bounds::new(
+                gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y)),
+                gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)),
+            )
+        };
+        let list = rect(0.0, 40.0, 300.0, 400.0);
+        let bar = rect(0.0, 414.0, 300.0, 26.0);
+        assert_eq!(super::clip_above(list, bar), rect(0.0, 40.0, 300.0, 374.0));
+        // A list beside the cover keeps its clip.
+        let aside = rect(400.0, 40.0, 300.0, 400.0);
+        assert_eq!(super::clip_above(aside, bar), aside);
     }
 
     #[test]

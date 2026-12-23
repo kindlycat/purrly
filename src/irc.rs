@@ -102,6 +102,8 @@ pub enum IrcCommand {
         text: String,
         reply_to: Option<String>,
     },
+    /// Skip the rest of the reconnect backoff.
+    Reconnect,
     Close,
 }
 
@@ -138,6 +140,11 @@ impl IrcClient {
             text,
             reply_to: Some(reply_to),
         });
+    }
+
+    /// Retries at once if the client is waiting to reconnect.
+    pub fn reconnect(&self) {
+        let _ = self.tx.try_send(IrcCommand::Reconnect);
     }
 
     pub fn close(&self) {
@@ -254,6 +261,7 @@ async fn connection_loop(
                 loop {
                     match cmd_rx.recv().await {
                         Ok(IrcCommand::Close) | Err(_) => return true,
+                        Ok(IrcCommand::Reconnect) => return false,
                         Ok(IrcCommand::Send { .. }) => {}
                     }
                 }
@@ -432,6 +440,8 @@ async fn run_connection(
                 };
                 write_half.write_all(out.as_bytes()).await?;
             }
+            // Already connecting or connected: nothing to skip.
+            Race::Cmd(Ok(IrcCommand::Reconnect)) => {}
             Race::Cmd(_) => {
                 let _ = write_half.close().await;
                 return Ok(SessionEnd::Closed);

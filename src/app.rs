@@ -26,7 +26,9 @@ use gpui_kit::*;
 use crate::autocomplete::{
     CandidatesFn, EmoteImageFn, MentionItem, MentionPickedFn, MentionRowFn, NickDelegate,
 };
-use crate::chat::{self, ChatTab, ChatTabEvent, Fragment, ReplyTarget};
+use crate::chat::{
+    self, ChatTab, ChatTabEvent, ConnectionState, Fragment, RecentFetch, ReplyTarget,
+};
 use crate::config::{self, Config};
 use crate::oauth::{self, PendingAuth};
 
@@ -79,7 +81,8 @@ pub struct App {
     /// Bounds of the message box in window coordinates, measured each frame;
     /// the autocomplete popup is positioned against them.
     input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
-    auth_message: Option<String>,
+    /// Sign-in progress or trouble, shown in the status bar.
+    auth_notice: Option<AuthNotice>,
     pending_auth: Option<PendingAuth>,
     /// Set on a title-bar press until the pointer moves: dragging the tab bar
     /// background moves the window.
@@ -124,9 +127,11 @@ pub struct App {
     /// not saved, so a clamped or in-between position does not overwrite the
     /// preset.
     ignore_bounds_until: Option<std::time::Instant>,
-    /// Number of image uploads in flight (shown in the composer status).
-    uploads_in_flight: usize,
-    /// Last upload error, shown in the composer status until dismissed.
+    /// Image uploads in flight, by id (shown in the status bar). Dropping a
+    /// task cancels its upload.
+    uploads: Vec<(u64, Task<()>)>,
+    next_upload_id: u64,
+    /// Last upload error, shown in the status bar until dismissed.
     upload_error: Option<String>,
     /// Handle of this chat window (the action handlers in `App::new` have no
     /// `Window` of their own and look it up through this).
@@ -894,7 +899,7 @@ impl App {
             message_input,
             nick_list,
             input_bounds: Rc::new(std::cell::Cell::new(Bounds::default())),
-            auth_message: None,
+            auth_notice: None,
             pending_auth: None,
             titlebar_should_move: false,
             side_tab_drag: None,
@@ -913,7 +918,8 @@ impl App {
             pending_window: None,
             window_save_task: None,
             ignore_bounds_until: None,
-            uploads_in_flight: 0,
+            uploads: Vec::new(),
+            next_upload_id: 0,
             upload_error: None,
             account_popover_open: false,
             always_on_top: false,
@@ -1844,13 +1850,13 @@ impl App {
                 // automatically — drop the dead credentials and ask the user
                 // to sign in again.
                 if this.force_refresh_tokens() {
-                    this.auth_message = None;
+                    this.auth_notice = None;
                     this.reconnect_tabs(cx);
                 } else if this.config.tokens.is_some() {
                     this.config.tokens = None;
                     this.config.save();
                     crate::preview::set_helix_auth(oauth::CLIENT_ID, None);
-                    this.auth_message = Some("Session expired — sign in again".into());
+                    this.auth_notice = Some(AuthNotice::SessionExpired);
                     this.stop_eventsub(cx);
                     this.clear_account_emotes(cx);
                     this.reconnect_tabs(cx);
@@ -1918,7 +1924,8 @@ impl App {
                         } else if this.config.tokens.is_some() {
                             // Expired and unrefreshable: prompt to sign in
                             // again rather than silently failing in chat.
-                            this.auth_message = Some("Session expired — sign in again".into());
+                            this.auth_notice = Some(AuthNotice::SessionExpired);
+                            this.changed(cx);
                         }
                         let http = http.clone();
                         chat::start(
@@ -2036,22 +2043,23 @@ impl App {
             self.changed(cx);
             return;
         }
-        self.uploads_in_flight += 1;
+        let id = self.next_upload_id;
+        self.next_upload_id += 1;
         self.upload_error = None;
-        self.changed(cx);
         let weak = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
+        let task = cx.spawn(async move |_, cx| {
             let result = smol::unblock(move || crate::upload::upload_file(&path)).await;
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
-                        this.uploads_in_flight = this.uploads_in_flight.saturating_sub(1);
+                        this.uploads.retain(|(upload, _)| *upload != id);
                         this.finish_upload(result, cx);
                     });
                 }
             });
-        })
-        .detach();
+        });
+        self.uploads.push((id, task));
+        self.changed(cx);
     }
 
     /// Uploads raw image bytes (e.g. from the clipboard).
@@ -2064,23 +2072,24 @@ impl App {
         let ext = format.extension();
         let name = format!("image.{ext}");
         let mime = format.mime_type();
-        self.uploads_in_flight += 1;
+        let id = self.next_upload_id;
+        self.next_upload_id += 1;
         self.upload_error = None;
-        self.changed(cx);
         let weak = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
+        let task = cx.spawn(async move |_, cx| {
             let result =
                 smol::unblock(move || crate::upload::upload_bytes(bytes, &name, mime)).await;
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
-                        this.uploads_in_flight = this.uploads_in_flight.saturating_sub(1);
+                        this.uploads.retain(|(upload, _)| *upload != id);
                         this.finish_upload(result, cx);
                     });
                 }
             });
-        })
-        .detach();
+        });
+        self.uploads.push((id, task));
+        self.changed(cx);
     }
 
     /// Called on the main thread when an upload finishes: appends the link to
@@ -2129,50 +2138,54 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
-        self.send_text(&text, cx);
-        self.message_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        // A message that could not be sent stays in the box.
+        if self.send_text(&text, cx) {
+            self.message_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
     }
 
     /// Sends `text` in the active tab as the signed-in user (as a reply when
     /// a reply target is set). Twitch echoes the message back over IRC (with
     /// its real id and tags), which is what adds it to the transcript.
-    fn send_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    /// Returns `false` when the connection is down and nothing was sent.
+    fn send_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         // A `:shortcode:` still in the text (e.g. typed just before Enter,
         // before the deferred tokenizer ran) goes out as the unicode symbol.
         let replaced = crate::emoji::replace_shortcodes(text, crate::config::settings().emoji_tone);
         let text = replaced.as_str();
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return;
+            return true;
         }
         let Some(tab) = self.tabs.get(self.active).cloned() else {
-            return;
+            return true;
         };
         // A `/command` is handled here (Twitch's IRC server no longer
         // accepts chat commands over PRIVMSG: it answers "Unrecognized
         // command"). Moderation commands go through the Helix API; `/me` is
         // still sent as a chat message.
         if let Some(command) = crate::command::parse_command(trimmed) {
-            tab.update(cx, |tab, cx| {
-                tab.reply_target = None;
-                cx.notify();
-            });
-            self.run_chat_command(command, tab, cx);
-            return;
-        }
-        let target = tab.read(cx).reply_target.clone();
-        match target {
-            Some(target) => {
+            let sent = self.run_chat_command(command, tab.clone(), cx);
+            if sent {
                 tab.update(cx, |tab, cx| {
-                    tab.send_reply(text, &target.id);
                     tab.reply_target = None;
                     cx.notify();
                 });
             }
-            None => {
-                tab.update(cx, |tab, _| tab.send(text));
-            }
+            return sent;
+        }
+        let target = tab.read(cx).reply_target.clone();
+        match target {
+            Some(target) => tab.update(cx, |tab, cx| {
+                let sent = tab.send_reply(text, &target.id, cx);
+                if sent {
+                    tab.reply_target = None;
+                    cx.notify();
+                }
+                sent
+            }),
+            None => tab.update(cx, |tab, cx| tab.send(text, cx)),
         }
     }
 
@@ -2184,7 +2197,7 @@ impl App {
         command: crate::command::ChatCommand,
         tab: Entity<ChatTab>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         use crate::command::ChatCommand;
         let notice = |tab: &Entity<ChatTab>, text: String, cx: &mut Context<Self>| {
             tab.update(cx, |tab, cx| tab.add_notice(text, cx));
@@ -2195,7 +2208,7 @@ impl App {
             }
             ChatCommand::Me(text) => {
                 // Twitch turns `/me` into a CTCP ACTION and echoes it back.
-                tab.update(cx, |tab, _| tab.send(&format!("/me {text}")));
+                return tab.update(cx, |tab, cx| tab.send(&format!("/me {text}"), cx));
             }
             ChatCommand::Pasta { query } => {
                 if query.trim().is_empty() {
@@ -2211,7 +2224,7 @@ impl App {
                 let Some(helix) = self.helix_authed() else {
                     notice(&tab, "You must be signed in to delete messages.".into(), cx);
                     self.changed(cx);
-                    return;
+                    return true;
                 };
                 let broadcaster_id = tab.read(cx).broadcaster_id.clone();
                 let tab = tab.clone();
@@ -2260,7 +2273,7 @@ impl App {
                 let Some(helix) = self.helix_authed() else {
                     notice(&tab, "You must be signed in to unban users.".into(), cx);
                     self.changed(cx);
-                    return;
+                    return true;
                 };
                 let broadcaster_id = tab.read(cx).broadcaster_id.clone();
                 let weak = cx.weak_entity();
@@ -2299,6 +2312,7 @@ impl App {
             }
         }
         self.changed(cx);
+        true
     }
 
     /// Runs `/ban` (duration `None`) or `/timeout` (`Some(secs)`) for `user`
@@ -2388,7 +2402,7 @@ impl App {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
         // Sends as a plain message, not as a reply.
         if let Some(tab) = self.tabs.get(self.active).cloned() {
-            tab.update(cx, |tab, _| tab.send(&text));
+            tab.update(cx, |tab, cx| tab.send(&text, cx));
         }
         self.changed(cx);
     }
@@ -2863,7 +2877,7 @@ impl App {
         // echoed message) fall back to the IRC chat command.
         if matches!(action, ModAction::Timeout(_) | ModAction::Ban) && popup.user_id.is_empty() {
             let command = moderation_command(action, &popup);
-            tab.update(cx, |tab, _| tab.send(&command));
+            tab.update(cx, |tab, cx| tab.send(&command, cx));
             self.changed(cx);
             return;
         }
@@ -2874,7 +2888,7 @@ impl App {
         let Some(helix) = helix else {
             if !local_id {
                 let command = moderation_command(action, &popup);
-                tab.update(cx, |tab, _| tab.send(&command));
+                tab.update(cx, |tab, cx| tab.send(&command, cx));
             }
             self.changed(cx);
             return;
@@ -3006,7 +3020,7 @@ impl App {
         self.config.login = None;
         self.config.display_name = None;
         self.config.save();
-        self.auth_message = None;
+        self.auth_notice = None;
         self.pending_auth = None;
         self.follows = FollowsState {
             generation: self.follows.generation + 1,
@@ -3027,7 +3041,7 @@ impl App {
         let verifier = pending.verifier.clone();
         let client_id = pending.client_id.clone();
         self.pending_auth = Some(pending);
-        self.auth_message = Some("Waiting for browser authorization…".into());
+        self.auth_notice = Some(AuthNotice::Waiting);
         cx.open_url(&url);
 
         let http = self.http.clone();
@@ -3067,7 +3081,7 @@ impl App {
                                     this.config.display_name = Some(user.display_name);
                                 }
                                 this.config.save();
-                                this.auth_message = None;
+                                this.auth_notice = None;
                                 this.pending_auth = None;
                                 // Reconnect open tabs with the new credentials
                                 // so sending works without reopening them.
@@ -3081,7 +3095,9 @@ impl App {
                                 this.reload_account_emotes(cx);
                             }
                             Err(e) => {
-                                this.auth_message = Some(format!("Auth failed: {e}"));
+                                // Nothing is listening for that browser tab any more.
+                                this.pending_auth = None;
+                                this.auth_notice = Some(AuthNotice::Failed(e.to_string()));
                             }
                         }
                         this.changed(cx);
@@ -3825,6 +3841,20 @@ impl App {
                 .into_any_element()
         };
 
+        // With no channel open there is no chat to hold the status bar, but
+        // signing in still has to report there.
+        let body = match &self.auth_notice {
+            Some(notice) if self.tabs.is_empty() => {
+                let rows = vec![auth_status_row(notice)];
+                v_flex()
+                    .size_full()
+                    .child(div().flex_1().min_h_0().child(body))
+                    .children(render_status_bar(rows, colors, cx))
+                    .into_any_element()
+            }
+            _ => body,
+        };
+
         let content: AnyElement = match side {
             // Tabs on a side: a slim title bar on top (traffic lights, drag
             // area, app controls), then the vertical tab strip beside the
@@ -4532,33 +4562,12 @@ impl App {
         WINDOW_CAPTION_INSET.with(|inset| inset.get())
     }
 
-    /// Renders the trailing controls of the title bar: auth notices, the
+    /// Renders the trailing controls of the title bar: the
     /// account menu, the mentions archive toggle and the add-channel button.
     pub fn render_title_suffix(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
         h_flex()
             .items_center()
             .gap_1()
-            .when_some(self.auth_message.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(msg),
-                )
-            })
-            .when(self.pending_auth.is_some(), |el| {
-                el.child(
-                    Button::new("open-auth-again")
-                        .xsmall()
-                        .label("Reopen browser")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(p) = &this.pending_auth {
-                                cx.open_url(&p.authorize_url());
-                            }
-                        })),
-                )
-            })
             .child(self.render_account_menu(cx))
             .child(self.render_follows_menu(cx))
             .child(
@@ -5434,8 +5443,10 @@ impl App {
                 message_input: self.message_input.clone(),
                 nick_list: self.nick_list.clone(),
                 authorized,
-                uploads_in_flight: self.uploads_in_flight,
+                uploads_in_flight: self.uploads.len(),
                 upload_error: self.upload_error.clone(),
+                auth_notice: self.auth_notice.clone(),
+                http: self.http.clone(),
                 input_bounds: self.input_bounds.clone(),
                 autocomplete_visible,
             },
@@ -5913,6 +5924,9 @@ struct ChatRenderArgs {
     authorized: bool,
     uploads_in_flight: usize,
     upload_error: Option<String>,
+    auth_notice: Option<AuthNotice>,
+    /// For retrying the recent messages from the status bar.
+    http: Arc<dyn HttpClient>,
     /// Bounds of the message box (measured each frame).
     input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// Whether the autocomplete popup is showing for the message box.
@@ -6019,20 +6033,52 @@ fn render_chat(
     cx: &mut Context<App>,
 ) -> impl IntoElement {
     let colors = cx.theme().colors;
-    let (status, reply_target) = {
-        let t = args.tab.read(cx);
-        (t.status.clone(), t.reply_target.clone())
-    };
+    let reply_target = args.tab.read(cx).reply_target.clone();
     let handlers = ChatHandlers::new(args.tab.clone(), cx);
     let styles = ChatRowStyles::new(colors);
+
+    let status_rows = chat_status_rows(&args, cx);
+    let status_height = STATUS_ROW_HEIGHT * status_rows.len() as f32;
+    let status_bar = render_status_bar(status_rows, colors, cx);
 
     v_flex()
         .size_full()
         .relative()
-        .when(!status.is_empty(), |el| {
-            el.child(render_chat_status(&status, colors))
-        })
-        .child(render_message_list(&args, &handlers, styles, window, cx))
+        .child(
+            // The status bar floats over the end of the transcript, so that
+            // showing and hiding it does not move the messages.
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .child(render_message_list(
+                    &args,
+                    &handlers,
+                    styles,
+                    status_height,
+                    window,
+                    cx,
+                ))
+                .children(status_bar.map(|bar| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .occlude()
+                        .child(bar)
+                        // Painted after the transcript, so its emotes are
+                        // registered by now.
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                |bounds, (), _, _| crate::chatline::cover_emotes(bounds),
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                })),
+        )
         .child(render_composer(&args, reply_target, colors, window, cx))
 }
 
@@ -6063,17 +6109,244 @@ impl App {
     }
 }
 
-fn render_chat_status(status: &str, colors: gpui_kit::component::theme::ThemeColor) -> AnyElement {
+/// Height of one row of the status bar.
+const STATUS_ROW_HEIGHT: f32 = 26.0;
+
+/// Sign-in progress or trouble.
+#[derive(Clone)]
+enum AuthNotice {
+    /// The browser is open; waiting for the authorization.
+    Waiting,
+    SessionExpired,
+    Failed(String),
+}
+
+#[derive(Clone, Copy)]
+enum Severity {
+    Progress,
+    Warning,
+    Success,
+    Error,
+}
+
+/// A button at the end of a status row.
+#[derive(Clone)]
+enum StatusAction {
+    Reconnect(Entity<ChatTab>),
+    DismissUnsent(Entity<ChatTab>),
+    RetryRecent(Entity<ChatTab>, Arc<dyn HttpClient>),
+    DismissRecent(Entity<ChatTab>),
+    SignIn,
+    ReopenBrowser,
+    DismissAuth,
+    CancelUploads,
+    DismissUploadError,
+}
+
+struct StatusRow {
+    severity: Severity,
+    text: String,
+    actions: Vec<StatusAction>,
+}
+
+impl StatusRow {
+    fn new(severity: Severity, text: impl Into<String>, actions: Vec<StatusAction>) -> Self {
+        Self {
+            severity,
+            text: text.into(),
+            actions,
+        }
+    }
+}
+
+fn auth_status_row(notice: &AuthNotice) -> StatusRow {
+    use StatusAction::{DismissAuth, ReopenBrowser, SignIn};
+    match notice {
+        AuthNotice::Waiting => StatusRow::new(
+            Severity::Progress,
+            "Waiting for browser authorization…",
+            vec![ReopenBrowser],
+        ),
+        AuthNotice::SessionExpired => StatusRow::new(
+            Severity::Warning,
+            "Session expired — sign in again",
+            vec![SignIn, DismissAuth],
+        ),
+        AuthNotice::Failed(err) => StatusRow::new(
+            Severity::Error,
+            format!("Auth failed: {err}"),
+            vec![SignIn, DismissAuth],
+        ),
+    }
+}
+
+/// Sign-in, connection, sending and upload states, between the transcript and
+/// the composer.
+fn chat_status_rows(args: &ChatRenderArgs, cx: &gpui_kit::App) -> Vec<StatusRow> {
+    let tab = &args.tab;
+    let t = tab.read(cx);
+    let mut rows = Vec::new();
+    rows.extend(args.auth_notice.as_ref().map(auth_status_row));
+    match &t.connection {
+        ConnectionState::Connected => {}
+        ConnectionState::Connecting => {
+            rows.push(StatusRow::new(Severity::Progress, "Connecting…", vec![]));
+        }
+        ConnectionState::Reconnected => {
+            rows.push(StatusRow::new(Severity::Success, "Reconnected", vec![]));
+        }
+        ConnectionState::Disconnected(reason) => rows.push(StatusRow::new(
+            Severity::Warning,
+            format!("Disconnected: {reason}. Reconnecting…"),
+            vec![StatusAction::Reconnect(tab.clone())],
+        )),
+    }
+    if t.unsent {
+        rows.push(StatusRow::new(
+            Severity::Error,
+            "Not connected, message not sent",
+            vec![StatusAction::DismissUnsent(tab.clone())],
+        ));
+    }
+    match t.recent {
+        RecentFetch::Idle => {}
+        RecentFetch::Retrying => rows.push(StatusRow::new(
+            Severity::Progress,
+            "Loading recent messages…",
+            vec![],
+        )),
+        RecentFetch::Failed => rows.push(StatusRow::new(
+            Severity::Warning,
+            "Couldn't load recent messages",
+            vec![
+                StatusAction::RetryRecent(tab.clone(), args.http.clone()),
+                StatusAction::DismissRecent(tab.clone()),
+            ],
+        )),
+    }
+    if args.uploads_in_flight > 0 {
+        let plural = if args.uploads_in_flight > 1 { "s" } else { "" };
+        rows.push(StatusRow::new(
+            Severity::Progress,
+            format!("Uploading image{plural}…"),
+            vec![StatusAction::CancelUploads],
+        ));
+    }
+    if let Some(err) = args.upload_error.clone() {
+        rows.push(StatusRow::new(
+            Severity::Error,
+            err,
+            vec![StatusAction::DismissUploadError],
+        ));
+    }
+    rows
+}
+
+/// Returns `None` when there is nothing to report.
+fn render_status_bar(
+    rows: Vec<StatusRow>,
+    colors: gpui_kit::component::theme::ThemeColor,
+    cx: &mut Context<App>,
+) -> Option<AnyElement> {
+    if rows.is_empty() {
+        return None;
+    }
+    let rows: Vec<AnyElement> = rows
+        .into_iter()
+        .map(|row| render_status_row(row, colors, cx))
+        .collect();
+    Some(v_flex().children(rows).into_any_element())
+}
+
+fn render_status_row(
+    row: StatusRow,
+    colors: gpui_kit::component::theme::ThemeColor,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let accent = match row.severity {
+        Severity::Progress => colors.muted_foreground,
+        Severity::Warning => colors.warning,
+        Severity::Success => colors.success,
+        Severity::Error => colors.danger,
+    };
+    // Opaque, as the bar covers messages.
+    let background = colors.background.blend(accent.opacity(0.18));
+    let foreground = colors.foreground;
+    let buttons: Vec<AnyElement> = row
+        .actions
+        .into_iter()
+        .map(|action| render_status_button(action, foreground, cx))
+        .collect();
     h_flex()
-        .px_4()
-        .py_1()
+        .h(px(STATUS_ROW_HEIGHT))
+        .px_3()
         .gap_2()
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors.muted_foreground)
-                .child(status.to_string()),
-        )
+        .items_center()
+        .border_t_1()
+        .border_color(accent)
+        .bg(background)
+        .text_xs()
+        .text_color(foreground)
+        .child(div().flex_none().size(px(8.0)).rounded_full().bg(accent))
+        .child(div().flex_1().min_w_0().truncate().child(row.text))
+        .children(buttons)
+        .into_any_element()
+}
+
+fn render_status_button(
+    action: StatusAction,
+    foreground: Hsla,
+    cx: &mut Context<App>,
+) -> AnyElement {
+    let (id, label) = match action {
+        StatusAction::Reconnect(_) => ("status-reconnect", "Reconnect now"),
+        StatusAction::RetryRecent(..) => ("status-retry-recent", "Retry"),
+        StatusAction::SignIn => ("status-sign-in", "Sign in"),
+        StatusAction::ReopenBrowser => ("status-reopen-browser", "Reopen browser"),
+        StatusAction::CancelUploads => ("status-cancel-upload", "Cancel"),
+        StatusAction::DismissUnsent(_) => ("status-dismiss-unsent", "×"),
+        StatusAction::DismissRecent(_) => ("status-dismiss-recent", "×"),
+        StatusAction::DismissAuth => ("status-dismiss-auth", "×"),
+        StatusAction::DismissUploadError => ("status-dismiss-upload", "×"),
+    };
+    div()
+        .id(id)
+        .flex_none()
+        .px_2()
+        .rounded_sm()
+        .border_1()
+        .border_color(foreground.opacity(0.4))
+        .cursor_pointer()
+        .hover(|s| s.bg(foreground.opacity(0.15)))
+        .child(label)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            match &action {
+                StatusAction::Reconnect(tab) => {
+                    tab.update(cx, |tab, cx| tab.reconnect_now(cx));
+                }
+                StatusAction::DismissUnsent(tab) => tab.update(cx, |tab, cx| {
+                    tab.unsent = false;
+                    cx.notify();
+                }),
+                StatusAction::RetryRecent(tab, http) => {
+                    tab.update(cx, |tab, cx| tab.retry_recent(http.clone(), cx));
+                }
+                StatusAction::DismissRecent(tab) => tab.update(cx, |tab, cx| {
+                    tab.recent = RecentFetch::Idle;
+                    cx.notify();
+                }),
+                StatusAction::SignIn => this.start_auth(cx),
+                StatusAction::ReopenBrowser => {
+                    if let Some(pending) = &this.pending_auth {
+                        cx.open_url(&pending.authorize_url());
+                    }
+                }
+                StatusAction::DismissAuth => this.auth_notice = None,
+                StatusAction::CancelUploads => this.uploads.clear(),
+                StatusAction::DismissUploadError => this.upload_error = None,
+            }
+            this.changed(cx);
+        }))
         .into_any_element()
 }
 
@@ -6082,6 +6355,7 @@ fn render_message_list(
     args: &ChatRenderArgs,
     handlers: &ChatHandlers,
     styles: ChatRowStyles,
+    status_height: f32,
     _window: &mut Window,
     cx: &mut Context<App>,
 ) -> impl IntoElement {
@@ -6148,6 +6422,8 @@ fn render_message_list(
             },
         )
         .scrollbar(scrolled_up)
+        // Keep the jump-to-latest button above the status bar.
+        .with_jump_button_style(StyleRefinement::default().mb(px(status_height)))
         // Strip the scroller's row padding so the alternating background
         // can span the full row width (padding is applied per line).
         .with_row_style(
@@ -6162,7 +6438,7 @@ fn render_message_list(
     )
 }
 
-/// The composer: upload banner, reply banner, image drop target and message box.
+/// The composer: reply banner, image drop target and message box.
 fn render_composer(
     args: &ChatRenderArgs,
     reply_target: Option<ReplyTarget>,
@@ -6197,17 +6473,6 @@ fn render_composer(
                 }
             }
         })
-        .when(
-            args.uploads_in_flight > 0 || args.upload_error.is_some(),
-            |el| {
-                el.child(render_upload_banner(
-                    args.uploads_in_flight,
-                    args.upload_error.clone(),
-                    colors,
-                    cx,
-                ))
-            },
-        )
         .when_some(reply_target, |el, target| {
             el.child(render_reply_banner(target, colors, cx))
         })
@@ -6217,56 +6482,6 @@ fn render_composer(
                 .gap_2()
                 .child(render_message_box(args, window, cx)),
         )
-}
-
-fn render_upload_banner(
-    uploads_in_flight: usize,
-    upload_error: Option<String>,
-    colors: gpui_kit::component::theme::ThemeColor,
-    cx: &mut Context<App>,
-) -> AnyElement {
-    h_flex()
-        .px_3()
-        .pt_2()
-        .gap_2()
-        .items_center()
-        .when(uploads_in_flight > 0, |el| {
-            el.child(
-                div()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(format!(
-                        "Uploading image{}…",
-                        if uploads_in_flight > 1 { "s" } else { "" }
-                    )),
-            )
-        })
-        .when_some(upload_error, |el, err| {
-            el.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(gpui_kit::hsla(0.0, 0.8, 0.5, 1.0))
-                    .child(err),
-            )
-            .child(
-                div()
-                    .id("dismiss-upload-error")
-                    .px_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_color(colors.muted_foreground)
-                    .hover(|s| s.bg(colors.border))
-                    .child("×")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.upload_error = None;
-                        this.changed(cx);
-                    })),
-            )
-        })
-        .into_any_element()
 }
 
 fn render_reply_banner(

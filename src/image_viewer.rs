@@ -49,7 +49,13 @@ pub fn open(url: &str, cx: &mut App) {
         cx.spawn(async move |cx| {
             if let Ok((window, _)) = result.await {
                 cx.update(|cx| {
-                    let _ = window.update(cx, |_, window, _| window.activate_window());
+                    let on_top = crate::config::settings().always_on_top;
+                    let _ = window.update(cx, |_, window, _| {
+                        if on_top {
+                            crate::app::set_window_always_on_top(window, true);
+                        }
+                        window.activate_window();
+                    });
                 });
             }
         })

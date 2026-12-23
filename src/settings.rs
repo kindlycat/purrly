@@ -203,8 +203,18 @@ pub fn open(cx: &mut App) {
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| SettingsWindow::new(window, cx, mention, own))
     });
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         if let Ok((handle, _)) = task.await {
+            // Follow the main window's pin state so the settings window is
+            // not buried under a pinned chat window.
+            cx.update(|cx| {
+                let on_top = config::settings().always_on_top;
+                let _ = handle.update(cx, |_, window, _| {
+                    if on_top {
+                        crate::app::set_window_always_on_top(window, true);
+                    }
+                });
+            });
             SETTINGS_WINDOW.with(|w| *w.borrow_mut() = Some(handle));
         }
     })

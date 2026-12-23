@@ -40,6 +40,9 @@ pub struct Settings {
     pub highlight_own: bool,
     #[serde(default = "default_own_color")]
     pub own_color: String,
+    /// Whether the window floats above all other windows (title bar pin).
+    #[serde(default)]
+    pub always_on_top: bool,
     /// Show image previews below messages.
     #[serde(default = "default_true")]
     pub preview_images: bool,
@@ -290,6 +293,7 @@ impl Default for Settings {
             mention_color: default_mention_color(),
             highlight_own: default_highlight_own(),
             own_color: default_own_color(),
+            always_on_top: false,
             preview_images: true,
             preview_clips: true,
             scrollback_lines: default_scrollback(),

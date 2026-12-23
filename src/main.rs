@@ -72,7 +72,9 @@ gpui_kit::assets::icon_assets!(
         Cog,
         MessageSquare,
         Keyboard,
-        SwatchBook
+        SwatchBook,
+        Pin,
+        PinOff
     ]
 );
 

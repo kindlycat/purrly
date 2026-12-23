@@ -206,6 +206,11 @@ pub type OnToneFn = std::rc::Rc<dyn Fn(u8, &mut Window, &mut App)>;
 
 /// Height of the panel's scroll viewport, in pixels.
 const SCROLL_HEIGHT: f32 = 280.0;
+/// Height of the emoji tab's scroll viewport: it has the skin-tone row above
+/// the grid (under the search field), so the viewport is shortened by the row
+/// height plus the panel's `gap_1` (4px) and the row's `pt_1` (4px) to keep
+/// the panel the same total height as the other tabs.
+const EMOJI_SCROLL_HEIGHT: f32 = SCROLL_HEIGHT - 26.0 - 8.0;
 /// Panel width (the popover is `w(px(340.0))`).
 const PANEL_WIDTH: f32 = 340.0;
 /// Space between the panel edge and the scroll viewport (`p_2` = 8px), and
@@ -292,13 +297,13 @@ struct VisibleRows {
     bottom_space: f32,
 }
 
-fn visible_rows(scroll: &ScrollHandle, rows: &[GridRow]) -> VisibleRows {
+fn visible_rows(scroll: &ScrollHandle, rows: &[GridRow], fallback_h: f32) -> VisibleRows {
     let viewport = scroll.bounds();
     let laid_out = viewport.size.height > px(0.0);
     let viewport_h = if laid_out {
         viewport.size.height.as_f32()
     } else {
-        SCROLL_HEIGHT
+        fallback_h
     };
     // The scrolled distance from the top (GPUI stores the offset as a negative
     // translation).
@@ -523,7 +528,7 @@ pub fn render_panel(
             h_flex()
                 .gap_1()
                 .items_center()
-                .pb_1()
+                .pt_1()
                 .children((0u8..=5).map(|tone| {
                     let on_tone = on_tone.cloned();
                     // The neutral option (0) shows the base hand (yellow),
@@ -557,9 +562,14 @@ pub fn render_panel(
         None
     };
 
+    let scroll_height = if tab == EmoteTab::Emoji {
+        EMOJI_SCROLL_HEIGHT
+    } else {
+        SCROLL_HEIGHT
+    };
     let cols = grid_columns(scroll);
     let rows = grid_rows(items, cols);
-    let visible = visible_rows(scroll, &rows);
+    let visible = visible_rows(scroll, &rows, scroll_height);
 
     // Builds one grid cell (an emote image, or the name until it is loaded,
     // or an emoji glyph).
@@ -739,8 +749,8 @@ pub fn render_panel(
             on_close(window, cx);
         })
         .child(tabs)
-        .children(tone_row)
         .child(Input::new(search_input).small().cleanable(true))
+        .children(tone_row)
         .child(
             div()
                 .on_children_prepainted(move |_, window, cx| {
@@ -750,7 +760,7 @@ pub fn render_panel(
                 })
                 .id("emote-panel-scroll")
                 .w_full()
-                .h(px(SCROLL_HEIGHT))
+                .h(px(scroll_height))
                 .overflow_y_scroll()
                 .track_scroll(scroll)
                 // The painted grid depends on the scroll position (only the

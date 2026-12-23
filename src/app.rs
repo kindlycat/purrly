@@ -6087,6 +6087,9 @@ fn render_message_list(
 ) -> impl IntoElement {
     let settings = config::settings();
     let scroller = args.tab.read(cx).scroller.clone();
+    // The scrollbar shows itself on any change of scroll position, so it is
+    // only present while scrolled up: following new messages would flash it.
+    let scrolled_up = scroller.read(cx).is_scrolled_up();
     let rows = args.snapshot.rows.clone();
     let user_colors = args.snapshot.user_colors.clone();
     let hovered_row = args.hovered_row;
@@ -6144,8 +6147,7 @@ fn render_message_list(
                 }
             },
         )
-        // No scrollbar on the chat transcript.
-        .scrollbar(false)
+        .scrollbar(scrolled_up)
         // Strip the scroller's row padding so the alternating background
         // can span the full row width (padding is applied per line).
         .with_row_style(

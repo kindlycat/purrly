@@ -7,12 +7,25 @@ use serde::{Deserialize, Serialize};
 use crate::oauth::Tokens;
 
 /// Saved window position and size, in logical pixels (top-left origin).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowGeometry {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// UUID of the monitor the window was on (`None` in older configs).
+    #[serde(default)]
+    pub display: Option<String>,
+}
+
+/// A named set of settings and window geometry the user can switch between.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Preset {
+    pub name: String,
+    #[serde(default)]
+    pub settings: Settings,
+    #[serde(default)]
+    pub window: Option<WindowGeometry>,
 }
 
 /// User-adjustable appearance and behaviour settings (the settings window).
@@ -67,6 +80,12 @@ pub struct Settings {
     /// Shortcut that toggles the window's always-on-top pin.
     #[serde(default = "default_pin_shortcut")]
     pub shortcut_pin: String,
+    /// Shortcut that switches to the next settings preset.
+    #[serde(default = "default_next_preset_shortcut")]
+    pub shortcut_next_preset: String,
+    /// Shortcut that switches to the previous settings preset.
+    #[serde(default = "default_previous_preset_shortcut")]
+    pub shortcut_previous_preset: String,
     /// Modifier prefix for switching to tab N: `<prefix>-1` .. `<prefix>-9`.
     #[serde(default = "default_tab_shortcut")]
     pub shortcut_tab: String,
@@ -273,6 +292,12 @@ fn default_resync_shortcut() -> String {
 fn default_pin_shortcut() -> String {
     "secondary-p".to_string()
 }
+fn default_next_preset_shortcut() -> String {
+    "ctrl-]".to_string()
+}
+fn default_previous_preset_shortcut() -> String {
+    "ctrl-[".to_string()
+}
 fn default_tab_shortcut() -> String {
     "secondary".to_string()
 }
@@ -318,6 +343,8 @@ impl Default for Settings {
             shortcut_open_stream: default_open_stream_shortcut(),
             shortcut_resync: default_resync_shortcut(),
             shortcut_pin: default_pin_shortcut(),
+            shortcut_next_preset: default_next_preset_shortcut(),
+            shortcut_previous_preset: default_previous_preset_shortcut(),
             shortcut_tab: default_tab_shortcut(),
             pause_scroll_modifier: default_pause_scroll_modifier(),
             mention_username_colors: true,
@@ -337,6 +364,26 @@ impl Default for Settings {
             animate_when_focused: true,
             allow_duplicate_messages: true,
         }
+    }
+}
+
+impl Settings {
+    /// These settings with the app-wide fields, which presets do not switch
+    /// (shortcuts, proxy, update channel), taken from `current`.
+    fn with_globals_from(mut self, current: &Settings) -> Self {
+        self.shortcut_reply = current.shortcut_reply.clone();
+        self.shortcut_mentions = current.shortcut_mentions.clone();
+        self.shortcut_open_stream = current.shortcut_open_stream.clone();
+        self.shortcut_resync = current.shortcut_resync.clone();
+        self.shortcut_pin = current.shortcut_pin.clone();
+        self.shortcut_next_preset = current.shortcut_next_preset.clone();
+        self.shortcut_previous_preset = current.shortcut_previous_preset.clone();
+        self.shortcut_tab = current.shortcut_tab.clone();
+        self.pause_scroll_modifier = current.pause_scroll_modifier.clone();
+        self.proxy_enabled = current.proxy_enabled;
+        self.proxy_url = current.proxy_url.clone();
+        self.beta_updates = current.beta_updates;
+        self
     }
 }
 
@@ -441,6 +488,13 @@ pub struct Config {
     /// hourly check across restarts.
     #[serde(default)]
     pub last_update_check: Option<u64>,
+    /// The user's presets. `settings` and `window` above are the live state
+    /// of the active one; its stored copy is only refreshed on switching away.
+    #[serde(default)]
+    pub presets: Vec<Preset>,
+    /// Index of the preset in use.
+    #[serde(default)]
+    pub active_preset: usize,
 }
 
 /// Per-user application data directory: `~/Library/Application Support` on
@@ -553,6 +607,118 @@ impl Config {
         if !prefix_ok(&config.settings.shortcut_tab) {
             config.settings.shortcut_tab = default_tab_shortcut();
         }
+        config.ensure_preset();
+        config
+    }
+
+    /// Guarantees there is at least one preset (older configs have none) and
+    /// that `active_preset` points at one.
+    fn ensure_preset(&mut self) {
+        if self.presets.is_empty() {
+            self.presets.push(Preset {
+                name: "Preset 1".into(),
+                settings: self.settings.clone(),
+                window: self.window.clone(),
+            });
+        }
+        self.active_preset = self.active_preset.min(self.presets.len() - 1);
+    }
+
+    /// Copies the live settings and window into the active preset.
+    fn store_active_preset(&mut self) {
+        if let Some(preset) = self.presets.get_mut(self.active_preset) {
+            preset.settings = self.settings.clone();
+            preset.window = self.window.clone();
+        }
+    }
+
+    /// Makes preset `index` the live one. A preset without saved geometry
+    /// keeps the window where it is.
+    fn load_preset(&mut self, index: usize) {
+        let preset = self.presets[index].clone();
+        self.settings = preset.settings.with_globals_from(&self.settings);
+        if preset.window.is_some() {
+            self.window = preset.window;
+        }
+        self.active_preset = index;
+    }
+
+    /// Adds a copy of the current settings and window as a new preset and
+    /// switches to it.
+    pub fn add_preset(&mut self) {
+        self.ensure_preset();
+        self.store_active_preset();
+        let name = (1..)
+            .map(|n| format!("Preset {n}"))
+            .find(|name| self.presets.iter().all(|p| &p.name != name))
+            .expect("unbounded range");
+        self.presets.push(Preset {
+            name,
+            settings: self.settings.clone(),
+            window: self.window.clone(),
+        });
+        self.active_preset = self.presets.len() - 1;
+    }
+
+    pub fn switch_preset(&mut self, index: usize) {
+        if index != self.active_preset && index < self.presets.len() {
+            self.store_active_preset();
+            self.load_preset(index);
+        }
+    }
+
+    /// Switches to the following preset, wrapping around.
+    pub fn next_preset(&mut self) {
+        if !self.presets.is_empty() {
+            self.switch_preset((self.active_preset + 1) % self.presets.len());
+        }
+    }
+
+    /// Switches to the preceding preset, wrapping around.
+    pub fn previous_preset(&mut self) {
+        let count = self.presets.len();
+        if count > 0 {
+            self.switch_preset((self.active_preset + count - 1) % count);
+        }
+    }
+
+    /// Deletes a preset (never the last one). Deleting the active preset
+    /// switches to its neighbour.
+    pub fn delete_preset(&mut self, index: usize) {
+        if self.presets.len() <= 1 || index >= self.presets.len() {
+            return;
+        }
+        if index == self.active_preset {
+            let neighbour = if index + 1 < self.presets.len() {
+                index + 1
+            } else {
+                index - 1
+            };
+            self.load_preset(neighbour);
+        }
+        self.presets.remove(index);
+        if self.active_preset > index {
+            self.active_preset -= 1;
+        }
+    }
+
+    pub fn rename_preset(&mut self, index: usize, name: &str) {
+        let name = name.trim();
+        if let Some(preset) = self.presets.get_mut(index)
+            && !name.is_empty()
+        {
+            preset.name = name.to_string();
+        }
+    }
+
+    /// Applies a preset operation to the config file and publishes the
+    /// resulting settings. Presets are only ever written through here.
+    pub fn update_presets(f: impl FnOnce(&mut Config)) -> Self {
+        let mut config = Self::read_file();
+        config.settings = settings();
+        f(&mut config);
+        set_settings(config.settings.clone());
+        config.write_to(&config_path());
         config
     }
 
@@ -562,15 +728,13 @@ impl Config {
 
     /// [`save`] against an explicit config path (used by tests).
     fn save_to(&self, path: &std::path::Path) {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         // A long-lived `Config` (the chat window's) is a snapshot from
         // startup, but several fields are written straight to the file by
         // other owners: the settings window (and the side-tab drag) own
         // `settings`, the background updater owns `last_update_check`, the
         // update notification owns `ignored_update`, the chat tabs own
-        // `channel_ids`, and the background token refresh owns `tokens`.
+        // `channel_ids`, preset operations own `presets` and `active_preset`,
+        // and the background token refresh owns `tokens`.
         // Re-read the file and keep the newer value of each so a stale save
         // does not undo those changes.
         let on_disk = Self::read_from(path);
@@ -582,7 +746,18 @@ impl Config {
             config.channel_ids.entry(login).or_insert(id);
         }
         config.tokens = Self::newer_tokens(self.tokens.as_ref(), on_disk.tokens.as_ref());
-        if let Ok(json) = serde_json::to_vec_pretty(&config) {
+        if !on_disk.presets.is_empty() {
+            config.presets = on_disk.presets;
+            config.active_preset = on_disk.active_preset;
+        }
+        config.write_to(path);
+    }
+
+    fn write_to(&self, path: &std::path::Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
             let _ = std::fs::write(path, json);
         }
     }
@@ -664,6 +839,119 @@ mod tests {
         );
         assert_eq!(saved.login.as_deref(), Some("kindlycat"));
         assert_eq!(saved.display_name.as_deref(), Some("KindlyCat"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn geometry(x: f32) -> WindowGeometry {
+        WindowGeometry {
+            x,
+            y: 0.0,
+            width: 400.0,
+            height: 600.0,
+            display: None,
+        }
+    }
+
+    fn two_presets() -> Config {
+        let mut config = Config {
+            window: Some(geometry(1.0)),
+            ..Default::default()
+        };
+        config.add_preset();
+        config.settings.font_size = 20.0;
+        config.window = Some(geometry(2.0));
+        config
+    }
+
+    #[test]
+    fn old_config_becomes_a_single_preset() {
+        let mut config: Config =
+            serde_json::from_str(r#"{"settings": {"font_size": 18.0}, "active_preset": 7}"#)
+                .unwrap();
+        config.ensure_preset();
+        assert_eq!(config.presets.len(), 1);
+        assert_eq!(config.presets[0].name, "Preset 1");
+        assert_eq!(config.presets[0].settings.font_size, 18.0);
+        assert_eq!(config.active_preset, 0);
+    }
+
+    #[test]
+    fn switching_presets_swaps_settings_and_window() {
+        let mut config = two_presets();
+        config.next_preset();
+        assert_eq!(config.active_preset, 0);
+        assert_eq!(config.settings.font_size, default_font_size());
+        assert_eq!(config.window, Some(geometry(1.0)));
+        config.next_preset();
+        assert_eq!(config.active_preset, 1);
+        assert_eq!(config.settings.font_size, 20.0);
+        assert_eq!(config.window, Some(geometry(2.0)));
+    }
+
+    #[test]
+    fn previous_and_next_preset_go_opposite_ways() {
+        let mut config = two_presets();
+        config.add_preset();
+        config.switch_preset(0);
+        config.previous_preset();
+        assert_eq!(config.active_preset, 2);
+        config.previous_preset();
+        assert_eq!(config.active_preset, 1);
+        config.next_preset();
+        assert_eq!(config.active_preset, 2);
+    }
+
+    #[test]
+    fn global_settings_survive_a_switch() {
+        let mut config = two_presets();
+        config.settings.shortcut_next_preset = "f6".into();
+        config.settings.proxy_enabled = true;
+        config.settings.beta_updates = false;
+        config.switch_preset(0);
+        assert_eq!(config.settings.shortcut_next_preset, "f6");
+        assert!(config.settings.proxy_enabled);
+        assert!(!config.settings.beta_updates);
+    }
+
+    #[test]
+    fn deleting_presets_keeps_a_valid_active_one() {
+        let mut config = two_presets();
+        config.add_preset();
+        // Deleting one before the active preset shifts the index.
+        config.delete_preset(0);
+        assert_eq!(config.active_preset, 1);
+        assert_eq!(config.presets[1].name, "Preset 3");
+        // Deleting the active (last) preset loads its neighbour.
+        config.window = Some(geometry(3.0));
+        config.delete_preset(1);
+        assert_eq!(config.active_preset, 0);
+        assert_eq!(config.window, Some(geometry(2.0)));
+        // The last preset cannot be deleted.
+        config.delete_preset(0);
+        assert_eq!(config.presets.len(), 1);
+    }
+
+    #[test]
+    fn new_and_renamed_presets_get_usable_names() {
+        let mut config = two_presets();
+        config.rename_preset(0, "  Stream  ");
+        config.rename_preset(1, "   ");
+        config.add_preset();
+        let names: Vec<_> = config.presets.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Stream", "Preset 2", "Preset 1"]);
+    }
+
+    #[test]
+    fn stale_save_keeps_presets() {
+        let path = std::env::temp_dir().join(format!("purrly-presets-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut stale = Config::default();
+        stale.ensure_preset();
+        two_presets().write_to(&path);
+        stale.save_to(&path);
+        let saved = Config::read_from(&path);
+        assert_eq!(saved.presets.len(), 2);
+        assert_eq!(saved.active_preset, 1);
         let _ = std::fs::remove_file(&path);
     }
 

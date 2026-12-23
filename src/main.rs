@@ -28,6 +28,7 @@ mod theme;
 mod twitch;
 mod updater;
 mod upload;
+mod window_place;
 
 use gpui_kit::*;
 
@@ -43,7 +44,9 @@ actions!(
         IgnoreTab,
         ReplyMentions,
         ToggleMentions,
-        TogglePin
+        TogglePin,
+        NextPreset,
+        PreviousPreset
     ]
 );
 
@@ -75,7 +78,8 @@ gpui_kit::assets::icon_assets!(
         Keyboard,
         SwatchBook,
         Pin,
-        PinOff
+        PinOff,
+        Trash
     ]
 );
 
@@ -175,28 +179,18 @@ fn main() {
             );
             // Restore the last window position and size, when it is still on
             // a connected display.
-            let saved = config_before_theme.window;
-            let restored = saved.and_then(|g| {
-                if g.width < 200.0 || g.height < 200.0 {
-                    return None;
-                }
-                let bounds = Bounds {
-                    origin: point(px(g.x), px(g.y)),
-                    size: size(px(g.width), px(g.height)),
-                };
-                let on_screen = cx.displays().iter().any(|d| {
-                    let d = d.visible_bounds();
-                    bounds.origin.x < d.right()
-                        && bounds.right() > d.origin.x
-                        && bounds.origin.y < d.bottom()
-                        && bounds.bottom() > d.origin.y
-                });
-                on_screen.then_some(bounds)
-            });
-            let window_bounds =
-                restored.unwrap_or_else(|| Bounds::centered(None, size(px(1000.0), px(720.0)), cx));
+            let restored = config_before_theme
+                .window
+                .as_ref()
+                .and_then(|g| window_place::resolve(g, None, cx));
+            let display_id = restored.map(|(display, _)| display);
+            let window_bounds = restored.map_or_else(
+                || Bounds::centered(None, size(px(1000.0), px(720.0)), cx),
+                |(_, bounds)| bounds,
+            );
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+                display_id,
                 // Frameless on every platform:
                 // - macOS/Windows: `titlebar: Some(appears_transparent)` hides
                 //   the system titlebar (the content draws over it) while

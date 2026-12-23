@@ -18,6 +18,7 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
+use crate::app::PresetOp;
 use crate::config::{self, Settings};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,7 @@ enum Section {
     Emotes,
     Proxy,
     Shortcuts,
+    Presets,
     About,
 }
 
@@ -39,6 +41,8 @@ enum Shortcut {
     OpenStream,
     Resync,
     Pin,
+    NextPreset,
+    PreviousPreset,
     /// Modifier prefix for switching to tab N (`<prefix>-1` .. `<prefix>-9`).
     TabPrefix,
 }
@@ -46,16 +50,10 @@ enum Shortcut {
 pub struct SettingsWindow {
     focus: FocusHandle,
     section: Section,
-    mention_picker: Entity<ColorPickerState>,
-    own_picker: Entity<ColorPickerState>,
-    mention_volume: Entity<SliderState>,
+    controls: Controls,
     /// Error shown under the custom mention-sound picker (unreadable or
     /// undecodable file).
     sound_error: Option<String>,
-    scrollback_input: Entity<InputState>,
-    proxy_input: Entity<InputState>,
-    /// One colour picker per theme slot: (slot key, label, picker).
-    theme_pickers: Vec<(&'static str, &'static str, Entity<ColorPickerState>)>,
     /// Which shortcut (if any) is waiting for a key combination to be pressed.
     capturing: Option<Shortcut>,
     /// Set on a header-bar press until the pointer moves: dragging the
@@ -63,6 +61,20 @@ pub struct SettingsWindow {
     titlebar_should_move: bool,
     /// Auto-updater state shown in the About section.
     update: crate::updater::UpdateState,
+}
+
+/// The stateful widgets. They hold their own values, so they are rebuilt when
+/// a preset changes the settings underneath them.
+struct Controls {
+    mention_picker: Entity<ColorPickerState>,
+    own_picker: Entity<ColorPickerState>,
+    mention_volume: Entity<SliderState>,
+    scrollback_input: Entity<InputState>,
+    proxy_input: Entity<InputState>,
+    /// One colour picker per theme slot: (slot key, label, picker).
+    theme_pickers: Vec<(&'static str, &'static str, Entity<ColorPickerState>)>,
+    /// One name field per preset.
+    preset_inputs: Vec<Entity<InputState>>,
 }
 
 /// Height of the custom title bar (matches the main window's tab strip).
@@ -94,6 +106,8 @@ pub fn bind_shortcuts(cx: &mut App) {
                     | "OpenTabStream"
                     | "ResyncEmotes"
                     | "TogglePin"
+                    | "NextPreset"
+                    | "PreviousPreset"
                     | "SelectTab"
             ) {
                 replaced = true;
@@ -170,6 +184,39 @@ fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
             );
         }
     }
+    bindings.extend(preset_bindings(cx, settings));
+    bindings
+}
+
+/// The key contexts of the preset shortcuts. Text inputs use `ctrl-[` and
+/// `ctrl-]` for outdent and indent on Windows/Linux, and the message box
+/// usually has focus, so they are also bound inside inputs: at that depth the
+/// later binding (ours) wins.
+const PRESET_KEY_CONTEXTS: [&str; 2] = [APP_KEY_CONTEXT, "PurrlyApp > Input"];
+
+fn preset_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
+    let mut bindings = Vec::new();
+    for context in PRESET_KEY_CONTEXTS {
+        let context = gpui_kit::KeyBindingContextPredicate::parse(context)
+            .ok()
+            .map(std::rc::Rc::new);
+        let actions: [(&str, Box<dyn Action>); 2] = [
+            (&settings.shortcut_next_preset, Box::new(crate::NextPreset)),
+            (
+                &settings.shortcut_previous_preset,
+                Box::new(crate::PreviousPreset),
+            ),
+        ];
+        for (keys, action) in actions {
+            let keys = keys.trim();
+            if !keys.is_empty()
+                && let Ok(binding) =
+                    KeyBinding::load(keys, action, context.clone(), false, None, cx)
+            {
+                bindings.push(binding);
+            }
+        }
+    }
     bindings
 }
 
@@ -177,7 +224,7 @@ thread_local! {
     /// The handle of the open settings window, if any. Clicking the settings
     /// button while it is open focuses that window instead of opening a
     /// second one.
-    static SETTINGS_WINDOW: std::cell::RefCell<Option<AnyWindowHandle>> =
+    static SETTINGS_WINDOW: std::cell::RefCell<Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -185,16 +232,13 @@ thread_local! {
 pub fn open(cx: &mut App) {
     // An open settings window is activated (brought to the front) rather
     // than opening another one. `update` fails once the window is closed.
-    if let Some(handle) = SETTINGS_WINDOW.with(|w| *w.borrow())
+    if let Some((handle, _)) = SETTINGS_WINDOW.with(|w| w.borrow().clone())
         && handle
             .update(cx, |_, window, _| window.activate_window())
             .is_ok()
     {
         return;
     }
-    let settings = config::settings();
-    let mention = config::parse_hex_color(&settings.mention_color).unwrap_or_default();
-    let own = config::parse_hex_color(&settings.own_color).unwrap_or_default();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -214,10 +258,10 @@ pub fn open(cx: &mut App) {
         ..Default::default()
     };
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| SettingsWindow::new(window, cx, mention, own))
+        cx.new(|cx| SettingsWindow::new(window, cx))
     });
     cx.spawn(async move |cx| {
-        if let Ok((handle, _)) = task.await {
+        if let Ok((handle, view)) = task.await {
             // Follow the main window's pin state so the settings window is
             // not buried under a pinned chat window.
             cx.update(|cx| {
@@ -228,14 +272,37 @@ pub fn open(cx: &mut App) {
                     }
                 });
             });
-            SETTINGS_WINDOW.with(|w| *w.borrow_mut() = Some(handle));
+            SETTINGS_WINDOW.with(|w| *w.borrow_mut() = Some((handle, view.downgrade())));
         }
     })
     .detach();
 }
 
-impl SettingsWindow {
-    fn new(window: &mut Window, cx: &mut Context<Self>, mention: Hsla, own: Hsla) -> Self {
+/// Brings an open settings window in line with the active preset.
+pub fn presets_changed(cx: &mut App) {
+    let Some((handle, view)) = SETTINGS_WINDOW.with(|w| w.borrow().clone()) else {
+        return;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        crate::app::set_window_always_on_top(window, config::settings().always_on_top);
+        let Some(view) = view.upgrade() else {
+            return;
+        };
+        view.update(cx, |this, cx| {
+            this.controls = Controls::new(window, cx);
+            this.sound_error = None;
+            // The focused field may be one that was just replaced.
+            window.focus(&this.focus, cx);
+            cx.notify();
+        });
+    });
+}
+
+impl Controls {
+    fn new(window: &mut Window, cx: &mut Context<SettingsWindow>) -> Self {
+        let settings = config::settings();
+        let mention = config::parse_hex_color(&settings.mention_color).unwrap_or_default();
+        let own = config::parse_hex_color(&settings.own_color).unwrap_or_default();
         let mention_picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(mention));
         let own_picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(own));
         cx.subscribe(&mention_picker, |this, _, event: &ColorPickerEvent, cx| {
@@ -332,19 +399,51 @@ impl SettingsWindow {
             })
             .collect();
 
+        let preset_inputs = config::Config::read_file()
+            .presets
+            .into_iter()
+            .enumerate()
+            .map(|(index, preset)| {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
+                input.update(cx, |state, cx| state.set_value(preset.name, window, cx));
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    move |_, input, event: &InputEvent, _, cx| {
+                        if let InputEvent::Change = event {
+                            let name = input.read(cx).value().to_string();
+                            config::Config::update_presets(|c| c.rename_preset(index, &name));
+                        }
+                    },
+                )
+                .detach();
+                input
+            })
+            .collect();
+
+        Self {
+            mention_picker,
+            own_picker,
+            mention_volume,
+            scrollback_input,
+            proxy_input,
+            theme_pickers,
+            preset_inputs,
+        }
+    }
+}
+
+impl SettingsWindow {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let controls = Controls::new(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         crate::theme::register_view(cx);
         Self {
             focus,
             section: Section::Appearance,
-            mention_picker,
-            own_picker,
-            mention_volume,
+            controls,
             sound_error: None,
-            scrollback_input,
-            proxy_input,
-            theme_pickers,
             capturing: None,
             titlebar_should_move: false,
             update: crate::updater::UpdateState::Idle,
@@ -361,6 +460,8 @@ impl SettingsWindow {
                 s.shortcut_open_stream.clone(),
                 s.shortcut_resync.clone(),
                 s.shortcut_pin.clone(),
+                s.shortcut_next_preset.clone(),
+                s.shortcut_previous_preset.clone(),
                 s.shortcut_tab.clone(),
             ]
         };
@@ -446,6 +547,7 @@ impl SettingsWindow {
             ))
             .child(item(Section::Proxy, "Proxy", IconName::Globe))
             .child(item(Section::Shortcuts, "Shortcuts", IconName::Keyboard))
+            .child(item(Section::Presets, "Presets", IconName::Copy))
             .child(item(Section::About, "About", IconName::Info))
             .into_any_element()
     }
@@ -746,7 +848,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .w(px(160.0))
-                            .child(Slider::new(&self.mention_volume).horizontal()),
+                            .child(Slider::new(&self.controls.mention_volume).horizontal()),
                     )
                     .child(
                         div()
@@ -761,14 +863,14 @@ impl SettingsWindow {
                 "Highlight mentions",
                 settings.highlight_mentions,
                 |s, v| s.highlight_mentions = v,
-                &self.mention_picker,
+                &self.controls.mention_picker,
             ))
             .child(highlight_row(
                 "highlight-own",
                 "Highlight my messages",
                 settings.highlight_own,
                 |s, v| s.highlight_own = v,
-                &self.own_picker,
+                &self.controls.own_picker,
             ))
             .child(
                 Checkbox::new("preview-images")
@@ -802,7 +904,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .w(px(120.0))
-                            .child(Input::new(&self.scrollback_input).xsmall()),
+                            .child(Input::new(&self.controls.scrollback_input).xsmall()),
                     ),
             )
             .child({
@@ -845,6 +947,7 @@ impl SettingsWindow {
         let colors = cx.theme().colors;
         let settings = config::settings();
         let rows: Vec<AnyElement> = self
+            .controls
             .theme_pickers
             .iter()
             .map(|(slot, label, picker)| {
@@ -861,8 +964,11 @@ impl SettingsWindow {
                                 // palette's colour (`cx.theme()` still holds
                                 // the override until `theme::apply` runs).
                                 if let Some(color) = crate::theme::default_slot_color(cx, slot)
-                                    && let Some((_, _, picker)) =
-                                        this.theme_pickers.iter().find(|(s, _, _)| *s == slot)
+                                    && let Some((_, _, picker)) = this
+                                        .controls
+                                        .theme_pickers
+                                        .iter()
+                                        .find(|(s, _, _)| *s == slot)
                                 {
                                     picker.update(cx, |state, cx| {
                                         state.set_value(color, window, cx);
@@ -885,9 +991,11 @@ impl SettingsWindow {
             })
             .collect();
         v_flex()
+            .w_full()
             .gap_3()
             .child(
                 div()
+                    .w_full()
                     .text_xs()
                     .text_color(colors.muted_foreground)
                     .child("Colour overrides on top of the bundled Catppuccin Frappé palette"),
@@ -1018,7 +1126,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .w(px(320.0))
-                            .child(Input::new(&self.proxy_input).xsmall()),
+                            .child(Input::new(&self.controls.proxy_input).xsmall()),
                     )
                     .when(!is_default, |el| {
                         el.child(
@@ -1028,7 +1136,7 @@ impl SettingsWindow {
                                 .label("Reset")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let value = crate::proxy::DEFAULT_URL.to_string();
-                                    this.proxy_input.update(cx, |state, cx| {
+                                    this.controls.proxy_input.update(cx, |state, cx| {
                                         state.set_value(value.clone(), window, cx);
                                     });
                                     this.update_settings(cx, |s| s.proxy_url = value);
@@ -1122,6 +1230,24 @@ impl SettingsWindow {
                 shortcut_button(Shortcut::Pin, &settings.shortcut_pin, "pin"),
             ))
             .child(shortcut_row(
+                "Next preset",
+                "Switch to the next settings preset",
+                shortcut_button(
+                    Shortcut::NextPreset,
+                    &settings.shortcut_next_preset,
+                    "next-preset",
+                ),
+            ))
+            .child(shortcut_row(
+                "Previous preset",
+                "Switch to the previous settings preset",
+                shortcut_button(
+                    Shortcut::PreviousPreset,
+                    &settings.shortcut_previous_preset,
+                    "previous-preset",
+                ),
+            ))
+            .child(shortcut_row(
                 "Switch to tab",
                 "Modifier for switching to tab 1–9: press a modifier to record it",
                 shortcut_button(
@@ -1170,6 +1296,72 @@ impl SettingsWindow {
                             }),
                         ),
                     ),
+            )
+            .into_any_element()
+    }
+
+    fn render_presets(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let config = config::Config::read_file();
+        let only_one = config.presets.len() <= 1;
+        let rows = self
+            .controls
+            .preset_inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| {
+                let active = index == config.active_preset;
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new(("preset-use", index))
+                            .xsmall()
+                            .w(px(64.0))
+                            .when(active, |b| b.primary())
+                            .label(if active { "Active" } else { "Use" })
+                            .on_click(move |_, _, cx| {
+                                crate::app::run_preset_op(cx, PresetOp::Select(index));
+                            }),
+                    )
+                    .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+                    .child(
+                        Button::new(("preset-delete", index))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Trash))
+                            .tooltip("Delete preset")
+                            .disabled(only_one)
+                            .on_click(move |_, _, cx| {
+                                crate::app::run_preset_op(cx, PresetOp::Delete(index));
+                            }),
+                    )
+            });
+
+        v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(format!(
+                        "A preset keeps the look and behaviour settings and the window's \
+                         position and size; changes are saved into the active one. \
+                         Shortcuts, proxy and updates are shared. {} and {} switch \
+                         to the previous and next preset.",
+                        format_key_binding(&config::settings().shortcut_previous_preset),
+                        format_key_binding(&config::settings().shortcut_next_preset)
+                    )),
+            )
+            .children(rows)
+            .child(
+                h_flex().child(
+                    Button::new("preset-add")
+                        .small()
+                        .label("Add preset")
+                        .on_click(|_, _, cx| crate::app::run_preset_op(cx, PresetOp::Add)),
+                ),
             )
             .into_any_element()
     }
@@ -1476,6 +1668,10 @@ impl SettingsWindow {
             Shortcut::OpenStream => self.update_settings(cx, |s| s.shortcut_open_stream = binding),
             Shortcut::Resync => self.update_settings(cx, |s| s.shortcut_resync = binding),
             Shortcut::Pin => self.update_settings(cx, |s| s.shortcut_pin = binding),
+            Shortcut::NextPreset => self.update_settings(cx, |s| s.shortcut_next_preset = binding),
+            Shortcut::PreviousPreset => {
+                self.update_settings(cx, |s| s.shortcut_previous_preset = binding)
+            }
             Shortcut::TabPrefix => unreachable!(),
         }
         self.capturing = None;
@@ -1545,6 +1741,7 @@ impl Render for SettingsWindow {
             Section::Emotes => self.render_emotes(cx),
             Section::Proxy => self.render_proxy(cx),
             Section::Shortcuts => self.render_shortcuts(cx),
+            Section::Presets => self.render_presets(cx),
             Section::About => self.render_about(cx),
         };
         // Three cells of equal width keep the title centred while the drag
@@ -1639,6 +1836,7 @@ impl Render for SettingsWindow {
                         div()
                             .id("settings-content")
                             .flex_1()
+                            .min_w_0()
                             .h_full()
                             .overflow_y_scroll()
                             .p_6()
@@ -1652,4 +1850,37 @@ impl Render for SettingsWindow {
 /// initial value when no override is set).
 fn theme_slot_color(c: gpui_kit::component::theme::ThemeColor, slot: &str) -> Hsla {
     crate::theme::slot_color(c, slot).unwrap_or(c.background)
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui's glob brings its own `#[test]` along.
+    use super::{PRESET_KEY_CONTEXTS, Settings};
+    use gpui_kit::{
+        KeyBinding, KeyBindingContextPredicate, KeyContext, Keymap, Keystroke, actions,
+    };
+
+    actions!(preset_test, [Preset, Indent]);
+
+    #[test]
+    fn preset_shortcuts_win_inside_the_message_box() {
+        let keys = Settings::default();
+        assert_eq!(keys.shortcut_next_preset, "ctrl-]");
+        assert_eq!(keys.shortcut_previous_preset, "ctrl-[");
+        for context in PRESET_KEY_CONTEXTS {
+            assert!(KeyBindingContextPredicate::parse(context).is_ok());
+        }
+        // The input's own binding comes first, as it does at startup.
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([KeyBinding::new("ctrl-]", Indent, Some("Input"))]);
+        keymap.add_bindings(
+            PRESET_KEY_CONTEXTS.map(|context| KeyBinding::new("ctrl-]", Preset, Some(context))),
+        );
+        let focused: Vec<KeyContext> = ["Root", "PurrlyApp", "Input"]
+            .map(|c| KeyContext::parse(c).unwrap())
+            .into();
+        let (matches, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("ctrl-]").unwrap()], &focused);
+        assert!(matches[0].action().partial_eq(&Preset));
+    }
 }

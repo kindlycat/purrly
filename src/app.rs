@@ -7964,9 +7964,13 @@ fn message_body(
                         .external_emotes(external_emotes)
                         .on_tag_click({
                             let url = url.clone();
-                            move |tag, _pos, _modifiers, _window, cx| {
+                            move |tag, _pos, _modifiers, window, cx| {
                                 if tag == url {
-                                    crate::image_viewer::open(tag, cx);
+                                    crate::image_viewer::open(
+                                        tag,
+                                        Some(window.window_handle()),
+                                        cx,
+                                    );
                                 }
                             }
                         }),

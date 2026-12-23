@@ -5,17 +5,38 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::*;
 
-/// Opens the full-size viewer window for the image at `url`. The window
-/// opens at the same default size as the settings window, centered; the
-/// image is scaled to fit inside it.
-pub fn open(url: &str, cx: &mut App) {
+/// The share of the display's visible area the viewer may use at most.
+const MAX_DISPLAY_FRACTION: f32 = 0.9;
+/// The smallest content area (below the title bar) the window opens at.
+const MIN_CONTENT_SIZE: (f32, f32) = (200.0, 150.0);
+
+/// Opens the full-size viewer window for the image at `url`, centered on the
+/// display `origin` is on. The window opens at the image's pixel size, shrunk
+/// to fit the display and never smaller than [`MIN_CONTENT_SIZE`].
+pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
     crate::image_cache::fetch_image_bytes(url, cx, move |bytes, cx| {
+        // Only decodable images open; the format is detected from the bytes.
+        let format = match image::guess_format(&bytes) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let gpui_format = match image_format_to_gpui(format) {
+            Some(f) => f,
+            None => return,
+        };
+        let display = origin.and_then(|w| {
+            w.update(cx, |_, window, cx| window.display(cx))
+                .ok()
+                .flatten()
+        });
+        let display = display.or_else(|| cx.primary_display());
+        let window_bounds = Bounds::centered(
+            display.as_ref().map(|d| d.id()),
+            viewer_window_size(&bytes, display.as_deref()),
+            cx,
+        );
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(760.0), px(520.0)),
-                cx,
-            ))),
+            window_bounds: Some(WindowBounds::Windowed(window_bounds)),
             // A transparent title bar: the viewer draws its own header bar
             // (in the tab bar colour, like the main and settings windows),
             // with the traffic lights floating over it.
@@ -28,15 +49,6 @@ pub fn open(url: &str, cx: &mut App) {
             focus: true,
             show: true,
             ..Default::default()
-        };
-        // Only decodable images open; the format is detected from the bytes.
-        let format = match image::guess_format(&bytes) {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-        let gpui_format = match image_format_to_gpui(format) {
-            Some(f) => f,
-            None => return,
         };
         let image: ImageSource = std::sync::Arc::new(Image::from_bytes(gpui_format, bytes)).into();
         let result = gpui_kit::open_window(options, cx, move |_window, cx| {
@@ -66,6 +78,34 @@ pub fn open(url: &str, cx: &mut App) {
 /// Height of the custom title bar (matches the main and settings windows).
 const TITLEBAR_HEIGHT: f32 = 34.0;
 
+/// The window size for an image: `min(image size, max available space)`, the
+/// image size in pixels, fit within [`MAX_DISPLAY_FRACTION`] of the display's
+/// visible area, with the title bar added on top.
+fn viewer_window_size(bytes: &[u8], display: Option<&dyn PlatformDisplay>) -> Size<Pixels> {
+    let fallback = size(px(760.0), px(520.0));
+    let Some(display) = display else {
+        return fallback;
+    };
+    let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.into_dimensions().map_err(|e| e.to_string()))
+        .ok();
+    let Some((w, h)) = dims else {
+        return fallback;
+    };
+    let img_w = w as f32;
+    let img_h = h as f32;
+    let avail = display.visible_bounds().size;
+    let max_w = f32::from(avail.width) * MAX_DISPLAY_FRACTION;
+    let max_h = (f32::from(avail.height) * MAX_DISPLAY_FRACTION - TITLEBAR_HEIGHT).max(1.0);
+    let fit = (max_w / img_w).min(max_h / img_h).min(1.0);
+    let (min_w, min_h) = MIN_CONTENT_SIZE;
+    let content_w = (img_w * fit).max(min_w.min(max_w));
+    let content_h = (img_h * fit).max(min_h.min(max_h));
+    size(px(content_w), px(content_h + TITLEBAR_HEIGHT))
+}
+
 struct ImageViewer {
     focus: FocusHandle,
     image: ImageSource,
@@ -80,6 +120,18 @@ impl Render for ImageViewer {
         window.defer(cx, move |window, cx| window.focus(&focus, cx));
         let colors = cx.theme().colors;
         let titlebar = h_flex()
+            .id("image-viewer-titlebar")
+            .on_click(cx.listener(|this, event: &ClickEvent, window, _cx| {
+                // Double-clicking the title bar zooms (maximizes/restores) the
+                // window, like the main window's title bar.
+                if event.click_count() >= 2
+                    && this.titlebar_should_move
+                    && !window.default_prevented()
+                {
+                    this.titlebar_should_move = false;
+                    window.titlebar_double_click();
+                }
+            }))
             .items_center()
             .w_full()
             .h(px(TITLEBAR_HEIGHT))

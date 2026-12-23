@@ -10,6 +10,47 @@ use gpui_kit::http_client::{
     AsyncBody, HttpClient, RedirectPolicy, Request, RequestTimeout, Response, Url, http,
 };
 
+/// Request extension: fail with [`BodyTooLarge`] as soon as the response body
+/// (after decompression) exceeds this many bytes.
+#[derive(Clone, Copy)]
+pub struct MaxBodyBytes(pub usize);
+
+/// Request extension: return the status and headers without reading the body.
+#[derive(Clone, Copy)]
+pub struct HeadersOnly;
+
+/// The error of a response over its [`MaxBodyBytes`] limit.
+#[derive(Debug)]
+pub struct BodyTooLarge;
+
+impl std::fmt::Display for BodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("response body is too large")
+    }
+}
+
+impl std::error::Error for BodyTooLarge {}
+
+/// Reads the body, giving up once it is known to exceed `max` bytes.
+async fn read_body(mut resp: reqwest::Response, max: Option<usize>) -> Result<Vec<u8>> {
+    let max = max.unwrap_or(usize::MAX);
+    if resp.content_length().is_some_and(|len| len > max as u64) {
+        return Err(BodyTooLarge.into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("reading body failed: {e}"))?
+    {
+        if chunk.len() > max - bytes.len() {
+            return Err(BodyTooLarge.into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// Shared tokio runtime that drives reqwest's async client. GPUI runs on its
 /// own executor, so the runtime is created lazily and reused.
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -79,6 +120,8 @@ impl HttpClient for ReqwestClient {
                 .get::<RedirectPolicy>()
                 .cloned()
                 .unwrap_or(RedirectPolicy::NoFollow);
+            let max_body = req.extensions().get::<MaxBodyBytes>().map(|m| m.0);
+            let headers_only = req.extensions().get::<HeadersOnly>().is_some();
             let headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> = req
                 .headers()
                 .iter()
@@ -123,15 +166,18 @@ impl HttpClient for ReqwestClient {
                     head.append(name, value);
                 }
             }
-            let bytes = runtime()
-                .spawn(async move { resp.bytes().await })
-                .await
-                .map_err(|e| anyhow!("http body task failed: {e}"))?
-                .map_err(|e| anyhow!("reading body failed: {e}"))?;
+            let bytes = if headers_only {
+                Vec::new()
+            } else {
+                runtime()
+                    .spawn(read_body(resp, max_body))
+                    .await
+                    .map_err(|e| anyhow!("http body task failed: {e}"))??
+            };
 
             let mut response = Response::builder()
                 .status(status)
-                .body(AsyncBody::from_bytes(bytes))?;
+                .body(AsyncBody::from_bytes(bytes.into()))?;
             *response.headers_mut() = head;
             Ok(response)
         })
@@ -158,4 +204,50 @@ pub fn post_form(url: &str, form: String) -> Result<String, String> {
         .block_on(async { resp.text().await })
         .map_err(|e| format!("read body: {e}"))?;
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+
+    use super::*;
+
+    /// Serves `body` once, without a `Content-Length`, and returns the URL.
+    fn serve(body: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(body);
+        });
+        url
+    }
+
+    fn get<T: Clone + Send + Sync + 'static>(url: String, extension: T) -> Result<Vec<u8>> {
+        let req = Request::builder()
+            .uri(url)
+            .extension(extension)
+            .body(AsyncBody::empty())?;
+        futures_lite::future::block_on(async {
+            let mut body = ReqwestClient.send(req).await?.into_body();
+            let mut bytes = Vec::new();
+            body.read_to_end(&mut bytes).await?;
+            Ok(bytes)
+        })
+    }
+
+    #[test]
+    fn stops_at_the_body_limit() {
+        let ok = get(serve(b"0123456789"), MaxBodyBytes(10)).unwrap();
+        assert_eq!(ok, b"0123456789");
+        let error = get(serve(b"0123456789x"), MaxBodyBytes(10)).unwrap_err();
+        assert!(error.is::<BodyTooLarge>(), "{error}");
+    }
+
+    #[test]
+    fn can_skip_the_body() {
+        assert_eq!(get(serve(b"0123456789"), HeadersOnly).unwrap(), b"");
+    }
 }

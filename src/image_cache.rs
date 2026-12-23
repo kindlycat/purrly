@@ -37,6 +37,11 @@ fn image_cache_dir() -> PathBuf {
     crate::emotes::cache_dir().join("img")
 }
 
+/// Where downloaded previews are kept, apart from the emote images.
+fn preview_cache_dir() -> PathBuf {
+    crate::config::data_dir().join("Purrly").join("cache")
+}
+
 // ── decoded-image visibility tracking ─────────────────────────────────────
 //
 // GPUI's asset system caches every decoded `RenderImage` in `App.loading_assets`
@@ -132,6 +137,7 @@ pub fn evict_unseen_images(cx: &mut gpui_kit::App) {
     });
     for resource in evicted {
         cx.remove_asset::<PremultipliedLoader>(&resource);
+        cx.remove_asset::<PreviewLoader>(&resource);
         gpui_kit::ImageSource::Resource(resource).remove_asset(cx);
     }
 }
@@ -245,10 +251,63 @@ pub fn use_premultiplied(
     cx: &mut gpui_kit::App,
 ) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
     note_visible(resource);
-    match window.use_asset::<PremultipliedLoader>(resource, cx) {
+    let loaded = if is_preview(resource) {
+        window.use_asset::<PreviewLoader>(resource, cx)
+    } else {
+        window.use_asset::<PremultipliedLoader>(resource, cx)
+    };
+    match loaded {
         Some(Ok(data)) => Some(data),
         _ => None,
     }
+}
+
+/// The largest decoded size of a chat preview: twice the preview's box, so it
+/// stays sharp on a 2x display.
+const PREVIEW_PIXELS: (u32, u32) = (600, 500);
+
+/// [`PremultipliedLoader`] for chat previews: every frame is also shrunk to fit
+/// [`PREVIEW_PIXELS`], so a large photo does not stay decoded at full size.
+pub enum PreviewLoader {}
+
+impl gpui_kit::Asset for PreviewLoader {
+    type Source = gpui_kit::Resource;
+    type Output = Result<std::sync::Arc<gpui_kit::RenderImage>, gpui_kit::ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut gpui_kit::App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        // The chat lays out a placeholder until this asset is ready, so it has
+        // to be redrawn then. A dropped sender (eviction) also wakes it.
+        let (done, wait) = futures::channel::oneshot::channel::<()>();
+        cx.spawn(async move |cx| {
+            if wait.await.is_ok() {
+                cx.update(|cx| cx.refresh_windows());
+            }
+        })
+        .detach();
+        let executor = cx.background_executor().clone();
+        let decoded = <gpui_kit::ImgResourceLoader as gpui_kit::Asset>::load(source, cx);
+        async move {
+            let result = executor
+                .spawn(async move {
+                    let data = decoded.await?;
+                    Ok(premultiply_fitted(&data, Some(PREVIEW_PIXELS)))
+                })
+                .await;
+            let _ = done.send(());
+            result
+        }
+    }
+}
+
+/// Whether the preview at `resource` is decoded: `None` while it is loading
+/// (which this starts), `Some(false)` when it cannot be decoded.
+pub fn preview_decoded(resource: &gpui_kit::Resource, cx: &mut gpui_kit::App) -> Option<bool> {
+    note_visible(resource);
+    cx.fetch_asset::<PreviewLoader>(resource)
+        .map(|result| result.is_ok())
 }
 
 /// Builds a copy of `image` whose pixels have their colour multiplied by
@@ -278,6 +337,15 @@ pub fn use_premultiplied(
 fn premultiply_frames(
     image: &std::sync::Arc<gpui_kit::RenderImage>,
 ) -> std::sync::Arc<gpui_kit::RenderImage> {
+    premultiply_fitted(image, None)
+}
+
+/// [`premultiply_frames`], shrinking every frame to fit `max` pixels first
+/// (after premultiplying, so that hidden colours do not bleed into edges).
+fn premultiply_fitted(
+    image: &std::sync::Arc<gpui_kit::RenderImage>,
+    max: Option<(u32, u32)>,
+) -> std::sync::Arc<gpui_kit::RenderImage> {
     // Frames are BGRA, the same byte order as `image::RgbaImage`.
     let mut frames: smallvec::SmallVec<[image::Frame; 1]> = smallvec::SmallVec::new();
     for index in 0..image.frame_count() {
@@ -293,6 +361,17 @@ fn premultiply_frames(
                 px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
                 px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
                 px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+            }
+        }
+        let (mut w, mut h) = (w, h);
+        if let Some((max_w, max_h)) = max {
+            let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
+            if scale < 1.0 {
+                let full = image::RgbaImage::from_raw(w, h, data)
+                    .expect("image frame buffer has the declared dimensions");
+                w = ((w as f32 * scale).round() as u32).max(1);
+                h = ((h as f32 * scale).round() as u32).max(1);
+                data = image::imageops::thumbnail(&full, w, h).into_raw();
             }
         }
         let pad = IMAGE_PAD;
@@ -756,6 +835,155 @@ pub fn image_dims(url: &str) -> Option<(u32, u32)> {
     image_dims_cache().lock().ok()?.get(url).copied()
 }
 
+// ── preview files ─────────────────────────────────────────────────────────
+
+/// The largest image a preview or the viewer downloads.
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// How much disk space preview files may take; the oldest go first.
+const MAX_PREVIEW_CACHE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// How long a preview file is kept; after that it is deleted, and the image is
+/// downloaded again when next shown.
+const PREVIEW_TTL_SECS: u64 = 24 * 60 * 60;
+
+const PREVIEW_PREFIX: &str = "preview_";
+
+/// Where the image at `url` is kept for previews and the viewer.
+pub fn preview_path(url: &str) -> PathBuf {
+    preview_cache_dir().join(format!("{PREVIEW_PREFIX}{:016x}.img", fnv1a(url)))
+}
+
+fn is_preview(resource: &gpui_kit::Resource) -> bool {
+    matches!(resource, gpui_kit::Resource::Path(path)
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(PREVIEW_PREFIX)))
+}
+
+/// Whether the preview file at `path` is due for a new download.
+pub fn preview_is_stale(path: &std::path::Path) -> bool {
+    file_is_stale(path, PREVIEW_TTL_SECS)
+}
+
+/// Why an image download failed.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum FetchError {
+    /// Worth another attempt later: a network error, 429 or a server error.
+    Transient,
+    /// The same request would fail again.
+    Permanent,
+}
+
+/// What an HTTP status means for retrying.
+pub fn status_error(status: http::StatusCode) -> FetchError {
+    if status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS {
+        FetchError::Transient
+    } else {
+        FetchError::Permanent
+    }
+}
+
+/// Downloads an image of at most [`MAX_IMAGE_BYTES`], following redirects.
+pub async fn download_image(
+    http: &Arc<dyn HttpClient>,
+    url: &str,
+) -> std::result::Result<Vec<u8>, FetchError> {
+    let req = Request::builder()
+        .method(http::Method::GET)
+        .uri(url)
+        .follow_redirects(RedirectPolicy::FollowAll)
+        .extension(crate::http::MaxBodyBytes(MAX_IMAGE_BYTES))
+        .body(AsyncBody::empty())
+        .map_err(|_| FetchError::Permanent)?;
+    let resp = http.send(req).await.map_err(|e| {
+        if e.is::<crate::http::BodyTooLarge>() {
+            FetchError::Permanent
+        } else {
+            FetchError::Transient
+        }
+    })?;
+    if !resp.status().is_success() {
+        return Err(status_error(resp.status()));
+    }
+    let mut body = resp.into_body();
+    use futures_lite::io::AsyncReadExt as _;
+    let mut bytes = Vec::new();
+    body.read_to_end(&mut bytes)
+        .await
+        .map_err(|_| FetchError::Transient)?;
+    Ok(bytes)
+}
+
+/// Writes the preview file for `url`, then prunes the preview files.
+pub fn store_preview(url: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let path = preview_path(url);
+    std::fs::create_dir_all(preview_cache_dir())?;
+    // Renamed into place, so a reader never sees half a file.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = path.with_extension(format!("part{n}"));
+    std::fs::write(&partial, bytes)?;
+    std::fs::rename(&partial, &path)?;
+    prune_previews();
+    Ok(path)
+}
+
+/// Deletes the preview files older than [`PREVIEW_TTL_SECS`], and the oldest
+/// ones over [`MAX_PREVIEW_CACHE_BYTES`].
+pub fn prune_previews() {
+    let removed = prune_dir(
+        &preview_cache_dir(),
+        MAX_PREVIEW_CACHE_BYTES,
+        std::time::Duration::from_secs(PREVIEW_TTL_SECS),
+    );
+    if !removed.is_empty() {
+        crate::preview::forget(&removed);
+    }
+}
+
+/// Deletes the preview files in `dir` older than `max_age`, then the oldest
+/// ones until the rest take at most `max` bytes. Returns the deleted paths.
+fn prune_dir(dir: &std::path::Path, max: u64, max_age: std::time::Duration) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(PREVIEW_PREFIX))
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    // Newest first: everything from where the total passes `max` goes.
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let mut total = 0;
+    files
+        .into_iter()
+        .filter_map(|(modified, len, path)| {
+            total += len;
+            let expired = modified.elapsed().is_ok_and(|age| age >= max_age);
+            ((expired || total > max) && std::fs::remove_file(&path).is_ok()).then_some(path)
+        })
+        .collect()
+}
+
+/// The image's pixel size as drawn, that is with its EXIF orientation applied.
+pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation as O;
+
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (w, h) = decoder.dimensions();
+    Some(match decoder.orientation() {
+        Ok(O::Rotate90 | O::Rotate270 | O::Rotate90FlipH | O::Rotate270FlipH) => (h, w),
+        _ => (w, h),
+    })
+}
+
 /// Fetches the image at `url` and calls `loaded` with its raw bytes on the
 /// foreground thread (not called when the download fails). Concurrent requests
 /// for the same URL share one download. Bytes are not retained after delivery
@@ -777,12 +1005,12 @@ pub fn fetch_image_bytes(
         std::sync::OnceLock::new();
     let waiters = WAITERS.get_or_init(|| Mutex::new(HashMap::new()));
 
-    if let Some(path) = resolved_images()
+    let on_disk = resolved_images()
         .lock()
         .ok()
         .and_then(|m| m.get(url).cloned())
-        && let Ok(bytes) = std::fs::read(&path)
-    {
+        .unwrap_or_else(|| preview_path(url));
+    if let Ok(bytes) = std::fs::read(&on_disk) {
         loaded(bytes, cx);
         return;
     }
@@ -805,20 +1033,11 @@ pub fn fetch_image_bytes(
     cx.spawn(async move |cx| {
         let url_for_fetch = url_owned.clone();
         let fetch = cx.background_executor().spawn(async move {
-            let req = Request::builder()
-                .method(http::Method::GET)
-                .uri(url_for_fetch.as_str())
-                .follow_redirects(RedirectPolicy::FollowAll)
-                .body(AsyncBody::empty())?;
-            let resp = http.send(req).await?;
-            if !resp.status().is_success() {
-                return Err(anyhow!("image HTTP {}", resp.status()));
+            let bytes = download_image(&http, &url_for_fetch).await?;
+            if image::guess_format(&bytes).is_ok() {
+                let _ = store_preview(&url_for_fetch, &bytes);
             }
-            let mut body = resp.into_body();
-            use futures_lite::io::AsyncReadExt as _;
-            let mut bytes = Vec::new();
-            body.read_to_end(&mut bytes).await?;
-            Ok::<Vec<u8>, anyhow::Error>(bytes)
+            Ok::<Vec<u8>, FetchError>(bytes)
         });
         let result = fetch.await;
         let queued = waiters.lock().ok().and_then(|mut w| w.remove(&url_owned));
@@ -893,6 +1112,95 @@ mod tests {
         assert!((out.origin.y.as_f32() - (20.0 - grow)).abs() < 0.01);
         assert!((out.size.width.as_f32() - (32.0 + 2.0 * grow)).abs() < 0.01);
         assert!((out.size.height.as_f32() - (32.0 + 2.0 * grow)).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::{FetchError, PREVIEW_PIXELS, image_dimensions, premultiply_fitted, prune_dir};
+    use gpui_kit::http_client::http::StatusCode;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("purrly-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn retries_only_rate_limits_and_server_errors() {
+        use super::status_error;
+        assert_eq!(status_error(StatusCode::NOT_FOUND), FetchError::Permanent);
+        assert_eq!(status_error(StatusCode::FORBIDDEN), FetchError::Permanent);
+        assert_eq!(
+            status_error(StatusCode::TOO_MANY_REQUESTS),
+            FetchError::Transient
+        );
+        assert_eq!(status_error(StatusCode::BAD_GATEWAY), FetchError::Transient);
+    }
+
+    #[test]
+    fn prunes_the_oldest_preview_files_only() {
+        let dir = temp_dir("prune");
+        let start = std::time::SystemTime::now();
+        for (age, name) in ["preview_new", "preview_mid", "preview_old", "emote"]
+            .iter()
+            .enumerate()
+        {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_len(10).unwrap();
+            file.set_modified(start - std::time::Duration::from_secs(age as u64 * 60))
+                .unwrap();
+        }
+        let minutes = |n: u64| std::time::Duration::from_secs(n * 60);
+        // Over the size limit: the oldest goes.
+        assert_eq!(
+            prune_dir(&dir, 25, minutes(10)),
+            vec![dir.join("preview_old")]
+        );
+        // Over the age limit.
+        assert_eq!(
+            prune_dir(&dir, 25, minutes(1)),
+            vec![dir.join("preview_mid")]
+        );
+        assert!(dir.join("preview_new").exists() && dir.join("emote").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn previews_are_shrunk_but_never_enlarged() {
+        let frames = |w, h| {
+            let frame = || image::Frame::new(image::RgbaImage::new(w, h));
+            std::sync::Arc::new(gpui_kit::RenderImage::new(vec![frame(), frame()]))
+        };
+        let pad = 2 * super::IMAGE_PAD as i32;
+        let large = premultiply_fitted(&frames(1200, 800), Some(PREVIEW_PIXELS));
+        assert_eq!(large.frame_count(), 2);
+        assert_eq!(large.size(1).width.0, 600 + pad);
+        assert_eq!(large.size(1).height.0, 400 + pad);
+        let small = premultiply_fitted(&frames(30, 20), Some(PREVIEW_PIXELS));
+        assert_eq!(small.size(0).width.0, 30 + pad);
+    }
+
+    #[test]
+    fn dimensions_follow_exif_orientation() {
+        let mut jpeg = Vec::new();
+        image::RgbImage::new(4, 2)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        assert_eq!(image_dimensions(&jpeg), Some((4, 2)));
+        // An APP1 segment with one Exif entry: Orientation = 6 (rotate 90).
+        let exif = [
+            &b"\xff\xe1\x00\x22Exif\0\0"[..],
+            b"II*\0\x08\0\0\0\x01\0",
+            b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0",
+            b"\0\0\0\0",
+        ]
+        .concat();
+        jpeg.splice(2..2, exif);
+        assert_eq!(image_dimensions(&jpeg), Some((2, 4)));
     }
 }
 

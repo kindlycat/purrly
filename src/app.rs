@@ -8035,23 +8035,7 @@ fn message_body(
             }
             _ => None,
         })
-        .and_then(|url| {
-            let (w, h) = crate::preview::preview_size(&url, cx)?;
-            Some((
-                crate::chatline::LineItem::Atom {
-                    source: crate::image_cache::image_source(&url, cx),
-                    width: px(w),
-                    height: px(h),
-                    overlay: false,
-                    text: None,
-                    // Clicking the preview opens the full-size viewer window
-                    // (handled by on_tag_click).
-                    tag: Some(url.clone().into()),
-                    tooltip: None,
-                },
-                url,
-            ))
-        });
+        .and_then(|url| preview_element(ix, url, external_emotes, cx));
     let on_name_click = ctx.on_name_click.clone();
     div()
         .flex_1()
@@ -8081,28 +8065,77 @@ fn message_body(
                 ),
         )
         .when_some(clip_preview, |el, card| el.child(card))
-        .when_some(preview, |el, (atom, url)| {
-            // Clicking the preview opens the full-size image in its own
-            // window; Esc closes it.
-            el.child(
-                div().pt(px(2.0)).child(
-                    ChatLine::new(("chat-preview", ix), vec![atom])
-                        .external_emotes(external_emotes)
-                        .on_tag_click({
-                            let url = url.clone();
-                            move |tag, _pos, _modifiers, window, cx| {
-                                if tag == url {
-                                    crate::image_viewer::open(
-                                        tag,
-                                        Some(window.window_handle()),
-                                        cx,
-                                    );
-                                }
-                            }
-                        }),
-                ),
-            )
+        .when_some(preview, |el, preview| {
+            el.child(div().pt(px(2.0)).child(preview))
         })
+        .into_any_element()
+}
+
+/// The image preview below a message: a placeholder until the image is
+/// downloaded and decoded, nothing when that fails. Clicking the image opens
+/// the full-size one in its own window; Esc closes it.
+fn preview_element(
+    ix: usize,
+    url: String,
+    external_emotes: bool,
+    cx: &mut gpui_kit::App,
+) -> Option<AnyElement> {
+    use crate::preview::Preview;
+    let (path, width, height) = match crate::preview::preview(&url, cx) {
+        Preview::Loading => return Some(preview_placeholder(300.0, 170.0, cx)),
+        Preview::Ready {
+            path,
+            width,
+            height,
+        } => (path, width, height),
+        Preview::Failed => return None,
+    };
+    let resource = gpui_kit::Resource::from(path);
+    match crate::image_cache::preview_decoded(&resource, cx) {
+        // The size is known by now: keeping it avoids a jump when an image
+        // is decoded again after scrolling back to it.
+        None => return Some(preview_placeholder(width, height, cx)),
+        Some(false) => return None,
+        Some(true) => {}
+    }
+    let atom = crate::chatline::LineItem::Atom {
+        source: gpui_kit::ImageSource::Resource(resource),
+        width: px(width),
+        height: px(height),
+        overlay: false,
+        text: None,
+        tag: Some(url.clone().into()),
+        tooltip: None,
+    };
+    Some(
+        crate::chatline::ChatLine::new(("chat-preview", ix), vec![atom])
+            .external_emotes(external_emotes)
+            .on_tag_click(move |tag, _pos, _modifiers, window, cx| {
+                if tag == url {
+                    crate::image_viewer::open(tag, Some(window.window_handle()), cx);
+                }
+            })
+            .into_any_element(),
+    )
+}
+
+/// The dashed outline with an image icon shown while a preview loads.
+fn preview_placeholder(width: f32, height: f32, cx: &mut gpui_kit::App) -> AnyElement {
+    let colors = cx.theme().colors;
+    v_flex()
+        .w(px(width))
+        .h(px(height))
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .border_1()
+        .border_dashed()
+        .border_color(colors.border)
+        .rounded(cx.theme().radius_lg)
+        .text_color(readable_on(colors.muted_foreground, colors.background))
+        .child(gpui_kit::component::Icon::new(
+            gpui_kit::assets::IconName::Image,
+        ))
         .into_any_element()
 }
 

@@ -63,11 +63,12 @@ pub struct SelectTab {
 pub struct OpenTabStream;
 
 // The default component icon bundle plus the extra icons the message-row
-// and image viewer buttons use.
+// and image viewer buttons and the preview placeholder use.
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         CornerUpLeft,
+        Image,
         ZoomIn,
         ZoomOut,
         Scan,
@@ -121,6 +122,13 @@ fn main() {
     // Scan the emote image cache in the background so the first chat frame
     // does not stat the filesystem per emote (and decode them synchronously).
     image_cache::warm_image_cache();
+    // Preview files expire while the app runs too.
+    std::thread::spawn(|| {
+        loop {
+            image_cache::prune_previews();
+            std::thread::sleep(std::time::Duration::from_secs(60 * 60));
+        }
+    });
     let http_client = http::new();
     gpui_kit::application()
         .with_assets(AppAssets)

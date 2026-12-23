@@ -6192,6 +6192,11 @@ fn render_message_list(
 ) -> impl IntoElement {
     let settings = config::settings();
     let scroller = args.tab.read(cx).scroller.clone();
+    let previews = crate::preview::layout_state();
+    if args.tab.read(cx).previews_seen != previews {
+        args.tab
+            .update(cx, |tab, cx| tab.remeasure_previews(previews, cx));
+    }
     // The scrollbar shows itself on any change of scroll position, so it is
     // only present while scrolled up: following new messages would flash it.
     let scrolled_up = scroller.read(cx).is_scrolled_up();
@@ -8000,9 +8005,9 @@ fn message_body(
         .into_any_element()
 }
 
-/// The image preview below a message: a placeholder until the image is
-/// downloaded and decoded, nothing when that fails. Clicking the image opens
-/// the full-size one in its own window; Esc closes it.
+/// The image preview below a message: nothing until the image is downloaded,
+/// or when that fails. Clicking the image opens the full-size one in its own
+/// window; Esc closes it.
 fn preview_element(
     ix: usize,
     url: String,
@@ -8011,21 +8016,22 @@ fn preview_element(
 ) -> Option<AnyElement> {
     use crate::preview::Preview;
     let (path, width, height) = match crate::preview::preview(&url, cx) {
-        Preview::Loading => return Some(preview_placeholder(300.0, 170.0, cx)),
+        Preview::Loading => return None,
         Preview::Ready {
             path,
             width,
             height,
         } => (path, width, height),
+        Preview::TooLarge { size, max_bytes } => {
+            return Some(oversized_note(size, max_bytes, cx));
+        }
         Preview::Failed => return None,
     };
     let resource = gpui_kit::Resource::from(path);
-    match crate::image_cache::preview_decoded(&resource, cx) {
-        // The size is known by now: keeping it avoids a jump when an image
-        // is decoded again after scrolling back to it.
-        None => return Some(preview_placeholder(width, height, cx)),
-        Some(false) => return None,
-        Some(true) => {}
+    // The line takes the image's final size at once, and paints it when it
+    // is decoded, so it is resized only once.
+    if crate::image_cache::preview_decoded(&resource, cx) == Some(false) {
+        return None;
     }
     let atom = crate::chatline::LineItem::Atom {
         source: gpui_kit::ImageSource::Resource(resource),
@@ -8048,24 +8054,32 @@ fn preview_element(
     )
 }
 
-/// The dashed outline with an image icon shown while a preview loads.
-fn preview_placeholder(width: f32, height: f32, cx: &mut gpui_kit::App) -> AnyElement {
+/// Shown in place of a preview whose image is over the size limit.
+fn oversized_note(size: Option<u64>, max_bytes: usize, cx: &mut gpui_kit::App) -> AnyElement {
     let colors = cx.theme().colors;
-    v_flex()
-        .w(px(width))
-        .h(px(height))
+    h_flex()
+        .gap_1()
         .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .border_1()
-        .border_dashed()
-        .border_color(colors.border)
-        .rounded(cx.theme().radius_lg)
+        .text_sm()
         .text_color(readable_on(colors.muted_foreground, colors.background))
         .child(gpui_kit::component::Icon::new(
-            gpui_kit::assets::IconName::Image,
+            gpui_kit::assets::IconName::ImageOff,
         ))
+        .child(oversized_text(size, max_bytes))
         .into_any_element()
+}
+
+fn oversized_text(size: Option<u64>, max_bytes: usize) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let limit = max_bytes / (1024 * 1024);
+    match size {
+        // Rounded up, so it never reads as equal to the limit.
+        Some(size) => {
+            let size = (size as f64 / MB * 10.0).ceil() / 10.0;
+            format!("Image not previewed: {size:.1} MB, limit {limit} MB")
+        }
+        None => format!("Image not previewed: over the {limit} MB limit"),
+    }
 }
 
 /// The hover action buttons (Reply / Copy / Copy & send). They float over the

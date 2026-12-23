@@ -69,6 +69,7 @@ struct Controls {
     own_picker: Entity<ColorPickerState>,
     mention_volume: Entity<SliderState>,
     scrollback_input: Entity<InputState>,
+    preview_max_input: Entity<InputState>,
     proxy_input: Entity<InputState>,
     /// One colour picker per theme slot: (slot key, label, picker).
     theme_pickers: Vec<(&'static str, &'static str, Entity<ColorPickerState>)>,
@@ -353,6 +354,23 @@ impl Controls {
         )
         .detach();
 
+        let preview_max = config::settings().preview_max_mb.to_string();
+        let preview_max_input = cx.new(|cx| InputState::new(window, cx).placeholder("10"));
+        preview_max_input.update(cx, |state, cx| {
+            state.set_value(preview_max, window, cx);
+        });
+        cx.subscribe_in(
+            &preview_max_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if let InputEvent::Change = event {
+                    let text = input.read(cx).value().to_string();
+                    this.set_preview_max(&text, cx);
+                }
+            },
+        )
+        .detach();
+
         let proxy_url = config::settings().proxy_url.clone();
         let proxy_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::proxy::DEFAULT_URL));
@@ -425,6 +443,7 @@ impl Controls {
             own_picker,
             mention_volume,
             scrollback_input,
+            preview_max_input,
             proxy_input,
             theme_pickers,
             preset_inputs,
@@ -498,6 +517,15 @@ impl SettingsWindow {
     fn set_scrollback(&mut self, text: &str, cx: &mut Context<Self>) {
         match text.trim().parse::<usize>() {
             Ok(n) if n >= 50 => self.update_settings(cx, |s| s.scrollback_lines = n),
+            _ => {}
+        }
+    }
+
+    fn set_preview_max(&mut self, text: &str, cx: &mut Context<Self>) {
+        match text.trim().parse::<u32>() {
+            Ok(mb) if config::PREVIEW_MB_RANGE.contains(&mb) => {
+                self.update_settings(cx, |s| s.preview_max_mb = mb)
+            }
             _ => {}
         }
     }
@@ -877,6 +905,17 @@ impl SettingsWindow {
                     .on_click(cx.listener(|this, checked: &bool, _window, cx| {
                         this.update_settings(cx, |s| s.preview_images = *checked);
                     })),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().text_sm().child("Max preview image size (MB)"))
+                    .child(
+                        div()
+                            .w(px(120.0))
+                            .child(Input::new(&self.controls.preview_max_input).xsmall()),
+                    ),
             )
             .child(
                 Checkbox::new("preview-clips")

@@ -21,7 +21,10 @@ pub struct HeadersOnly;
 
 /// The error of a response over its [`MaxBodyBytes`] limit.
 #[derive(Debug)]
-pub struct BodyTooLarge;
+pub struct BodyTooLarge {
+    /// The `Content-Length`, when the server sent one.
+    pub content_length: Option<u64>,
+}
 
 impl std::fmt::Display for BodyTooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,8 +37,9 @@ impl std::error::Error for BodyTooLarge {}
 /// Reads the body, giving up once it is known to exceed `max` bytes.
 async fn read_body(mut resp: reqwest::Response, max: Option<usize>) -> Result<Vec<u8>> {
     let max = max.unwrap_or(usize::MAX);
-    if resp.content_length().is_some_and(|len| len > max as u64) {
-        return Err(BodyTooLarge.into());
+    let content_length = resp.content_length();
+    if content_length.is_some_and(|len| len > max as u64) {
+        return Err(BodyTooLarge { content_length }.into());
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = resp
@@ -44,7 +48,7 @@ async fn read_body(mut resp: reqwest::Response, max: Option<usize>) -> Result<Ve
         .map_err(|e| anyhow!("reading body failed: {e}"))?
     {
         if chunk.len() > max - bytes.len() {
-            return Err(BodyTooLarge.into());
+            return Err(BodyTooLarge { content_length }.into());
         }
         bytes.extend_from_slice(&chunk);
     }

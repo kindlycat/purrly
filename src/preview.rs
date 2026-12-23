@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,35 @@ use gpui_kit::http_client::{
 };
 
 use crate::image_cache::FetchError;
+
+/// Counts the finished lookups that can change what a message previews.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// What the heights of rows with links depend on: the finished lookups and the
+/// preview settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayoutState {
+    generation: u64,
+    images: bool,
+    clips: bool,
+    max_bytes: usize,
+}
+
+pub fn layout_state() -> LayoutState {
+    let settings = crate::config::settings();
+    LayoutState {
+        generation: GENERATION.load(Ordering::Relaxed),
+        images: settings.preview_images,
+        clips: settings.preview_clips,
+        max_bytes: settings.preview_max_bytes(),
+    }
+}
+
+/// Redraws the windows to show a finished lookup.
+fn finished(cx: &mut gpui_kit::App) {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    cx.refresh_windows();
+}
 
 /// Maximum size of a preview, in logical pixels (aspect ratio is kept).
 const MAX_WIDTH: f32 = 300.0;
@@ -185,7 +215,7 @@ pub fn resolve_clip(url: &str, cx: &mut gpui_kit::App) -> Option<ClipInfo> {
                 clips.insert(slug.clone(), (clip, std::time::Instant::now()));
             }
             release(&key);
-            cx.update(|cx| cx.refresh_windows());
+            cx.update(finished);
         })
         .detach();
     }
@@ -232,7 +262,7 @@ impl<T: Clone> Lookup<T> {
     fn new(result: Result<T, FetchError>, permanent: T) -> Self {
         match result {
             Ok(value) => Self::Known(value),
-            Err(FetchError::Permanent) => Self::Known(permanent),
+            Err(FetchError::Permanent | FetchError::TooLarge(_)) => Self::Known(permanent),
             Err(FetchError::Transient) => Self::RetryAfter(Instant::now() + RETRY),
         }
     }
@@ -255,8 +285,22 @@ struct ImageFile {
     height: u32,
 }
 
-/// `url -> file`; a known `None` is a link that cannot be previewed.
-type FileCache = Mutex<HashMap<String, Lookup<Option<ImageFile>>>>;
+/// What became of a preview download.
+#[derive(Debug, Clone)]
+enum Download {
+    Ready(ImageFile),
+    /// Over the size limit; holds the size when it is known.
+    TooLarge(Option<u64>),
+    Failed,
+}
+
+/// [`file_key`] -> outcome of the download.
+type FileCache = Mutex<HashMap<String, Lookup<Download>>>;
+
+/// The size limit is part of the key, so changing it asks again.
+fn file_key(max_bytes: usize, url: &str) -> String {
+    format!("{max_bytes}:{url}")
+}
 
 fn files() -> &'static FileCache {
     static FILES: OnceLock<FileCache> = OnceLock::new();
@@ -267,7 +311,7 @@ fn files() -> &'static FileCache {
 pub fn forget(removed: &[PathBuf]) {
     if let Ok(mut files) = files().lock() {
         files.retain(|_, lookup| {
-            !matches!(lookup, Lookup::Known(Some(file)) if removed.contains(&file.path))
+            !matches!(lookup, Lookup::Known(Download::Ready(file)) if removed.contains(&file.path))
         });
     }
 }
@@ -329,7 +373,7 @@ pub fn resolve_preview_url(url: &str, cx: &mut gpui_kit::App) -> Option<String> 
                 probed.insert(url.clone(), Lookup::new(image_url, None));
             }
             release(&key);
-            cx.update(|cx| cx.refresh_windows());
+            cx.update(finished);
         })
         .detach();
     }
@@ -368,17 +412,24 @@ pub enum Preview {
         width: f32,
         height: f32,
     },
+    /// The file is over the size limit set in the settings.
+    TooLarge {
+        size: Option<u64>,
+        max_bytes: usize,
+    },
     Failed,
 }
 
 /// The preview of the image at `url`, downloading it on first use (a redraw is
 /// triggered when it arrives).
 pub fn preview(url: &str, cx: &mut gpui_kit::App) -> Preview {
+    let max_bytes = crate::config::settings().preview_max_bytes();
+    let file_key = file_key(max_bytes, url);
     if let Ok(files) = files().lock()
-        && let Some(known) = files.get(url).and_then(|l| l.current(Instant::now()))
+        && let Some(known) = files.get(&file_key).and_then(|l| l.current(Instant::now()))
     {
-        return match known.flatten() {
-            Some(file) => {
+        return match known {
+            Some(Download::Ready(file)) => {
                 let (width, height) = fit((file.width, file.height));
                 Preview::Ready {
                     path: file.path,
@@ -386,25 +437,30 @@ pub fn preview(url: &str, cx: &mut gpui_kit::App) -> Preview {
                     height,
                 }
             }
-            None => Preview::Failed,
+            Some(Download::TooLarge(size)) => Preview::TooLarge { size, max_bytes },
+            Some(Download::Failed) | None => Preview::Failed,
         };
     }
-    // Start one fetch per URL.
-    let key = format!("file:{url}");
+    // Start one fetch per URL and limit.
+    let key = format!("file:{file_key}");
     if claim(&key) {
         let http = cx.http_client();
         let url = url.to_string();
         cx.spawn(async move |cx| {
-            let url_for_fetch = url.clone();
-            let file = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move { load_file(&http, &url_for_fetch).await })
+                .spawn(async move { load_file(&http, &url, max_bytes).await })
                 .await;
+            let download = match result {
+                Ok(file) => Ok(Download::Ready(file)),
+                Err(FetchError::TooLarge(size)) => Ok(Download::TooLarge(size)),
+                Err(error) => Err(error),
+            };
             if let Ok(mut files) = files().lock() {
-                files.insert(url.clone(), Lookup::new(file.map(Some), None));
+                files.insert(file_key, Lookup::new(download, Download::Failed));
             }
             release(&key);
-            cx.update(|cx| cx.refresh_windows());
+            cx.update(finished);
         })
         .detach();
     }
@@ -422,25 +478,33 @@ fn fit((width, height): (u32, u32)) -> (f32, f32) {
 
 /// The preview file for `url`: the one on disk while it is fresh, else a new
 /// download (falling back to the old file when that fails).
-async fn load_file(http: &Arc<dyn HttpClient>, url: &str) -> Result<ImageFile, FetchError> {
+async fn load_file(
+    http: &Arc<dyn HttpClient>,
+    url: &str,
+    max_bytes: usize,
+) -> Result<ImageFile, FetchError> {
     let path = crate::image_cache::preview_path(url);
     let read = |path: &PathBuf| {
-        let bytes = std::fs::read(path).ok()?;
-        let (width, height) = crate::image_cache::image_dimensions(&bytes)?;
-        Some(ImageFile {
+        let bytes = std::fs::read(path).map_err(|_| FetchError::Transient)?;
+        if bytes.len() > max_bytes {
+            return Err(FetchError::TooLarge(Some(bytes.len() as u64)));
+        }
+        let (width, height) =
+            crate::image_cache::image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
+        Ok(ImageFile {
             path: path.clone(),
             width,
             height,
         })
     };
     let cached = read(&path);
-    if let Some(file) = &cached
-        && !crate::image_cache::preview_is_stale(&path)
+    if !crate::image_cache::preview_is_stale(&path)
+        && matches!(cached, Ok(_) | Err(FetchError::TooLarge(_)))
     {
-        return Ok(file.clone());
+        return cached;
     }
     let downloaded = async {
-        let bytes = crate::image_cache::download_image(http, url).await?;
+        let bytes = crate::image_cache::download_image(http, url, max_bytes).await?;
         let (width, height) =
             crate::image_cache::image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
         let path =
@@ -452,7 +516,7 @@ async fn load_file(http: &Arc<dyn HttpClient>, url: &str) -> Result<ImageFile, F
         })
     }
     .await;
-    downloaded.or_else(|error| cached.ok_or(error))
+    downloaded.or_else(|error| cached.map_err(|_| error))
 }
 
 #[cfg(test)]

@@ -60,6 +60,10 @@ pub struct Settings {
     /// Show image previews below messages.
     #[serde(default = "default_true")]
     pub preview_images: bool,
+    /// Largest image file that gets a preview, in MB; read it through
+    /// [`Settings::preview_max_bytes`].
+    #[serde(default = "default_preview_max_mb")]
+    pub preview_max_mb: u32,
     /// Show clip cards below messages.
     #[serde(default = "default_true")]
     pub preview_clips: bool,
@@ -275,6 +279,13 @@ fn default_highlight_own() -> bool {
 fn default_own_color() -> String {
     "#a6d189".to_string()
 }
+/// The preview size limits that can be set, in MB.
+pub const PREVIEW_MB_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
+
+fn default_preview_max_mb() -> u32 {
+    10
+}
+
 fn default_scrollback() -> usize {
     1000
 }
@@ -337,6 +348,7 @@ impl Default for Settings {
             own_color: default_own_color(),
             always_on_top: false,
             preview_images: true,
+            preview_max_mb: default_preview_max_mb(),
             preview_clips: true,
             scrollback_lines: default_scrollback(),
             shortcut_reply: default_reply_shortcut(),
@@ -369,6 +381,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The largest image file that gets a preview, in bytes.
+    pub fn preview_max_bytes(&self) -> usize {
+        let mb = self
+            .preview_max_mb
+            .clamp(*PREVIEW_MB_RANGE.start(), *PREVIEW_MB_RANGE.end());
+        mb as usize * 1024 * 1024
+    }
+
     /// These settings with the app-wide fields, which presets do not switch
     /// (shortcuts, proxy, update channel), taken from `current`.
     fn with_globals_from(mut self, current: &Settings) -> Self {
@@ -863,6 +883,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_size_limit_defaults_and_is_clamped() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.preview_max_bytes(), 10 * 1024 * 1024);
+        settings.preview_max_mb = 0;
+        assert_eq!(settings.preview_max_bytes(), 1024 * 1024);
+        settings.preview_max_mb = u32::MAX;
+        assert_eq!(settings.preview_max_bytes(), 100 * 1024 * 1024);
+    }
 
     #[test]
     fn stale_save_keeps_file_owned_fields() {

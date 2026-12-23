@@ -301,6 +301,8 @@ pub struct ChatTab {
     /// badge in the tab's top-right corner.
     pub live: bool,
     pub scroller: Entity<MessageScrollerState>,
+    /// [`crate::preview::layout_state`] the rows were last measured at.
+    pub previews_seen: crate::preview::LayoutState,
     /// Bumped whenever `lines` or `user_colors` change, so views can cache
     /// their per-frame snapshots of them.
     pub version: u64,
@@ -427,6 +429,7 @@ impl ChatTab {
             subscribed: None,
             my_emote_sets: Vec::new(),
             scroller,
+            previews_seen: Default::default(),
         }
     }
 
@@ -778,6 +781,29 @@ impl ChatTab {
     pub fn remeasure_rows(&mut self, cx: &mut Context<Self>) {
         self.scroller
             .update(cx, |scroller, cx| scroller.remeasure(cx));
+    }
+
+    /// Forgets the heights of the rows with links once more previews have
+    /// loaded or the preview settings change. The list keeps the height a row had when last drawn, so
+    /// scrolling up to a row that has gained a preview since would jump.
+    pub fn remeasure_previews(
+        &mut self,
+        state: crate::preview::LayoutState,
+        cx: &mut Context<Self>,
+    ) {
+        self.previews_seen = state;
+        let lines = &self.lines;
+        self.scroller.update(cx, |scroller, cx| {
+            for (ix, line) in lines.iter().enumerate() {
+                if line
+                    .fragments
+                    .iter()
+                    .any(|fragment| matches!(fragment, Fragment::Link { .. }))
+                {
+                    scroller.remeasure_items(ix..ix + 1, cx);
+                }
+            }
+        });
     }
 
     /// Whether the scroller update is being held back (auto-scroll

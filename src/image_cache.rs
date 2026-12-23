@@ -271,8 +271,8 @@ impl gpui_kit::Asset for PreviewLoader {
         source: Self::Source,
         cx: &mut gpui_kit::App,
     ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
-        // The chat lays out a placeholder until this asset is ready, so it has
-        // to be redrawn then. A dropped sender (eviction) also wakes it.
+        // The chat leaves the preview blank until this asset is ready, so it
+        // has to be redrawn then. A dropped sender (eviction) also wakes it.
         let (done, wait) = futures::channel::oneshot::channel::<()>();
         cx.spawn(async move |cx| {
             if wait.await.is_ok() {
@@ -740,7 +740,7 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
                 cx.update(refresh_after_download);
             }
             // Stays claimed: asking again would fail the same way.
-            Err(FetchError::Permanent) => {}
+            Err(FetchError::Permanent | FetchError::TooLarge(_)) => {}
         }
     })
     .detach();
@@ -894,12 +894,6 @@ pub fn image_dims(url: &str) -> Option<(u32, u32)> {
 
 // ── preview files ─────────────────────────────────────────────────────────
 
-/// The largest image a preview or the viewer downloads.
-pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-
-/// How much disk space preview files may take; the oldest go first.
-const MAX_PREVIEW_CACHE_BYTES: u64 = 200 * 1024 * 1024;
-
 /// How long a preview file is kept; after that it is deleted, and the image is
 /// downloaded again when next shown.
 const PREVIEW_TTL_SECS: u64 = 24 * 60 * 60;
@@ -928,6 +922,8 @@ pub enum FetchError {
     Transient,
     /// The same request would fail again.
     Permanent,
+    /// Over the size limit; holds the size when the server told it.
+    TooLarge(Option<u64>),
 }
 
 /// What an HTTP status means for retrying.
@@ -939,25 +935,26 @@ pub fn status_error(status: http::StatusCode) -> FetchError {
     }
 }
 
-/// Downloads an image of at most [`MAX_IMAGE_BYTES`], following redirects.
+/// Downloads an image of at most `max_bytes`, following redirects.
 pub async fn download_image(
     http: &Arc<dyn HttpClient>,
     url: &str,
+    max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, FetchError> {
     let req = Request::builder()
         .method(http::Method::GET)
         .uri(url)
         .follow_redirects(RedirectPolicy::FollowAll)
-        .extension(crate::http::MaxBodyBytes(MAX_IMAGE_BYTES))
+        .extension(crate::http::MaxBodyBytes(max_bytes))
         .body(AsyncBody::empty())
         .map_err(|_| FetchError::Permanent)?;
-    let resp = http.send(req).await.map_err(|e| {
-        if e.is::<crate::http::BodyTooLarge>() {
-            FetchError::Permanent
-        } else {
-            FetchError::Transient
-        }
-    })?;
+    let resp =
+        http.send(req)
+            .await
+            .map_err(|e| match e.downcast_ref::<crate::http::BodyTooLarge>() {
+                Some(too_large) => FetchError::TooLarge(too_large.content_length),
+                None => FetchError::Transient,
+            })?;
     if !resp.status().is_success() {
         return Err(status_error(resp.status()));
     }
@@ -970,7 +967,7 @@ pub async fn download_image(
     Ok(bytes)
 }
 
-/// Writes the preview file for `url`, then prunes the preview files.
+/// Writes the preview file for `url`.
 pub fn store_preview(url: &str, bytes: &[u8]) -> Result<PathBuf> {
     let path = preview_path(url);
     std::fs::create_dir_all(preview_cache_dir())?;
@@ -980,16 +977,13 @@ pub fn store_preview(url: &str, bytes: &[u8]) -> Result<PathBuf> {
     let partial = path.with_extension(format!("part{n}"));
     std::fs::write(&partial, bytes)?;
     std::fs::rename(&partial, &path)?;
-    prune_previews();
     Ok(path)
 }
 
-/// Deletes the preview files older than [`PREVIEW_TTL_SECS`], and the oldest
-/// ones over [`MAX_PREVIEW_CACHE_BYTES`].
+/// Deletes the preview files older than [`PREVIEW_TTL_SECS`].
 pub fn prune_previews() {
     let removed = prune_dir(
         &preview_cache_dir(),
-        MAX_PREVIEW_CACHE_BYTES,
         std::time::Duration::from_secs(PREVIEW_TTL_SECS),
     );
     if !removed.is_empty() {
@@ -997,29 +991,19 @@ pub fn prune_previews() {
     }
 }
 
-/// Deletes the preview files in `dir` older than `max_age`, then the oldest
-/// ones until the rest take at most `max` bytes. Returns the deleted paths.
-fn prune_dir(dir: &std::path::Path, max: u64, max_age: std::time::Duration) -> Vec<PathBuf> {
+/// Deletes the preview files in `dir` older than `max_age`. Returns the
+/// deleted paths.
+fn prune_dir(dir: &std::path::Path, max_age: std::time::Duration) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
+    entries
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with(PREVIEW_PREFIX))
         .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            Some((meta.modified().ok()?, meta.len(), e.path()))
-        })
-        .collect();
-    // Newest first: everything from where the total passes `max` goes.
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    let mut total = 0;
-    files
-        .into_iter()
-        .filter_map(|(modified, len, path)| {
-            total += len;
+            let modified = e.metadata().ok()?.modified().ok()?;
             let expired = modified.elapsed().is_ok_and(|age| age >= max_age);
-            ((expired || total > max) && std::fs::remove_file(&path).is_ok()).then_some(path)
+            (expired && std::fs::remove_file(e.path()).is_ok()).then(|| e.path())
         })
         .collect()
 }
@@ -1078,10 +1062,11 @@ pub fn fetch_image_bytes(
     }
 
     let http = cx.http_client();
+    let max_bytes = crate::config::settings().preview_max_bytes();
     cx.spawn(async move |cx| {
         let url_for_fetch = url_owned.clone();
         let fetch = cx.background_executor().spawn(async move {
-            let bytes = download_image(&http, &url_for_fetch).await?;
+            let bytes = download_image(&http, &url_for_fetch, max_bytes).await?;
             if image::guess_format(&bytes).is_ok() {
                 let _ = store_preview(&url_for_fetch, &bytes);
             }
@@ -1197,7 +1182,7 @@ mod preview_tests {
     }
 
     #[test]
-    fn prunes_the_oldest_preview_files_only() {
+    fn prunes_expired_preview_files_only() {
         let dir = temp_dir("prune");
         let start = std::time::SystemTime::now();
         for (age, name) in ["preview_new", "preview_mid", "preview_old", "emote"]
@@ -1205,22 +1190,15 @@ mod preview_tests {
             .enumerate()
         {
             let file = std::fs::File::create(dir.join(name)).unwrap();
-            file.set_len(10).unwrap();
             file.set_modified(start - std::time::Duration::from_secs(age as u64 * 60))
                 .unwrap();
         }
-        let minutes = |n: u64| std::time::Duration::from_secs(n * 60);
-        // Over the size limit: the oldest goes.
         assert_eq!(
-            prune_dir(&dir, 25, minutes(10)),
+            prune_dir(&dir, std::time::Duration::from_secs(90)),
             vec![dir.join("preview_old")]
         );
-        // Over the age limit.
-        assert_eq!(
-            prune_dir(&dir, 25, minutes(1)),
-            vec![dir.join("preview_mid")]
-        );
-        assert!(dir.join("preview_new").exists() && dir.join("emote").exists());
+        assert!(dir.join("preview_new").exists() && dir.join("preview_mid").exists());
+        assert!(dir.join("emote").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

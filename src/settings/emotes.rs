@@ -4,13 +4,12 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::SettingsWindow;
+use super::{SettingsWindow, setting_checkbox};
 use crate::config;
 
 impl SettingsWindow {
@@ -75,22 +74,20 @@ impl SettingsWindow {
 
         v_flex()
             .gap_4()
-            .child(
-                Checkbox::new("animate-emotes")
-                    .label("Animate emotes")
-                    .checked(settings.animate_emotes)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.animate_emotes = *checked);
-                    })),
-            )
-            .child(
-                Checkbox::new("animate-when-focused")
-                    .label("Animate only when Purrly is focused")
-                    .checked(settings.animate_when_focused)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.animate_when_focused = *checked);
-                    })),
-            )
+            .child(setting_checkbox(
+                "animate-emotes",
+                "Animate emotes",
+                settings.animate_emotes,
+                |s, v| s.animate_emotes = v,
+                cx,
+            ))
+            .child(setting_checkbox(
+                "animate-when-focused",
+                "Animate only when Purrly is focused",
+                settings.animate_when_focused,
+                |s, v| s.animate_when_focused = v,
+                cx,
+            ))
             .child(
                 v_flex()
                     .gap_1()
@@ -124,14 +121,13 @@ impl SettingsWindow {
         let is_default = settings.proxy_url.trim() == crate::net::proxy::DEFAULT_URL;
         v_flex()
             .gap_4()
-            .child(
-                Checkbox::new("proxy-enabled")
-                    .label("Enable proxy")
-                    .checked(settings.proxy_enabled)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.proxy_enabled = *checked);
-                    })),
-            )
+            .child(setting_checkbox(
+                "proxy-enabled",
+                "Enable proxy",
+                settings.proxy_enabled,
+                |s, v| s.proxy_enabled = v,
+                cx,
+            ))
             .child(
                 div()
                     .text_sm()

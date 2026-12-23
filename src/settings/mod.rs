@@ -16,6 +16,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -410,6 +411,22 @@ impl SettingsWindow {
             .child(item(Section::About, "About", IconName::Info))
             .into_any_element()
     }
+}
+
+/// A checkbox for an on/off setting.
+fn setting_checkbox(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    set: fn(&mut Settings, bool),
+    cx: &Context<SettingsWindow>,
+) -> Checkbox {
+    Checkbox::new(id)
+        .label(label)
+        .checked(checked)
+        .on_click(cx.listener(move |this, checked: &bool, _window, cx| {
+            this.update_settings(cx, |s| set(s, *checked));
+        }))
 }
 
 /// A colour as `#rrggbb`.

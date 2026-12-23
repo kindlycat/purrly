@@ -184,133 +184,17 @@ fn render_message_box_inner(
         .rounded(px(8.0))
         .border_color(cx.theme().border)
         .when(args.autocomplete_visible, |el| el.rounded_t(px(0.)))
-        .capture_action({
-            let list = nick_list.clone();
-            let input = message_input.clone();
-            move |_: &IndentInline, window, cx| {
-                let value = input.read(cx).value().to_string();
-                let target = list.read(cx).delegate().target();
-                if let Some((kind, name)) = target
-                    && list.read(cx).delegate().is_active(&value)
-                {
-                    if crate::ui::autocomplete::apply_completion(
-                        &input, &value, kind, &name, window, cx,
-                    ) {
-                        list.update(cx, |list, _| list.delegate_mut().clear_bare());
-                        cx.stop_propagation();
-                    }
-                    return;
-                }
-                // No popup: Tab on a word opens the emote list for it.
-                if list.read(cx).delegate().is_active(&value) {
-                    return;
-                }
-                let opened = list.update(cx, |list, cx| {
-                    list.delegate_mut().begin_bare_emote(&value, cx)
-                });
-                if opened {
-                    cx.stop_propagation();
-                    window.dispatch_action(Box::new(MoveDown), cx);
-                }
-            }
-        })
-        // Down moves through the popup's rows (wrapping), or opens the popup
-        // for what is typed: selecting the first match after Esc/Enter cleared it.
-        .capture_action({
-            let list = nick_list.clone();
-            let input = message_input.clone();
-            move |_: &MoveDown, window, cx| {
-                let shown = list.read(cx).delegate().visible_count(cx);
-                if shown > 0 {
-                    let selected = list.read(cx).selected_index().map(|ix| ix.row);
-                    let next = match selected {
-                        Some(row) => (row + 1) % shown,
-                        None => 0,
-                    };
-                    list.update(cx, |list, cx| {
-                        list.set_selected_index(Some(IndexPath::new(next)), window, cx);
-                        list.scroll_to_selected_item(window, cx);
-                        cx.notify();
-                    });
-                    cx.stop_propagation();
-                    return;
-                }
-                // Closed (or dismissed): search for the text and highlight the
-                // first match.
-                let raw = input.read(cx).value().to_string();
-                if !list.read(cx).delegate().is_active(&raw) {
-                    return;
-                }
-                let query = raw.trim().to_string();
-                let opened = list.update(cx, |list, cx| {
-                    list.set_query(&query, window, cx);
-                    let has_items = list.delegate().len() > 0;
-                    list.set_selected_index(has_items.then(IndexPath::default), window, cx);
-                    cx.notify();
-                    has_items
-                });
-                if opened {
-                    cx.stop_propagation();
-                }
-            }
-        })
-        // Up moves to the previous row; on the first row it wraps to the last.
-        .capture_action({
-            let list = nick_list.clone();
-            move |_: &MoveUp, window, cx| {
-                let shown = list.read(cx).delegate().visible_count(cx);
-                if shown == 0 {
-                    return;
-                }
-                let selected = list.read(cx).selected_index();
-                let at_first = match selected {
-                    None => true,
-                    Some(ix) => ix.row == 0 && ix.section == 0,
-                };
-                let next = if at_first {
-                    shown - 1
-                } else {
-                    selected.map(|ix| ix.row).unwrap_or(0).saturating_sub(1)
-                };
-                list.update(cx, |list, cx| {
-                    list.set_selected_index(Some(IndexPath::new(next)), window, cx);
-                    list.scroll_to_selected_item(window, cx);
-                    cx.notify();
-                });
-                cx.stop_propagation();
-            }
-        })
-        // Enter accepts the highlighted row; with nothing highlighted it sends
-        // the message as usual.
-        .capture_action({
-            let list = nick_list.clone();
-            move |_: &Enter, window, cx| {
-                let showing = list.read(cx).delegate().visible_count(cx) > 0;
-                if !showing || list.read(cx).selected_index().is_none() {
-                    return;
-                }
-                list.update(cx, |list, cx| {
-                    list.delegate_mut().confirm(false, window, cx);
-                    cx.notify();
-                });
-                cx.stop_propagation();
-            }
-        })
-        // Esc closes the popup (its rows are cleared; the next keystroke or
-        // Down opens it again).
-        .capture_action({
-            let list = nick_list.clone();
-            move |_: &Escape, window, cx| {
-                if list.read(cx).delegate().visible_count(cx) == 0 {
-                    return;
-                }
-                list.update(cx, |list, cx| {
-                    list.delegate_mut().cancel(window, cx);
-                    cx.notify();
-                });
-                cx.stop_propagation();
-            }
-        })
+        .capture_action(accept_or_open_on_tab(
+            nick_list.clone(),
+            message_input.clone(),
+        ))
+        .capture_action(select_next_on_down(
+            nick_list.clone(),
+            message_input.clone(),
+        ))
+        .capture_action(select_previous_on_up(nick_list.clone()))
+        .capture_action(accept_on_enter(nick_list.clone()))
+        .capture_action(close_on_escape(nick_list.clone()))
 }
 
 fn render_textarea(
@@ -476,4 +360,141 @@ pub(super) fn render_autocomplete_popup(
     )
     .with_priority(gpui_kit::base::POPUP_PRIORITY)
     .into_any_element()
+}
+
+/// Tab accepts the highlighted completion, or opens the emote list for the word
+/// before the cursor.
+fn accept_or_open_on_tab(
+    list: Entity<ListState<NickDelegate<TextareaMode>>>,
+    input: Entity<TextareaState>,
+) -> impl Fn(&IndentInline, &mut Window, &mut gpui_kit::App) + 'static {
+    move |_: &IndentInline, window, cx| {
+        let value = input.read(cx).value().to_string();
+        let target = list.read(cx).delegate().target();
+        if let Some((kind, name)) = target
+            && list.read(cx).delegate().is_active(&value)
+        {
+            if crate::ui::autocomplete::apply_completion(&input, &value, kind, &name, window, cx) {
+                list.update(cx, |list, _| list.delegate_mut().clear_bare());
+                cx.stop_propagation();
+            }
+            return;
+        }
+        // No popup: Tab on a word opens the emote list for it.
+        if list.read(cx).delegate().is_active(&value) {
+            return;
+        }
+        let opened = list.update(cx, |list, cx| {
+            list.delegate_mut().begin_bare_emote(&value, cx)
+        });
+        if opened {
+            cx.stop_propagation();
+            window.dispatch_action(Box::new(MoveDown), cx);
+        }
+    }
+}
+
+/// Down moves through the popup's rows (wrapping), or opens the popup
+/// for what is typed: selecting the first match after Esc/Enter cleared it.
+fn select_next_on_down(
+    list: Entity<ListState<NickDelegate<TextareaMode>>>,
+    input: Entity<TextareaState>,
+) -> impl Fn(&MoveDown, &mut Window, &mut gpui_kit::App) + 'static {
+    move |_: &MoveDown, window, cx| {
+        let shown = list.read(cx).delegate().visible_count(cx);
+        if shown > 0 {
+            let selected = list.read(cx).selected_index().map(|ix| ix.row);
+            let next = match selected {
+                Some(row) => (row + 1) % shown,
+                None => 0,
+            };
+            list.update(cx, |list, cx| {
+                list.set_selected_index(Some(IndexPath::new(next)), window, cx);
+                list.scroll_to_selected_item(window, cx);
+                cx.notify();
+            });
+            cx.stop_propagation();
+            return;
+        }
+        // Closed (or dismissed): search for the text and highlight the
+        // first match.
+        let raw = input.read(cx).value().to_string();
+        if !list.read(cx).delegate().is_active(&raw) {
+            return;
+        }
+        let query = raw.trim().to_string();
+        let opened = list.update(cx, |list, cx| {
+            list.set_query(&query, window, cx);
+            let has_items = list.delegate().len() > 0;
+            list.set_selected_index(has_items.then(IndexPath::default), window, cx);
+            cx.notify();
+            has_items
+        });
+        if opened {
+            cx.stop_propagation();
+        }
+    }
+}
+
+/// Up moves to the previous row; on the first row it wraps to the last.
+fn select_previous_on_up(
+    list: Entity<ListState<NickDelegate<TextareaMode>>>,
+) -> impl Fn(&MoveUp, &mut Window, &mut gpui_kit::App) + 'static {
+    move |_: &MoveUp, window, cx| {
+        let shown = list.read(cx).delegate().visible_count(cx);
+        if shown == 0 {
+            return;
+        }
+        let selected = list.read(cx).selected_index();
+        let at_first = match selected {
+            None => true,
+            Some(ix) => ix.row == 0 && ix.section == 0,
+        };
+        let next = if at_first {
+            shown - 1
+        } else {
+            selected.map(|ix| ix.row).unwrap_or(0).saturating_sub(1)
+        };
+        list.update(cx, |list, cx| {
+            list.set_selected_index(Some(IndexPath::new(next)), window, cx);
+            list.scroll_to_selected_item(window, cx);
+            cx.notify();
+        });
+        cx.stop_propagation();
+    }
+}
+
+/// Enter accepts the highlighted row; with nothing highlighted it sends
+/// the message as usual.
+fn accept_on_enter(
+    list: Entity<ListState<NickDelegate<TextareaMode>>>,
+) -> impl Fn(&Enter, &mut Window, &mut gpui_kit::App) + 'static {
+    move |_: &Enter, window, cx| {
+        let showing = list.read(cx).delegate().visible_count(cx) > 0;
+        if !showing || list.read(cx).selected_index().is_none() {
+            return;
+        }
+        list.update(cx, |list, cx| {
+            list.delegate_mut().confirm(false, window, cx);
+            cx.notify();
+        });
+        cx.stop_propagation();
+    }
+}
+
+/// Esc closes the popup (its rows are cleared; the next keystroke or
+/// Down opens it again).
+fn close_on_escape(
+    list: Entity<ListState<NickDelegate<TextareaMode>>>,
+) -> impl Fn(&Escape, &mut Window, &mut gpui_kit::App) + 'static {
+    move |_: &Escape, window, cx| {
+        if list.read(cx).delegate().visible_count(cx) == 0 {
+            return;
+        }
+        list.update(cx, |list, cx| {
+            list.delegate_mut().cancel(window, cx);
+            cx.notify();
+        });
+        cx.stop_propagation();
+    }
 }

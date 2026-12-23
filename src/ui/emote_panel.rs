@@ -502,69 +502,7 @@ pub fn render_panel(
     keep_open_bounds: Bounds<Pixels>,
     cx: &mut App,
 ) -> AnyElement {
-    let tabs = h_flex()
-        .gap_1()
-        .pb_2()
-        .children(EmoteTab::ALL.into_iter().map(|t| {
-            let selected = t == tab;
-            let on_tab = on_tab.clone();
-            div()
-                .id(("emote-tab", t as usize))
-                .px_2()
-                .py_1()
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .text_xs()
-                .when(selected, |el| {
-                    el.bg(colors.secondary).text_color(colors.foreground)
-                })
-                .when(!selected, |el| {
-                    el.text_color(colors.muted_foreground)
-                        .hover(|s| s.bg(colors.border))
-                })
-                .child(t.label())
-                .on_click(move |_, window, cx| on_tab(t, window, cx))
-        }));
-
-    let tone_row: Option<AnyElement> = if tab == EmoteTab::Emoji {
-        let current = crate::config::settings().emoji_tone;
-        Some(
-            h_flex()
-                .gap_1()
-                .items_center()
-                .pt_1()
-                .children((0u8..=5).map(|tone| {
-                    let on_tone = on_tone.cloned();
-                    // The neutral option (0) shows the base hand (yellow),
-                    // the others the same hand in each skin tone.
-                    let glyph = crate::emotes::emoji::shortcode("wave")
-                        .map(|e| crate::emotes::emoji::resolve_glyph(e, tone))
-                        .unwrap_or_default();
-                    let selected = tone == current;
-                    div()
-                        .id(("emoji-tone", tone as usize))
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .text_lg()
-                        .when(selected, |el| el.bg(colors.secondary))
-                        .hover(|s| s.bg(colors.border))
-                        .child(glyph)
-                        .on_click(move |_, window, cx| {
-                            if let Some(on_tone) = &on_tone {
-                                on_tone(tone, window, cx);
-                            }
-                        })
-                }))
-                .into_any_element(),
-        )
-    } else {
-        None
-    };
+    let tone_row = (tab == EmoteTab::Emoji).then(|| render_tone_row(colors, on_tone));
 
     let scroll_height = if tab == EmoteTab::Emoji {
         EMOJI_SCROLL_HEIGHT
@@ -574,82 +512,6 @@ pub fn render_panel(
     let cols = grid_columns(scroll);
     let rows = grid_rows(items, cols);
     let visible = visible_rows(scroll, &rows, scroll_height);
-
-    // Builds one grid cell (an emote image, or the name until it is loaded,
-    // or an emoji glyph).
-    let mut cell = |ix: usize| -> AnyElement {
-        let item = items[ix];
-        let on_pick = on_pick.clone();
-        let text = item.text.clone();
-        let tooltip = item.tooltip.clone();
-        let content: AnyElement = match &item.image {
-            Some(url) => {
-                let placeholder = |name: String| {
-                    div()
-                        .w_full()
-                        .px_0p5()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .truncate()
-                        .child(name)
-                        .into_any_element()
-                };
-                let source =
-                    crate::images::cache::in_panel(|| crate::images::cache::image_source(url, cx));
-                match source {
-                    gpui_kit::ImageSource::Resource(resource)
-                        if matches!(
-                            &resource,
-                            gpui_kit::Resource::Path(_) | gpui_kit::Resource::Embedded(_)
-                        ) =>
-                    {
-                        PanelImage { resource }.into_any_element()
-                    }
-                    _ => placeholder(item.name.clone()),
-                }
-            }
-            None => div().text_xl().child(item.text.clone()).into_any_element(),
-        };
-        let cell = div()
-            .id(("emote-item", ix))
-            .w(px(CELL))
-            .h(px(CELL))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(colors.border))
-            .child(content)
-            .on_click(move |_, window, cx| on_pick(&text, window, cx));
-        // The tooltip hover area sits over the cell. (The panel is drawn in
-        // the App view, not the cached chat body, so the shared emote tooltip
-        // — painted by `EmoteOverlay` above the popups — works here like on a
-        // chat line.)
-        match tooltip {
-            Some(tip) => div()
-                .relative()
-                .w(px(CELL))
-                .h(px(CELL))
-                .child(cell)
-                // Laid over the cell (out of flow), so it adds no layout.
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(
-                            PanelTooltip {
-                                id: ("emote-tip", ix).into(),
-                                tip,
-                            }
-                            .into_any_element(),
-                        )
-                        .into_any_element(),
-                )
-                .into_any_element(),
-            None => cell.into_any_element(),
-        }
-    };
 
     let body_children: Vec<AnyElement> = if items.is_empty() {
         vec![
@@ -665,62 +527,7 @@ pub fn render_panel(
                 .into_any_element(),
         ]
     } else {
-        // The visible rows as a fixed-column grid; a spacer above and below
-        // reserves the height of the rows scrolled out of view (so the
-        // scrollbar's extent and the scroll position stay exact).
-        let mut grid_children: Vec<AnyElement> = Vec::new();
-        for row in &rows[visible.rows.clone()] {
-            match row {
-                GridRow::Heading(section) => grid_children.push(
-                    div()
-                        .col_span_full()
-                        .w_full()
-                        .h(px(HEADING_HEIGHT))
-                        .px_1()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child((*section).to_string())
-                        .into_any_element(),
-                ),
-                GridRow::Cells(cells) => {
-                    for &ix in cells {
-                        grid_children.push(cell(ix));
-                    }
-                }
-            }
-        }
-        let mut children: Vec<AnyElement> = Vec::with_capacity(3);
-        if visible.top_space > 0.0 {
-            children.push(
-                div()
-                    .w_full()
-                    .h(px(visible.top_space))
-                    .flex_none()
-                    .into_any_element(),
-            );
-        }
-        children.push(
-            div()
-                .w_full()
-                .flex_none()
-                .grid()
-                .grid_cols(cols as u16)
-                .content_start()
-                .items_start()
-                .gap_1()
-                .children(grid_children)
-                .into_any_element(),
-        );
-        if visible.bottom_space > 0.0 {
-            children.push(
-                div()
-                    .w_full()
-                    .h(px(visible.bottom_space))
-                    .flex_none()
-                    .into_any_element(),
-            );
-        }
-        children
+        render_grid(items, &rows, visible, cols, colors, on_pick, cx)
     };
 
     let on_close = on_close.clone();
@@ -752,7 +559,7 @@ pub fn render_panel(
             }
             on_close(window, cx);
         })
-        .child(tabs)
+        .child(render_tabs(tab, colors, on_tab))
         .child(Input::new(search_input).small().cleanable(true))
         .children(tone_row)
         .child(
@@ -784,6 +591,218 @@ pub fn render_panel(
                 .children(body_children),
         )
         .into_any_element()
+}
+
+/// The row of tabs at the top of the panel.
+fn render_tabs(tab: EmoteTab, colors: &ThemeColor, on_tab: &OnTabFn) -> Div {
+    h_flex()
+        .gap_1()
+        .pb_2()
+        .children(EmoteTab::ALL.into_iter().map(|t| {
+            let selected = t == tab;
+            let on_tab = on_tab.clone();
+            div()
+                .id(("emote-tab", t as usize))
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_xs()
+                .when(selected, |el| {
+                    el.bg(colors.secondary).text_color(colors.foreground)
+                })
+                .when(!selected, |el| {
+                    el.text_color(colors.muted_foreground)
+                        .hover(|s| s.bg(colors.border))
+                })
+                .child(t.label())
+                .on_click(move |_, window, cx| on_tab(t, window, cx))
+        }))
+}
+
+/// The skin tone choices of the emoji tab.
+fn render_tone_row(colors: &ThemeColor, on_tone: Option<&OnToneFn>) -> AnyElement {
+    let current = crate::config::settings().emoji_tone;
+    h_flex()
+        .gap_1()
+        .items_center()
+        .pt_1()
+        .children((0u8..=5).map(|tone| {
+            let on_tone = on_tone.cloned();
+            // The neutral option (0) shows the base hand (yellow),
+            // the others the same hand in each skin tone.
+            let glyph = crate::emotes::emoji::shortcode("wave")
+                .map(|e| crate::emotes::emoji::resolve_glyph(e, tone))
+                .unwrap_or_default();
+            let selected = tone == current;
+            div()
+                .id(("emoji-tone", tone as usize))
+                .w(px(26.0))
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_lg()
+                .when(selected, |el| el.bg(colors.secondary))
+                .hover(|s| s.bg(colors.border))
+                .child(glyph)
+                .on_click(move |_, window, cx| {
+                    if let Some(on_tone) = &on_tone {
+                        on_tone(tone, window, cx);
+                    }
+                })
+        }))
+        .into_any_element()
+}
+
+/// One grid cell (an emote image, or the name until it is loaded, or an emoji
+/// glyph).
+fn render_cell(
+    ix: usize,
+    item: &PanelItem,
+    colors: &ThemeColor,
+    on_pick: &OnPickFn,
+    cx: &mut App,
+) -> AnyElement {
+    let on_pick = on_pick.clone();
+    let text = item.text.clone();
+    let tooltip = item.tooltip.clone();
+    let content: AnyElement = match &item.image {
+        Some(url) => {
+            let placeholder = |name: String| {
+                div()
+                    .w_full()
+                    .px_0p5()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .truncate()
+                    .child(name)
+                    .into_any_element()
+            };
+            let source =
+                crate::images::cache::in_panel(|| crate::images::cache::image_source(url, cx));
+            match source {
+                gpui_kit::ImageSource::Resource(resource)
+                    if matches!(
+                        &resource,
+                        gpui_kit::Resource::Path(_) | gpui_kit::Resource::Embedded(_)
+                    ) =>
+                {
+                    PanelImage { resource }.into_any_element()
+                }
+                _ => placeholder(item.name.clone()),
+            }
+        }
+        None => div().text_xl().child(item.text.clone()).into_any_element(),
+    };
+    let cell = div()
+        .id(("emote-item", ix))
+        .w(px(CELL))
+        .h(px(CELL))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(colors.border))
+        .child(content)
+        .on_click(move |_, window, cx| on_pick(&text, window, cx));
+    // The tooltip hover area sits over the cell. (The panel is drawn in
+    // the App view, not the cached chat body, so the shared emote tooltip
+    // — painted by `EmoteOverlay` above the popups — works here like on a
+    // chat line.)
+    match tooltip {
+        Some(tip) => div()
+            .relative()
+            .w(px(CELL))
+            .h(px(CELL))
+            .child(cell)
+            // Laid over the cell (out of flow), so it adds no layout.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(
+                        PanelTooltip {
+                            id: ("emote-tip", ix).into(),
+                            tip,
+                        }
+                        .into_any_element(),
+                    )
+                    .into_any_element(),
+            )
+            .into_any_element(),
+        None => cell.into_any_element(),
+    }
+}
+
+/// The visible rows as a fixed-column grid; a spacer above and below reserves
+/// the height of the rows scrolled out of view (so the scrollbar's extent and
+/// the scroll position stay exact).
+fn render_grid(
+    items: &[&PanelItem],
+    rows: &[GridRow],
+    visible: VisibleRows,
+    cols: usize,
+    colors: &ThemeColor,
+    on_pick: &OnPickFn,
+    cx: &mut App,
+) -> Vec<AnyElement> {
+    let mut grid_children: Vec<AnyElement> = Vec::new();
+    for row in &rows[visible.rows.clone()] {
+        match row {
+            GridRow::Heading(section) => grid_children.push(
+                div()
+                    .col_span_full()
+                    .w_full()
+                    .h(px(HEADING_HEIGHT))
+                    .px_1()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child((*section).to_string())
+                    .into_any_element(),
+            ),
+            GridRow::Cells(cells) => {
+                for &ix in cells {
+                    grid_children.push(render_cell(ix, items[ix], colors, on_pick, cx));
+                }
+            }
+        }
+    }
+    let mut children: Vec<AnyElement> = Vec::with_capacity(3);
+    if visible.top_space > 0.0 {
+        children.push(
+            div()
+                .w_full()
+                .h(px(visible.top_space))
+                .flex_none()
+                .into_any_element(),
+        );
+    }
+    children.push(
+        div()
+            .w_full()
+            .flex_none()
+            .grid()
+            .grid_cols(cols as u16)
+            .content_start()
+            .items_start()
+            .gap_1()
+            .children(grid_children)
+            .into_any_element(),
+    );
+    if visible.bottom_space > 0.0 {
+        children.push(
+            div()
+                .w_full()
+                .h(px(visible.bottom_space))
+                .flex_none()
+                .into_any_element(),
+        );
+    }
+    children
 }
 
 #[cfg(test)]

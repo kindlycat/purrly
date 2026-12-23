@@ -314,24 +314,13 @@ impl App {
         .detach();
     }
 
-    /// Notifies the views showing App state: the cached content view and, in
-    /// turn (as its ancestor), App itself.
-    fn changed(&mut self, cx: &mut Context<Self>) {
-        if let Some(body) = &self.body {
-            body.update(cx, |_, cx| cx.notify());
-        } else {
-            cx.notify();
-        }
-    }
-}
-
-impl Render for App {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Holds back the scroller updates while the pause modifier is down.
+    fn hold_scrolling_while_modifier_down(&mut self, window: &Window, cx: &mut Context<Self>) {
         // Auto-scrolling to new messages pauses while Option or Cmd is held
         // down: while held the scroller updates are held back, and they are
         // applied (resuming tail following) once the modifier is released.
-        // `on_modifiers_changed` below re-renders the app as the modifier is
-        // pressed and released, so this sees each change.
+        // `on_modifiers_changed` in `render` re-renders the app as the
+        // modifier is pressed and released, so this sees each change.
         let modifiers_held = {
             let m = window.modifiers();
             match config::settings().pause_scroll_modifier.as_str() {
@@ -347,6 +336,35 @@ impl Render for App {
                 tab.update(cx, |tab, cx| tab.flush_scroller(cx));
             }
         }
+    }
+
+    /// Whether Esc has something to close: an overlay, or an active reply.
+    fn overlay_open(&self, cx: &gpui_kit::App) -> bool {
+        self.emote_picker.open
+            || self.popups.moderation.is_some()
+            || self.popups.archive.is_some()
+            || self.popups.thread.is_some()
+            || self.popups.pasta.is_some()
+            || self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| tab.read(cx).reply_target.is_some())
+    }
+
+    /// Notifies the views showing App state: the cached content view and, in
+    /// turn (as its ancestor), App itself.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(body) = &self.body {
+            body.update(cx, |_, cx| cx.notify());
+        } else {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for App {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.hold_scrolling_while_modifier_down(window, cx);
         let colors = cx.theme().colors;
 
         if self.active >= self.tabs.len() {
@@ -383,16 +401,6 @@ impl Render for App {
 
         let tab_bar_height = self.titlebar.height.clone();
         let click_height = tab_bar_height.clone();
-        let hover_height = tab_bar_height.clone();
-        let show_escape = self.emote_picker.open
-            || self.popups.moderation.is_some()
-            || self.popups.archive.is_some()
-            || self.popups.thread.is_some()
-            || self.popups.pasta.is_some()
-            || self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| tab.read(cx).reply_target.is_some());
         let mut root = v_flex()
             .id("app-root")
             .key_context(crate::settings::APP_KEY_CONTEXT)
@@ -407,7 +415,7 @@ impl Render for App {
             .size_full()
             .text_color(colors.foreground)
             .bg(colors.background);
-        if show_escape {
+        if self.overlay_open(cx) {
             root = root.capture_action(cx.listener(
                 |this, _: &gpui_kit::base::input::Escape, window, cx| {
                     this.close_topmost_overlay(window, cx);
@@ -444,68 +452,11 @@ impl Render for App {
         )
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.titlebar.should_move = false;
-                if this.titlebar.side_tab_drag.take().is_some() {
-                    // Persist the new width when the drag ends.
-                    let width = config::settings().side_tab_width;
-                    let mut config = config::Config::read_file();
-                    config.settings.side_tab_width = width;
-                    config.save();
-                    this.changed(cx);
-                }
-            }),
+            cx.listener(|this, _, _, cx| this.end_titlebar_drag(cx)),
         )
-        .on_mouse_move(
-            cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
-                // The tab bar's own mouse-move only fires while the pointer is
-                // over it; once the pointer leaves, clear the hovered tab so
-                // its close button disappears.
-                if this.titlebar.hovered_tab.is_some()
-                    && matches!(
-                        config::settings().tab_bar_position.as_str(),
-                        "top" | "top_wrapped"
-                    )
-                    && event.position.y > px(hover_height.get())
-                {
-                    this.titlebar.hovered_tab = None;
-                    this.changed(cx);
-                }
-                if let Some((start_x, start_width)) = this.titlebar.side_tab_drag {
-                    // Drag the side tab bar's inner edge: the bar grows
-                    // when the pointer moves away from it (left bar:
-                    // rightwards; right bar: leftwards).
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        let dx = f32::from(event.position.x) - start_x;
-                        let delta = if config::settings().tab_bar_position == "left" {
-                            dx
-                        } else {
-                            -dx
-                        };
-                        let width = (start_width + delta).clamp(120.0, 480.0);
-                        let mut settings = (*config::settings()).clone();
-                        if (settings.side_tab_width - width).abs() > 0.5 {
-                            settings.side_tab_width = width;
-                            config::set_settings(settings);
-                            this.changed(cx);
-                        }
-                    }
-                    return;
-                }
-                if event.pressed_button != Some(MouseButton::Left) {
-                    this.titlebar.should_move = false;
-                    return;
-                }
-                if cfg!(target_os = "windows") {
-                    return;
-                }
-                if this.titlebar.should_move {
-                    this.titlebar.should_move = false;
-                    cx.stop_active_drag(window);
-                    window.start_window_move();
-                }
-            }),
-        )
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            this.drag_titlebar(event, window, cx)
+        }))
         .child(body.cached(StyleRefinement::default().size_full()))
         // The caption buttons are drawn outside the cached body: when the
         // body is reused from the previous frame, the control hitboxes it

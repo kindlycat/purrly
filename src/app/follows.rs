@@ -34,7 +34,6 @@ impl App {
     /// [`FOLLOWS_FRESH`], not on every open.
     pub(super) fn render_follows_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use gpui_kit::component::popover::Popover;
-        let colors = cx.theme().colors;
         let logged_in = self.config.tokens.is_some();
 
         let weak_open = cx.weak_entity();
@@ -44,157 +43,10 @@ impl App {
             .scroll
             .get_or_insert_with(gpui_kit::ScrollHandle::new)
             .clone();
-        // Fetch the next page once the list is scrolled close to the bottom
-        // (re-armed as new pages arrive). Not done while a page is in flight;
-        // the completion re-renders and re-arms this check.
         let has_more = self.follows.cursor.is_some();
-        if has_more && !self.follows.loading_more && !self.follows.loading {
-            let scroll_obs = scroll.clone();
-            let weak_app = cx.weak_entity();
-            cx.defer(move |cx| {
-                let Some(app) = weak_app.upgrade() else {
-                    return;
-                };
-                let max_y = scroll_obs.max_offset().y;
-                let near_bottom = max_y > px(0.0) && max_y - scroll_obs.offset().y < px(160.0);
-                if near_bottom {
-                    app.update(cx, |this, cx| {
-                        if !this.follows.loading_more {
-                            this.load_follows_page(cx);
-                        }
-                    });
-                }
-            });
-        }
+        self.load_more_follows_near_bottom(&scroll, cx);
 
-        let mut list = v_flex().id("follows-list").flex_1().min_h_0();
-        let body: AnyElement = if self.follows.loading && self.follows.streams.is_empty() {
-            div()
-                .px_3()
-                .py_3()
-                .text_sm()
-                .text_color(colors.muted_foreground)
-                .child("Loading…")
-                .into_any_element()
-        } else if let Some(err) = &self.follows.error {
-            div()
-                .px_3()
-                .py_3()
-                .text_sm()
-                .text_color(colors.danger)
-                .child(err.clone())
-                .into_any_element()
-        } else if self.follows.streams.is_empty() {
-            div()
-                .px_3()
-                .py_3()
-                .text_sm()
-                .text_color(colors.muted_foreground)
-                .child("No followed channels are live.")
-                .into_any_element()
-        } else {
-            for (ix, stream) in self.follows.streams.iter().enumerate() {
-                let thumb = stream
-                    .thumbnail_url
-                    .replace("{width}", "320")
-                    .replace("{height}", "180");
-                let url = format!("https://www.twitch.tv/{}", stream.user_login);
-                let login = stream.user_login.clone();
-                let tip = stream.title.clone();
-                let weak_app = cx.weak_entity();
-                list = list.child(
-                    h_flex()
-                        .id(("followed-stream", ix))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(colors.border))
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .items_start()
-                        .border_b_1()
-                        .border_color(colors.border)
-                        .tooltip(move |window, cx| {
-                            let max = f32::from(window.viewport_size().width) - 48.0;
-                            let tip = tip.clone();
-                            gpui_kit::component::tooltip::Tooltip::element(move |_, cx| {
-                                div()
-                                    .max_w(px(max.max(120.0)))
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::NORMAL)
-                                    .text_color(cx.theme().popover_foreground)
-                                    .child(tip.clone())
-                            })
-                            .build(window, cx)
-                        })
-                        .tooltip_show_delay(std::time::Duration::from_millis(1000))
-                        .on_click(move |event: &ClickEvent, window, cx| {
-                            // Shift+click opens the streamer in a new tab instead
-                            // of in the browser.
-                            if event.modifiers().shift {
-                                if let Some(app) = weak_app.upgrade() {
-                                    app.update(cx, |this, cx| {
-                                        this.add_tab(login.clone(), window, cx);
-                                    });
-                                }
-                            } else {
-                                cx.open_url(&url);
-                            }
-                        })
-                        .child(
-                            gpui::img(crate::images::cache::image_source(&thumb, cx))
-                                .w(px(128.0))
-                                .h(px(72.0))
-                                .flex_none()
-                                .object_fit(gpui_kit::ObjectFit::Cover),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::BOLD)
-                                        .text_color(colors.foreground)
-                                        .child(stream.user_name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(colors.foreground)
-                                        .truncate()
-                                        .child(stream.title.clone()),
-                                )
-                                .child(div().text_xs().text_color(colors.muted_foreground).child(
-                                    format!(
-                                        "{} · {} viewers",
-                                        stream.game_name, stream.viewer_count
-                                    ),
-                                )),
-                        ),
-                );
-            }
-            if self.follows.loading_more {
-                list = list.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child("Loading more…"),
-                );
-            }
-            div()
-                .id("follows-scroll")
-                .flex_1()
-                .min_h_0()
-                .max_h(px(420.0))
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .child(list)
-                .into_any_element()
-        };
+        let body = self.render_follows_list(&scroll, cx);
 
         Popover::new("follows-popover")
             .anchor(Anchor::TopRight)
@@ -248,6 +100,73 @@ impl App {
                     }),
             )
             .into_any_element()
+    }
+
+    /// Fetches the next page once the list is scrolled close to the bottom
+    /// (re-armed as new pages arrive). Not done while a page is in flight;
+    /// the completion re-renders and re-arms this check.
+    fn load_more_follows_near_bottom(
+        &self,
+        scroll: &gpui_kit::ScrollHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.follows.cursor.is_some() && !self.follows.loading_more && !self.follows.loading {
+            let scroll_obs = scroll.clone();
+            let weak_app = cx.weak_entity();
+            cx.defer(move |cx| {
+                let Some(app) = weak_app.upgrade() else {
+                    return;
+                };
+                let max_y = scroll_obs.max_offset().y;
+                let near_bottom = max_y > px(0.0) && max_y - scroll_obs.offset().y < px(160.0);
+                if near_bottom {
+                    app.update(cx, |this, cx| {
+                        if !this.follows.loading_more {
+                            this.load_follows_page(cx);
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    fn render_follows_list(
+        &self,
+        scroll: &gpui_kit::ScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let mut list = v_flex().id("follows-list").flex_1().min_h_0();
+        if self.follows.loading && self.follows.streams.is_empty() {
+            follows_note("Loading…", colors.muted_foreground)
+        } else if let Some(err) = &self.follows.error {
+            follows_note(err.clone(), colors.danger)
+        } else if self.follows.streams.is_empty() {
+            follows_note("No followed channels are live.", colors.muted_foreground)
+        } else {
+            for (ix, stream) in self.follows.streams.iter().enumerate() {
+                list = list.child(render_followed_stream(ix, stream, colors, cx));
+            }
+            if self.follows.loading_more {
+                list = list.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child("Loading more…"),
+                );
+            }
+            div()
+                .id("follows-scroll")
+                .flex_1()
+                .min_h_0()
+                .max_h(px(420.0))
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .child(list)
+                .into_any_element()
+        }
     }
 
     /// Fetches the followed-live list on popover open unless it was fetched
@@ -327,4 +246,105 @@ impl App {
         })
         .detach();
     }
+}
+
+/// A note shown in place of the followed-channels list.
+fn follows_note(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
+    div()
+        .px_3()
+        .py_3()
+        .text_sm()
+        .text_color(color)
+        .child(text.into())
+        .into_any_element()
+}
+
+/// One live channel: its thumbnail, name, title and game.
+fn render_followed_stream(
+    ix: usize,
+    stream: &crate::twitch::FollowedStream,
+    colors: gpui_kit::component::theme::ThemeColor,
+    cx: &mut Context<App>,
+) -> Stateful<Div> {
+    let thumb = stream
+        .thumbnail_url
+        .replace("{width}", "320")
+        .replace("{height}", "180");
+    let url = format!("https://www.twitch.tv/{}", stream.user_login);
+    let login = stream.user_login.clone();
+    let tip = stream.title.clone();
+    let weak_app = cx.weak_entity();
+    h_flex()
+        .id(("followed-stream", ix))
+        .cursor_pointer()
+        .hover(|s| s.bg(colors.border))
+        .gap_2()
+        .px_3()
+        .py_2()
+        .items_start()
+        .border_b_1()
+        .border_color(colors.border)
+        .tooltip(move |window, cx| {
+            let max = f32::from(window.viewport_size().width) - 48.0;
+            let tip = tip.clone();
+            gpui_kit::component::tooltip::Tooltip::element(move |_, cx| {
+                div()
+                    .max_w(px(max.max(120.0)))
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::NORMAL)
+                    .text_color(cx.theme().popover_foreground)
+                    .child(tip.clone())
+            })
+            .build(window, cx)
+        })
+        .tooltip_show_delay(std::time::Duration::from_millis(1000))
+        .on_click(move |event: &ClickEvent, window, cx| {
+            // Shift+click opens the streamer in a new tab instead
+            // of in the browser.
+            if event.modifiers().shift {
+                if let Some(app) = weak_app.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.add_tab(login.clone(), window, cx);
+                    });
+                }
+            } else {
+                cx.open_url(&url);
+            }
+        })
+        .child(
+            gpui::img(crate::images::cache::image_source(&thumb, cx))
+                .w(px(128.0))
+                .h(px(72.0))
+                .flex_none()
+                .object_fit(gpui_kit::ObjectFit::Cover),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(colors.foreground)
+                        .child(stream.user_name.clone()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(colors.foreground)
+                        .truncate()
+                        .child(stream.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(format!(
+                            "{} · {} viewers",
+                            stream.game_name, stream.viewer_count
+                        )),
+                ),
+        )
 }

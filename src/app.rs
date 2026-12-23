@@ -5427,6 +5427,22 @@ fn input_token_hover(
     }
 }
 
+/// An invisible layer over a message-box emote or emoji token that keeps its
+/// tooltip up for as long as the token is drawn (see `emote_tip::claim`).
+fn token_tip_claim(tip: Option<crate::emote_tip::EmoteTip>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _cx| {
+            crate::emote_tip::claim(
+                |target| Some(&target.tip) == tip.as_ref() && target.bounds.intersects(&bounds),
+                window,
+            );
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// Draws an inline token in the message box: an emote token (id/text is the
 /// emote name) draws the emote image at the input's line height; a mention
 /// token (id `mention:<name>`, text `@name`) draws the text in the user's
@@ -5466,6 +5482,7 @@ fn render_input_token(
             .child(ctx.token().text().to_string())
             .into_any_element();
     }
+    let tip = token_tip(ctx.token().id(), ctx.token().text(), weak, cx);
     // An emoji token (`emoji:<code>` or `emoji:<code>:<tone>`): drawn as its
     // set image (or its glyph in the native style), one line tall.
     if let Some(rest) = ctx.token().id().strip_prefix("emoji:") {
@@ -5492,6 +5509,7 @@ fn render_input_token(
         };
         return div()
             .id(("input-emoji-token", ctx.range().start))
+            .relative()
             .flex()
             .items_center()
             .justify_center()
@@ -5500,6 +5518,7 @@ fn render_input_token(
             .rounded(cx.theme().radius)
             .when(selected, |el| el.bg(cx.theme().selection))
             .child(inner)
+            .child(token_tip_claim(tip))
             .into_any_element();
     }
     // Which emote image(s) this token draws, and how: a zero-width emote
@@ -5636,6 +5655,7 @@ fn render_input_token(
                 // current frame in the element's state across frames.
                 .child(img(&base, ("input-emote-img", ctx.range().start), cx)),
         )
+        .child(token_tip_claim(tip))
         .children(overlays.iter().enumerate().map(|(k, overlay)| {
             div()
                 .absolute()

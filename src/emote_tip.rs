@@ -12,6 +12,7 @@
 //! ([`visible`] + [`EmoteTip::card`]), positioned just above the emote.
 
 use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme as _;
@@ -563,6 +564,9 @@ struct HoverState {
     /// tooltip may be prepared (the rest delay has passed, or the previous
     /// tooltip was just closed so switching emotes is instant).
     armed: bool,
+    /// Alive while the paint that drew `hovered` is still on screen: its mouse
+    /// listeners hold the other end (see [`claim`]).
+    owner: Weak<()>,
     /// Pending delayed-show task.
     show_task: Option<Task<()>>,
     /// Pending grace-period task after the pointer left an atom.
@@ -615,6 +619,47 @@ pub fn clear_if(target: &TipTarget, window: &mut Window, cx: &mut App) {
     let clear = with_hover(|state| state.hovered.as_ref().is_some_and(|h| h.same(target)));
     if clear {
         set_hovered(None, window, cx);
+    }
+}
+
+/// Ties the tooltip to what is being painted: call while painting anything
+/// that can be hovered for one, with `draws` telling whether the hovered
+/// target is among it.
+///
+/// A tooltip nobody claims is dropped after the frame (see [`drop_orphan`]):
+/// its atom is gone (a panel closed, the tab changed, the message was sent) or
+/// moved, and no mouse event would report that. The claim is held by a mouse
+/// listener because GPUI keeps those exactly as long as the paint is on
+/// screen, including the frames where a cached view is reused unpainted.
+///
+/// Returns the handle of this paint, for a hover reported by its listeners.
+pub fn claim(draws: impl Fn(&TipTarget) -> bool, window: &mut Window) -> Rc<()> {
+    let owner = Rc::new(());
+    with_hover(|state| {
+        if state.hovered.as_ref().is_some_and(&draws) {
+            state.owner = Rc::downgrade(&owner);
+        }
+    });
+    let held = owner.clone();
+    window.on_mouse_event(move |_: &MouseExitEvent, _, _, _| {
+        let _ = &held;
+    });
+    owner
+}
+
+/// Drops the tooltip of `target` if, with the frame now drawn, nothing on
+/// screen claims it.
+fn drop_orphan(target: &TipTarget, cx: &mut App) {
+    let dropped = with_hover(|state| {
+        let orphan = state.hovered.as_ref().is_some_and(|h| h.same(target))
+            && state.owner.strong_count() == 0;
+        if orphan {
+            *state = HoverState::default();
+        }
+        orphan
+    });
+    if dropped {
+        notify_overlay(cx);
     }
 }
 
@@ -702,6 +747,7 @@ pub fn track_hover(
         (None, None) => true,
         _ => false,
     };
+    let owner = claim(|h| targets.iter().any(|t| t.same(h)), window);
     let targets_move = targets.clone();
     let hitbox_move = hitbox.clone();
     let reported_move = reported.clone();
@@ -719,12 +765,18 @@ pub fn track_hover(
             None
         };
         let previous = reported_move.borrow().clone();
-        if same(previous.as_ref(), target.as_ref()) {
+        // A dropped tooltip is no longer in the shared state: report its
+        // target again.
+        let dropped = target.is_some() && with_hover(|state| state.hovered.is_none());
+        if same(previous.as_ref(), target.as_ref()) && !dropped {
             return;
         }
         *reported_move.borrow_mut() = target.clone();
         match target {
-            Some(target) => set_hovered(Some(target), window, cx),
+            Some(target) => {
+                set_hovered(Some(target), window, cx);
+                with_hover(|state| state.owner = Rc::downgrade(&owner));
+            }
             None => {
                 if let Some(previous) = previous {
                     clear_if(&previous, window, cx);
@@ -832,6 +884,10 @@ fn preview_ready(url: &str, window: &mut Window, cx: &mut App) -> bool {
 /// from a paint pass.
 pub fn visible(viewport: Size<Pixels>, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     OVERLAY_VIEW.with(|v| v.set(Some(window.current_view())));
+    // Once this frame is painted, check that something still draws the atom.
+    if let Some(target) = with_hover(|state| state.hovered.clone()) {
+        window.on_next_frame(move |_, cx| drop_orphan(&target, cx));
+    }
     // Hover: the pointer must have rested on the atom long enough (armed).
     let (target_bounds, tip) = with_hover(|state| {
         if !state.armed {

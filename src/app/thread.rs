@@ -37,17 +37,17 @@ impl App {
             .get(self.active)
             .map(|t| t.read(cx).login.clone())
             .unwrap_or_default();
-        self.thread = Some(ThreadPopup {
+        self.popups.thread = Some(ThreadPopup {
             channel,
             thread_id,
             scroll: gpui_kit::ScrollHandle::new(),
         });
-        self.archive = None;
+        self.popups.archive = None;
         self.changed(cx);
     }
 
     pub(super) fn close_thread(&mut self, cx: &mut Context<Self>) {
-        self.thread = None;
+        self.popups.thread = None;
         self.changed(cx);
     }
 }

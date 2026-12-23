@@ -126,7 +126,7 @@ impl App {
         if !can_moderate && !target.own {
             return;
         }
-        self.mod_popup = Some(ModPopup {
+        self.popups.moderation = Some(ModPopup {
             login: target.login,
             display_name: target.display_name,
             msg_id: target.id,
@@ -143,14 +143,14 @@ impl App {
             }
         })
         .detach();
-        self.mod_timeout_input = Some(input);
+        self.popups.timeout_input = Some(input);
         self.changed(cx);
     }
 
     /// Applies the custom timeout typed in the moderation popup's field
     /// (a number of seconds or a duration like `10m`).
     fn mod_custom_timeout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.mod_timeout_input.clone() else {
+        let Some(input) = self.popups.timeout_input.clone() else {
             return;
         };
         let raw = input.read(cx).value().to_string();
@@ -162,8 +162,8 @@ impl App {
     }
 
     pub(super) fn close_mod_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mod_popup = None;
-        self.mod_timeout_input = None;
+        self.popups.moderation = None;
+        self.popups.timeout_input = None;
         self.focus_message_input(window, cx);
         self.changed(cx);
     }
@@ -171,10 +171,10 @@ impl App {
     /// Runs a moderation action on the message of the open popup by sending
     /// the matching Twitch chat command in the active tab.
     fn mod_action(&mut self, action: ModAction, cx: &mut Context<Self>) {
-        let Some(popup) = self.mod_popup.take() else {
+        let Some(popup) = self.popups.moderation.take() else {
             return;
         };
-        self.mod_timeout_input = None;
+        self.popups.timeout_input = None;
         let Some(tab) = self.tabs.get(self.active).cloned() else {
             return;
         };

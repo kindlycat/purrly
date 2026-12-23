@@ -239,13 +239,13 @@ fn render_status_button(
                 }),
                 StatusAction::SignIn => this.start_auth(cx),
                 StatusAction::ReopenBrowser => {
-                    if let Some(pending) = &this.pending_auth {
+                    if let Some(pending) = &this.auth.pending {
                         cx.open_url(&pending.authorize_url());
                     }
                 }
-                StatusAction::DismissAuth => this.auth_notice = None,
-                StatusAction::CancelUploads => this.uploads.clear(),
-                StatusAction::DismissUploadError => this.upload_error = None,
+                StatusAction::DismissAuth => this.auth.notice = None,
+                StatusAction::CancelUploads => this.uploads.in_flight.clear(),
+                StatusAction::DismissUploadError => this.uploads.error = None,
             }
             this.changed(cx);
         }))

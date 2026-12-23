@@ -15,6 +15,25 @@ use super::status_bar::AuthNotice;
 use crate::config::Config;
 use crate::twitch::oauth::{self, PendingAuth};
 
+/// Signing in, token refreshes and the account's emotes.
+pub(super) struct AuthState {
+    /// Sign-in progress or trouble, shown in the status bar.
+    pub(super) notice: Option<AuthNotice>,
+    pub(super) pending: Option<PendingAuth>,
+    /// The signed-in account's Twitch emotes (global + every emote usable
+    /// across all channels), loaded once per login and shared by every tab.
+    /// `None` (inner option) when signed out or not loaded yet.
+    pub(super) account_emotes: crate::chat::AccountEmotesHandle,
+    /// Bumped on every account-emote reload / clear so in-flight fetches for
+    /// a previous account (or before sign-out) are dropped.
+    pub(super) account_emotes_gen: u64,
+    /// Waits for an expired token's refresh before reconnecting the tabs;
+    /// replaced (cancelled) by a later reconnect.
+    pub(super) reconnect_task: Option<Task<()>>,
+    /// Whether a token that chat rejected is being replaced.
+    pub(super) replacing_tokens: bool,
+}
+
 /// Refreshes the saved access token when it is (nearly) expired, persisting
 /// the new tokens to the config file. Runs on a background thread (the Helix
 /// 401 refresher), so it goes through the config file rather than `Config` on
@@ -52,13 +71,13 @@ impl App {
     }
 
     /// Fetches the signed-in account's Twitch emotes (global + every emote
-    /// usable across all channels) into `self.account_emotes` and applies
+    /// usable across all channels) into `self.auth.account_emotes` and applies
     /// them to every open tab. Nothing happens when signed out; an in-flight
     /// fetch is invalidated when the account changes (sign-out / re-login /
     /// another reload) by the generation counter.
     pub(super) fn reload_account_emotes(&mut self, cx: &mut Context<Self>) {
-        self.account_emotes_gen = self.account_emotes_gen.wrapping_add(1);
-        let generation = self.account_emotes_gen;
+        self.auth.account_emotes_gen = self.auth.account_emotes_gen.wrapping_add(1);
+        let generation = self.auth.account_emotes_gen;
         let Some(helix) = self.helix_authed() else {
             return;
         };
@@ -77,10 +96,12 @@ impl App {
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
-                        if this.account_emotes_gen != generation || this.config.tokens.is_none() {
+                        if this.auth.account_emotes_gen != generation
+                            || this.config.tokens.is_none()
+                        {
                             return;
                         }
-                        *this.account_emotes.borrow_mut() = Some(Arc::new(emotes));
+                        *this.auth.account_emotes.borrow_mut() = Some(Arc::new(emotes));
                         this.apply_account_emotes_to_tabs(cx);
                         this.changed(cx);
                     });
@@ -94,15 +115,15 @@ impl App {
     /// re-applies the empty store to every tab, so emotes from the previous
     /// account stop rendering and completing.
     fn clear_account_emotes(&mut self, cx: &mut Context<Self>) {
-        self.account_emotes_gen = self.account_emotes_gen.wrapping_add(1);
-        if self.account_emotes.borrow_mut().take().is_some() {
+        self.auth.account_emotes_gen = self.auth.account_emotes_gen.wrapping_add(1);
+        if self.auth.account_emotes.borrow_mut().take().is_some() {
             self.apply_account_emotes_to_tabs(cx);
         }
     }
 
-    /// Re-applies `self.account_emotes` to every open tab's registry.
+    /// Re-applies `self.auth.account_emotes` to every open tab's registry.
     fn apply_account_emotes_to_tabs(&mut self, cx: &mut Context<Self>) {
-        let account = self.account_emotes.borrow().clone();
+        let account = self.auth.account_emotes.borrow().clone();
         for tab in self.tabs.clone() {
             tab.update(cx, |tab, cx| {
                 tab.apply_account_emotes(account.as_deref(), cx)
@@ -137,13 +158,13 @@ impl App {
     /// After any other failure (e.g. a network error) they are kept: the tabs
     /// keep reconnecting, which leads back here.
     pub(super) fn replace_rejected_tokens(&mut self, cx: &mut Context<Self>) {
-        if self.replacing_tokens {
+        if self.auth.replacing_tokens {
             return;
         }
         let Some(rejected) = self.sync_tokens() else {
             return;
         };
-        self.replacing_tokens = true;
+        self.auth.replacing_tokens = true;
         cx.spawn(async move |weak, cx| {
             let access_token = rejected.access_token.clone();
             let result =
@@ -153,14 +174,14 @@ impl App {
                     return;
                 };
                 app.update(cx, |this, cx| {
-                    this.replacing_tokens = false;
+                    this.auth.replacing_tokens = false;
                     let Some(current) = &this.config.tokens else {
                         return;
                     };
                     match result {
                         Ok(fresh) => {
                             this.adopt_tokens(Some(&fresh));
-                            this.auth_notice = None;
+                            this.auth.notice = None;
                             this.reconnect_tabs(cx);
                         }
                         Err(oauth::TokenError::Rejected(_))
@@ -169,7 +190,7 @@ impl App {
                             this.config.tokens = None;
                             this.config.save();
                             crate::images::preview::set_helix_auth(oauth::CLIENT_ID, None);
-                            this.auth_notice = Some(AuthNotice::SessionExpired);
+                            this.auth.notice = Some(AuthNotice::SessionExpired);
                             this.stop_eventsub(cx);
                             this.clear_account_emotes(cx);
                             this.reconnect_tabs(cx);
@@ -209,13 +230,13 @@ impl App {
         self.config.login = None;
         self.config.display_name = None;
         self.config.save();
-        self.auth_notice = None;
-        self.pending_auth = None;
+        self.auth.notice = None;
+        self.auth.pending = None;
         self.follows = FollowsState {
             generation: self.follows.generation + 1,
             ..Default::default()
         };
-        self.follows_popover_open = false;
+        self.popups.follows_open = false;
         self.stop_eventsub(cx);
         self.clear_account_emotes(cx);
         self.reconnect_tabs(cx);
@@ -223,14 +244,14 @@ impl App {
     }
 
     pub(super) fn start_auth(&mut self, cx: &mut Context<Self>) {
-        self.account_popover_open = false;
+        self.popups.account_open = false;
         let pending = PendingAuth::new(oauth::CLIENT_ID.to_string());
         let url = pending.authorize_url();
         let state = pending.state.clone();
         let verifier = pending.verifier.clone();
         let client_id = pending.client_id.clone();
-        self.pending_auth = Some(pending);
-        self.auth_notice = Some(AuthNotice::Waiting);
+        self.auth.pending = Some(pending);
+        self.auth.notice = Some(AuthNotice::Waiting);
         cx.open_url(&url);
 
         let http = self.http.clone();
@@ -270,8 +291,8 @@ impl App {
                                     this.config.display_name = Some(user.display_name);
                                 }
                                 this.config.save();
-                                this.auth_notice = None;
-                                this.pending_auth = None;
+                                this.auth.notice = None;
+                                this.auth.pending = None;
                                 // Reconnect open tabs with the new credentials
                                 // so sending works without reopening them.
                                 // EventSub starts in parallel with IRC.
@@ -285,8 +306,8 @@ impl App {
                             }
                             Err(e) => {
                                 // Nothing is listening for that browser tab any more.
-                                this.pending_auth = None;
-                                this.auth_notice = Some(AuthNotice::Failed(e.to_string()));
+                                this.auth.pending = None;
+                                this.auth.notice = Some(AuthNotice::Failed(e.to_string()));
                             }
                         }
                         this.changed(cx);
@@ -324,11 +345,11 @@ impl App {
         let weak_sign_out = cx.weak_entity();
         Popover::new("account-popover")
             .anchor(Anchor::TopRight)
-            .open(self.account_popover_open)
+            .open(self.popups.account_open)
             .on_open_change(move |open: &bool, _, cx| {
                 if let Some(app) = weak_open.upgrade() {
                     app.update(cx, |this, cx| {
-                        this.account_popover_open = *open;
+                        this.popups.account_open = *open;
                         this.changed(cx);
                     });
                 }
@@ -351,7 +372,7 @@ impl App {
                             move |_, _, cx| {
                                 if let Some(app) = weak_sign_in.upgrade() {
                                     app.update(cx, |this, cx| {
-                                        this.account_popover_open = false;
+                                        this.popups.account_open = false;
                                         this.start_auth(cx);
                                     });
                                 }
@@ -378,7 +399,7 @@ impl App {
                                     .on_click(move |_, _, cx| {
                                         if let Some(app) = weak_reauth.upgrade() {
                                             app.update(cx, |this, cx| {
-                                                this.account_popover_open = false;
+                                                this.popups.account_open = false;
                                                 this.start_auth(cx);
                                             });
                                         }
@@ -390,7 +411,7 @@ impl App {
                                 move |_, _, cx| {
                                     if let Some(app) = weak_sign_out.upgrade() {
                                         app.update(cx, |this, cx| {
-                                            this.account_popover_open = false;
+                                            this.popups.account_open = false;
                                             this.sign_out(cx);
                                         });
                                     }

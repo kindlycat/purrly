@@ -46,12 +46,12 @@ impl App {
 
     /// Opens or closes the mentions archive panel.
     pub(super) fn toggle_archive(&mut self, cx: &mut Context<Self>) {
-        if self.archive.is_some() {
-            self.archive = None;
+        if self.popups.archive.is_some() {
+            self.popups.archive = None;
         } else {
             // The archive and the thread panel share the right-side slot.
-            self.thread = None;
-            self.archive = Some(ArchivePopup {
+            self.popups.thread = None;
+            self.popups.archive = Some(ArchivePopup {
                 scroll: gpui_kit::ScrollHandle::new(),
             });
         }
@@ -59,7 +59,7 @@ impl App {
     }
 
     pub(super) fn close_archive(&mut self, cx: &mut Context<Self>) {
-        self.archive = None;
+        self.popups.archive = None;
         self.changed(cx);
     }
 
@@ -81,7 +81,7 @@ impl App {
                 cx.notify();
             });
         }
-        self.archive = None;
+        self.popups.archive = None;
         self.focus_message_input(window, cx);
         self.changed(cx);
     }

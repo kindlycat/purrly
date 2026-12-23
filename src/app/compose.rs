@@ -9,6 +9,16 @@ use super::moderation::user_id_of;
 use crate::chat::{ChatTab, ReplyTarget};
 use crate::ui::autocomplete::MentionItem;
 
+/// Image uploads.
+pub(super) struct Uploads {
+    /// Image uploads in flight, by id (shown in the status bar). Dropping a
+    /// task cancels its upload.
+    pub(super) in_flight: Vec<(u64, Task<()>)>,
+    pub(super) next_id: u64,
+    /// Last upload error, shown in the status bar until dismissed.
+    pub(super) error: Option<String>,
+}
+
 impl App {
     /// Returns keyboard focus to the message box after actions that take it
     /// away (clicking a tab, adding or closing one, …).
@@ -25,26 +35,26 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "image".into());
         if !crate::images::upload::is_image_path(&path) {
-            self.upload_error = Some(format!("{name} is not an image"));
+            self.uploads.error = Some(format!("{name} is not an image"));
             self.changed(cx);
             return;
         }
-        let id = self.next_upload_id;
-        self.next_upload_id += 1;
-        self.upload_error = None;
+        let id = self.uploads.next_id;
+        self.uploads.next_id += 1;
+        self.uploads.error = None;
         let weak = cx.weak_entity();
         let task = cx.spawn(async move |_, cx| {
             let result = smol::unblock(move || crate::images::upload::upload_file(&path)).await;
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
-                        this.uploads.retain(|(upload, _)| *upload != id);
+                        this.uploads.in_flight.retain(|(upload, _)| *upload != id);
                         this.finish_upload(result, cx);
                     });
                 }
             });
         });
-        self.uploads.push((id, task));
+        self.uploads.in_flight.push((id, task));
         self.changed(cx);
     }
 
@@ -58,9 +68,9 @@ impl App {
         let ext = format.extension();
         let name = format!("image.{ext}");
         let mime = format.mime_type();
-        let id = self.next_upload_id;
-        self.next_upload_id += 1;
-        self.upload_error = None;
+        let id = self.uploads.next_id;
+        self.uploads.next_id += 1;
+        self.uploads.error = None;
         let weak = cx.weak_entity();
         let task = cx.spawn(async move |_, cx| {
             let result =
@@ -69,13 +79,13 @@ impl App {
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
-                        this.uploads.retain(|(upload, _)| *upload != id);
+                        this.uploads.in_flight.retain(|(upload, _)| *upload != id);
                         this.finish_upload(result, cx);
                     });
                 }
             });
         });
-        self.uploads.push((id, task));
+        self.uploads.in_flight.push((id, task));
         self.changed(cx);
     }
 
@@ -114,7 +124,7 @@ impl App {
                 });
             }
             Err(e) => {
-                self.upload_error = Some(e);
+                self.uploads.error = Some(e);
                 self.changed(cx);
             }
         }

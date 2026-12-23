@@ -32,7 +32,7 @@ impl App {
     /// Opens the copypasta search popup for `query` and fetches its results.
     pub(super) fn open_pasta_popup(&mut self, query: String, cx: &mut Context<Self>) {
         let query = query.trim().to_string();
-        self.pasta = Some(PastaPopup {
+        self.popups.pasta = Some(PastaPopup {
             query: query.clone(),
             items: Vec::new(),
             loading: true,
@@ -49,7 +49,7 @@ impl App {
                     app.update(cx, |this, cx| {
                         // Ignore a result for a popup that was closed or
                         // replaced by another search meanwhile.
-                        let Some(popup) = this.pasta.as_mut() else {
+                        let Some(popup) = this.popups.pasta.as_mut() else {
                             return;
                         };
                         if popup.query != query {
@@ -69,7 +69,7 @@ impl App {
     }
 
     pub(super) fn close_pasta(&mut self, cx: &mut Context<Self>) {
-        self.pasta = None;
+        self.popups.pasta = None;
         self.changed(cx);
     }
 
@@ -96,7 +96,7 @@ impl App {
         };
         self.message_input
             .update(cx, |input, cx| input.set_value(value, window, cx));
-        self.pasta = None;
+        self.popups.pasta = None;
         self.focus_message_input(window, cx);
         self.changed(cx);
     }

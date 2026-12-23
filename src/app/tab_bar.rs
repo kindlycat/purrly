@@ -1,5 +1,7 @@
 //! The title bar and the channel tab strips (top, wrapped and side).
 
+use std::rc::Rc;
+
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::ElementExt as _;
@@ -13,6 +15,28 @@ use gpui_kit::*;
 use super::App;
 use crate::config;
 use crate::platform::window::{TITLEBAR_HEIGHT, WINDOW_CAPTION_INSET, window_drag_area};
+
+/// The title bar and tab strips: pointer state and measurements.
+pub(super) struct TitlebarState {
+    /// Set on a title-bar press until the pointer moves: dragging the tab bar
+    /// background moves the window.
+    pub(super) should_move: bool,
+    /// Left/right tab bar resize drag: (pointer x at press, width at press).
+    pub(super) side_tab_drag: Option<(f32, f32)>,
+    /// Height of the title bar area in window pixels, measured each frame
+    /// (34 for the compact/side bars; the wrapped tab strip grows taller).
+    pub(super) height: Rc<std::cell::Cell<f32>>,
+    /// Top-strip mode: the tab whose close button is showing on hover, and
+    /// the horizontal spans of the TabBar tabs (window coordinates).
+    pub(super) hovered_tab: Option<usize>,
+    pub(super) tab_spans: Rc<std::cell::RefCell<Vec<(f32, f32)>>>,
+    /// Scroll position of the vertical tab strip (when the tabs are on a side).
+    pub(super) side_tab_scroll: gpui_kit::ScrollHandle,
+    /// Open time and channel of the last second-click on a tab; a click
+    /// within 400 ms of it counts as a double click (opens the streamer in
+    /// the browser).
+    pub(super) last_tab_click: Option<(std::time::Instant, String)>,
+}
 
 /// The payload carried while a tab is dragged along the strip: the dragged
 /// tab's entity id (and its label, for the drag preview).
@@ -53,13 +77,14 @@ impl App {
         }
         let colors = cx.theme().colors;
         let active = self.active;
-        let hovered = self.hovered_tab;
-        if self.tab_spans.borrow().len() != self.tabs.len() {
-            self.tab_spans
+        let hovered = self.titlebar.hovered_tab;
+        if self.titlebar.tab_spans.borrow().len() != self.tabs.len() {
+            self.titlebar
+                .tab_spans
                 .borrow_mut()
                 .resize(self.tabs.len(), (0.0, 0.0));
         }
-        let spans = self.tab_spans.clone();
+        let spans = self.titlebar.tab_spans.clone();
         let mut tabs: Vec<Tab> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
             let (login, mentioned, live) = {
@@ -170,8 +195,8 @@ impl App {
             );
         }
 
-        let height = self.titlebar_height.clone();
-        let move_spans = self.tab_spans.clone();
+        let height = self.titlebar.height.clone();
+        let move_spans = self.titlebar.tab_spans.clone();
         h_flex()
             .id("titlebar")
             .w_full()
@@ -265,8 +290,8 @@ impl App {
                     .borrow()
                     .iter()
                     .position(|(l, r)| *r > *l && x >= *l && x <= *r);
-                if next != this.hovered_tab {
-                    this.hovered_tab = next;
+                if next != this.titlebar.hovered_tab {
+                    this.titlebar.hovered_tab = next;
                     this.changed(cx);
                 }
             }))
@@ -281,7 +306,7 @@ impl App {
     fn render_wrapped_titlebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let active = self.active;
-        let hovered = self.hovered_tab;
+        let hovered = self.titlebar.hovered_tab;
         let mut row = h_flex()
             .id("tabs-wrap")
             .flex_wrap()
@@ -400,14 +425,14 @@ impl App {
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         let next = if *hovered { Some(i) } else { None };
                         let changed = match next {
-                            Some(ix) => this.hovered_tab != Some(ix),
-                            None => this.hovered_tab == Some(i),
+                            Some(ix) => this.titlebar.hovered_tab != Some(ix),
+                            None => this.titlebar.hovered_tab == Some(i),
                         };
                         if changed {
                             if let Some(ix) = next {
-                                this.hovered_tab = Some(ix);
-                            } else if this.hovered_tab == Some(i) {
-                                this.hovered_tab = None;
+                                this.titlebar.hovered_tab = Some(ix);
+                            } else if this.titlebar.hovered_tab == Some(i) {
+                                this.titlebar.hovered_tab = None;
                             }
                             this.changed(cx);
                         }
@@ -415,7 +440,7 @@ impl App {
             );
         }
 
-        let height = self.titlebar_height.clone();
+        let height = self.titlebar.height.clone();
         h_flex()
             .id("titlebar")
             .w_full()
@@ -470,7 +495,7 @@ impl App {
     /// right (the tabs are in the side strip).
     pub(super) fn render_topbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let height = self.titlebar_height.clone();
+        let height = self.titlebar.height.clone();
         h_flex()
             .id("titlebar")
             .w_full()
@@ -571,7 +596,7 @@ impl App {
                                 .child(live_dot()),
                         )
                     })
-                    .when(self.hovered_tab == Some(i), |el| {
+                    .when(self.titlebar.hovered_tab == Some(i), |el| {
                         el.child(
                             Button::new(("close-tab-side", i))
                                 .ghost()
@@ -606,14 +631,14 @@ impl App {
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         let next = if *hovered { Some(i) } else { None };
                         let changed = match next {
-                            Some(ix) => this.hovered_tab != Some(ix),
-                            None => this.hovered_tab == Some(i),
+                            Some(ix) => this.titlebar.hovered_tab != Some(ix),
+                            None => this.titlebar.hovered_tab == Some(i),
                         };
                         if changed {
                             if let Some(ix) = next {
-                                this.hovered_tab = Some(ix);
-                            } else if this.hovered_tab == Some(i) {
-                                this.hovered_tab = None;
+                                this.titlebar.hovered_tab = Some(ix);
+                            } else if this.titlebar.hovered_tab == Some(i) {
+                                this.titlebar.hovered_tab = None;
                             }
                             this.changed(cx);
                         }
@@ -632,7 +657,7 @@ impl App {
                     .into_any_element(),
             );
         }
-        let scroll = self.side_tab_scroll.clone();
+        let scroll = self.titlebar.side_tab_scroll.clone();
         let mut scroll_area = v_flex()
             .id("side-tabs-scroll")
             .size_full()
@@ -673,7 +698,7 @@ impl App {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
-                    this.side_tab_drag = Some((
+                    this.titlebar.side_tab_drag = Some((
                         f32::from(event.position.x),
                         config::settings().side_tab_width,
                     ));
@@ -722,7 +747,7 @@ impl App {
                         this.toggle_archive(cx);
                         // Focus the chat area so Esc closes the panel (and
                         // typing still goes to chat).
-                        if this.archive.is_some() {
+                        if this.popups.archive.is_some() {
                             this.focus_message_input(window, cx);
                         }
                     })),
@@ -731,14 +756,18 @@ impl App {
                 Button::new("always-on-top")
                     .ghost()
                     .xsmall()
-                    .selected(self.always_on_top)
-                    .when(self.always_on_top, |this| this.bg(transparent_black()))
-                    .icon(gpui_kit::component::Icon::new(if self.always_on_top {
-                        gpui_kit::assets::IconName::Pin
-                    } else {
-                        gpui_kit::assets::IconName::PinOff
-                    }))
-                    .tooltip(if self.always_on_top {
+                    .selected(self.window.always_on_top)
+                    .when(self.window.always_on_top, |this| {
+                        this.bg(transparent_black())
+                    })
+                    .icon(gpui_kit::component::Icon::new(
+                        if self.window.always_on_top {
+                            gpui_kit::assets::IconName::Pin
+                        } else {
+                            gpui_kit::assets::IconName::PinOff
+                        },
+                    ))
+                    .tooltip(if self.window.always_on_top {
                         "Unpin window"
                     } else {
                         "Pin window on top"

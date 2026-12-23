@@ -10,10 +10,10 @@ impl App {
     /// Toggles whether the window floats above all other windows and saves
     /// the choice in the settings.
     pub(super) fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.always_on_top = !self.always_on_top;
-        set_window_always_on_top(window, self.always_on_top);
+        self.window.always_on_top = !self.window.always_on_top;
+        set_window_always_on_top(window, self.window.always_on_top);
         let mut settings = (*config::settings()).clone();
-        settings.always_on_top = self.always_on_top;
+        settings.always_on_top = self.window.always_on_top;
         config::set_settings(settings.clone());
         let mut config = config::Config::read_file();
         config.settings = settings;
@@ -26,13 +26,13 @@ impl App {
     fn apply_preset_op(&mut self, op: PresetOp, window: &mut Window, cx: &mut Context<Self>) {
         // Save the geometry of the preset being left, including a move still
         // waiting for its debounce, or one never recorded with a monitor.
-        self.window_save_task = None;
+        self.window.save_task = None;
         let unrecorded = self
             .config
             .window
             .as_ref()
             .is_none_or(|g| g.display.is_none());
-        let mut geometry = self.pending_window.take();
+        let mut geometry = self.window.pending_geometry.take();
         if geometry.is_none()
             && unrecorded
             && let WindowBounds::Windowed(bounds) = window.window_bounds()
@@ -57,9 +57,9 @@ impl App {
         self.config.presets = saved.presets;
         self.config.active_preset = saved.active_preset;
 
-        self.always_on_top = self.config.settings.always_on_top;
-        set_window_always_on_top(window, self.always_on_top);
-        self.side_tab_drag = None;
+        self.window.always_on_top = self.config.settings.always_on_top;
+        set_window_always_on_top(window, self.window.always_on_top);
+        self.titlebar.side_tab_drag = None;
         // Deferred: its change callbacks update this view.
         cx.defer(crate::ui::theme::apply);
 
@@ -70,7 +70,7 @@ impl App {
             && !fixed
             && let Some(geometry) = &self.config.window
         {
-            self.ignore_bounds_until =
+            self.window.ignore_bounds_until =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
             crate::platform::window_place::apply(geometry, window, cx);
         }
@@ -103,7 +103,7 @@ pub(crate) fn run_preset_op(cx: &mut gpui_kit::App, op: PresetOp) {
         let Some(app) = CHAT_APP.with(|app| app.borrow().as_ref().and_then(|a| a.upgrade())) else {
             return;
         };
-        let handle = app.read_with(cx, |this, _| this.window_handle);
+        let handle = app.read_with(cx, |this, _| this.window.handle);
         let _ = handle.update(cx, |_, window, cx| {
             app.update(cx, |this, cx| this.apply_preset_op(op, window, cx));
         });

@@ -51,6 +51,14 @@ fn refresh_saved_tokens() -> Option<String> {
 }
 use crate::{OpenTabStream, ReplyMentions, ResyncEmotes, SelectTab, ToggleMentions};
 
+/// The Twitch user id of `login`.
+async fn user_id_of(helix: &crate::twitch::Helix, login: &str) -> anyhow::Result<String> {
+    let user = helix.user_by_login(login).await?;
+    Ok(user
+        .ok_or_else(|| anyhow::anyhow!("user {login} not found"))?
+        .id)
+}
+
 type OnCloseFn = Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>;
 type OnPickFn = Rc<dyn Fn(&str, &mut Window, &mut gpui_kit::App)>;
 type OnAutoModActionFn = Rc<dyn Fn(&str, AutoModAction, &mut Window, &mut gpui_kit::App)>;
@@ -176,15 +184,14 @@ pub struct App {
     eventsub_user_id: Option<String>,
     eventsub_session: Option<String>,
     eventsub_gen: u64,
-    /// Channels (broadcaster ids) subscribed to the AutoMod topics in the
-    /// current EventSub session.
-    automod_subscribed: std::collections::HashSet<String>,
-    /// Channels (broadcaster ids) subscribed to `channel.chat.notification`
-    /// in the current EventSub session.
-    notification_subscribed: std::collections::HashSet<String>,
-    /// Channels (broadcaster ids) subscribed to `stream.online` /
-    /// `stream.offline` in the current EventSub session.
-    stream_subscribed: std::collections::HashSet<String>,
+    /// Waits for an expired token's refresh before reconnecting the tabs;
+    /// replaced (cancelled) by a later reconnect.
+    reconnect_task: Option<Task<()>>,
+    /// Whether a token that chat rejected is being replaced.
+    replacing_tokens: bool,
+    /// Channels (broadcaster ids) and event types subscribed to in the current
+    /// EventSub session.
+    subscribed: std::collections::HashSet<(String, &'static str)>,
 
     /// Open time and channel of the last second-click on a tab; a click
     /// within 400 ms of it counts as a double click (opens the streamer in
@@ -532,27 +539,8 @@ impl App {
                         None => {
                             // Fall back to a plain text row when the message is no
                             // longer in the loaded lines.
-                            let row = LineRow {
-                                id: item.id.clone(),
-                                ts: 0,
-                                display_name: item.display_name.clone(),
-                                login: item.display_name.to_lowercase(),
-                                user_id: String::new(),
-                                color: None,
-                                badges: Vec::new(),
-                                fragments: vec![Fragment::Text(item.text.clone())],
-                                mentions_me: false,
-                                own: false,
-                                reply: None,
-                                text: item.text.clone(),
-                                first_msg: false,
-                                deleted: false,
-                                system: false,
-                                action: false,
-                                announcement: None,
-                                automod: None,
-                                stream_ix: 0,
-                            };
+                            let line = chat::plain_line(&item.id, &item.display_name, &item.text);
+                            let row = LineRow::from(Rc::new(line));
                             (row, Rc::new(std::collections::HashMap::new()))
                         }
                     };
@@ -938,9 +926,9 @@ impl App {
             eventsub_user_id: None,
             eventsub_session: None,
             eventsub_gen: 0,
-            automod_subscribed: std::collections::HashSet::new(),
-            notification_subscribed: std::collections::HashSet::new(),
-            stream_subscribed: std::collections::HashSet::new(),
+            reconnect_task: None,
+            replacing_tokens: false,
+            subscribed: std::collections::HashSet::new(),
             last_tab_click: None,
             body: None,
             emote_overlay: None,
@@ -1028,7 +1016,7 @@ impl App {
         cx.spawn(async move |weak, cx| {
             loop {
                 let last = config::Config::read_file().last_update_check;
-                let due = crate::updater::check_due(crate::emotes::now_secs(), last);
+                let due = crate::updater::check_due(crate::time::now_secs(), last);
                 let result = if due {
                     let include_beta = config::settings().beta_updates;
                     let ignored = config::Config::read_file().ignored_update;
@@ -1076,9 +1064,7 @@ impl App {
         self.eventsub_gen = self.eventsub_gen.wrapping_add(1);
         self.eventsub_user_id = None;
         self.eventsub_session = None;
-        self.automod_subscribed.clear();
-        self.notification_subscribed.clear();
-        self.stream_subscribed.clear();
+        self.subscribed.clear();
         self.clear_live(cx);
     }
 
@@ -1091,12 +1077,32 @@ impl App {
         let generation = self.eventsub_gen;
         self.eventsub_user_id = None;
         self.eventsub_session = None;
-        self.automod_subscribed.clear();
-        self.notification_subscribed.clear();
-        self.stream_subscribed.clear();
+        self.subscribed.clear();
         // Refresh an expired token before opening the EventSub session, so
         // subscriptions are not created with a stale token.
-        self.refresh_expired_tokens();
+        let Some(expired) = self.expired_tokens() else {
+            self.open_eventsub(generation, cx);
+            return;
+        };
+        cx.spawn(async move |weak, cx| {
+            let fresh = smol::unblock(move || oauth::force_fresh(oauth::CLIENT_ID, expired)).await;
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        if this.eventsub_gen == generation {
+                            this.adopt_tokens(fresh.as_ref());
+                            this.open_eventsub(generation, cx);
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// [`Self::start_eventsub`], once the saved token had its chance to be
+    /// refreshed.
+    fn open_eventsub(&mut self, generation: u64, cx: &mut Context<Self>) {
         let Some(tokens) = self.sync_tokens() else {
             self.clear_live(cx);
             return;
@@ -1157,13 +1163,11 @@ impl App {
     /// stream online/offline) on the app's context.
     fn handle_eventsub_event(&mut self, event: crate::eventsub::Event, cx: &mut Context<Self>) {
         use crate::chat::AutoModStatus;
-        use crate::eventsub::Event;
+        use crate::eventsub::{CHANNEL_TOPICS, Event, MODERATOR_TOPICS};
         match event {
             Event::Session(session_id) => {
                 self.eventsub_session = Some(session_id.clone());
-                self.automod_subscribed.clear();
-                self.notification_subscribed.clear();
-                self.stream_subscribed.clear();
+                self.subscribed.clear();
                 // Subscriptions from earlier sessions (a previous run or a
                 // dropped WebSocket) are stale: they linger as
                 // `websocket_disconnected` and count against the client's
@@ -1185,12 +1189,10 @@ impl App {
                             let Some(id) = sub["id"].as_str() else {
                                 continue;
                             };
-                            let is_ours = sub["type"].as_str().is_some_and(|t| {
-                                t.starts_with("automod.")
-                                    || t == "channel.chat.notification"
-                                    || t == "stream.online"
-                                    || t == "stream.offline"
-                            });
+                            let is_ours = CHANNEL_TOPICS
+                                .iter()
+                                .chain(MODERATOR_TOPICS)
+                                .any(|(topic, _)| sub["type"] == *topic);
                             let sub_session = sub["transport"]["session_id"].as_str();
                             if is_ours && sub_session != Some(sid.as_str()) {
                                 let _ = helix.delete_eventsub_subscription(id).await;
@@ -1199,16 +1201,12 @@ impl App {
                     })
                     .detach();
                 }
-                // Every open channel gets chat notifications (announcements).
                 let all: Vec<String> = self
                     .tabs
                     .iter()
                     .filter_map(|t| t.read(cx).broadcaster_id.clone())
                     .collect();
-                self.subscribe_notifications(&all, &session_id, cx);
-                // Every open channel gets stream online/offline events
-                // (drives the live dot on the tab).
-                self.subscribe_streams(&all, &session_id, cx);
+                self.subscribe(CHANNEL_TOPICS, &all, &session_id, cx);
                 // AutoMod only for channels we may moderate (role known).
                 let ids: Vec<String> = self
                     .tabs
@@ -1216,19 +1214,10 @@ impl App {
                     .filter(|t| t.read(cx).role_known() && t.read(cx).can_moderate())
                     .filter_map(|t| t.read(cx).broadcaster_id.clone())
                     .collect();
-                self.subscribe_automod(&ids, &session_id, cx);
+                self.subscribe(MODERATOR_TOPICS, &ids, &session_id, cx);
             }
             Event::AutoModHold(hold) => {
-                let Some(tab) = self
-                    .tabs
-                    .iter()
-                    .find(|t| {
-                        t.read(cx)
-                            .login
-                            .eq_ignore_ascii_case(&hold.broadcaster_login)
-                    })
-                    .cloned()
-                else {
+                let Some(tab) = self.tab_by_login(&hold.broadcaster_login, cx) else {
                     return;
                 };
                 tab.update(cx, |tab, cx| tab.push_automod(&hold, cx));
@@ -1239,16 +1228,7 @@ impl App {
                     "denied" => AutoModStatus::Denied,
                     _ => return,
                 };
-                let Some(tab) = self
-                    .tabs
-                    .iter()
-                    .find(|t| {
-                        t.read(cx)
-                            .login
-                            .eq_ignore_ascii_case(&update.broadcaster_login)
-                    })
-                    .cloned()
-                else {
+                let Some(tab) = self.tab_by_login(&update.broadcaster_login, cx) else {
                     return;
                 };
                 tab.update(cx, |tab, cx| {
@@ -1256,16 +1236,7 @@ impl App {
                 });
             }
             Event::Announcement(ann) => {
-                let Some(tab) = self
-                    .tabs
-                    .iter()
-                    .find(|t| {
-                        t.read(cx)
-                            .login
-                            .eq_ignore_ascii_case(&ann.broadcaster_login)
-                    })
-                    .cloned()
-                else {
+                let Some(tab) = self.tab_by_login(&ann.broadcaster_login, cx) else {
                     return;
                 };
                 tab.update(cx, |tab, cx| tab.push_announcement(&ann, cx));
@@ -1288,14 +1259,16 @@ impl App {
         self.changed(cx);
     }
 
-    /// Marks the tab for `login` live or offline (the live dot).
-    fn set_tab_live(&mut self, login: &str, live: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self
-            .tabs
+    fn tab_by_login(&self, login: &str, cx: &Context<Self>) -> Option<Entity<ChatTab>> {
+        self.tabs
             .iter()
             .find(|t| t.read(cx).login.eq_ignore_ascii_case(login))
             .cloned()
-        else {
+    }
+
+    /// Marks the tab for `login` live or offline (the live dot).
+    fn set_tab_live(&mut self, login: &str, live: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab_by_login(login, cx) else {
             return;
         };
         tab.update(cx, |tab, cx| tab.set_live(live, cx));
@@ -1339,145 +1312,34 @@ impl App {
         .detach();
     }
 
-    /// Creates the `automod.message.hold` and `automod.message.update`
-    /// EventSub subscriptions for `broadcaster_ids` on `session_id` (once per
-    /// session; failures — e.g. not a moderator of the channel — are
-    /// ignored).
-    fn subscribe_automod(
+    /// Creates the EventSub subscriptions to `topics` in the channels
+    /// `broadcaster_ids` (once per session). Failures are ignored.
+    fn subscribe(
         &mut self,
+        topics: &'static [crate::eventsub::Topic],
         broadcaster_ids: &[String],
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let (Some(tokens), Some(user_id)) = (self.sync_tokens(), self.eventsub_user_id.clone())
+        let (Some(helix), Some(user_id)) = (self.helix_authed(), self.eventsub_user_id.clone())
         else {
             return;
         };
-        let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
         for broadcaster_id in broadcaster_ids {
-            if !self.automod_subscribed.insert(broadcaster_id.clone()) {
-                continue;
+            for &(topic, version) in topics {
+                if !self.subscribed.insert((broadcaster_id.clone(), topic)) {
+                    continue;
+                }
+                let helix = helix.clone();
+                let session_id = session_id.to_string();
+                let condition = crate::eventsub::condition(topic, broadcaster_id, &user_id);
+                cx.spawn(async move |_, _| {
+                    let _ = helix
+                        .create_eventsub_subscription(topic, version, condition, &session_id)
+                        .await;
+                })
+                .detach();
             }
-            let http = self.http.clone();
-            let session_id = session_id.to_string();
-            let broadcaster_id = broadcaster_id.clone();
-            let user_id = user_id.clone();
-            let token = tokens.access_token.clone();
-            let refresher = refresher.clone();
-            cx.spawn(async move |_, _cx| {
-                let helix = crate::twitch::Helix::new(oauth::CLIENT_ID, token, http)
-                    .with_refresher(refresher);
-                let condition = serde_json::json!({
-                    "broadcaster_user_id": broadcaster_id,
-                    "moderator_user_id": user_id,
-                });
-                // Version 2 carries the `reason` (and the AutoMod category /
-                // blocked term details).
-                let _ = helix
-                    .create_eventsub_subscription(
-                        "automod.message.hold",
-                        "2",
-                        condition.clone(),
-                        &session_id,
-                    )
-                    .await;
-                let _ = helix
-                    .create_eventsub_subscription(
-                        "automod.message.update",
-                        "2",
-                        condition,
-                        &session_id,
-                    )
-                    .await;
-            })
-            .detach();
-        }
-    }
-
-    /// Creates the `channel.chat.notification` subscription for each
-    /// broadcaster (once per session). Needs no moderator rights; the
-    /// announcement `notice_type` carries the colour we highlight with.
-    fn subscribe_notifications(
-        &mut self,
-        broadcaster_ids: &[String],
-        session_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let (Some(tokens), Some(user_id)) = (self.sync_tokens(), self.eventsub_user_id.clone())
-        else {
-            return;
-        };
-        let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
-        for broadcaster_id in broadcaster_ids {
-            if !self.notification_subscribed.insert(broadcaster_id.clone()) {
-                continue;
-            }
-            let http = self.http.clone();
-            let session_id = session_id.to_string();
-            let broadcaster_id = broadcaster_id.clone();
-            let user_id = user_id.clone();
-            let token = tokens.access_token.clone();
-            let refresher = refresher.clone();
-            cx.spawn(async move |_, _cx| {
-                let helix = crate::twitch::Helix::new(oauth::CLIENT_ID, token, http)
-                    .with_refresher(refresher);
-                let result = helix
-                    .create_eventsub_subscription(
-                        "channel.chat.notification",
-                        "1",
-                        serde_json::json!({
-                            "broadcaster_user_id": broadcaster_id,
-                            "user_id": user_id,
-                        }),
-                        &session_id,
-                    )
-                    .await;
-                let _ = result;
-            })
-            .detach();
-        }
-    }
-
-    /// Creates the `stream.online` and `stream.offline` subscriptions for
-    /// each broadcaster (once per session); failures are ignored.
-    fn subscribe_streams(
-        &mut self,
-        broadcaster_ids: &[String],
-        session_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tokens) = self.sync_tokens() else {
-            return;
-        };
-        let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
-        for broadcaster_id in broadcaster_ids {
-            if !self.stream_subscribed.insert(broadcaster_id.clone()) {
-                continue;
-            }
-            let http = self.http.clone();
-            let session_id = session_id.to_string();
-            let broadcaster_id = broadcaster_id.clone();
-            let token = tokens.access_token.clone();
-            let refresher = refresher.clone();
-            cx.spawn(async move |_, _cx| {
-                let helix = crate::twitch::Helix::new(oauth::CLIENT_ID, token, http)
-                    .with_refresher(refresher);
-                let condition = serde_json::json!({
-                    "broadcaster_user_id": broadcaster_id,
-                });
-                let _ = helix
-                    .create_eventsub_subscription(
-                        "stream.online",
-                        "1",
-                        condition.clone(),
-                        &session_id,
-                    )
-                    .await;
-                let _ = helix
-                    .create_eventsub_subscription("stream.offline", "1", condition, &session_id)
-                    .await;
-            })
-            .detach();
         }
     }
 
@@ -1655,62 +1517,98 @@ impl App {
         }
     }
 
-    /// Refreshes an expired saved token and persists it. Runs on a background
-    /// thread (the Helix refresher), so it reads/writes the config file.
-    /// Returns `true` when a usable (unexpired) token is available afterwards,
-    /// `false` when the tokens are expired and refreshing them failed.
-    fn refresh_expired_tokens(&mut self) -> bool {
-        let Some(tokens) = self.sync_tokens() else {
-            return false;
-        };
-        if tokens.expires_at > crate::oauth::now_secs() + 60 {
-            return true;
-        }
-        if oauth::CLIENT_ID.is_empty() {
-            return false;
-        }
-        // `force_fresh`: `None` when the refresh failed (e.g. the refresh
-        // token was revoked or already consumed), so callers do not attempt
-        // authenticated connections with a dead token.
-        let Some(fresh) = oauth::force_fresh(oauth::CLIENT_ID, tokens) else {
-            return false;
-        };
-        if self.config.tokens.as_ref().map(|t| &t.access_token) != Some(&fresh.access_token) {
+    /// The current tokens when they need a refresh before use.
+    fn expired_tokens(&mut self) -> Option<oauth::Tokens> {
+        self.sync_tokens().filter(|t| t.expired())
+    }
+
+    /// Takes over tokens refreshed (and saved) on a background thread, unless
+    /// the user signed out in the meantime.
+    fn adopt_tokens(&mut self, fresh: Option<&oauth::Tokens>) {
+        if let (Some(current), Some(fresh)) = (&self.config.tokens, fresh)
+            && current.access_token != fresh.access_token
+        {
             self.config.tokens = Some(fresh.clone());
             self.config.save();
             crate::preview::set_helix_auth(oauth::CLIENT_ID, Some(fresh.access_token.as_str()));
         }
-        true
     }
 
-    /// Forces a refresh of the saved tokens even if they don't look expired
-    /// (Twitch rejected them, e.g. a revoked token). Returns `true` when fresh
-    /// tokens were obtained and saved.
-    fn force_refresh_tokens(&mut self) -> bool {
-        let Some(tokens) = self.sync_tokens() else {
-            return false;
+    /// Chat rejected the token: it is expired, revoked, or its scopes changed,
+    /// regardless of the saved expiry. Refreshes it and reconnects the tabs
+    /// with the new one. If Twitch refuses, the session can't be recovered:
+    /// the dead credentials are dropped and the user is asked to sign in again.
+    /// After any other failure (e.g. a network error) they are kept: the tabs
+    /// keep reconnecting, which leads back here.
+    fn replace_rejected_tokens(&mut self, cx: &mut Context<Self>) {
+        if self.replacing_tokens {
+            return;
+        }
+        let Some(rejected) = self.sync_tokens() else {
+            return;
         };
-        let Some(refresh_token) = tokens.refresh_token.as_deref() else {
-            return false;
-        };
-        let _guard = oauth::refresh_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let fresh = match oauth::refresh(oauth::CLIENT_ID, refresh_token) {
-            Ok(fresh) => fresh,
-            Err(_) => return false,
-        };
-        self.config.tokens = Some(fresh.clone());
-        self.config.save();
-        crate::preview::set_helix_auth(oauth::CLIENT_ID, Some(fresh.access_token.as_str()));
-        true
+        self.replacing_tokens = true;
+        cx.spawn(async move |weak, cx| {
+            let access_token = rejected.access_token.clone();
+            let result =
+                smol::unblock(move || oauth::replace_rejected(oauth::CLIENT_ID, &rejected)).await;
+            cx.update(|cx| {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                app.update(cx, |this, cx| {
+                    this.replacing_tokens = false;
+                    let Some(current) = &this.config.tokens else {
+                        return;
+                    };
+                    match result {
+                        Ok(fresh) => {
+                            this.adopt_tokens(Some(&fresh));
+                            this.auth_notice = None;
+                            this.reconnect_tabs(cx);
+                        }
+                        Err(oauth::TokenError::Rejected(_))
+                            if current.access_token == access_token =>
+                        {
+                            this.config.tokens = None;
+                            this.config.save();
+                            crate::preview::set_helix_auth(oauth::CLIENT_ID, None);
+                            this.auth_notice = Some(AuthNotice::SessionExpired);
+                            this.stop_eventsub(cx);
+                            this.clear_account_emotes(cx);
+                            this.reconnect_tabs(cx);
+                        }
+                        Err(_) => {}
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
+    /// Reconnects every tab with the current credentials.
     fn reconnect_tabs(&mut self, cx: &mut Context<Self>) {
         // Refresh before reconnecting so an expired access token does not
         // make every IRC session fail with `Login authentication failed`.
-        let fresh = self.refresh_expired_tokens();
-        let tokens = fresh.then(|| self.config.tokens.clone()).flatten();
+        let Some(expired) = self.expired_tokens() else {
+            self.reconnect_task = None;
+            self.restart_tabs(self.config.tokens.clone(), cx);
+            return;
+        };
+        self.reconnect_task = Some(cx.spawn(async move |weak, cx| {
+            let fresh = smol::unblock(move || oauth::force_fresh(oauth::CLIENT_ID, expired)).await;
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.adopt_tokens(fresh.as_ref());
+                        this.restart_tabs(fresh, cx);
+                    });
+                }
+            });
+        }));
+    }
+
+    fn restart_tabs(&mut self, tokens: Option<oauth::Tokens>, cx: &mut Context<Self>) {
         for tab in self.tabs.clone() {
             tab.update(cx, |tab, _| tab.close());
             chat::start(
@@ -1823,8 +1721,7 @@ impl App {
                 if let Some(session) = this.eventsub_session.clone()
                     && let Some(id) = tab.read(cx).broadcaster_id.clone()
                 {
-                    this.subscribe_notifications(std::slice::from_ref(&id), &session, cx);
-                    this.subscribe_streams(&[id], &session, cx);
+                    this.subscribe(crate::eventsub::CHANNEL_TOPICS, &[id], &session, cx);
                 }
                 this.check_live(cx);
                 return;
@@ -1838,29 +1735,12 @@ impl App {
                     && let Some(session) = this.eventsub_session.clone()
                     && let Some(id) = tab.read(cx).broadcaster_id.clone()
                 {
-                    this.subscribe_automod(&[id], &session, cx);
+                    this.subscribe(crate::eventsub::MODERATOR_TOPICS, &[id], &session, cx);
                 }
                 return;
             }
             if matches!(event, ChatTabEvent::AuthFailed) {
-                // IRC rejected the token: it is expired, revoked, or its
-                // scopes changed, regardless of the saved expiry. Force a
-                // refresh once; if that works reconnect all tabs with the
-                // new token, otherwise the session can't be recovered
-                // automatically — drop the dead credentials and ask the user
-                // to sign in again.
-                if this.force_refresh_tokens() {
-                    this.auth_notice = None;
-                    this.reconnect_tabs(cx);
-                } else if this.config.tokens.is_some() {
-                    this.config.tokens = None;
-                    this.config.save();
-                    crate::preview::set_helix_auth(oauth::CLIENT_ID, None);
-                    this.auth_notice = Some(AuthNotice::SessionExpired);
-                    this.stop_eventsub(cx);
-                    this.clear_account_emotes(cx);
-                    this.reconnect_tabs(cx);
-                }
+                this.replace_rejected_tokens(cx);
                 return;
             }
             let tab_active = this.tabs.get(this.active) == Some(&tab);
@@ -1910,17 +1790,8 @@ impl App {
             cx.update(|cx| {
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |this, cx| {
-                        if let Some(t) = &fresh {
-                            if this.config.tokens.as_ref().map(|old| &old.access_token)
-                                != Some(&t.access_token)
-                            {
-                                this.config.tokens = Some(t.clone());
-                                this.config.save();
-                                crate::preview::set_helix_auth(
-                                    oauth::CLIENT_ID,
-                                    Some(t.access_token.as_str()),
-                                );
-                            }
+                        if fresh.is_some() {
+                            this.adopt_tokens(fresh.as_ref());
                         } else if this.config.tokens.is_some() {
                             // Expired and unrefreshable: prompt to sign in
                             // again rather than silently failing in chat.
@@ -2221,42 +2092,12 @@ impl App {
                 cx.open_url("https://ext.rte.net.ru/pasta/add");
             }
             ChatCommand::Delete { msg_id } => {
-                let Some(helix) = self.helix_authed() else {
-                    notice(&tab, "You must be signed in to delete messages.".into(), cx);
-                    self.changed(cx);
-                    return true;
-                };
-                let broadcaster_id = tab.read(cx).broadcaster_id.clone();
-                let tab = tab.clone();
-                let weak = cx.weak_entity();
-                cx.spawn(async move |_weak, cx| {
-                    let result: anyhow::Result<()> = async {
-                        let broadcaster_id = broadcaster_id
-                            .ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
-                        let moderator_id = helix
-                            .current_user()
-                            .await?
-                            .ok_or_else(|| anyhow::anyhow!("not signed in"))?
-                            .id;
-                        helix
-                            .delete_chat_message(&broadcaster_id, &moderator_id, &msg_id)
-                            .await
-                    }
-                    .await;
-                    if let Err(e) = result {
-                        cx.update(|cx| {
-                            tab.update(cx, |tab, cx| {
-                                tab.add_notice(format!("Failed to delete message: {e}"), cx)
-                            });
-                        });
-                    }
-                    cx.update(|cx| {
-                        if let Some(app) = weak.upgrade() {
-                            app.update(cx, |this, _| this.sync_tokens());
-                        }
+                if let Some(helix) = self.helix_or_notice("delete messages", &tab, cx) {
+                    let failure = "Failed to delete message".to_string();
+                    self.moderate(helix, &tab, failure, cx, async move |helix, channel, me| {
+                        helix.delete_chat_message(channel, me, &msg_id).await
                     });
-                })
-                .detach();
+                }
             }
             ChatCommand::Ban { user, reason } => {
                 self.run_ban_command(&tab, user, None, reason, cx);
@@ -2270,45 +2111,13 @@ impl App {
                 self.run_ban_command(&tab, user, Some(secs), reason, cx);
             }
             ChatCommand::Unban { user } => {
-                let Some(helix) = self.helix_authed() else {
-                    notice(&tab, "You must be signed in to unban users.".into(), cx);
-                    self.changed(cx);
-                    return true;
-                };
-                let broadcaster_id = tab.read(cx).broadcaster_id.clone();
-                let weak = cx.weak_entity();
-                cx.spawn(async move |_weak, cx| {
-                    let result: anyhow::Result<()> = async {
-                        let broadcaster_id = broadcaster_id
-                            .ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
-                        let moderator_id = helix
-                            .current_user()
-                            .await?
-                            .ok_or_else(|| anyhow::anyhow!("not signed in"))?
-                            .id;
-                        let target = helix
-                            .user_by_login(&user)
-                            .await?
-                            .ok_or_else(|| anyhow::anyhow!("user {user} not found"))?;
-                        helix
-                            .unban_chat_user(&broadcaster_id, &moderator_id, &target.id)
-                            .await
-                    }
-                    .await;
-                    if let Err(e) = result {
-                        cx.update(|cx| {
-                            tab.update(cx, |tab, cx| {
-                                tab.add_notice(format!("Failed to unban {user}: {e}"), cx)
-                            });
-                        });
-                    }
-                    cx.update(|cx| {
-                        if let Some(app) = weak.upgrade() {
-                            app.update(cx, |this, _| this.sync_tokens());
-                        }
+                if let Some(helix) = self.helix_or_notice("unban users", &tab, cx) {
+                    let failure = format!("Failed to unban {user}");
+                    self.moderate(helix, &tab, failure, cx, async move |helix, channel, me| {
+                        let target = user_id_of(helix, &user).await?;
+                        helix.unban_chat_user(channel, me, &target).await
                     });
-                })
-                .detach();
+                }
             }
         }
         self.changed(cx);
@@ -2325,49 +2134,64 @@ impl App {
         reason: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(helix) = self.helix_authed() else {
-            tab.update(cx, |tab, cx| {
-                tab.add_notice("You must be signed in to moderate.".into(), cx)
-            });
-            self.changed(cx);
+        let Some(helix) = self.helix_or_notice("moderate", tab, cx) else {
             return;
         };
+        let failure = format!("Failed to moderate {user}");
+        self.moderate(helix, tab, failure, cx, async move |helix, channel, me| {
+            let target = user_id_of(helix, &user).await?;
+            helix
+                .ban_chat_user(channel, me, &target, duration_secs, reason.as_deref())
+                .await
+        });
+    }
+
+    /// The Helix client, or `None` with a notice in the tab that signing in is
+    /// needed to do `what`.
+    fn helix_or_notice(
+        &mut self,
+        what: &str,
+        tab: &Entity<ChatTab>,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::twitch::Helix> {
+        let helix = self.helix_authed();
+        if helix.is_none() {
+            tab.update(cx, |tab, cx| {
+                tab.add_notice(format!("You must be signed in to {what}."), cx)
+            });
+            self.changed(cx);
+        }
+        helix
+    }
+
+    /// Runs a moderation request in the tab's channel. `request` gets the ids
+    /// of the channel and of the signed-in user; an error is shown in the tab
+    /// after `failure`.
+    fn moderate(
+        &mut self,
+        helix: crate::twitch::Helix,
+        tab: &Entity<ChatTab>,
+        failure: String,
+        cx: &mut Context<Self>,
+        request: impl AsyncFnOnce(&crate::twitch::Helix, &str, &str) -> anyhow::Result<()> + 'static,
+    ) {
         let broadcaster_id = tab.read(cx).broadcaster_id.clone();
         let tab = tab.clone();
-        let user_for_msg = user.clone();
-        let weak = cx.weak_entity();
-        cx.spawn(async move |_weak, cx| {
+        cx.spawn(async move |weak, cx| {
             let result: anyhow::Result<()> = async {
                 let broadcaster_id =
                     broadcaster_id.ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
-                let moderator_id = helix
+                let me = helix
                     .current_user()
                     .await?
-                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?
-                    .id;
-                let target = helix
-                    .user_by_login(&user)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("user {user} not found"))?;
-                helix
-                    .ban_chat_user(
-                        &broadcaster_id,
-                        &moderator_id,
-                        &target.id,
-                        duration_secs,
-                        reason.as_deref(),
-                    )
-                    .await
+                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
+                request(&helix, &broadcaster_id, &me.id).await
             }
             .await;
-            if let Err(e) = result {
-                cx.update(|cx| {
-                    tab.update(cx, |tab, cx| {
-                        tab.add_notice(format!("Failed to moderate {user_for_msg}: {e}"), cx)
-                    });
-                });
-            }
             cx.update(|cx| {
+                if let Err(e) = result {
+                    tab.update(cx, |tab, cx| tab.add_notice(format!("{failure}: {e}"), cx));
+                }
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, _| this.sync_tokens());
                 }
@@ -2521,7 +2345,7 @@ impl App {
     /// All recent mentions of the signed-in user across every tab, latest
     /// first: (channel login, message row).
     fn mention_archive_rows(&self, cx: &mut Context<Self>) -> Vec<(String, LineRow)> {
-        let mut mentions: Vec<(u64, String, chat::Line)> = Vec::new();
+        let mut mentions: Vec<(u64, String, Rc<chat::Line>)> = Vec::new();
         for tab in &self.tabs {
             let t = tab.read(cx);
             for line in &t.lines {
@@ -2561,7 +2385,7 @@ impl App {
     fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.always_on_top = !self.always_on_top;
         set_window_always_on_top(window, self.always_on_top);
-        let mut settings = config::settings();
+        let mut settings = (*config::settings()).clone();
         settings.always_on_top = self.always_on_top;
         config::set_settings(settings.clone());
         let mut config = config::Config::read_file();
@@ -2871,8 +2695,6 @@ impl App {
         let Some(tab) = self.tabs.get(self.active).cloned() else {
             return;
         };
-        let broadcaster_id = tab.read(cx).broadcaster_id.clone();
-
         // The bans API needs the target's user id; without one (e.g. a locally
         // echoed message) fall back to the IRC chat command.
         if matches!(action, ModAction::Timeout(_) | ModAction::Ban) && popup.user_id.is_empty() {
@@ -2893,55 +2715,24 @@ impl App {
             self.changed(cx);
             return;
         };
-        let weak = cx.weak_entity();
-        cx.spawn(async move |_weak, cx| {
-            let _: anyhow::Result<()> = async {
-                let broadcaster_id =
-                    broadcaster_id.ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
-                let moderator_id = helix
-                    .current_user()
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?
-                    .id;
-                match action {
-                    ModAction::DeleteMessage => {
-                        helix
-                            .delete_chat_message(&broadcaster_id, &moderator_id, &popup.msg_id)
-                            .await
-                    }
-                    ModAction::Timeout(secs) => {
-                        helix
-                            .ban_chat_user(
-                                &broadcaster_id,
-                                &moderator_id,
-                                &popup.user_id,
-                                Some(secs),
-                                None,
-                            )
-                            .await
-                    }
-                    ModAction::Ban => {
-                        helix
-                            .ban_chat_user(
-                                &broadcaster_id,
-                                &moderator_id,
-                                &popup.user_id,
-                                None,
-                                None,
-                            )
-                            .await
-                    }
-                }
+        let failure = match action {
+            ModAction::DeleteMessage => "Failed to delete message".to_string(),
+            ModAction::Timeout(_) | ModAction::Ban => {
+                format!("Failed to moderate {}", popup.display_name)
             }
-            .await;
-            cx.update(|cx| {
-                if let Some(app) = weak.upgrade() {
-                    app.update(cx, |this, _| this.sync_tokens());
+        };
+        self.moderate(helix, &tab, failure, cx, async move |helix, channel, me| {
+            let secs = match action {
+                ModAction::DeleteMessage => {
+                    return helix.delete_chat_message(channel, me, &popup.msg_id).await;
                 }
-            });
-        })
-        .detach();
-        self.changed(cx);
+                ModAction::Timeout(secs) => Some(secs),
+                ModAction::Ban => None,
+            };
+            helix
+                .ban_chat_user(channel, me, &popup.user_id, secs, None)
+                .await
+        });
     }
 
     /// A mention in the archive was clicked: switch to its tab and start
@@ -3006,7 +2797,7 @@ impl App {
                     })
                     .collect(),
             ),
-            user_colors: Rc::new(t.user_colors.clone()),
+            user_colors: t.user_colors.clone(),
         });
         self.snapshot = Some((tab.entity_id(), snapshot.clone()));
         snapshot
@@ -3726,7 +3517,7 @@ impl Render for App {
                             -dx
                         };
                         let width = (start_width + delta).clamp(120.0, 480.0);
-                        let mut settings = config::settings();
+                        let mut settings = (*config::settings()).clone();
                         if (settings.side_tab_width - width).abs() > 0.5 {
                             settings.side_tab_width = width;
                             config::set_settings(settings);
@@ -3793,7 +3584,7 @@ impl App {
         // their press first (`default_prevented`). The strip's height is
         // measured each frame: 34 for the compact bar, more when the tabs
         // wrap onto several rows.
-        let position = config::settings().tab_bar_position;
+        let position = config::settings().tab_bar_position.clone();
         let side = match position.as_str() {
             "left" => Some(true),
             "right" => Some(false),
@@ -5290,7 +5081,7 @@ fn render_emote_panel_overlay(
     let on_tone: crate::emote_panel::OnToneFn = std::rc::Rc::new(move |tone, _window, cx| {
         if let Some(app) = weak_tone.upgrade() {
             app.update(cx, |this, cx| {
-                let mut settings = crate::config::settings();
+                let mut settings = (*crate::config::settings()).clone();
                 settings.emoji_tone = tone;
                 crate::config::set_settings(settings.clone());
                 let mut config = crate::config::Config::read_file();
@@ -7293,37 +7084,11 @@ fn render_archive_panel(
         .into_any_element()
 }
 
+/// A line as a row shows it: the tab's line, shared rather than copied, and
+/// the row's place in its list.
 #[derive(Clone)]
 struct LineRow {
-    id: String,
-    /// Sent time in unix milliseconds, 0 when unknown.
-    ts: u64,
-    display_name: String,
-    login: String,
-    user_id: String,
-    color: Option<String>,
-    badges: Vec<String>,
-    fragments: Vec<Fragment>,
-    mentions_me: bool,
-    own: bool,
-    /// The replied-to message when this message is a reply.
-    reply: Option<chat::ReplyRef>,
-    /// Plain text of the message.
-    text: String,
-    /// The sender's first message in this channel.
-    first_msg: bool,
-    /// Deleted message, or a message from a banned/timed-out user: shown
-    /// dimmed.
-    deleted: bool,
-    /// A system notice (moderation action) rather than a chat message.
-    system: bool,
-    /// An `/me` action message: no colon after the name, sender-coloured
-    /// text.
-    action: bool,
-    /// A `/announce` message with its colour name (`PRIMARY` when none).
-    announcement: Option<String>,
-    /// Set when the line is a message held by AutoMod for review.
-    automod: Option<chat::AutoModInfo>,
+    line: Rc<chat::Line>,
     /// Position of the line in its list, stable while older lines are trimmed
     /// off the front (the chat transcript numbers from `ChatTab::line_base`):
     /// the alternating row background's stripe, the hovered-row match and the
@@ -7332,29 +7097,17 @@ struct LineRow {
     stream_ix: usize,
 }
 
-impl From<crate::chat::Line> for LineRow {
-    fn from(l: crate::chat::Line) -> Self {
-        Self {
-            id: l.id,
-            ts: l.ts,
-            display_name: l.display_name,
-            login: l.login,
-            user_id: l.user_id,
-            color: l.color,
-            badges: l.badges,
-            fragments: l.fragments,
-            mentions_me: l.mentions_me,
-            own: l.own,
-            reply: l.reply,
-            text: l.text,
-            first_msg: l.first_msg,
-            deleted: l.deleted,
-            system: l.system,
-            action: l.action,
-            announcement: l.announcement,
-            automod: l.automod,
-            stream_ix: 0,
-        }
+impl std::ops::Deref for LineRow {
+    type Target = chat::Line;
+
+    fn deref(&self) -> &chat::Line {
+        &self.line
+    }
+}
+
+impl From<Rc<chat::Line>> for LineRow {
+    fn from(line: Rc<chat::Line>) -> Self {
+        Self { line, stream_ix: 0 }
     }
 }
 
@@ -7588,14 +7341,7 @@ fn line_items(
     if row.system {
         // A moderation notice: muted, no name prefix, no badges.
         let muted = readable_on(gpui::hsla(0.0, 0.0, 0.55, 1.0), row_bg);
-        items.push(LineItem::Text {
-            text: row.text.clone().into(),
-            color: muted,
-            bold: false,
-            tabular: false,
-            link: None,
-            tag: None,
-        });
+        items.push(LineItem::text(row.text.clone(), muted, false));
         return items;
     }
     for url in &row.badges {
@@ -7618,19 +7364,9 @@ fn line_items(
     // reply, and is handled by `on_name_click`). The `: ` (or space for `/me`)
     // after it is separate so only the name itself is clickable.
     if row.login.is_empty() {
-        items.push(LineItem::Text {
-            text: if row.action {
-                format!("{} ", row.display_name)
-            } else {
-                format!("{}: ", row.display_name)
-            }
-            .into(),
-            color: name_color,
-            bold: true,
-            tabular: false,
-            link: None,
-            tag: None,
-        });
+        let separator = if row.action { " " } else { ": " };
+        let name = format!("{}{separator}", row.display_name);
+        items.push(LineItem::text(name, name_color, true));
     } else {
         items.push(LineItem::Text {
             text: row.display_name.clone().into(),
@@ -7650,14 +7386,11 @@ fn line_items(
                 .into(),
             ),
         });
-        items.push(LineItem::Text {
-            text: if row.action { " " } else { ": " }.into(),
-            color: name_color,
-            bold: true,
-            tabular: false,
-            link: None,
-            tag: None,
-        });
+        items.push(LineItem::text(
+            if row.action { " " } else { ": " },
+            name_color,
+            true,
+        ));
     }
     // Blocked terms of a held AutoMod message are highlighted in red.
     let (blocked, blocked_color) = match &row.automod {
@@ -7741,57 +7474,29 @@ fn push_fragments(
     cx: &mut gpui_kit::App,
 ) {
     use crate::chatline::LineItem;
+    // Blocked terms (and links) of an AutoMod hold are highlighted.
+    let highlight = blocked_color.filter(|_| !blocked.is_empty());
+    let push_text = |items: &mut Vec<LineItem>, text: &str, color, link: Option<SharedString>| {
+        let pieces = match highlight {
+            Some(_) => split_highlighted(text, blocked),
+            None => vec![(text.to_string(), false)],
+        };
+        for (piece, hit) in pieces {
+            items.push(LineItem::Text {
+                text: piece.into(),
+                color: highlight.filter(|_| hit).unwrap_or(color),
+                bold: hit,
+                tabular: false,
+                link: link.clone(),
+                tag: None,
+            });
+        }
+    };
     for frag in fragments {
         match frag {
-            Fragment::Text(t) => {
-                // Highlight occurrences of blocked terms (AutoMod holds).
-                let Some(hit_color) = blocked_color.filter(|_| !blocked.is_empty()) else {
-                    items.push(LineItem::Text {
-                        text: t.clone().into(),
-                        color: message_color,
-                        bold: false,
-                        tabular: false,
-                        link: None,
-                        tag: None,
-                    });
-                    continue;
-                };
-                for (piece, hit) in split_highlighted(t, blocked) {
-                    items.push(LineItem::Text {
-                        text: piece.into(),
-                        color: if hit { hit_color } else { message_color },
-                        bold: hit,
-                        tabular: false,
-                        link: None,
-                        tag: None,
-                    });
-                }
-            }
+            Fragment::Text(t) => push_text(items, t, message_color, None),
             Fragment::Link { url, text } => {
-                // A blocked link (AutoMod `blocked_link` hold) is highlighted
-                // too.
-                let hit_color = blocked_color.filter(|_| !blocked.is_empty());
-                let Some(hit_color) = hit_color else {
-                    items.push(LineItem::Text {
-                        text: text.clone().into(),
-                        color: link_color,
-                        bold: false,
-                        tabular: false,
-                        link: Some(url.clone().into()),
-                        tag: None,
-                    });
-                    continue;
-                };
-                for (piece, hit) in split_highlighted(text, blocked) {
-                    items.push(LineItem::Text {
-                        text: piece.into(),
-                        color: if hit { hit_color } else { link_color },
-                        bold: hit,
-                        tabular: false,
-                        link: Some(url.clone().into()),
-                        tag: None,
-                    });
-                }
+                push_text(items, text, link_color, Some(url.clone().into()));
             }
             Fragment::Mention { text, login } => {
                 // An @mention is shown bold in the mentioned user's chat
@@ -7807,14 +7512,7 @@ fn push_fragments(
                 } else {
                     message_color
                 };
-                items.push(LineItem::Text {
-                    text: text.clone().into(),
-                    color,
-                    bold: true,
-                    tabular: false,
-                    link: None,
-                    tag: None,
-                })
+                items.push(LineItem::text(text.clone(), color, true));
             }
             Fragment::Emote {
                 name,
@@ -7842,30 +7540,21 @@ fn push_fragments(
                 // be fetched because of connection problems), show the emote's
                 // plain name as text instead of an empty atom. Overlay spacing
                 // is kept as-is so the copy text matches the message.
-                let source = crate::image_cache::image_source(url, cx);
-                let has_image = match &source {
-                    gpui_kit::ImageSource::Resource(resource) => match resource {
-                        gpui_kit::Resource::Uri(_) => crate::image_cache::is_cached(url),
-                        _ => true,
-                    },
-                    gpui_kit::ImageSource::Render(_) | gpui_kit::ImageSource::Image(_) => true,
-                    gpui_kit::ImageSource::Custom(_) => false,
+                // A zero-width emote overlays the emote before it; the
+                // whitespace between them was hidden for display but belongs
+                // to the message text, so it is kept when copying.
+                let text = if *zero_width {
+                    format!(" {name}")
+                } else {
+                    name.clone()
                 };
-                if !url.is_empty() && has_image {
-                    // A zero-width emote overlays the emote before it; the
-                    // whitespace between them was hidden for display but belongs
-                    // to the message text, so it is kept when copying.
-                    let copy_text = if *zero_width {
-                        format!(" {name}")
-                    } else {
-                        name.clone()
-                    };
+                if let Some(source) = crate::image_cache::ready_source(url, cx) {
                     items.push(LineItem::Atom {
                         source,
                         width: px(w),
                         height: px(h),
                         overlay: *zero_width,
-                        text: Some(copy_text.into()),
+                        text: Some(text.into()),
                         tag: None,
                         tooltip: Some(
                             crate::emote_tip::EmoteTip::emote_scoped(
@@ -7878,31 +7567,16 @@ fn push_fragments(
                         ),
                     })
                 } else {
-                    let text = if *zero_width {
-                        format!(" {name}")
-                    } else {
-                        name.clone()
-                    };
-                    items.push(LineItem::Text {
-                        text: text.into(),
-                        color: message_color,
-                        bold: false,
-                        tabular: false,
-                        link: None,
-                        tag: None,
-                    })
+                    items.push(LineItem::text(text, message_color, false))
                 }
             }
             Fragment::Emoji { code, tone } => {
                 let Some(emoji) = crate::emoji::by_code(code) else {
-                    items.push(LineItem::Text {
-                        text: crate::emoji::glyph(code).into(),
-                        color: message_color,
-                        bold: false,
-                        tabular: false,
-                        link: None,
-                        tag: None,
-                    });
+                    items.push(LineItem::text(
+                        crate::emoji::glyph(code),
+                        message_color,
+                        false,
+                    ));
                     continue;
                 };
                 let glyph = crate::emoji::resolve_glyph(emoji, *tone);
@@ -7910,26 +7584,10 @@ fn push_fragments(
                 // Native style (or an emoji without an image): draw the
                 // unicode glyph as text, like the emote panel does.
                 let Some(url) = crate::emoji::variant_image_url(emoji, *tone, style) else {
-                    items.push(LineItem::Text {
-                        text: glyph.into(),
-                        color: message_color,
-                        bold: false,
-                        tabular: false,
-                        link: None,
-                        tag: None,
-                    });
+                    items.push(LineItem::text(glyph, message_color, false));
                     continue;
                 };
-                let source = crate::image_cache::image_source(&url, cx);
-                let has_image = match &source {
-                    gpui_kit::ImageSource::Resource(resource) => match resource {
-                        gpui_kit::Resource::Uri(_) => crate::image_cache::is_cached(&url),
-                        _ => true,
-                    },
-                    gpui_kit::ImageSource::Render(_) | gpui_kit::ImageSource::Image(_) => true,
-                    gpui_kit::ImageSource::Custom(_) => false,
-                };
-                if has_image {
+                if let Some(source) = crate::image_cache::ready_source(&url, cx) {
                     // Emoji images are square and drawn at 1.5× the chat font
                     // size (the FFZ convention), so they scale with the text.
                     let h = (crate::config::settings().font_size * 1.5).max(8.0);
@@ -7945,14 +7603,7 @@ fn push_fragments(
                 } else {
                     // Until the image lands (or if it never does), fall back
                     // to the glyph so the message is readable.
-                    items.push(LineItem::Text {
-                        text: glyph.into(),
-                        color: message_color,
-                        bold: false,
-                        tabular: false,
-                        link: None,
-                        tag: None,
-                    });
+                    items.push(LineItem::text(glyph, message_color, false));
                 }
             }
         }
@@ -8906,9 +8557,10 @@ fn dismiss_notification(
 /// Remembers `version` as ignored so the startup notification is not shown
 /// for it again.
 fn ignore_update_version(version: String) {
-    let mut config = config::Config::read_file();
-    config.ignored_update = Some(version.trim().trim_start_matches(['v', 'V']).to_string());
-    config.save();
+    let version = version.trim().trim_start_matches(['v', 'V']).to_string();
+    let _ = config::Config::update_file(&config::config_path(), |config| {
+        config.ignored_update = Some(version);
+    });
 }
 
 /// Starts downloading and installing `release` from the startup notification.

@@ -1,6 +1,8 @@
 //! Minimal Twitch IRC (IRCv3) client: connect, parse PRIVMSG, send messages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -53,7 +55,7 @@ pub struct Announcement {
     pub announcement_color: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum IrcEvent {
     Connected,
     Message(ChatMessage),
@@ -96,59 +98,206 @@ pub enum IrcEvent {
 }
 
 #[derive(Debug)]
-pub enum IrcCommand {
+enum IrcCommand {
+    Join(Subscription),
+    /// Ends the subscription with this id.
+    Leave(u64),
     /// Send a chat message, optionally as a reply to `reply_to` (a message id).
     Send {
+        channel: String,
         text: String,
         reply_to: Option<String>,
     },
     /// Skip the rest of the reconnect backoff.
     Reconnect,
-    Close,
 }
 
-pub struct IrcClient {
+/// The connection to Twitch shared by the tabs using the same credentials. It
+/// ends when the last [`IrcClient`] holding it is dropped.
+struct Connection {
+    token: Option<String>,
+    login: Option<String>,
     tx: async_channel::Sender<IrcCommand>,
+}
+
+impl Connection {
+    /// The running connection for these credentials, or a new one.
+    fn shared(token: Option<String>, login: Option<String>) -> Arc<Self> {
+        static SHARED: Mutex<Weak<Connection>> = Mutex::new(Weak::new());
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(running) = shared.upgrade()
+            && running.token == token
+            && running.login == login
+        {
+            return running;
+        }
+        let (tx, commands) = async_channel::unbounded();
+        let connection = Arc::new(Self {
+            token: token.clone(),
+            login: login.clone(),
+            tx,
+        });
+        std::thread::spawn(move || {
+            smol::block_on(connection_loop(token, login, commands));
+        });
+        *shared = Arc::downgrade(&connection);
+        connection
+    }
+}
+
+/// One tab's channel on the shared [`Connection`]; dropping it leaves the
+/// channel.
+pub struct IrcClient {
+    connection: Arc<Connection>,
+    id: u64,
+    channel: String,
     pub events: async_channel::Receiver<IrcEvent>,
 }
 
 impl IrcClient {
     pub fn connect(channel: String, token: Option<String>, login: Option<String>) -> Self {
-        let (cmd_tx, cmd_rx) = async_channel::unbounded::<IrcCommand>();
-        let (ev_tx, ev_rx) = async_channel::unbounded::<IrcEvent>();
-
-        std::thread::spawn(move || {
-            let _ = smol::block_on(connection_loop(channel, token, login, cmd_rx, ev_tx));
-        });
-
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (event_tx, events) = async_channel::unbounded();
+        let connection = Connection::shared(token, login);
+        let _ = connection.tx.try_send(IrcCommand::Join(Subscription {
+            id,
+            channel: channel.clone(),
+            events: event_tx,
+            joined: false,
+        }));
         Self {
-            tx: cmd_tx,
-            events: ev_rx,
+            connection,
+            id,
+            channel,
+            events,
         }
     }
 
     pub fn send(&self, text: String) {
-        let _ = self.tx.try_send(IrcCommand::Send {
-            text,
-            reply_to: None,
-        });
+        self.send_message(text, None);
     }
 
     /// Sends `text` as a reply to the message with id `reply_to`.
     pub fn send_reply(&self, text: String, reply_to: String) {
-        let _ = self.tx.try_send(IrcCommand::Send {
+        self.send_message(text, Some(reply_to));
+    }
+
+    fn send_message(&self, text: String, reply_to: Option<String>) {
+        let _ = self.connection.tx.try_send(IrcCommand::Send {
+            channel: self.channel.clone(),
             text,
-            reply_to: Some(reply_to),
+            reply_to,
         });
     }
 
-    /// Retries at once if the client is waiting to reconnect.
+    /// Retries at once if the connection is waiting to reconnect.
     pub fn reconnect(&self) {
-        let _ = self.tx.try_send(IrcCommand::Reconnect);
+        let _ = self.connection.tx.try_send(IrcCommand::Reconnect);
+    }
+}
+
+impl Drop for IrcClient {
+    fn drop(&mut self) {
+        self.events.close();
+        let _ = self.connection.tx.try_send(IrcCommand::Leave(self.id));
+    }
+}
+
+/// A tab's interest in a channel.
+#[derive(Debug)]
+struct Subscription {
+    id: u64,
+    channel: String,
+    events: async_channel::Sender<IrcEvent>,
+    /// Whether the channel was joined for it in the current session.
+    joined: bool,
+}
+
+/// Twitch ignores joins past 20 in 10 seconds; stay a little below.
+const JOIN_LIMIT: usize = 18;
+const JOIN_WINDOW: Duration = Duration::from_secs(11);
+
+/// How long after its last tab a channel is left. A tab that is restarted
+/// leaves and joins at once, and Twitch may handle the two out of order.
+const PART_DELAY: Duration = Duration::from_secs(2);
+
+/// The channels wanted on a connection.
+#[derive(Default)]
+struct Channels {
+    subscriptions: Vec<Subscription>,
+    /// Channels without a tab, and when to leave them.
+    parting: Vec<(String, Instant)>,
+    /// When the latest joins were sent.
+    joins: VecDeque<Instant>,
+}
+
+impl Channels {
+    fn add(&mut self, subscription: Subscription) {
+        self.parting.retain(|(c, _)| *c != subscription.channel);
+        self.subscriptions.push(subscription);
     }
 
-    pub fn close(&self) {
-        let _ = self.tx.try_send(IrcCommand::Close);
+    fn remove(&mut self, id: u64, now: Instant) {
+        let Some(ix) = self.subscriptions.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let gone = self.subscriptions.remove(ix);
+        if gone.joined && !self.subscriptions.iter().any(|s| s.channel == gone.channel) {
+            self.parting.push((gone.channel, now + PART_DELAY));
+        }
+    }
+
+    /// Forgets what was joined: a new session starts with no channels.
+    fn reset(&mut self) {
+        self.parting.clear();
+        for subscription in &mut self.subscriptions {
+            subscription.joined = false;
+        }
+    }
+
+    /// The next subscription to join now, marked as joined; `None` when there
+    /// is none or the limit is reached.
+    fn next_join(&mut self, now: Instant) -> Option<&Subscription> {
+        while self.joins.front().is_some_and(|t| *t + JOIN_WINDOW <= now) {
+            self.joins.pop_front();
+        }
+        if self.joins.len() >= JOIN_LIMIT {
+            return None;
+        }
+        let subscription = self.subscriptions.iter_mut().find(|s| !s.joined)?;
+        subscription.joined = true;
+        self.joins.push_back(now);
+        Some(subscription)
+    }
+
+    /// A channel that is due to be left.
+    fn next_part(&mut self, now: Instant) -> Option<String> {
+        let ix = self.parting.iter().position(|(_, at)| *at <= now)?;
+        Some(self.parting.remove(ix).0)
+    }
+
+    /// When [`Self::next_join`] or [`Self::next_part`] has something to do
+    /// again, after both returned `None`.
+    fn next_due(&self) -> Option<Instant> {
+        let join = self
+            .subscriptions
+            .iter()
+            .any(|s| !s.joined)
+            .then(|| self.joins.front().map(|t| *t + JOIN_WINDOW))
+            .flatten();
+        let part = self.parting.iter().map(|(_, at)| *at).min();
+        join.into_iter().chain(part).min()
+    }
+
+    /// Passes an event on: to the tab of `channel`, or to all of them.
+    fn dispatch(&self, channel: Option<&str>, event: &IrcEvent) {
+        for subscription in &self.subscriptions {
+            if channel.is_none_or(|c| c == subscription.channel) {
+                // Fails only for a tab that is just closing.
+                let _ = subscription.events.try_send(event.clone());
+            }
+        }
     }
 }
 
@@ -200,49 +349,49 @@ pub fn avoid_duplicate(text: &str, last_sent: &str, allow: bool) -> String {
 const RECONNECT_DELAYS_MS: [u64; 5] = [1000, 2000, 4000, 8000, 16000];
 
 /// How often the connection is checked for liveness (`PING` when idle).
-const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long opening a connection may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How a single connection session ended.
+#[derive(Debug)]
 enum SessionEnd {
-    /// The client was asked to close (`IrcCommand::Close`).
+    /// No tab uses the connection any more.
     Closed,
     /// The connection was lost or failed; reconnect.
     Lost { reason: String, had_data: bool },
 }
 
-/// Keeps a channel connected: runs session after session, reconnecting with
-/// exponential backoff when the connection is lost, until the client is closed.
+/// Keeps the channels connected: runs session after session, reconnecting with
+/// exponential backoff when the connection is lost, until no tab is left.
 async fn connection_loop(
-    channel: String,
     token: Option<String>,
     login: Option<String>,
-    cmd_rx: async_channel::Receiver<IrcCommand>,
-    ev_tx: async_channel::Sender<IrcEvent>,
-) -> anyhow::Result<()> {
+    commands: async_channel::Receiver<IrcCommand>,
+) {
+    let mut channels = Channels::default();
     let mut attempt = 0usize;
     loop {
-        let end = match run_connection(
-            &channel,
-            token.as_deref(),
-            login.as_deref(),
-            &cmd_rx,
-            &ev_tx,
-        )
-        .await
-        {
-            Ok(end) => end,
-            Err(e) => SessionEnd::Lost {
-                reason: e.to_string(),
-                had_data: false,
-            },
+        channels.reset();
+        let end = match connect(token.as_deref(), login.as_deref()).await {
+            Ok((read, write)) => run_session(read, write, &mut channels, &commands).await,
+            Err(e) => Err(e),
         };
         let (reason, had_data) = match end {
-            SessionEnd::Closed => return Ok(()),
-            SessionEnd::Lost { reason, had_data } => (reason, had_data),
+            Ok(SessionEnd::Closed) => return,
+            Ok(SessionEnd::Lost { reason, had_data }) => (reason, had_data),
+            Err(e) => (e.to_string(), false),
         };
-        if ev_tx.send(IrcEvent::Disconnected(reason)).await.is_err() {
-            return Ok(());
+        // Tabs opened while connecting have to hear about the failure too.
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                IrcCommand::Join(subscription) => channels.add(subscription),
+                IrcCommand::Leave(id) => channels.remove(id, Instant::now()),
+                IrcCommand::Send { .. } | IrcCommand::Reconnect => {}
+            }
         }
+        channels.dispatch(None, &IrcEvent::Disconnected(reason));
         // A session that received data (the server answered) resets the
         // backoff, so a later drop starts again at 1s.
         if had_data {
@@ -250,18 +399,23 @@ async fn connection_loop(
         }
         let delay_ms = RECONNECT_DELAYS_MS[attempt.min(RECONNECT_DELAYS_MS.len() - 1)];
         attempt = attempt.saturating_add(1);
-        // Wait out the backoff, but abort at once when the client is closed
+        // Wait out the backoff, unless a tab is opened or asks to retry
         // (messages typed meanwhile are dropped).
         let closed = smol::future::or(
             async {
-                smol::Timer::after(std::time::Duration::from_millis(delay_ms)).await;
+                smol::Timer::after(Duration::from_millis(delay_ms)).await;
                 false
             },
             async {
                 loop {
-                    match cmd_rx.recv().await {
-                        Ok(IrcCommand::Close) | Err(_) => return true,
+                    match commands.recv().await {
+                        Err(_) => return true,
                         Ok(IrcCommand::Reconnect) => return false,
+                        Ok(IrcCommand::Join(subscription)) => {
+                            channels.add(subscription);
+                            return false;
+                        }
+                        Ok(IrcCommand::Leave(id)) => channels.remove(id, Instant::now()),
                         Ok(IrcCommand::Send { .. }) => {}
                     }
                 }
@@ -269,94 +423,114 @@ async fn connection_loop(
         )
         .await;
         if closed {
-            return Ok(());
+            return;
         }
     }
 }
 
-/// Opens and authenticates an IRC connection. `join` adds the channel JOIN
-/// (read connection); the write connection only authenticates so that Twitch
-/// delivers the channel's messages (including our own) to the read one.
-async fn open_connection(
-    channel: &str,
+const IRC_HOST: &str = "irc.chat.twitch.tv";
+/// Twitch also offers TLS on 6697, which more networks block.
+const IRC_TLS_PORT: u16 = 443;
+
+type IrcStream = futures_rustls::client::TlsStream<smol::net::TcpStream>;
+
+// `ring` is the provider the app's other TLS users (reqwest, tungstenite) share;
+// enabling the suggested aws-lc-rs next to it would leave them without a default.
+#[allow(deprecated)]
+fn tls_connector() -> futures_rustls::TlsConnector {
+    use futures_rustls::rustls::{ClientConfig, RootCertStore};
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    std::sync::Arc::new(config).into()
+}
+
+/// Opens the two connections of a session: channels are joined on the first,
+/// which receives their messages; the second only sends. Twitch broadcasts a
+/// message to the connections joined to the channel except the one that sent
+/// it, so sending from a joined connection would never show our own message.
+async fn connect(
     token: Option<&str>,
     login: Option<&str>,
-    join: bool,
-) -> anyhow::Result<smol::net::TcpStream> {
-    let mut stream = smol::net::TcpStream::connect(("irc.chat.twitch.tv", 6667)).await?;
-    let hello = match (token, login) {
-        (Some(token), Some(login)) => format!(
-            "CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS oauth:{token}\r\nNICK {}\r\n{}",
-            login.to_lowercase(),
-            if join {
-                format!("JOIN #{channel}\r\n")
-            } else {
-                String::new()
-            }
-        ),
-        _ => format!(
-            "CAP REQ :twitch.tv/tags twitch.tv/commands\r\nNICK justinfan{}\r\nPASS SCHMOOPIIE\r\n{}",
-            rand_justinfan(),
-            if join {
-                format!("JOIN #{channel}\r\n")
-            } else {
-                String::new()
-            }
-        ),
+) -> anyhow::Result<(IrcStream, IrcStream)> {
+    // Side by side: each takes several round trips.
+    let both =
+        async { futures::try_join!(open_connection(token, login), open_connection(token, login)) };
+    smol::future::or(both, async {
+        smol::Timer::after(CONNECT_TIMEOUT).await;
+        Err(anyhow::anyhow!("connecting timed out"))
+    })
+    .await
+}
+
+/// Opens and authenticates an IRC connection, encrypted since it carries the
+/// access token.
+async fn open_connection(token: Option<&str>, login: Option<&str>) -> anyhow::Result<IrcStream> {
+    let tcp = smol::net::TcpStream::connect((IRC_HOST, IRC_TLS_PORT)).await?;
+    let mut stream = tls_connector().connect(IRC_HOST.try_into()?, tcp).await?;
+    let credentials = match (token, login) {
+        (Some(token), Some(login)) => {
+            format!("PASS oauth:{token}\r\nNICK {}", login.to_lowercase())
+        }
+        _ => format!("NICK justinfan{}\r\nPASS SCHMOOPIIE", rand_justinfan()),
     };
-    {
-        use futures_lite::io::AsyncWriteExt as _;
-        stream.write_all(hello.as_bytes()).await?;
-    }
+    let hello = format!("CAP REQ :twitch.tv/tags twitch.tv/commands\r\n{credentials}");
+    write_line(&mut stream, &hello).await?;
     Ok(stream)
 }
 
-/// Handles a line read from `reader` (a server PING is answered on `writer`;
-/// other lines go to `ev_tx`). Returns `false` when the event channel is gone.
-async fn on_line(
-    raw: &str,
-    writer: &mut (impl futures_lite::io::AsyncWriteExt + Unpin),
-    ev_tx: &async_channel::Sender<IrcEvent>,
-) -> bool {
-    if raw.is_empty() {
-        return true;
-    }
-    if let Some(rest) = raw.strip_prefix("PING ") {
-        let pong = format!("PONG {rest}\r\n");
-        let _ = writer.write_all(pong.as_bytes()).await;
-        return true;
-    }
-    if raw.contains(" PONG ") || raw.starts_with("PONG ") {
-        return true;
-    }
-    if let Some(ev) = handle_line(raw) {
-        return ev_tx.send(ev).await.is_ok();
-    }
-    true
+async fn write_line(
+    writer: &mut (impl futures_lite::io::AsyncWrite + Unpin),
+    line: &str,
+) -> std::io::Result<()> {
+    writer.write_all(format!("{line}\r\n").as_bytes()).await?;
+    writer.flush().await
 }
 
-async fn run_connection(
-    channel: &str,
-    token: Option<&str>,
-    login: Option<&str>,
-    cmd_rx: &async_channel::Receiver<IrcCommand>,
-    ev_tx: &async_channel::Sender<IrcEvent>,
-) -> anyhow::Result<SessionEnd> {
-    // Two connections: the read connection joins the channel and receives
-    // messages; the write connection only authenticates and sends. Twitch
-    // broadcasts a message to the connections joined to the channel except
-    // the one that sent it, so sending from a joined connection would never
-    // show our own message.
-    let read_stream = open_connection(channel, token, login, true).await?;
-    let write_stream = open_connection(channel, token, login, false).await?;
+/// The channel a raw line is about; `None` for the account or the connection.
+fn channel_of(raw: &str) -> Option<&str> {
+    let mut words = raw.split(' ').filter(|w| !w.is_empty()).peekable();
+    words.next_if(|w| w.starts_with('@'));
+    words.next_if(|w| w.starts_with(':'));
+    let _command = words.next()?;
+    words.next()?.strip_prefix('#')
+}
+
+/// Handles a received line: a server PING is answered on `writer`, other lines
+/// go to the tabs they concern.
+async fn on_line(
+    raw: &str,
+    writer: &mut (impl futures_lite::io::AsyncWrite + Unpin),
+    channels: &Channels,
+) {
+    if let Some(rest) = raw.strip_prefix("PING ") {
+        // A failed write shows up as a lost connection when reading.
+        let _ = write_line(writer, &format!("PONG {rest}")).await;
+    } else if let Some(event) = handle_line(raw) {
+        channels.dispatch(channel_of(raw), &event);
+    }
+}
+
+/// Runs a session on two authenticated connections (see [`connect`]).
+async fn run_session<S>(
+    read_stream: S,
+    write_stream: S,
+    channels: &mut Channels,
+    commands: &async_channel::Receiver<IrcCommand>,
+) -> anyhow::Result<SessionEnd>
+where
+    S: futures_lite::io::AsyncRead + futures_lite::io::AsyncWrite + Unpin,
+{
     let (read_half, mut read_write_half) = futures_lite::io::split(read_stream);
     let (write_read_half, mut write_half) = futures_lite::io::split(write_stream);
-    let _ = ev_tx.send(IrcEvent::Connected).await;
 
     let mut read_reader = BufReader::new(read_half);
     let mut write_reader = BufReader::new(write_read_half);
-    let mut read_line = String::new();
-    let mut write_line = String::new();
+    // Filled with `read_until`, which keeps a partly received line here when
+    // another branch of the race below wins; `read_line` would lose it.
+    let mut read_buf = Vec::new();
+    let mut write_buf = Vec::new();
     // Heartbeat state: whether any data arrived on the read connection since
     // the last tick, and whether a PING was sent and its PONG is still
     // outstanding.
@@ -364,27 +538,54 @@ async fn run_connection(
     let mut waiting_for_pong = false;
     let mut had_data = false;
     loop {
+        let now = Instant::now();
+        while let Some(subscription) = channels.next_join(now) {
+            write_line(
+                &mut read_write_half,
+                &format!("JOIN #{}", subscription.channel),
+            )
+            .await?;
+            let _ = subscription.events.try_send(IrcEvent::Connected);
+        }
+        while let Some(channel) = channels.next_part(now) {
+            write_line(&mut read_write_half, &format!("PART #{channel}")).await?;
+        }
+        let due = channels.next_due();
+
         enum Race {
             Read(std::io::Result<usize>),
             WriteRead(std::io::Result<usize>),
             Cmd(Result<IrcCommand, async_channel::RecvError>),
+            ChannelsDue,
             Tick,
         }
 
         let race = smol::future::or(
             async {
-                let r = read_reader.read_line(&mut read_line).await;
+                let r = read_reader.read_until(b'\n', &mut read_buf).await;
                 Race::Read(r)
             },
             smol::future::or(
                 async {
-                    let r = write_reader.read_line(&mut write_line).await;
+                    let r = write_reader.read_until(b'\n', &mut write_buf).await;
                     Race::WriteRead(r)
                 },
-                smol::future::or(async { Race::Cmd(cmd_rx.recv().await) }, async {
-                    smol::Timer::after(PING_INTERVAL).await;
-                    Race::Tick
-                }),
+                smol::future::or(
+                    async { Race::Cmd(commands.recv().await) },
+                    smol::future::or(
+                        async {
+                            match due {
+                                Some(at) => smol::Timer::at(at).await,
+                                None => smol::future::pending().await,
+                            };
+                            Race::ChannelsDue
+                        },
+                        async {
+                            smol::Timer::after(PING_INTERVAL).await;
+                            Race::Tick
+                        },
+                    ),
+                ),
             ),
         )
         .await;
@@ -399,11 +600,8 @@ async fn run_connection(
             Race::Read(Ok(_)) => {
                 received_since_tick = true;
                 had_data = true;
-                let raw = read_line.trim_end().to_string();
-                read_line.clear();
-                if !on_line(&raw, &mut read_write_half, ev_tx).await {
-                    return Ok(SessionEnd::Closed);
-                }
+                let raw = take_line(&mut read_buf);
+                on_line(&raw, &mut read_write_half, channels).await;
             }
             Race::Read(Err(e)) => {
                 return Ok(SessionEnd::Lost {
@@ -418,11 +616,8 @@ async fn run_connection(
                 });
             }
             Race::WriteRead(Ok(_)) => {
-                let raw = write_line.trim_end().to_string();
-                write_line.clear();
-                if !on_line(&raw, &mut write_half, ev_tx).await {
-                    return Ok(SessionEnd::Closed);
-                }
+                let raw = take_line(&mut write_buf);
+                on_line(&raw, &mut write_half, channels).await;
             }
             Race::WriteRead(Err(e)) => {
                 return Ok(SessionEnd::Lost {
@@ -430,22 +625,28 @@ async fn run_connection(
                     had_data,
                 });
             }
-            Race::Cmd(Ok(IrcCommand::Send { text, reply_to })) => {
-                let out = match reply_to {
-                    Some(id) => format!(
-                        "@reply-parent-msg-id={id} PRIVMSG #{channel} :{}\r\n",
-                        sanitize(&text)
-                    ),
-                    None => format!("PRIVMSG #{channel} :{}\r\n", sanitize(&text)),
+            Race::Cmd(Ok(IrcCommand::Join(subscription))) => channels.add(subscription),
+            Race::Cmd(Ok(IrcCommand::Leave(id))) => channels.remove(id, Instant::now()),
+            Race::Cmd(Ok(IrcCommand::Send {
+                channel,
+                text,
+                reply_to,
+            })) => {
+                let tags = match reply_to {
+                    Some(id) => format!("@reply-parent-msg-id={id} "),
+                    None => String::new(),
                 };
-                write_half.write_all(out.as_bytes()).await?;
+                let line = format!("{tags}PRIVMSG #{channel} :{}", sanitize(&text));
+                write_line(&mut write_half, &line).await?;
             }
-            // Already connecting or connected: nothing to skip.
+            // Already connected: nothing to skip.
             Race::Cmd(Ok(IrcCommand::Reconnect)) => {}
-            Race::Cmd(_) => {
+            Race::Cmd(Err(_)) => {
                 let _ = write_half.close().await;
                 return Ok(SessionEnd::Closed);
             }
+            // Joined or left at the top of the loop.
+            Race::ChannelsDue => {}
             Race::Tick => {
                 // Heartbeat: if data arrived since the last tick the
                 // connection is alive; otherwise PING, and if the PONG has
@@ -459,13 +660,20 @@ async fn run_connection(
                         had_data,
                     });
                 } else {
-                    let ping = format!("PING purrly/{}\r\n", env!("CARGO_PKG_VERSION"));
-                    read_write_half.write_all(ping.as_bytes()).await?;
+                    let ping = concat!("PING purrly/", env!("CARGO_PKG_VERSION"));
+                    write_line(&mut read_write_half, ping).await?;
                     waiting_for_pong = true;
                 }
             }
         }
     }
+}
+
+/// Takes the received line out of `buf`, without its line ending.
+fn take_line(buf: &mut Vec<u8>) -> String {
+    let line = String::from_utf8_lossy(buf).trim_end().to_string();
+    buf.clear();
+    line
 }
 
 fn rand_justinfan() -> u32 {
@@ -907,5 +1115,183 @@ mod clear_tests {
         // Full chat clear (no user): ignored.
         let raw = "@room-id=1 :tmi.twitch.tv CLEARCHAT #chan";
         assert!(handle_line(raw).is_none());
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_read_keeps_the_partial_line() {
+        smol::block_on(async {
+            let (mut tx, rx) = socket_pair().await;
+            let mut reader = BufReader::new(rx);
+            let mut line = Vec::new();
+            tx.write_all(b"hello ").await.unwrap();
+            // The read loses the race while only half the line is there.
+            let read = smol::future::or(
+                async { reader.read_until(b'\n', &mut line).await.map(Some) },
+                async {
+                    smol::Timer::after(Duration::from_millis(100)).await;
+                    Ok(None)
+                },
+            )
+            .await;
+            assert!(read.unwrap().is_none());
+            tx.write_all("wörld\r\n".as_bytes()).await.unwrap();
+            reader.read_until(b'\n', &mut line).await.unwrap();
+            assert_eq!(take_line(&mut line), "hello wörld");
+            assert!(line.is_empty());
+        });
+    }
+
+    /// A connected pair of local sockets.
+    async fn socket_pair() -> (smol::net::TcpStream, smol::net::TcpStream) {
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tx = smol::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        (tx, listener.accept().await.unwrap().0)
+    }
+
+    fn subscription(id: u64, channel: &str) -> (Subscription, async_channel::Receiver<IrcEvent>) {
+        let (events, rx) = async_channel::unbounded();
+        let channel = channel.to_string();
+        let subscription = Subscription {
+            id,
+            channel,
+            events,
+            joined: false,
+        };
+        (subscription, rx)
+    }
+
+    #[test]
+    fn finds_the_channel_of_a_line() {
+        let message = "@id=1;text=a#b :bob!bob@bob PRIVMSG #chan :hi #other";
+        assert_eq!(channel_of(message), Some("chan"));
+        assert_eq!(channel_of(":tmi.twitch.tv USERSTATE #chan"), Some("chan"));
+        assert_eq!(
+            channel_of("@color=#FFF :tmi.twitch.tv GLOBALUSERSTATE"),
+            None
+        );
+        let notice = ":tmi.twitch.tv NOTICE * :Login authentication failed";
+        assert_eq!(channel_of(notice), None);
+    }
+
+    #[test]
+    fn joins_are_paced_and_a_quick_return_cancels_the_part() {
+        let start = Instant::now();
+        let mut channels = Channels::default();
+        for id in 0..20 {
+            channels.add(subscription(id, &format!("c{id}")).0);
+        }
+        let joined = std::iter::from_fn(|| channels.next_join(start).map(|_| ())).count();
+        assert_eq!(joined, JOIN_LIMIT);
+        assert_eq!(channels.next_due(), Some(start + JOIN_WINDOW));
+        let later = start + JOIN_WINDOW;
+        assert_eq!(channels.next_join(later).unwrap().channel, "c18");
+        assert_eq!(channels.next_join(later).unwrap().channel, "c19");
+        assert_eq!(channels.next_due(), None);
+
+        channels.remove(0, later);
+        channels.remove(1, later);
+        channels.add(subscription(20, "c0").0);
+        assert_eq!(channels.next_part(later), None);
+        let parted = channels.next_part(later + PART_DELAY);
+        assert_eq!(parted.as_deref(), Some("c1"));
+        assert_eq!(channels.next_part(later + PART_DELAY), None);
+    }
+
+    #[test]
+    fn one_session_serves_several_channels() {
+        smol::block_on(async {
+            let (read, server_read) = socket_pair().await;
+            let (write, server_write) = socket_pair().await;
+            let (tx, commands) = async_channel::unbounded();
+            let session = smol::spawn(async move {
+                run_session(read, write, &mut Channels::default(), &commands).await
+            });
+            let (one, one_events) = subscription(1, "one");
+            let (two, two_events) = subscription(2, "two");
+            tx.try_send(IrcCommand::Join(one)).unwrap();
+            tx.try_send(IrcCommand::Join(two)).unwrap();
+
+            let mut server = BufReader::new(server_read);
+            let mut line = Vec::new();
+            for expected in ["JOIN #one", "JOIN #two"] {
+                server.read_until(b'\n', &mut line).await.unwrap();
+                assert_eq!(take_line(&mut line), expected);
+            }
+            for events in [&one_events, &two_events] {
+                assert!(matches!(events.recv().await, Ok(IrcEvent::Connected)));
+            }
+
+            // A channel's message goes to its tab, a general notice to all.
+            for raw in [
+                ":bob!bob@bob PRIVMSG #two :hello",
+                ":tmi.twitch.tv NOTICE * :everyone",
+            ] {
+                write_line(server.get_mut(), raw).await.unwrap();
+            }
+            match two_events.recv().await {
+                Ok(IrcEvent::Message(m)) => assert_eq!(m.text, "hello"),
+                other => panic!("unexpected: {other:?}"),
+            }
+            for events in [&one_events, &two_events] {
+                assert!(matches!(events.recv().await, Ok(IrcEvent::Notice(_))));
+            }
+
+            // Sent on the other connection.
+            tx.try_send(IrcCommand::Send {
+                channel: "one".into(),
+                text: "hi".into(),
+                reply_to: Some("id".into()),
+            })
+            .unwrap();
+            let mut sent = BufReader::new(server_write);
+            sent.read_until(b'\n', &mut line).await.unwrap();
+            assert_eq!(
+                take_line(&mut line),
+                "@reply-parent-msg-id=id PRIVMSG #one :hi"
+            );
+
+            // The last tab is gone.
+            drop(tx);
+            assert!(matches!(session.await, Ok(SessionEnd::Closed)));
+        });
+    }
+
+    /// Needs the network: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn connects_to_twitch_over_tls() {
+        async fn connected(client: &IrcClient) -> bool {
+            smol::future::or(
+                async { matches!(client.events.recv().await, Ok(IrcEvent::Connected)) },
+                async {
+                    smol::Timer::after(Duration::from_secs(10)).await;
+                    false
+                },
+            )
+            .await
+        }
+        smol::block_on(async {
+            let started = Instant::now();
+            let one = IrcClient::connect("twitch".into(), None, None);
+            assert!(connected(&one).await);
+            println!("first tab: {:?}", started.elapsed());
+            let started = Instant::now();
+            let two = IrcClient::connect("twitchdev".into(), None, None);
+            assert!(Arc::ptr_eq(&one.connection, &two.connection));
+            assert!(connected(&two).await);
+            println!("second tab: {:?}", started.elapsed());
+            // Twitch accepted it: nothing drops the connection.
+            smol::Timer::after(Duration::from_secs(2)).await;
+            while let Ok(event) = one.events.try_recv() {
+                assert!(!matches!(event, IrcEvent::Disconnected(_)), "{event:?}");
+            }
+        });
     }
 }

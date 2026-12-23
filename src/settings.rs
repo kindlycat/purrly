@@ -354,7 +354,7 @@ impl Controls {
         )
         .detach();
 
-        let proxy_url = config::settings().proxy_url;
+        let proxy_url = config::settings().proxy_url.clone();
         let proxy_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::proxy::DEFAULT_URL));
         proxy_input.update(cx, |state, cx| {
@@ -376,7 +376,7 @@ impl Controls {
 
         // Theme colour pickers: each starts at the override when set, else
         // the theme's current colour.
-        let mut overrides = config::settings().theme;
+        let mut overrides = config::settings().theme.clone();
         let current_colors = cx.theme().colors;
         let theme_pickers = overrides
             .slots_mut()
@@ -452,7 +452,7 @@ impl SettingsWindow {
 
     /// Applies `f` to the persisted settings and repaints the chat windows.
     fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
-        let mut settings = config::settings();
+        let mut settings = (*config::settings()).clone();
         let shortcuts = |s: &Settings| {
             [
                 s.shortcut_reply.clone(),

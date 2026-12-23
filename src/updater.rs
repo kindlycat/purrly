@@ -12,11 +12,12 @@
 //! to exit before swapping files.
 
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+
+use crate::http::{client, runtime};
 
 const RELEASES_URL: &str = "https://api.github.com/repos/kindlycat/purrly/releases";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -67,25 +68,9 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-fn runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build updater runtime")
-    })
-}
-
-fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(concat!("purrly/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .expect("build updater client")
-    })
+/// A GET with a limit on the whole transfer.
+fn get(url: &str) -> reqwest::RequestBuilder {
+    client().get(url).timeout(Duration::from_secs(120))
 }
 
 /// Seconds between automatic update checks.
@@ -108,15 +93,9 @@ pub fn record_check() {
 
 /// [`record_check`] against an explicit config path (used by tests).
 fn record_check_at(path: &Path) -> std::io::Result<()> {
-    let mut config: crate::config::Config = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    config.last_update_check = Some(crate::emotes::now_secs());
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, serde_json::to_vec_pretty(&config)?)
+    crate::config::Config::update_file(path, |config| {
+        config.last_update_check = Some(crate::time::now_secs());
+    })
 }
 
 /// The release asset label for this build (matches the release workflow).
@@ -194,8 +173,7 @@ pub fn check_excluding(
     let ext = asset_ext();
     runtime().block_on(async {
         // `releases` includes prereleases, unlike `/releases/latest`.
-        let resp = client()
-            .get(RELEASES_URL)
+        let resp = get(RELEASES_URL)
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
@@ -266,8 +244,7 @@ pub fn install(release: &Release, progress: impl Fn(f32) + Send + 'static) -> Re
     // Download the whole installer, then report progress in steps while the
     // bytes are written to disk.
     let (total, bytes) = runtime().block_on(async {
-        let resp = client()
-            .get(&release.asset_url)
+        let resp = get(&release.asset_url)
             .send()
             .await
             .map_err(|e| format!("download failed: {e}"))?;
@@ -308,8 +285,7 @@ pub fn install(release: &Release, progress: impl Fn(f32) + Send + 'static) -> Re
 }
 
 async fn verify_checksum(file: &Path, checksum_url: &str) -> Result<(), String> {
-    let expected = client()
-        .get(checksum_url)
+    let expected = get(checksum_url)
         .send()
         .await
         .map_err(|e| format!("checksum download failed: {e}"))?
@@ -438,7 +414,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let stored = config.last_update_check;
         assert!(stored.is_some());
-        let now = crate::emotes::now_secs();
+        let now = crate::time::now_secs();
         assert!(!check_due(now, stored));
         assert!(check_due(now + CHECK_INTERVAL_SECS, stored));
         let _ = std::fs::remove_file(&path);

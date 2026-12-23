@@ -188,11 +188,15 @@ pub fn connect_events(set_ids: Vec<String>) -> async_channel::Receiver<SetUpdate
         let mut backoff_ms = 1000u64;
         let mut resume_session: Option<String> = None;
         loop {
+            let started = std::time::Instant::now();
             match events_session(&set_ids, &mut resume_session, &tx) {
                 SessionOutcome::Closed => return,
                 SessionOutcome::Lost => {
                     if tx.is_closed() {
                         return;
+                    }
+                    if started.elapsed() >= crate::eventsub::STABLE_SESSION {
+                        backoff_ms = 1000;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(30_000);

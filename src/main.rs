@@ -25,6 +25,7 @@ mod recent;
 mod settings;
 mod seventv;
 mod theme;
+mod time;
 mod twitch;
 mod updater;
 mod upload;

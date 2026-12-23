@@ -1,5 +1,6 @@
 //! A single chat channel tab: IRC connection, message log, emote/badge data.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::message_scroller::MessageScrollerState;
@@ -235,7 +236,8 @@ pub struct ChatTab {
     pub recent: RecentFetch,
     /// Clears the "Reconnected" state; dropping it cancels the timer.
     reconnected_task: Option<Task<()>>,
-    pub lines: Vec<Line>,
+    /// Shared with the render snapshots; changed through `Rc::make_mut`.
+    pub lines: Vec<Rc<Line>>,
     /// Stream index of `lines[0]`: how many lines have been dropped from the
     /// front of the transcript so far. Keeps a line's position (and so the
     /// alternating row background derived from it) fixed while the scrollback
@@ -245,7 +247,7 @@ pub struct ChatTab {
     pub nicknames: Vec<String>,
     /// Chat colours of users seen in this channel (and our own), keyed by
     /// lowercase login or display name.
-    pub user_colors: std::collections::HashMap<String, String>,
+    pub user_colors: Rc<std::collections::HashMap<String, String>>,
     pub registry: EmoteRegistry,
     /// The third-party emote sets last loaded for this tab (cached on first
     /// `start`), so a reconnect does not wait for the disk cache again and
@@ -274,6 +276,9 @@ pub struct ChatTab {
     /// The recent-messages fetch of the current connection; replacing or
     /// dropping it cancels the previous one.
     recent_task: Option<Task<()>>,
+    /// The newest message of the recent messages fetched so far (unix ms): the
+    /// next fetch only asks for what came after it.
+    recent_newest: Option<u64>,
     /// The message the next sent message replies to, if any.
     pub reply_target: Option<ReplyTarget>,
     /// The scroller was not updated because auto-scrolling was suppressed;
@@ -386,7 +391,7 @@ impl ChatTab {
             lines: Vec::new(),
             line_base: 0,
             nicknames: Vec::new(),
-            user_colors: std::collections::HashMap::new(),
+            user_colors: Default::default(),
             registry: EmoteRegistry::default(),
             cached_third_party: Default::default(),
             announcement_ids: std::collections::HashSet::new(),
@@ -399,6 +404,7 @@ impl ChatTab {
             seventv_task: None,
             refresh_task: None,
             recent_task: None,
+            recent_newest: None,
             reply_target: None,
             scroller_stale: false,
             unread_mentions: false,
@@ -501,27 +507,24 @@ impl ChatTab {
     /// Remembers the chat colour a message's sender chose, so mentions of
     /// the user can be coloured with it.
     /// Remembers a user's chat colour (from an announcement) for mentions.
-    fn record_badges_and_color(&mut self, login: &str, display_name: &str, color: Option<&str>) {
-        let Some(color) = color.filter(|c| !c.is_empty()) else {
-            return;
-        };
-        for name in [login, display_name] {
-            if !name.is_empty() {
-                self.user_colors
-                    .insert(name.to_lowercase(), color.to_string());
+    /// Remembers a sender: their colour, and their name for autocomplete.
+    fn record_sender(&mut self, login: &str, display_name: &str, color: Option<&str>) {
+        if let Some(color) = color.filter(|c| !c.is_empty()) {
+            for name in [login, display_name] {
+                if !name.is_empty() {
+                    self.set_user_color(name.to_lowercase(), color);
+                }
             }
+        }
+        if !display_name.is_empty() && !self.nicknames.iter().any(|n| n == display_name) {
+            self.nicknames.insert(0, display_name.to_string());
+            self.nicknames.truncate(500);
         }
     }
 
-    fn record_user_color(&mut self, msg: &ChatMessage) {
-        let Some(color) = msg.color.as_deref().filter(|c| !c.is_empty()) else {
-            return;
-        };
-        for name in [&msg.login, &msg.display_name] {
-            if !name.is_empty() {
-                self.user_colors
-                    .insert(name.to_lowercase(), color.to_string());
-            }
+    fn set_user_color(&mut self, name: String, color: &str) {
+        if self.user_colors.get(&name).map(String::as_str) != Some(color) {
+            Rc::make_mut(&mut self.user_colors).insert(name, color.to_string());
         }
     }
 
@@ -550,6 +553,7 @@ impl ChatTab {
     /// Re-renders every line after the registry changed.
     fn rerender_lines(&mut self, cx: &mut Context<Self>) {
         for line in &mut self.lines {
+            let line = Rc::make_mut(line);
             let rendered = to_line(&line.source, &self.registry);
             line.badges = rendered.badges;
             line.fragments = rendered.fragments;
@@ -647,15 +651,10 @@ impl ChatTab {
                 }
             }
         }
-        for line in &mut self.lines {
-            let rendered = to_line(&line.source, &self.registry);
-            line.badges = rendered.badges;
-            line.fragments = rendered.fragments;
-        }
-        self.version = self.version.wrapping_add(1);
+        self.rerender_lines(cx);
         self.registry_version = self.registry_version.wrapping_add(1);
         for notice in notices {
-            self.push_system(notice, now_millis(), cx);
+            self.push_system(notice, crate::time::now_ms(), cx);
         }
         cx.notify();
     }
@@ -673,13 +672,13 @@ impl ChatTab {
             .filter(|id| !id.is_empty())
             .collect();
         // Insert a line in timestamp order (after the last line not newer).
-        let insert_at = |lines: &mut Vec<Line>, line: Line| {
+        let insert_at = |lines: &mut Vec<Rc<Line>>, line: Line| {
             let pos = lines
                 .iter()
                 .rposition(|l| l.ts == 0 || l.ts <= line.ts)
                 .map(|i| i + 1)
                 .unwrap_or(0);
-            lines.insert(pos, line);
+            lines.insert(pos, Rc::new(line));
         };
         let mut added = 0usize;
         let mut merged_ids = existing;
@@ -694,47 +693,20 @@ impl ChatTab {
                     if !msg.id.is_empty() {
                         merged_ids.insert(msg.id.clone());
                     }
-                    self.record_user_color(&msg);
-                    if !msg.display_name.is_empty() && !self.nicknames.contains(&msg.display_name) {
-                        self.nicknames.insert(0, msg.display_name.clone());
-                        self.nicknames.truncate(500);
-                    }
+                    self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
                     let line = self.build_line(&msg);
                     insert_at(&mut self.lines, line);
                     added += 1;
                 }
                 Some(IrcEvent::Announcement(a)) => {
-                    if self.announcement_seen(&a.id) {
-                        continue;
+                    if let Some(line) = self.irc_announcement_line(&a) {
+                        merged_ids.insert(a.id);
+                        insert_at(&mut self.lines, line);
+                        added += 1;
                     }
-                    if !a.id.is_empty() {
-                        self.announcement_ids.insert(a.id.clone());
-                        merged_ids.insert(a.id.clone());
-                    }
-                    if !a.display_name.is_empty() && !self.nicknames.contains(&a.display_name) {
-                        self.nicknames.insert(0, a.display_name.clone());
-                        self.nicknames.truncate(500);
-                    }
-                    let mut msg = Self::announcement_message(
-                        &a.id,
-                        a.ts,
-                        &a.login,
-                        &a.display_name,
-                        a.color.clone(),
-                        a.badges.clone(),
-                    );
-                    msg.text = a.text.clone();
-                    msg.emotes = a.emotes.clone();
-                    let line = self.announcement_line(&msg, &a.announcement_color);
-                    insert_at(&mut self.lines, line);
-                    added += 1;
                 }
                 Some(IrcEvent::ClearMsg { msg_id, ts }) => {
-                    if let Some(line) = self.lines.iter_mut().find(|l| l.id == msg_id) {
-                        line.deleted = true;
-                    }
-                    if let Some(text) = deleted_notice(&self.lines, &msg_id) {
-                        let line = self.system_line(text, ts);
+                    if let Some(line) = self.clear_message(&msg_id, ts) {
                         insert_at(&mut self.lines, line);
                         added += 1;
                     }
@@ -745,22 +717,10 @@ impl ChatTab {
                     duration,
                     ts,
                 }) => {
-                    let mut display_name = None;
-                    for line in &mut self.lines {
-                        let same_user = (!user_id.is_empty() && line.user_id == user_id)
-                            || (user_id.is_empty() && line.login.eq_ignore_ascii_case(&login));
-                        if same_user {
-                            if display_name.is_none() && !line.display_name.is_empty() {
-                                display_name = Some(line.display_name.clone());
-                            }
-                            line.deleted = true;
-                        }
+                    if let Some(line) = self.clear_user(&login, &user_id, duration, ts) {
+                        insert_at(&mut self.lines, line);
+                        added += 1;
                     }
-                    let name = display_name.as_deref().unwrap_or(&login);
-                    let text = moderation_notice(name, duration);
-                    let line = self.system_line(text, ts);
-                    insert_at(&mut self.lines, line);
-                    added += 1;
                 }
                 _ => {}
             }
@@ -896,7 +856,7 @@ impl ChatTab {
 
     /// Appends a chat line and updates the virtual list accordingly.
     fn push_message(&mut self, msg: &ChatMessage, cx: &mut Context<Self>) {
-        self.record_user_color(msg);
+        self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
         let line = self.build_line(msg);
         if line.mentions_me {
             self.unread_mentions = true;
@@ -906,7 +866,7 @@ impl ChatTab {
             self.role_known = true;
             cx.emit(ChatTabEvent::RoleKnown);
         }
-        self.lines.push(line);
+        self.lines.push(Rc::new(line));
         self.version = self.version.wrapping_add(1);
         self.scroller_added_line(cx);
         cx.notify();
@@ -986,76 +946,65 @@ impl ChatTab {
 
     /// Appends a built line, trimming the history and updating the scroller.
     fn push_line(&mut self, line: Line, cx: &mut Context<Self>) {
-        self.lines.push(line);
+        self.lines.push(Rc::new(line));
         self.version = self.version.wrapping_add(1);
         self.scroller_added_line(cx);
         cx.notify();
     }
 
-    /// Marks the message with `msg_id` as deleted (dimmed) and adds a
-    /// system notice line (unless it was not in the loaded lines).
-    pub fn mark_deleted(&mut self, msg_id: &str, cx: &mut Context<Self>) {
-        let mut changed = false;
-        for line in &mut self.lines {
-            if line.id == msg_id && !line.deleted {
-                line.deleted = true;
-                changed = true;
-            }
+    /// The line for an announcement received over IRC, live or from the recent
+    /// messages; `None` when it is already shown.
+    fn irc_announcement_line(&mut self, a: &crate::irc::Announcement) -> Option<Line> {
+        if self.announcement_seen(&a.id) {
+            return None;
         }
-        let Some(notice) = deleted_notice(&self.lines, msg_id) else {
-            return;
-        };
-        if changed {
-            self.version = self.version.wrapping_add(1);
+        if !a.id.is_empty() {
+            self.announcement_ids.insert(a.id.clone());
         }
-        self.push_system(notice, now_millis(), cx);
+        self.record_sender(&a.login, &a.display_name, a.color.as_deref());
+        let mut msg = Self::announcement_message(
+            &a.id,
+            a.ts,
+            &a.login,
+            &a.display_name,
+            a.color.clone(),
+            a.badges.clone(),
+        );
+        msg.text = a.text.clone();
+        msg.emotes = a.emotes.clone();
+        Some(self.announcement_line(&msg, &a.announcement_color))
     }
 
-    /// Marks every message from the banned/timed-out user (by id, or login
-    /// when the id is unknown) as deleted (dimmed) and adds a system notice
-    /// line.
-    pub fn mark_user_deleted(
+    /// Dims a deleted message and returns the notice line to add; `None` when
+    /// the message is not loaded or the notice is already shown.
+    fn clear_message(&mut self, msg_id: &str, ts: u64) -> Option<Line> {
+        let text = dim_message(&mut self.lines, msg_id)?;
+        (!notice_shown(&self.lines, &text, ts)).then(|| self.system_line(text, ts))
+    }
+
+    /// Dims the messages of a banned or timed-out user and returns the notice
+    /// line to add; `None` when it is already shown.
+    fn clear_user(
         &mut self,
         login: &str,
         user_id: &str,
         duration_secs: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut changed = false;
-        let mut name = login.to_string();
-        for line in &mut self.lines {
-            let same_user = (!user_id.is_empty() && line.user_id == user_id)
-                || (user_id.is_empty() && line.login.eq_ignore_ascii_case(login));
-            if !same_user {
-                continue;
-            }
-            if !line.display_name.is_empty() {
-                name = line.display_name.clone();
-            }
-            if !line.deleted {
-                line.deleted = true;
-                changed = true;
-            }
-        }
-        if changed {
-            self.version = self.version.wrapping_add(1);
-        }
-        let notice = moderation_notice(&name, duration_secs);
-        self.push_system(notice, now_millis(), cx);
+        ts: u64,
+    ) -> Option<Line> {
+        let name = dim_user(&mut self.lines, login, user_id, ts);
+        let text = moderation_notice(&name, duration_secs);
+        (!notice_shown(&self.lines, &text, ts)).then(|| self.system_line(text, ts))
     }
 
     /// Appends a system notice line (e.g. the result of a chat command).
     pub fn add_notice(&mut self, text: String, cx: &mut Context<Self>) {
-        self.push_system(text, now_millis(), cx);
+        self.push_system(text, crate::time::now_ms(), cx);
     }
 
     /// Appends a system notice line (moderation action) with timestamp `ts`.
     fn push_system(&mut self, text: String, ts: u64, cx: &mut Context<Self>) {
         let line = self.system_line(text, ts);
-        self.lines.push(line);
-        self.version = self.version.wrapping_add(1);
-        self.scroller_added_line(cx);
-        cx.notify();
+        self.push_line(line, cx);
     }
 
     /// Adds a line for a message AutoMod held for review: shown in chat with
@@ -1070,7 +1019,7 @@ impl ChatTab {
         }
         let msg = ChatMessage {
             id: hold.message_id.clone(),
-            ts: now_millis(),
+            ts: crate::time::now_ms(),
             login: hold.user_login.clone(),
             user_id: hold.user_id.clone(),
             display_name: hold.user_name.clone(),
@@ -1093,7 +1042,7 @@ impl ChatTab {
             blocked: hold.blocked_terms.clone(),
             status: AutoModStatus::Pending,
         });
-        self.lines.push(line);
+        self.lines.push(Rc::new(line));
         self.version = self.version.wrapping_add(1);
         self.scroller_added_line(cx);
         cx.notify();
@@ -1108,9 +1057,11 @@ impl ChatTab {
     ) {
         let mut changed = false;
         for line in &mut self.lines {
-            if let Some(a) = &mut line.automod
-                && a.msg_id == msg_id
-                && a.status != status
+            if line
+                .automod
+                .as_ref()
+                .is_some_and(|a| a.msg_id == msg_id && a.status != status)
+                && let Some(a) = &mut Rc::make_mut(line).automod
             {
                 a.status = status;
                 changed = true;
@@ -1153,7 +1104,7 @@ impl ChatTab {
 
     /// The messages of the reply thread rooted at `thread_id`: the root
     /// message (when among the loaded lines) followed by its replies.
-    pub fn thread_lines(&self, thread_id: &str) -> Vec<Line> {
+    pub fn thread_lines(&self, thread_id: &str) -> Vec<Rc<Line>> {
         let root = self.lines.iter().find(|l| l.id == thread_id);
         let replies = self.lines.iter().filter(|l| {
             l.id != thread_id && l.reply.as_ref().is_some_and(|r| r.thread_id == thread_id)
@@ -1196,12 +1147,13 @@ impl ChatTab {
     /// fetch: one left over from the previous connection may predate a drop.
     fn fetch_recent(&mut self, http: Arc<dyn HttpClient>, cx: &mut Context<Self>) {
         let channel = self.login.clone();
+        let newest = self.recent_newest;
         self.recent_task = Some(cx.spawn(async move |weak_tab, cx| {
             // Right after a reconnect the network may not be fully back, so
             // retry failures.
             let mut delays = RECENT_RETRY_DELAYS_SECS.iter();
             let lines = loop {
-                match crate::recent::fetch(&http, &channel, 800).await {
+                match crate::recent::fetch(&http, &channel, newest).await {
                     Ok(lines) => break Some(lines),
                     Err(err) => {
                         eprintln!("recent messages #{channel}: {err:#}");
@@ -1218,6 +1170,8 @@ impl ChatTab {
                         match lines {
                             Some(lines) => {
                                 tab.recent = RecentFetch::Idle;
+                                tab.recent_newest =
+                                    crate::recent::newest_time(&lines).max(tab.recent_newest);
                                 tab.merge_recent(&lines, cx);
                             }
                             None => tab.recent = RecentFetch::Failed,
@@ -1241,9 +1195,6 @@ impl ChatTab {
         self.recent_task = None;
         self.recent = RecentFetch::Idle;
         self.seventv_task = None;
-        if let Some(irc) = &self.irc {
-            irc.close();
-        }
         self.irc = None;
     }
 }
@@ -1753,16 +1704,78 @@ pub fn to_line(msg: &ChatMessage, registry: &EmoteRegistry) -> Line {
     }
 }
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+/// A bare line with just a sender and text, for showing a message that is no
+/// longer among a tab's lines.
+pub fn plain_line(id: &str, display_name: &str, text: &str) -> Line {
+    let msg = ChatMessage {
+        id: id.to_string(),
+        ts: 0,
+        login: display_name.to_lowercase(),
+        user_id: String::new(),
+        display_name: display_name.to_string(),
+        color: None,
+        text: text.to_string(),
+        badges: Vec::new(),
+        emotes: Vec::new(),
+        reply: None,
+        first_msg: false,
+        action: false,
+    };
+    let mut line = to_line(&msg, &EmoteRegistry::default());
+    line.fragments = vec![Fragment::Text(text.to_string())];
+    line
 }
 
-/// The notice text for a deleted message: `A message from <name> was
-/// deleted: <text>`, or `None` when the message is not among `lines`.
-fn deleted_notice(lines: &[Line], msg_id: &str) -> Option<String> {
+/// Dims the message `msg_id` and returns the text of its notice; `None` when it
+/// is not among `lines`.
+fn dim_message(lines: &mut [Rc<Line>], msg_id: &str) -> Option<String> {
+    for line in lines.iter_mut() {
+        if line.id == msg_id && !line.deleted {
+            Rc::make_mut(line).deleted = true;
+        }
+    }
+    deleted_notice(lines, msg_id)
+}
+
+/// Dims the messages a user (by id, or login when the id is unknown) sent up to
+/// `ts`, the time of their ban or timeout: the recent messages repeat old ones,
+/// after which the user may have written again. Returns the name to show.
+fn dim_user(lines: &mut [Rc<Line>], login: &str, user_id: &str, ts: u64) -> String {
+    let mut name = login.to_string();
+    for line in lines {
+        let same_user = if user_id.is_empty() {
+            line.login.eq_ignore_ascii_case(login)
+        } else {
+            line.user_id == user_id
+        };
+        if !same_user {
+            continue;
+        }
+        if !line.display_name.is_empty() {
+            name.clone_from(&line.display_name);
+        }
+        if !line.deleted && (ts == 0 || line.ts <= ts) {
+            Rc::make_mut(line).deleted = true;
+        }
+    }
+    name
+}
+
+/// The time of a live event: `ts`, or now when Twitch sent none.
+fn or_now(ts: u64) -> u64 {
+    if ts == 0 { crate::time::now_ms() } else { ts }
+}
+
+/// Whether the notice of an event sent at `ts` is already among `lines`: the
+/// recent messages fetched after a reconnect repeat events seen live.
+fn notice_shown(lines: &[Rc<Line>], text: &str, ts: u64) -> bool {
+    ts != 0
+        && lines
+            .iter()
+            .any(|l| l.system && l.ts == ts && l.text == text)
+}
+
+fn deleted_notice(lines: &[Rc<Line>], msg_id: &str) -> Option<String> {
     let line = lines.iter().find(|l| l.id == msg_id)?;
     let name = if line.display_name.is_empty() {
         "unknown"
@@ -2213,6 +2226,11 @@ pub fn start(
             .detach();
         }
 
+        // Show the recent messages without waiting for the connection. They are
+        // fetched again once it is up, for what was sent in between.
+        tab.recent = RecentFetch::Idle;
+        tab.fetch_recent(recent_http.clone(), cx);
+
         cx.spawn(async move |weak, cx| {
             while let Ok(ev) = events.recv().await {
                 cx.update(|cx| {
@@ -2244,7 +2262,7 @@ pub fn start(
                                 if let Some(color) = color {
                                     tab.my_color = Some(color.clone());
                                     if let Some(me) = tab.me.clone() {
-                                        tab.user_colors.insert(me, color);
+                                        tab.set_user_color(me, &color);
                                     }
                                     tab.version = tab.version.wrapping_add(1);
                                 }
@@ -2273,54 +2291,29 @@ pub fn start(
                                     // Already rendered from EventSub.
                                     return;
                                 }
-                                if !msg.display_name.is_empty()
-                                    && !tab.nicknames.contains(&msg.display_name)
-                                {
-                                    tab.nicknames.insert(0, msg.display_name.clone());
-                                    tab.nicknames.truncate(500);
-                                }
                                 tab.push_message(&msg, cx);
                             }
                             IrcEvent::Announcement(a) => {
-                                if !tab.announcement_seen(&a.id) {
-                                    if !a.id.is_empty() {
-                                        tab.announcement_ids.insert(a.id.clone());
-                                    }
-                                    if !a.display_name.is_empty()
-                                        && !tab.nicknames.contains(&a.display_name)
-                                    {
-                                        tab.nicknames.insert(0, a.display_name.clone());
-                                        tab.nicknames.truncate(500);
-                                    }
-                                    tab.record_badges_and_color(
-                                        &a.login,
-                                        &a.display_name,
-                                        a.color.as_deref(),
-                                    );
-                                    let mut msg = ChatTab::announcement_message(
-                                        &a.id,
-                                        a.ts,
-                                        &a.login,
-                                        &a.display_name,
-                                        a.color.clone(),
-                                        a.badges.clone(),
-                                    );
-                                    msg.text = a.text.clone();
-                                    msg.emotes = a.emotes.clone();
-                                    let line = tab.announcement_line(&msg, &a.announcement_color);
+                                if let Some(line) = tab.irc_announcement_line(&a) {
                                     tab.push_line(line, cx);
                                 }
                             }
-                            IrcEvent::ClearMsg { msg_id, .. } => {
-                                tab.mark_deleted(&msg_id, cx);
+                            IrcEvent::ClearMsg { msg_id, ts } => {
+                                if let Some(line) = tab.clear_message(&msg_id, or_now(ts)) {
+                                    tab.push_line(line, cx);
+                                }
                             }
                             IrcEvent::ClearChat {
                                 login,
                                 user_id,
                                 duration,
-                                ..
+                                ts,
                             } => {
-                                tab.mark_user_deleted(&login, &user_id, duration, cx);
+                                if let Some(line) =
+                                    tab.clear_user(&login, &user_id, duration, or_now(ts))
+                                {
+                                    tab.push_line(line, cx);
+                                }
                             }
                             IrcEvent::Notice(text) => {
                                 // Twitch answers a bad/expired token with this
@@ -2331,7 +2324,7 @@ pub fn start(
                                 if text.to_lowercase().contains("login authentication failed") {
                                     cx.emit(ChatTabEvent::AuthFailed);
                                 }
-                                tab.push_system(text, now_millis(), cx);
+                                tab.push_system(text, crate::time::now_ms(), cx);
                             }
                         });
                     }
@@ -2582,5 +2575,34 @@ mod tests {
                 ("beta".to_string(), vec!["subB".to_string()]),
             ]
         );
+    }
+
+    fn line(id: &str, user_id: &str, ts: u64) -> std::rc::Rc<super::Line> {
+        let mut line = super::plain_line(id, "Bob", "hi");
+        line.user_id = user_id.into();
+        line.ts = ts;
+        line.into()
+    }
+
+    #[test]
+    fn a_timeout_dims_only_earlier_messages() {
+        let mut lines = vec![line("a", "1", 10), line("b", "2", 11), line("c", "1", 30)];
+        assert_eq!(super::dim_user(&mut lines, "bob", "1", 20), "Bob");
+        let dimmed: Vec<bool> = lines.iter().map(|l| l.deleted).collect();
+        assert_eq!(dimmed, [true, false, false]);
+    }
+
+    #[test]
+    fn a_repeated_notice_is_recognised() {
+        let mut lines = vec![line("a", "1", 10)];
+        let text = super::dim_message(&mut lines, "a").unwrap();
+        assert!(lines[0].deleted);
+        assert!(!super::notice_shown(&lines, &text, 20));
+        let mut notice = super::plain_line("", "", &text);
+        (notice.system, notice.ts) = (true, 20);
+        lines.push(notice.into());
+        assert!(super::notice_shown(&lines, &text, 20));
+        assert!(!super::notice_shown(&lines, &text, 21));
+        assert!(super::dim_message(&mut lines, "unknown").is_none());
     }
 }

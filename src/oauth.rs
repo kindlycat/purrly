@@ -27,19 +27,19 @@ pub struct Tokens {
     pub scopes: Vec<String>,
 }
 
+impl Tokens {
+    /// Whether the access token has expired, or is about to.
+    pub fn expired(&self) -> bool {
+        self.expires_at <= crate::time::now_secs() + 60
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
     refresh_token: Option<String>,
     expires_in: u64,
     scope: Option<serde_json::Value>,
-}
-
-pub fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn scopes_of(v: Option<serde_json::Value>) -> Vec<String> {
@@ -198,10 +198,35 @@ fn urldecode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn post_form(url: &str, body: String) -> Result<TokenResponse, String> {
+/// Why Twitch gave no tokens.
+#[derive(Debug)]
+pub enum TokenError {
+    /// Twitch refused the credentials: asking again would not help.
+    Rejected(String),
+    /// Anything else, such as a network error: they may still be good.
+    Failed(String),
+}
+
+impl std::fmt::Display for TokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Rejected(message) | Self::Failed(message)) = self;
+        f.write_str(message)
+    }
+}
+
+fn post_form(url: &str, body: String) -> Result<TokenResponse, TokenError> {
     let full = format!("https://id.twitch.tv{url}");
-    let text = crate::http::post_form(&full, body)?;
-    serde_json::from_str::<TokenResponse>(&text).map_err(|e| format!("token response: {e}: {text}"))
+    let (status, text) = crate::http::post_form(&full, body).map_err(TokenError::Failed)?;
+    parse_token_response(status, &text)
+}
+
+fn parse_token_response(status: u16, text: &str) -> Result<TokenResponse, TokenError> {
+    match status {
+        200..=299 => serde_json::from_str(text)
+            .map_err(|e| TokenError::Failed(format!("token response: {e}"))),
+        400 | 401 => Err(TokenError::Rejected(format!("HTTP {status}: {text}"))),
+        _ => Err(TokenError::Failed(format!("HTTP {status}: {text}"))),
+    }
 }
 
 fn exchange_code(client_id: &str, code: &str, verifier: &str) -> Result<Tokens, String> {
@@ -212,11 +237,11 @@ fn exchange_code(client_id: &str, code: &str, verifier: &str) -> Result<Tokens, 
         verifier,
         urlencode(REDIRECT_URI),
     );
-    let r = post_form("/oauth2/token", body)?;
+    let r = post_form("/oauth2/token", body).map_err(|e| e.to_string())?;
     Ok(Tokens {
         access_token: r.access_token,
         refresh_token: r.refresh_token,
-        expires_at: now_secs() + r.expires_in,
+        expires_at: crate::time::now_secs() + r.expires_in,
         scopes: scopes_of(r.scope),
     })
 }
@@ -225,42 +250,78 @@ fn exchange_code(client_id: &str, code: &str, verifier: &str) -> Result<Tokens, 
 /// every refresh, so two concurrent refreshes of the same saved token would
 /// race — the loser gets `Invalid refresh token` and, worse, may overwrite
 /// the winner's fresh tokens with a dead pair.
-pub(super) fn refresh_lock() -> &'static std::sync::Mutex<()> {
+fn refresh_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-/// Like [`ensure_fresh`], but `None` when the refresh failed (so a caller
-/// reacting to a 401 knows not to retry the request with the same token).
-/// Tokens that are not expired are returned as-is. A successful refresh is
-/// persisted to the config file while the lock is held, so concurrent
-/// callers see the rotated tokens instead of replaying the old refresh token.
+/// Usable tokens: `tokens` as they are when not expired, refreshed ones
+/// otherwise; `None` when the refresh failed (so a caller reacting to a 401
+/// knows not to retry the request with the same token). Blocks on the network:
+/// call it on a background thread.
 pub fn force_fresh(client_id: &str, tokens: Tokens) -> Option<Tokens> {
-    if tokens.expires_at > now_secs() + 60 {
+    if !tokens.expired() {
         return Some(tokens);
     }
-    let _guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
-    // Another thread may have refreshed while we waited for the lock: use
-    // the newly saved tokens then (refreshing the old pair again would fail
-    // because Twitch already rotated the refresh token).
-    let mut config = crate::config::Config::read_file();
-    if let Some(saved) = config.tokens.as_ref()
-        && saved.expires_at > now_secs() + 60
-    {
-        return Some(saved.clone());
-    }
-    let refresh_token = config
-        .tokens
-        .as_ref()
-        .and_then(|t| t.refresh_token.as_deref())
-        .or(tokens.refresh_token.as_deref())?;
-    let fresh = refresh(client_id, refresh_token).ok()?;
-    config.tokens = Some(fresh.clone());
-    config.save();
-    Some(fresh)
+    refresh_saved_unless(client_id, |saved| !saved.expired()).ok()
 }
 
-pub fn refresh(client_id: &str, refresh_token: &str) -> Result<Tokens, String> {
+/// Replaces tokens Twitch refused to accept, whatever their expiry says.
+/// Blocks on the network: call it on a background thread.
+pub fn replace_rejected(client_id: &str, rejected: &Tokens) -> Result<Tokens, TokenError> {
+    refresh_saved_unless(client_id, |saved| {
+        saved.access_token != rejected.access_token
+    })
+}
+
+/// Refreshes the saved tokens and persists the new ones while the lock is
+/// held, so concurrent callers see them instead of replaying the old refresh
+/// token. Saved tokens that are already `good` (another thread refreshed them
+/// while we waited for the lock) are returned as they are.
+fn refresh_saved_unless(
+    client_id: &str,
+    good: impl Fn(&Tokens) -> bool,
+) -> Result<Tokens, TokenError> {
+    let changed = || TokenError::Failed("signed out or switched accounts".into());
+    if client_id.is_empty() {
+        return Err(TokenError::Failed("no client id".into()));
+    }
+    let _guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let saved = crate::config::Config::read_file()
+        .tokens
+        .ok_or_else(changed)?;
+    if good(&saved) {
+        return Ok(saved);
+    }
+    let used = saved
+        .refresh_token
+        .ok_or_else(|| TokenError::Rejected("no refresh token".into()))?;
+    let fresh = refresh(client_id, &used)?;
+    if store_refreshed(&crate::config::config_path(), &used, &fresh) {
+        Ok(fresh)
+    } else {
+        Err(changed())
+    }
+}
+
+/// Saves `fresh`, obtained with the refresh token `used`, unless the saved
+/// tokens are no longer the ones it replaces: the user signed out or switched
+/// accounts during the request. Returns whether `fresh` is still wanted.
+fn store_refreshed(path: &std::path::Path, used: &str, fresh: &Tokens) -> bool {
+    let mut wanted = false;
+    let _ = crate::config::Config::update_file(path, |config| {
+        wanted = config
+            .tokens
+            .as_ref()
+            .is_some_and(|t| t.refresh_token.as_deref() == Some(used));
+        if wanted {
+            config.tokens = Some(fresh.clone());
+        }
+    });
+    wanted
+}
+
+fn refresh(client_id: &str, refresh_token: &str) -> Result<Tokens, TokenError> {
     let body = format!(
         "client_id={}&grant_type=refresh_token&refresh_token={}",
         urlencode(client_id),
@@ -271,7 +332,65 @@ pub fn refresh(client_id: &str, refresh_token: &str) -> Result<Tokens, String> {
         access_token: r.access_token,
         // Twitch may omit the refresh token when it is unchanged.
         refresh_token: r.refresh_token.or_else(|| Some(refresh_token.to_string())),
-        expires_at: now_secs() + r.expires_in,
+        expires_at: crate::time::now_secs() + r.expires_in,
         scopes: scopes_of(r.scope),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn tokens(name: &str) -> Tokens {
+        Tokens {
+            access_token: format!("access-{name}"),
+            refresh_token: Some(name.to_string()),
+            expires_at: 0,
+            scopes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn refresh_does_not_undo_a_sign_out_or_account_switch() {
+        let dir = std::env::temp_dir().join(format!("purrly-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let save = |t: Option<Tokens>| Config::update_file(&path, |c| c.tokens = t).unwrap();
+        let saved = || {
+            let bytes = std::fs::read(&path).unwrap();
+            let config: Config = serde_json::from_slice(&bytes).unwrap();
+            config.tokens.and_then(|t| t.refresh_token)
+        };
+
+        save(Some(tokens("old")));
+        assert!(store_refreshed(&path, "old", &tokens("new")));
+        assert_eq!(saved().as_deref(), Some("new"));
+
+        save(Some(tokens("other-account")));
+        assert!(!store_refreshed(&path, "old", &tokens("new")));
+        assert_eq!(saved().as_deref(), Some("other-account"));
+
+        save(None);
+        assert!(!store_refreshed(&path, "old", &tokens("new")));
+        assert_eq!(saved(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_refusal_counts_as_rejected() {
+        let refused = r#"{"status":400,"message":"Invalid refresh token"}"#;
+        for status in [400, 401] {
+            assert!(matches!(
+                parse_token_response(status, refused),
+                Err(TokenError::Rejected(_))
+            ));
+        }
+        for status in [200, 429, 500, 503] {
+            assert!(matches!(
+                parse_token_response(status, "<html>not json</html>"),
+                Err(TokenError::Failed(_))
+            ));
+        }
+    }
 }

@@ -49,6 +49,20 @@ pub enum LineItem {
     },
 }
 
+impl LineItem {
+    /// Text that is neither a link nor clickable.
+    pub fn text(text: impl Into<SharedString>, color: Hsla, bold: bool) -> Self {
+        Self::Text {
+            text: text.into(),
+            color,
+            bold,
+            tabular: false,
+            link: None,
+            tag: None,
+        }
+    }
+}
+
 /// Called when a text item tagged with a tag is clicked: the tag, the click
 /// position, the modifier keys held and the window.
 pub type TagClickFn = Rc<dyn Fn(&str, Point<Pixels>, Modifiers, &mut Window, &mut App)>;

@@ -1,6 +1,7 @@
 //! Persistent app config stored in ~/Library/Application Support/Purrly.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -387,14 +388,41 @@ impl Settings {
     }
 }
 
-fn settings_cell() -> &'static std::sync::RwLock<Settings> {
-    static SETTINGS: std::sync::OnceLock<std::sync::RwLock<Settings>> = std::sync::OnceLock::new();
-    SETTINGS.get_or_init(|| std::sync::RwLock::new(Settings::default()))
+/// The file `path` stands for: symlinks are followed even when the file they
+/// lead to does not exist (yet), so that a save never replaces the link.
+fn link_target(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    for _ in 0..32 {
+        if !std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_symlink()) {
+            return Ok(target);
+        }
+        let next = std::fs::read_link(&target)?;
+        // A relative link is relative to the directory holding it.
+        target = match target.parent() {
+            Some(dir) => dir.join(next),
+            None => next,
+        };
+    }
+    Err(std::io::Error::other("too many symlinks"))
+}
+
+/// Held while the config file is read and rewritten.
+fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn settings_cell() -> &'static std::sync::RwLock<Arc<Settings>> {
+    static SETTINGS: std::sync::OnceLock<std::sync::RwLock<Arc<Settings>>> =
+        std::sync::OnceLock::new();
+    SETTINGS.get_or_init(Default::default)
 }
 
 /// The current settings, shared app-wide so rendering code can read them
 /// without threading the config through every call.
-pub fn settings() -> Settings {
+///
+/// Cheap: every caller shares one copy, which [`set_settings`] replaces.
+pub fn settings() -> Arc<Settings> {
     settings_cell()
         .read()
         .map(|s| s.clone())
@@ -404,7 +432,7 @@ pub fn settings() -> Settings {
 /// Replaces the shared settings (after loading or changing them).
 pub fn set_settings(settings: Settings) {
     if let Ok(mut guard) = settings_cell().write() {
-        *guard = settings;
+        *guard = Arc::new(settings);
     }
 }
 
@@ -555,7 +583,7 @@ pub fn mention_sound_bytes() -> std::borrow::Cow<'static, [u8]> {
     // Pop-up Sound by BeezleFM -- https://freesound.org/s/512135/ --
     // License: Attribution 4.0
     const BUNDLED: &[u8] = include_bytes!("../assets/pop-up-sound.wav");
-    if let Some(path) = settings().mention_sound_file
+    if let Some(path) = settings().mention_sound_file.clone()
         && let Ok(bytes) = std::fs::read(expand_tilde(path.trim()))
     {
         return bytes.into();
@@ -714,11 +742,12 @@ impl Config {
     /// Applies a preset operation to the config file and publishes the
     /// resulting settings. Presets are only ever written through here.
     pub fn update_presets(f: impl FnOnce(&mut Config)) -> Self {
+        let _guard = write_lock();
         let mut config = Self::read_file();
-        config.settings = settings();
+        config.settings = (*settings()).clone();
         f(&mut config);
         set_settings(config.settings.clone());
-        config.write_to(&config_path());
+        let _ = config.write_to(&config_path());
         config
     }
 
@@ -737,9 +766,10 @@ impl Config {
         // and the background token refresh owns `tokens`.
         // Re-read the file and keep the newer value of each so a stale save
         // does not undo those changes.
+        let _guard = write_lock();
         let on_disk = Self::read_from(path);
         let mut config = self.clone();
-        config.settings = settings();
+        config.settings = (*settings()).clone();
         config.last_update_check = self.last_update_check.or(on_disk.last_update_check);
         config.ignored_update = self.ignored_update.clone().or(on_disk.ignored_update);
         for (login, id) in on_disk.channel_ids {
@@ -750,16 +780,52 @@ impl Config {
             config.presets = on_disk.presets;
             config.active_preset = on_disk.active_preset;
         }
-        config.write_to(path);
+        let _ = config.write_to(path);
     }
 
-    fn write_to(&self, path: &std::path::Path) {
+    /// Changes the saved config in place: reads the file, applies `f` and
+    /// writes it back with no other writer in between. For owners of a single
+    /// field, which must not save an older copy of everything else.
+    pub fn update_file(path: &std::path::Path, f: impl FnOnce(&mut Config)) -> std::io::Result<()> {
+        let _guard = write_lock();
+        let mut config = Self::read_from(path);
+        f(&mut config);
+        config.write_to(path)
+    }
+
+    /// Replaces the file in one step (temporary file, then rename), so that a
+    /// reader or a crash never sees it half written: an unreadable config is
+    /// loaded as the default one, losing the sign-in and the channels.
+    fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
-        if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(path, json);
+        let json = serde_json::to_vec_pretty(self)?;
+        let target = link_target(path)?;
+        // Always the same name, so that one left by a killed process is
+        // replaced by the next save: it holds the sign-in tokens.
+        let temp = target.with_extension("json.tmp");
+        let _ = std::fs::remove_file(&temp);
+        let written = (|| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&temp)?;
+            if let Ok(existing) = std::fs::metadata(&target) {
+                file.set_permissions(existing.permissions())?;
+            }
+            file.write_all(&json)?;
+            // Not synced to disk: saves run on the UI thread, some of them on
+            // every step of a slider drag.
+            drop(file);
+            std::fs::rename(&temp, &target)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
         }
+        written
     }
 
     /// The fresher of two token pairs: the one with the later expiry. A
@@ -947,7 +1013,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut stale = Config::default();
         stale.ensure_preset();
-        two_presets().write_to(&path);
+        two_presets().write_to(&path).unwrap();
         stale.save_to(&path);
         let saved = Config::read_from(&path);
         assert_eq!(saved.presets.len(), 2);
@@ -1026,5 +1092,79 @@ mod tests {
             Config::newer_tokens(Some(&cur), None).map(|t| t.access_token),
             Some("cur".into())
         );
+    }
+
+    #[test]
+    fn concurrent_updates_keep_every_change() {
+        let dir = std::env::temp_dir().join(format!("purrly-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    Config::update_file(path, |config| config.channels.push(n.to_string()))
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(Config::read_from(&path).channels.len(), 8);
+        // The temporary file was renamed away.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewriting_keeps_the_symlink_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("purrly-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (real, link) = (dir.join("real.json"), dir.join("config.json"));
+        Config::default().write_to(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        Config::update_file(&link, |config| config.add_channel("someone")).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(Config::read_from(&real).channels, ["someone"]);
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_is_written_through_or_left_alone() {
+        let dir = std::env::temp_dir().join(format!("purrly-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("config.json");
+        std::os::unix::fs::symlink("synced/real.json", &link).unwrap();
+        // The folder is missing: the save fails and the link stays.
+        assert!(Config::default().write_to(&link).is_err());
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        // Only the file is missing: it is created behind the link.
+        std::fs::create_dir(dir.join("synced")).unwrap();
+        Config::default().write_to(&link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(dir.join("synced/real.json").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_config_is_private_and_a_stale_temp_file_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("purrly-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(dir.join("config.json.tmp"), b"left over").unwrap();
+        Config::default().write_to(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

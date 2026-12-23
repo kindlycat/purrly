@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, anyhow};
-use gpui_kit::http_client::{AsyncBody, HttpClient, Request, http};
+use anyhow::Result;
+use gpui_kit::http_client::HttpClient;
 use serde::Deserialize;
 
 const API_BASE: &str = "https://recent-messages.robotty.de/api/v2/recent-messages/";
@@ -16,35 +16,66 @@ struct RecentMessagesResponse {
     messages: Vec<String>,
 }
 
-/// Fetches the most recent `limit` raw IRCv3 lines for a channel, oldest
-/// first. Moderation messages (clearchat/clearmsg) are omitted.
+/// The most messages to ask for.
+const LIMIT: usize = 800;
+
+/// How far a catch-up reaches back before the newest message already fetched,
+/// so that none is missed at the boundary. Repeated ones are skipped.
+const OVERLAP_MS: u64 = 5_000;
+
+/// Fetches a channel's recent raw IRCv3 lines, oldest first, moderation events
+/// included: the latest [`LIMIT`], or only those since `newest` (the
+/// [`newest_time`] of an earlier fetch).
 pub async fn fetch(
     http: &Arc<dyn HttpClient>,
     channel_login: &str,
-    limit: usize,
+    newest: Option<u64>,
 ) -> Result<Vec<String>> {
-    let url = format!(
-        "{API_BASE}{}?limit={limit}&hide_moderation_messages=false&hide_moderated_messages=false",
+    let url = request_url(channel_login, newest);
+    let parsed: RecentMessagesResponse = crate::emotes::get_json(http, &url).await?;
+    Ok(parsed.messages)
+}
+
+fn request_url(channel_login: &str, newest: Option<u64>) -> String {
+    let mut url = format!(
+        "{API_BASE}{}?limit={LIMIT}&hide_moderation_messages=false&hide_moderated_messages=false",
         crate::oauth::urlencode(channel_login)
     );
-    let req = Request::builder()
-        .method(http::Method::GET)
-        .uri(&url)
-        .header("User-Agent", concat!("purrly/", env!("CARGO_PKG_VERSION")))
-        .body(AsyncBody::empty())?;
-    let resp = http.send(req).await?;
-    let status = resp.status();
-    let mut body = resp.into_body();
-    use futures_lite::io::AsyncReadExt as _;
-    let mut bytes = Vec::new();
-    body.read_to_end(&mut bytes).await?;
-    if !status.is_success() {
-        return Err(anyhow!(
-            "recent messages HTTP {status}: {}",
-            String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
-        ));
+    if let Some(newest) = newest {
+        url.push_str(&format!("&after={}", newest.saturating_sub(OVERLAP_MS)));
     }
-    let parsed: RecentMessagesResponse =
-        serde_json::from_slice(&bytes).context("bad recent messages json")?;
-    Ok(parsed.messages)
+    url
+}
+
+/// When the API received the newest of `lines`, in unix ms.
+pub fn newest_time(lines: &[String]) -> Option<u64> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let tags = line.strip_prefix('@')?.split(' ').next()?;
+            tags.split(';')
+                .find_map(|tag| tag.strip_prefix("rm-received-ts="))?
+                .parse()
+                .ok()
+        })
+        .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_catch_up_asks_only_for_newer_messages() {
+        assert!(!request_url("chan", None).contains("after="));
+        let lines = [
+            "@id=a;rm-received-ts=1000000;x=y :a!a@a PRIVMSG #chan :hi".to_string(),
+            "@rm-received-ts=1020000 :b!b@b PRIVMSG #chan :rm-received-ts=9999999".to_string(),
+            ":b!b@b PRIVMSG #chan :no tags".to_string(),
+        ];
+        let newest = newest_time(&lines);
+        assert_eq!(newest, Some(1_020_000));
+        assert!(request_url("chan", newest).ends_with("&after=1015000"));
+        assert_eq!(newest_time(&[]), None);
+    }
 }

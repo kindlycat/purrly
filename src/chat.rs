@@ -57,6 +57,29 @@ fn max_lines() -> usize {
     crate::config::settings().scrollback_lines.max(1)
 }
 
+/// Estimated height of a chat row not laid out yet, so the scrollbar is sized
+/// for the whole history instead of growing as rows are measured: one line of
+/// text (GPUI's default line height), the row's padding and its separator.
+fn estimated_row_height() -> gpui_kit::Pixels {
+    let font_size = crate::config::settings().font_size;
+    gpui_kit::px((font_size * 1.618).round() + 9.0)
+}
+
+/// How many of the oldest lines to drop from `len` lines with a scrollback
+/// limit of `max`. While the reader is scrolled up, lines are kept until there
+/// are twice the limit, then a quarter of the limit is dropped at once: every
+/// trim above the view moves the scroll position, which shows the scrollbar.
+fn excess_lines(len: usize, max: usize, scrolled_up: bool) -> usize {
+    if !scrolled_up {
+        return len.saturating_sub(max);
+    }
+    let hard_max = max.saturating_mul(2);
+    if len <= hard_max {
+        return 0;
+    }
+    len - (hard_max - (max / 4).max(1))
+}
+
 /// While set, the transcript does not auto-scroll to new messages (the
 /// scroller update is held back and applied when the modifier is released):
 /// set while Option or Cmd is held.
@@ -318,7 +341,9 @@ impl ChatTab {
     pub fn new(login: String, cx: &mut Context<Self>) -> Self {
         // Top alignment: a short transcript starts at the top of the view;
         // tail-following still scrolls to the newest message once it overflows.
-        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let scroller = cx.new(|cx| {
+            MessageScrollerState::new(0, cx).with_uniform_item_height(estimated_row_height())
+        });
         Self {
             login,
             broadcaster_id: None,
@@ -690,7 +715,8 @@ impl ChatTab {
             return;
         }
         self.version = self.version.wrapping_add(1);
-        self.trim_lines();
+        // The scroller is reset below, back to the tail.
+        self.trim_lines(false);
         self.sync_scroller(cx);
         cx.notify();
     }
@@ -737,7 +763,8 @@ impl ChatTab {
         self.scroller_stale = false;
         // Lines were kept past the scrollback limit while the scroller was
         // frozen (see `trim_lines`); bring the list in line with them now.
-        let trimmed = self.trim_lines();
+        let scrolled_up = self.scroller.read(cx).is_scrolled_up();
+        let trimmed = self.trim_lines(scrolled_up);
         if trimmed > 0 {
             self.version = self.version.wrapping_add(1);
         }
@@ -772,16 +799,16 @@ impl ChatTab {
     /// `lines` by their old positions. Dropping the front would shift every
     /// visible row and make the transcript slide upward as if it were still
     /// following. `flush_scroller` trims the excess once the modifier is
-    /// released.
-    fn trim_lines(&mut self) -> usize {
+    /// released. Trimming is also held back while the reader is scrolled up
+    /// (see `excess_lines`).
+    fn trim_lines(&mut self, scrolled_up: bool) -> usize {
         if autoscroll_suppressed() {
             return 0;
         }
-        let max = max_lines();
-        if self.lines.len() <= max {
+        let removed = excess_lines(self.lines.len(), max_lines(), scrolled_up);
+        if removed == 0 {
             return 0;
         }
-        let removed = self.lines.len() - max;
         self.lines.drain(..removed);
         self.line_base += removed;
         removed
@@ -802,7 +829,8 @@ impl ChatTab {
             self.flush_scroller(cx);
             return;
         }
-        let removed = self.trim_lines();
+        let scrolled_up = self.scroller.read(cx).is_scrolled_up();
+        let removed = self.trim_lines(scrolled_up);
         let scroller = self.scroller.clone();
         scroller.update(cx, |scroller, cx| {
             if removed > 0 {
@@ -2198,8 +2226,25 @@ pub fn start(
 
 #[cfg(test)]
 mod tests {
-    use super::{Fragment, TimestampFormat, format_time, format_time_with, split_text_emotes};
+    use super::{
+        Fragment, TimestampFormat, excess_lines, format_time, format_time_with, split_text_emotes,
+    };
     use crate::twitch::EmoteRegistry;
+
+    #[test]
+    fn trims_to_the_limit_at_the_tail() {
+        assert_eq!(excess_lines(100, 100, false), 0);
+        assert_eq!(excess_lines(101, 100, false), 1);
+        assert_eq!(excess_lines(200, 100, false), 100);
+    }
+
+    #[test]
+    fn trims_in_chunks_while_scrolled_up() {
+        assert_eq!(excess_lines(101, 100, true), 0);
+        assert_eq!(excess_lines(200, 100, true), 0);
+        assert_eq!(excess_lines(201, 100, true), 26);
+        assert_eq!(excess_lines(3, 1, true), 2);
+    }
 
     fn text_of(text: &str) -> String {
         crate::emoji::ensure_test_catalogue();

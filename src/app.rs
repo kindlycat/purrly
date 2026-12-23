@@ -124,6 +124,12 @@ pub struct App {
     uploads_in_flight: usize,
     /// Last upload error, shown in the composer status until dismissed.
     upload_error: Option<String>,
+    /// Handle of this chat window (the action handlers in `App::new` have no
+    /// `Window` of their own and look it up through this).
+    window_handle: AnyWindowHandle,
+    /// Whether the window is pinned above all other windows (title bar pin
+    /// button).
+    always_on_top: bool,
     /// Whether the account menu popover (person icon in the tab bar) is open.
     account_popover_open: bool,
     /// Whether the followed-live-channels popover (heart icon) is open.
@@ -819,6 +825,24 @@ impl App {
             }
         });
 
+        // Toggle whether the window floats above all other windows.
+        let weak_pin = cx.weak_entity();
+        gpui_kit::App::on_action(cx, move |_: &crate::TogglePin, cx: &mut gpui_kit::App| {
+            // The window is borrowed while the action is being dispatched
+            // (global action listeners run inside `window.dispatch_action`),
+            // so update it once the dispatch has finished.
+            let weak = weak_pin.clone();
+            cx.defer(move |cx| {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                let handle = app.read_with(cx, |this, _| this.window_handle);
+                let _ = handle.update(cx, |_, window, cx| {
+                    app.update(cx, |this, cx| this.toggle_always_on_top(window, cx));
+                });
+            });
+        });
+
         crate::theme::register_view(cx);
         // Theme colours are read when each message row is rendered: drop the
         // chat lists' cached rows so existing messages repaint with the new
@@ -865,6 +889,8 @@ impl App {
             uploads_in_flight: 0,
             upload_error: None,
             account_popover_open: false,
+            always_on_top: false,
+            window_handle: window.window_handle(),
             follows_popover_open: false,
             emote_panel_open: false,
             emote_tab: crate::emote_panel::EmoteTab::default(),
@@ -938,6 +964,13 @@ impl App {
         // Silent check for a newer release; a notice pops up in the top-right
         // corner only when one is available and not ignored.
         app.check_updates_periodically(cx);
+
+        // Bring the window above normal windows if it was pinned when last
+        // saved.
+        app.always_on_top = config::settings().always_on_top;
+        if app.always_on_top {
+            set_window_always_on_top(window, true);
+        }
 
         // Start with keyboard focus in the message box so the user can type
         // right away.
@@ -2414,6 +2447,20 @@ impl App {
         self.changed(cx);
     }
 
+    /// Toggles whether the window floats above all other windows and saves
+    /// the choice in the settings.
+    fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.always_on_top = !self.always_on_top;
+        set_window_always_on_top(window, self.always_on_top);
+        let mut settings = config::settings();
+        settings.always_on_top = self.always_on_top;
+        config::set_settings(settings.clone());
+        let mut config = config::Config::read_file();
+        config.settings = settings;
+        config.save();
+        cx.notify();
+    }
+
     /// Opens the copypasta search popup for `query` and fetches its results.
     fn open_pasta_popup(&mut self, query: String, cx: &mut Context<Self>) {
         let query = query.trim().to_string();
@@ -2908,6 +2955,70 @@ pub(crate) fn window_drag_area() -> Div {
 pub(crate) fn window_drag_area() -> Div {
     div()
 }
+
+/// Toggles whether the window floats above all other (non-topmost) windows.
+/// gpui has no API for this, so it goes through each platform's native window:
+/// macOS sets the NSWindow level, Windows sets WS_EX_TOPMOST, and other
+/// platforms (Linux) are a no-op.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_window_always_on_top(window: &Window, on_top: bool) {
+    use objc2::msg_send;
+    use raw_window_handle::RawWindowHandle;
+
+    // The window level values from AppKit (NSNormalWindowLevel /
+    // NSFloatingWindowLevel).
+    const NORMAL_LEVEL: isize = 0;
+    const FLOATING_LEVEL: isize = 3;
+
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: `handle.ns_view` is the live GPUIView in this window; asking it
+    // for its `window` returns the NSWindow that owns it.
+    let level = if on_top { FLOATING_LEVEL } else { NORMAL_LEVEL };
+    unsafe {
+        let view = handle.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>();
+        let ns_window: *mut objc2::runtime::AnyObject = msg_send![view, window];
+        if !ns_window.is_null() {
+            let () = msg_send![ns_window, setLevel: level];
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn set_window_always_on_top(window: &Window, on_top: bool) {
+    use raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let insert_after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    // SAFETY: `handle.hwnd` is this window's live top-level HWND.
+    unsafe {
+        SetWindowPos(
+            handle.hwnd.get() as HWND,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn set_window_always_on_top(_window: &Window, _on_top: bool) {}
 
 /// The window's caption buttons — minimize, maximize/restore and close — as
 /// drawn at the end of a title bar on the platforms where the window hides
@@ -4257,6 +4368,26 @@ impl App {
                         if this.archive.is_some() {
                             this.focus_message_input(window, cx);
                         }
+                    })),
+            )
+            .child(
+                Button::new("always-on-top")
+                    .ghost()
+                    .xsmall()
+                    .selected(self.always_on_top)
+                    .when(self.always_on_top, |this| this.bg(transparent_black()))
+                    .icon(gpui_kit::component::Icon::new(if self.always_on_top {
+                        gpui_kit::assets::IconName::Pin
+                    } else {
+                        gpui_kit::assets::IconName::PinOff
+                    }))
+                    .tooltip(if self.always_on_top {
+                        "Unpin window"
+                    } else {
+                        "Pin window on top"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_always_on_top(window, cx);
                     })),
             )
             .child(

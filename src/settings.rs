@@ -37,6 +37,7 @@ enum Shortcut {
     Mentions,
     OpenStream,
     Resync,
+    Pin,
     /// Modifier prefix for switching to tab N (`<prefix>-1` .. `<prefix>-9`).
     TabPrefix,
 }
@@ -83,7 +84,12 @@ pub fn bind_shortcuts(cx: &mut App) {
             let bare = name.rsplit("::").next().unwrap_or(name);
             if matches!(
                 bare,
-                "ReplyMentions" | "ToggleMentions" | "OpenTabStream" | "ResyncEmotes" | "SelectTab"
+                "ReplyMentions"
+                    | "ToggleMentions"
+                    | "OpenTabStream"
+                    | "ResyncEmotes"
+                    | "TogglePin"
+                    | "SelectTab"
             ) {
                 replaced = true;
             } else {
@@ -123,11 +129,13 @@ fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
         (settings.shortcut_mentions.as_str(), "mentions"),
         (settings.shortcut_open_stream.as_str(), "open-stream"),
         (settings.shortcut_resync.as_str(), "resync"),
+        (settings.shortcut_pin.as_str(), "pin"),
     ] {
         let action: Box<dyn Action> = match action_name {
             "reply" => Box::new(crate::ReplyMentions),
             "mentions" => Box::new(crate::ToggleMentions),
             "open-stream" => Box::new(crate::OpenTabStream),
+            "pin" => Box::new(crate::TogglePin),
             _ => Box::new(crate::ResyncEmotes),
         };
         push(keys, action);
@@ -203,8 +211,18 @@ pub fn open(cx: &mut App) {
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| SettingsWindow::new(window, cx, mention, own))
     });
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         if let Ok((handle, _)) = task.await {
+            // Follow the main window's pin state so the settings window is
+            // not buried under a pinned chat window.
+            cx.update(|cx| {
+                let on_top = config::settings().always_on_top;
+                let _ = handle.update(cx, |_, window, _| {
+                    if on_top {
+                        crate::app::set_window_always_on_top(window, true);
+                    }
+                });
+            });
             SETTINGS_WINDOW.with(|w| *w.borrow_mut() = Some(handle));
         }
     })
@@ -318,6 +336,7 @@ impl SettingsWindow {
                 s.shortcut_mentions.clone(),
                 s.shortcut_open_stream.clone(),
                 s.shortcut_resync.clone(),
+                s.shortcut_pin.clone(),
                 s.shortcut_tab.clone(),
             ]
         };
@@ -962,6 +981,11 @@ impl SettingsWindow {
                 shortcut_button(Shortcut::Resync, &settings.shortcut_resync, "resync"),
             ))
             .child(shortcut_row(
+                "Pin window on top",
+                "Toggle whether the window floats above all other windows",
+                shortcut_button(Shortcut::Pin, &settings.shortcut_pin, "pin"),
+            ))
+            .child(shortcut_row(
                 "Switch to tab",
                 "Modifier for switching to tab 1–9: press a modifier to record it",
                 shortcut_button(
@@ -1315,6 +1339,7 @@ impl SettingsWindow {
             Shortcut::Mentions => self.update_settings(cx, |s| s.shortcut_mentions = binding),
             Shortcut::OpenStream => self.update_settings(cx, |s| s.shortcut_open_stream = binding),
             Shortcut::Resync => self.update_settings(cx, |s| s.shortcut_resync = binding),
+            Shortcut::Pin => self.update_settings(cx, |s| s.shortcut_pin = binding),
             Shortcut::TabPrefix => unreachable!(),
         }
         self.capturing = None;

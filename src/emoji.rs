@@ -450,7 +450,7 @@ pub fn search_text(emoji: &Emoji) -> String {
 }
 
 /// The byte length of the `:name:` shortcode at the start of `text` and its
-/// emoji, if it names a known emoji (Chatterino's `:([-+\w]+):` rule).
+/// emoji, if it names a known emoji (the `:([-+\w]+):` rule).
 pub fn shortcode_at(text: &str) -> Option<(usize, &'static Emoji)> {
     let rest = text.strip_prefix(':')?;
     let len = rest

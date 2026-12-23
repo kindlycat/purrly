@@ -421,8 +421,8 @@ impl ChatLineElement {
                         if *overlay && let Some(base_ix) = base_atom {
                             // Overlay keeps its own size, centered
                             // horizontally on the base emote and
-                            // bottom-aligned with it (matching the Twitch
-                            // web player / Chatterino).
+                            // bottom-aligned with it (as the Twitch web
+                            // player does).
                             let base = &atoms[base_ix];
                             let base_w = base.width;
                             let base_h = base.height;

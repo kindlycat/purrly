@@ -630,6 +630,14 @@ impl SettingsWindow {
                     })),
             )
             .child(
+                Checkbox::new("allow-duplicate-messages")
+                    .label("Allow duplicate messages (bypass unique-chat)")
+                    .checked(settings.allow_duplicate_messages)
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.update_settings(cx, |s| s.allow_duplicate_messages = *checked);
+                    })),
+            )
+            .child(
                 h_flex()
                     .gap_3()
                     .items_center()

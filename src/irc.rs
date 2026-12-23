@@ -149,8 +149,47 @@ fn sanitize(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
-/// Reconnect backoff (like Chatterino's `ExponentialBackoff<5>` starting at
-/// 1s): 1s, 2s, 4s, 8s, 16s, then 16s for every further attempt.
+/// The invisible duplicate-message suffix: a space plus U+034F COMBINING
+/// GRAPHEME JOINER, invisible in chat. Appended to a single-word duplicate so
+/// Twitch's unique-chat check sees a different string.
+const MAGIC_MESSAGE_SUFFIX: &str = " \u{034f}";
+
+/// Nudges a repeat of `last_sent` so it no longer matches byte-for-byte:
+/// a message with a space gets its first space doubled (`a b` -> `a  b`), a
+/// single word gets `MAGIC_MESSAGE_SUFFIX` appended. Returns `text` unchanged
+/// when it differs from `last_sent`, or when `allow` is false (the
+/// `allow_duplicate_messages` setting). `last_sent` is the last message
+/// actually sent in the channel.
+pub fn avoid_duplicate(text: &str, last_sent: &str, allow: bool) -> String {
+    if !allow || text != last_sent {
+        return text.to_string();
+    }
+    match text.find(' ') {
+        // A single word: no space to double, append the invisible suffix.
+        None => format!("{text}{MAGIC_MESSAGE_SUFFIX}"),
+        Some(space) => {
+            // A message starting with `/` or `.` is a command: Twitch strips
+            // the command character and the first space, so the space to
+            // double is the next one (`. /me hi` style).
+            let space = if text.starts_with('/') || text.starts_with('.') {
+                match text[space + 1..].find(' ') {
+                    Some(next) => space + 1 + next,
+                    None => return format!("{text}{MAGIC_MESSAGE_SUFFIX}"),
+                }
+            } else {
+                space
+            };
+            let mut out = String::with_capacity(text.len() + 1);
+            out.push_str(&text[..space]);
+            out.push_str("  ");
+            out.push_str(&text[space + 1..]);
+            out
+        }
+    }
+}
+
+/// Reconnect backoff (starting at 1s): 1s, 2s, 4s, 8s, 16s, then 16s for
+/// every further attempt.
 const RECONNECT_DELAYS_MS: [u64; 5] = [1000, 2000, 4000, 8000, 16000];
 
 /// How often the connection is checked for liveness (`PING` when idle).
@@ -295,11 +334,11 @@ async fn run_connection(
     cmd_rx: &async_channel::Receiver<IrcCommand>,
     ev_tx: &async_channel::Sender<IrcEvent>,
 ) -> anyhow::Result<SessionEnd> {
-    // Chatterino's two-connection setup: the read connection joins the
-    // channel and receives messages; the write connection only authenticates
-    // and sends. Twitch broadcasts a message to the connections joined to
-    // the channel except the one that sent it, so sending from a joined
-    // connection would never show our own message.
+    // Two connections: the read connection joins the channel and receives
+    // messages; the write connection only authenticates and sends. Twitch
+    // broadcasts a message to the connections joined to the channel except
+    // the one that sent it, so sending from a joined connection would never
+    // show our own message.
     let read_stream = open_connection(channel, token, login, true).await?;
     let write_stream = open_connection(channel, token, login, false).await?;
     let (read_half, mut read_write_half) = futures_lite::io::split(read_stream);
@@ -398,10 +437,9 @@ async fn run_connection(
                 return Ok(SessionEnd::Closed);
             }
             Race::Tick => {
-                // Chatterino-style heartbeat: if data arrived since the last
-                // tick the connection is alive; otherwise PING, and if the
-                // PONG has not arrived by the next tick treat the connection
-                // as dead.
+                // Heartbeat: if data arrived since the last tick the
+                // connection is alive; otherwise PING, and if the PONG has
+                // not arrived by the next tick treat the connection as dead.
                 if received_since_tick {
                     received_since_tick = false;
                     waiting_for_pong = false;
@@ -780,6 +818,32 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn avoids_duplicate_message() {
+        // Multi-word: the first space is doubled.
+        assert_eq!(
+            avoid_duplicate("hello world", "hello world", true),
+            "hello  world"
+        );
+        // Single word: the invisible suffix is appended.
+        assert_eq!(avoid_duplicate("hello", "hello", true), "hello \u{034f}");
+        // The setting off leaves the message alone.
+        assert_eq!(avoid_duplicate("hello", "hello", false), "hello");
+        // A different message is never changed.
+        assert_eq!(avoid_duplicate("hello", "other", true), "hello");
+        // A command: Twitch strips the command char and the space after the
+        // command name, so the space to double is the next one.
+        assert_eq!(
+            avoid_duplicate("/me waves now", "/me waves now", true),
+            "/me waves  now"
+        );
+        // A command with no second space falls back to the suffix.
+        assert_eq!(
+            avoid_duplicate("/me waves", "/me waves", true),
+            "/me waves \u{034f}"
+        );
     }
 
     #[test]

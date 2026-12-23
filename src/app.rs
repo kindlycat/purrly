@@ -124,6 +124,9 @@ pub struct App {
     uploads_in_flight: usize,
     /// Last upload error, shown in the composer status until dismissed.
     upload_error: Option<String>,
+    /// Handle of this chat window (the action handlers in `App::new` have no
+    /// `Window` of their own and look it up through this).
+    window_handle: AnyWindowHandle,
     /// Whether the window is pinned above all other windows (title bar pin
     /// button).
     always_on_top: bool,
@@ -822,6 +825,24 @@ impl App {
             }
         });
 
+        // Toggle whether the window floats above all other windows.
+        let weak_pin = cx.weak_entity();
+        gpui_kit::App::on_action(cx, move |_: &crate::TogglePin, cx: &mut gpui_kit::App| {
+            // The window is borrowed while the action is being dispatched
+            // (global action listeners run inside `window.dispatch_action`),
+            // so update it once the dispatch has finished.
+            let weak = weak_pin.clone();
+            cx.defer(move |cx| {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                let handle = app.read_with(cx, |this, _| this.window_handle);
+                let _ = handle.update(cx, |_, window, cx| {
+                    app.update(cx, |this, cx| this.toggle_always_on_top(window, cx));
+                });
+            });
+        });
+
         crate::theme::register_view(cx);
         // Theme colours are read when each message row is rendered: drop the
         // chat lists' cached rows so existing messages repaint with the new
@@ -869,6 +890,7 @@ impl App {
             upload_error: None,
             account_popover_open: false,
             always_on_top: false,
+            window_handle: window.window_handle(),
             follows_popover_open: false,
             emote_panel_open: false,
             emote_tab: crate::emote_panel::EmoteTab::default(),
@@ -2423,6 +2445,20 @@ impl App {
     fn close_archive(&mut self, cx: &mut Context<Self>) {
         self.archive = None;
         self.changed(cx);
+    }
+
+    /// Toggles whether the window floats above all other windows and saves
+    /// the choice in the settings.
+    fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.always_on_top = !self.always_on_top;
+        set_window_always_on_top(window, self.always_on_top);
+        let mut settings = config::settings();
+        settings.always_on_top = self.always_on_top;
+        config::set_settings(settings.clone());
+        let mut config = config::Config::read_file();
+        config.settings = settings;
+        config.save();
+        cx.notify();
     }
 
     /// Opens the copypasta search popup for `query` and fetches its results.
@@ -4339,6 +4375,7 @@ impl App {
                     .ghost()
                     .xsmall()
                     .selected(self.always_on_top)
+                    .when(self.always_on_top, |this| this.bg(transparent_black()))
                     .icon(gpui_kit::component::Icon::new(if self.always_on_top {
                         gpui_kit::assets::IconName::Pin
                     } else {
@@ -4350,15 +4387,7 @@ impl App {
                         "Pin window on top"
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.always_on_top = !this.always_on_top;
-                        set_window_always_on_top(window, this.always_on_top);
-                        let mut settings = config::settings();
-                        settings.always_on_top = this.always_on_top;
-                        config::set_settings(settings.clone());
-                        let mut config = config::Config::read_file();
-                        config.settings = settings;
-                        config.save();
-                        cx.notify();
+                        this.toggle_always_on_top(window, cx);
                     })),
             )
             .child(

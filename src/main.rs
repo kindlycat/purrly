@@ -42,7 +42,8 @@ actions!(
         ResyncEmotes,
         IgnoreTab,
         ReplyMentions,
-        ToggleMentions
+        ToggleMentions,
+        TogglePin
     ]
 );
 
@@ -136,9 +137,6 @@ fn main() {
                 bindings.push(load_binding("secondary-q", Box::new(Quit), None, cx));
             }
             cx.bind_keys(bindings);
-            // Configurable shortcuts (reply, mentions, open stream, resync,
-            // tab switching) are bound from the settings and rebound live.
-            settings::bind_shortcuts(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
             // A matched binding needs a handler: with one, Tab stops at the
             // no-op action instead of falling through to default handling.
@@ -157,6 +155,10 @@ fn main() {
             // Load the config (and with it the shared settings) before the
             // theme is built, so theme colour overrides are applied.
             let config_before_theme = config::Config::load();
+            // Configurable shortcuts (reply, mentions, open stream, resync,
+            // pin, tab switching) are bound from the loaded settings and
+            // rebound live — must run after `Config::load` fills them in.
+            settings::bind_shortcuts(cx);
             proxy::apply(&config_before_theme.settings);
             // Load the emoji catalogue (disk cache now, refreshed from the
             // network in the background).

@@ -64,6 +64,9 @@ pub struct Settings {
     /// Shortcut that drops the emote caches and reloads emotes/badges.
     #[serde(default = "default_resync_shortcut")]
     pub shortcut_resync: String,
+    /// Shortcut that toggles the window's always-on-top pin.
+    #[serde(default = "default_pin_shortcut")]
+    pub shortcut_pin: String,
     /// Modifier prefix for switching to tab N: `<prefix>-1` .. `<prefix>-9`.
     #[serde(default = "default_tab_shortcut")]
     pub shortcut_tab: String,
@@ -260,6 +263,9 @@ fn default_open_stream_shortcut() -> String {
 fn default_resync_shortcut() -> String {
     "f5".to_string()
 }
+fn default_pin_shortcut() -> String {
+    "secondary-p".to_string()
+}
 fn default_tab_shortcut() -> String {
     "secondary".to_string()
 }
@@ -301,6 +307,7 @@ impl Default for Settings {
             shortcut_mentions: default_mentions_shortcut(),
             shortcut_open_stream: default_open_stream_shortcut(),
             shortcut_resync: default_resync_shortcut(),
+            shortcut_pin: default_pin_shortcut(),
             shortcut_tab: default_tab_shortcut(),
             pause_scroll_modifier: default_pause_scroll_modifier(),
             mention_username_colors: true,

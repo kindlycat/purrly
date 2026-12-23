@@ -7,6 +7,7 @@ use super::{App, OnCloseFn, OnPickFn};
 use crate::config;
 
 /// The emote panel.
+#[derive(Default)]
 pub(super) struct EmotePicker {
     /// Whether the emote panel popover (face icon in the message box) is open.
     pub(super) open: bool,

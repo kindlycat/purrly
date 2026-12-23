@@ -16,6 +16,7 @@ use crate::config::Config;
 use crate::twitch::oauth::{self, PendingAuth};
 
 /// Signing in, token refreshes and the account's emotes.
+#[derive(Default)]
 pub(super) struct AuthState {
     /// Sign-in progress or trouble, shown in the status bar.
     pub(super) notice: Option<AuthNotice>,
@@ -53,6 +54,36 @@ pub(super) fn refresh_saved_tokens() -> Option<String> {
 }
 
 impl App {
+    /// If we have a saved token but no remembered login, looks it up so the
+    /// IRC session can authenticate (required to send messages).
+    pub(super) fn fetch_missing_login(&mut self, cx: &mut Context<Self>) {
+        if (self.config.login.is_none() || self.config.display_name.is_none())
+            && self.config.tokens.is_some()
+        {
+            let helix = self.helix_authed().unwrap();
+            cx.spawn(async move |weak, cx| {
+                let user = helix.current_user().await.ok().flatten();
+                cx.update(|cx| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |this, cx| {
+                            let Some(user) = user else { return };
+                            let login_was_missing = this.config.login.is_none();
+                            if this.config.login.is_none() {
+                                this.config.login = Some(user.login);
+                            }
+                            this.config.display_name = Some(user.display_name);
+                            this.config.save();
+                            if login_was_missing {
+                                this.reconnect_tabs(cx);
+                            }
+                        });
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     /// Returns a Helix client authenticated with the saved tokens. A 401
     /// refreshes the token (from the saved tokens, persisting the new ones to
     /// the config file) and retries once, so actions taken after the access

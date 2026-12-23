@@ -14,6 +14,26 @@ use crate::sound::{mention_sound_applies, play_mention_sound};
 use crate::twitch::oauth;
 
 impl App {
+    /// Opens and connects the saved channels, selecting the last-used one.
+    pub(super) fn restore_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let channels = self.config.channels.clone();
+        // Restoring each tab selects it while adding (and updates the saved
+        // last channel), so remember the last-used one and re-select it after.
+        let last_channel = self.config.last_channel.clone();
+        for ch in channels {
+            self.create_tab(ch, window, cx);
+        }
+        self.connect_tabs(self.tabs.clone(), cx);
+        if let Some(last) = &last_channel {
+            if let Some(idx) = self.tabs.iter().position(|t| t.read(cx).login == *last) {
+                self.select_tab(idx, cx);
+            } else {
+                self.config.last_channel = Some(last.clone());
+                self.config.save();
+            }
+        }
+    }
+
     /// Reconnects every tab with the current credentials.
     pub(super) fn reconnect_tabs(&mut self, cx: &mut Context<Self>) {
         // Refresh before reconnecting so an expired access token does not

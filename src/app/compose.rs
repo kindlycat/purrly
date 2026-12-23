@@ -10,6 +10,7 @@ use crate::chat::{ChatTab, ReplyTarget};
 use crate::ui::autocomplete::MentionItem;
 
 /// Image uploads.
+#[derive(Default)]
 pub(super) struct Uploads {
     /// Image uploads in flight, by id (shown in the status bar). Dropping a
     /// task cancels its upload.

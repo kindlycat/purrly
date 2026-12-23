@@ -38,6 +38,20 @@ pub(super) struct TitlebarState {
     pub(super) last_tab_click: Option<(std::time::Instant, String)>,
 }
 
+impl TitlebarState {
+    pub(super) fn new() -> Self {
+        Self {
+            should_move: false,
+            side_tab_drag: None,
+            height: Rc::new(std::cell::Cell::new(TITLEBAR_HEIGHT)),
+            hovered_tab: None,
+            tab_spans: Rc::new(std::cell::RefCell::new(Vec::new())),
+            side_tab_scroll: gpui_kit::ScrollHandle::new(),
+            last_tab_click: None,
+        }
+    }
+}
+
 /// The payload carried while a tab is dragged along the strip: the dragged
 /// tab's entity id (and its label, for the drag preview).
 #[derive(Clone)]

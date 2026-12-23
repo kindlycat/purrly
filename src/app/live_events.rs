@@ -12,6 +12,7 @@ use crate::twitch::oauth;
 
 /// EventSub subsystem state (one WebSocket session for all topics: AutoMod
 /// review, chat notifications, stream online/offline).
+#[derive(Default)]
 pub(super) struct LiveEvents {
     /// The signed-in user's id.
     pub(super) user_id: Option<String>,

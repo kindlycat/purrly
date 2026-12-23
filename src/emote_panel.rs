@@ -136,7 +136,7 @@ impl Element for PanelImage {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let data = match crate::image_cache::in_panel(|| {
-            crate::image_cache::use_premultiplied(&self.resource, window, cx)
+            crate::image_cache::use_padded(&self.resource, window, cx)
         }) {
             Some(data) => data,
             None => {

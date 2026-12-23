@@ -107,7 +107,7 @@ pub fn in_panel<R>(f: impl FnOnce() -> R) -> R {
 
 /// Evicts every loaded image resource that has not been referenced for
 /// [`IMAGE_KEEP_ALIVE`]: its decoded `RenderImage` is dropped and its GPU tile
-/// becomes reclaimable. The premultiplied copy (a separate asset keyed by the
+/// becomes reclaimable. The padded copy (a separate asset keyed by the
 /// same resource) is dropped with it.
 pub fn evict_unseen_images(cx: &mut gpui_kit::App) {
     let now = now_ms();
@@ -129,7 +129,7 @@ pub fn evict_unseen_images(cx: &mut gpui_kit::App) {
         seen.retain(|resource, _| !evicted_set.contains(resource));
     });
     for resource in evicted {
-        cx.remove_asset::<PremultipliedLoader>(&resource);
+        cx.remove_asset::<PaddedLoader>(&resource);
         cx.remove_asset::<PreviewLoader>(&resource);
         gpui_kit::ImageSource::Resource(resource).remove_asset(cx);
     }
@@ -159,7 +159,7 @@ pub fn evict_unseen_panel_images(cx: &mut gpui_kit::App) {
     });
     for resource in evicted {
         SEEN.with(|seen| seen.borrow_mut().remove(&resource));
-        cx.remove_asset::<PremultipliedLoader>(&resource);
+        cx.remove_asset::<PaddedLoader>(&resource);
         gpui_kit::ImageSource::Resource(resource).remove_asset(cx);
     }
 }
@@ -208,17 +208,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// An image decoded and premultiplied once, cached by GPUI's asset system.
+/// An image decoded and padded once, cached by GPUI's asset system.
 ///
-/// Decoding (and the premultiply pass) run on the background executor when
+/// Decoding (and the padding pass) run on the background executor when
 /// the asset is first used, and the result lives in GPUI's asset cache like
 /// any other image: a caller that uses it from prepaint is notified when it
 /// is ready, and eviction drops the GPU tiles. `ImgResourceLoader` is the
-/// inner loader that does the actual decode; [`use_premultiplied`] is the
+/// inner loader that does the actual decode; [`use_padded`] is the
 /// convenience wrapper for callers.
-pub enum PremultipliedLoader {}
+pub enum PaddedLoader {}
 
-impl gpui_kit::Asset for PremultipliedLoader {
+impl gpui_kit::Asset for PaddedLoader {
     type Source = gpui_kit::Resource;
     type Output = Result<std::sync::Arc<gpui_kit::RenderImage>, gpui_kit::ImageCacheError>;
 
@@ -229,16 +229,16 @@ impl gpui_kit::Asset for PremultipliedLoader {
         let decoded = <gpui_kit::ImgResourceLoader as gpui_kit::Asset>::load(source, cx);
         async move {
             let data = decoded.await?;
-            Ok(premultiply_frames(&data))
+            Ok(pad_frames(&data))
         }
     }
 }
 
-/// Uses the premultiplied asset for `resource` from a prepaint/paint pass of
+/// Uses the padded asset for `resource` from a prepaint/paint pass of
 /// the current view: decoding happens off the UI thread, and the view is
 /// notified when the image is ready. Returns `None` while loading (or on a
 /// decode error).
-pub fn use_premultiplied(
+pub fn use_padded(
     resource: &gpui_kit::Resource,
     window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::App,
@@ -247,7 +247,7 @@ pub fn use_premultiplied(
     let loaded = if is_preview(resource) {
         window.use_asset::<PreviewLoader>(resource, cx)
     } else {
-        window.use_asset::<PremultipliedLoader>(resource, cx)
+        window.use_asset::<PaddedLoader>(resource, cx)
     };
     match loaded {
         Some(Ok(data)) => Some(data),
@@ -259,7 +259,7 @@ pub fn use_premultiplied(
 /// stays sharp on a 2x display.
 const PREVIEW_PIXELS: (u32, u32) = (600, 500);
 
-/// [`PremultipliedLoader`] for chat previews: every frame is also shrunk to fit
+/// [`PaddedLoader`] for chat previews: every frame is also shrunk to fit
 /// [`PREVIEW_PIXELS`], so a large photo does not stay decoded at full size.
 pub enum PreviewLoader {}
 
@@ -286,7 +286,7 @@ impl gpui_kit::Asset for PreviewLoader {
             let result = executor
                 .spawn(async move {
                     let data = decoded.await?;
-                    Ok(premultiply_fitted(&data, Some(PREVIEW_PIXELS)))
+                    Ok(pad_fitted(&data, Some(PREVIEW_PIXELS)))
                 })
                 .await;
             let _ = done.send(());
@@ -303,39 +303,28 @@ pub fn preview_decoded(resource: &gpui_kit::Resource, cx: &mut gpui_kit::App) ->
         .map(|result| result.is_ok())
 }
 
-/// Builds a copy of `image` whose pixels have their colour multiplied by
-/// the alpha channel (GPUI stores and blends images as premultiplied BGRA),
-/// so a transparent texel becomes transparent black.
+/// Builds a copy of `image` that is safe to sample at its edges and between
+/// transparent and visible texels. Pixels stay in straight (not
+/// premultiplied) alpha, which is what GPUI's renderer blends.
 ///
-/// This matters at the edge of a sprite: GPUI samples images from a shared
-/// GPU atlas with bilinear filtering, and the default Apple renderer does
-/// not clamp the sample to the tile, so a sample at the sprite's edge can
-/// read half a texel into the neighbouring atlas tile. Twemoji and many
-/// WebP frames store arbitrary colour in fully transparent pixels (a
-/// "hidden" colour with alpha 0), so without premultiplication such a sample
-/// shows a bright fringe around the emote ("artifacts around some emotes").
-/// With premultiplied pixels a transparent texel contributes nothing.
+/// Every frame gets a transparent border ([`IMAGE_PAD`] pixels wide). GPUI
+/// samples images from a shared GPU atlas with bilinear filtering, and the
+/// Apple renderer neither clamps the sample to the tile nor spaces the tiles
+/// apart, so a sample at the sprite's edge half-reads the neighbouring image.
 ///
-/// Called once per image from [`PremultipliedLoader::load`] (on the
-/// background executor), not on the UI thread on every prepaint.
+/// Fully transparent texels then take the colour of their visible neighbours
+/// (see [`bleed_colour`]).
 ///
-/// Every frame also gets a transparent border ([`IMAGE_PAD`] pixels wide).
-/// The GPU atlas packs images next to each other, and the Apple renderer's
-/// sprite shader samples the tile without clamping to the tile's texel
-/// centres: a sample at the sprite's edge half-reads the neighbouring atlas
-/// tile, showing a strip of whatever image sits next to it on the sides of
-/// the emote. With a transparent border that neighbour is transparent instead
-/// (and the transparent texels are premultiplied to 0, so they contribute
-/// nothing).
-fn premultiply_frames(
+/// Called once per image from [`PaddedLoader::load`] (on the background
+/// executor), not on the UI thread on every prepaint.
+fn pad_frames(
     image: &std::sync::Arc<gpui_kit::RenderImage>,
 ) -> std::sync::Arc<gpui_kit::RenderImage> {
-    premultiply_fitted(image, None)
+    pad_fitted(image, None)
 }
 
-/// [`premultiply_frames`], shrinking every frame to fit `max` pixels first
-/// (after premultiplying, so that hidden colours do not bleed into edges).
-fn premultiply_fitted(
+/// [`pad_frames`], shrinking every frame to fit `max` pixels first.
+fn pad_fitted(
     image: &std::sync::Arc<gpui_kit::RenderImage>,
     max: Option<(u32, u32)>,
 ) -> std::sync::Arc<gpui_kit::RenderImage> {
@@ -348,23 +337,19 @@ fn premultiply_fitted(
         let size = image.size(index);
         let (w, h) = (size.width.0.max(0) as u32, size.height.0.max(0) as u32);
         let mut data = bytes.to_vec();
-        for px in data.as_chunks_mut::<4>().0 {
-            let a = px[3] as u32;
-            if a != 255 {
-                px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
-                px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
-                px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
-            }
-        }
         let (mut w, mut h) = (w, h);
         if let Some((max_w, max_h)) = max {
             let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
             if scale < 1.0 {
+                // The resize averages pixels, so weigh each by its alpha:
+                // hidden colours must not reach the visible ones.
+                premultiply(&mut data);
                 let full = image::RgbaImage::from_raw(w, h, data)
                     .expect("image frame buffer has the declared dimensions");
                 w = ((w as f32 * scale).round() as u32).max(1);
                 h = ((h as f32 * scale).round() as u32).max(1);
                 data = image::imageops::thumbnail(&full, w, h).into_raw();
+                unpremultiply(&mut data);
             }
         }
         let pad = IMAGE_PAD;
@@ -375,6 +360,7 @@ fn premultiply_fitted(
             let dst = dst_row + pad as usize * 4;
             padded[dst..dst + src.len()].copy_from_slice(src);
         }
+        bleed_colour(&mut padded, (w + 2 * pad) as usize);
         let buffer = image::RgbaImage::from_raw(w + 2 * pad, h + 2 * pad, padded)
             .expect("image frame buffer has the declared dimensions");
         frames.push(image::Frame::from_parts(buffer, 0, 0, image.delay(index)));
@@ -385,12 +371,69 @@ fn premultiply_fitted(
     std::sync::Arc::new(gpui_kit::RenderImage::new(frames))
 }
 
-/// Width of the transparent border [`premultiply_frames`] adds to every frame
+/// Multiplies the colour of every BGRA pixel by its alpha.
+fn premultiply(data: &mut [u8]) {
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        for c in &mut px[..3] {
+            *c = ((*c as u32 * a + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Reverses [`premultiply`].
+fn unpremultiply(data: &mut [u8]) {
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        if a == 0 {
+            continue;
+        }
+        for c in &mut px[..3] {
+            *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+}
+
+/// Gives every fully transparent pixel the average colour of its visible
+/// neighbours (black if it has none), keeping it transparent.
+///
+/// Bilinear filtering mixes the colour of a transparent texel into the visible
+/// ones next to it, and many images store arbitrary colour there, which would
+/// show as a bright fringe. Black would show as a dark one.
+fn bleed_colour(data: &mut [u8], width: usize) {
+    let height = data.len() / 4 / width;
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) * 4;
+            if data[i + 3] != 0 {
+                continue;
+            }
+            let mut sum = [0u32; 3];
+            let mut count = 0;
+            for ny in y.saturating_sub(1)..(y + 2).min(height) {
+                for nx in x.saturating_sub(1)..(x + 2).min(width) {
+                    let n = (ny * width + nx) * 4;
+                    if data[n + 3] != 0 {
+                        for c in 0..3 {
+                            sum[c] += data[n + c] as u32;
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            for c in 0..3 {
+                data[i + c] = (sum[c] + count / 2).checked_div(count).unwrap_or(0) as u8;
+            }
+        }
+    }
+}
+
+/// Width of the transparent border [`pad_frames`] adds to every frame
 /// so the renderer's bilinear sampling at the sprite edge blends with
 /// transparent padding instead of the neighbouring atlas tile.
 pub const IMAGE_PAD: u32 = 2;
 
-/// Where to paint a premultiplied image so that it fills `bounds` (an
+/// Where to paint a padded image so that it fills `bounds` (an
 /// `ObjectFit::Contain` box) at its intended size: the frame has an
 /// [`IMAGE_PAD`]-pixel transparent border on each side, so the painted rect
 /// (and the image bounds inside it) is expanded by that border. Returns the
@@ -1132,7 +1175,7 @@ mod tests {
 
 #[cfg(test)]
 mod preview_tests {
-    use super::{FetchError, PREVIEW_PIXELS, image_dimensions, premultiply_fitted, prune_dir};
+    use super::{FetchError, PREVIEW_PIXELS, image_dimensions, pad_fitted, prune_dir};
     use gpui_kit::http_client::http::StatusCode;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -1188,11 +1231,11 @@ mod preview_tests {
             std::sync::Arc::new(gpui_kit::RenderImage::new(vec![frame(), frame()]))
         };
         let pad = 2 * super::IMAGE_PAD as i32;
-        let large = premultiply_fitted(&frames(1200, 800), Some(PREVIEW_PIXELS));
+        let large = pad_fitted(&frames(1200, 800), Some(PREVIEW_PIXELS));
         assert_eq!(large.frame_count(), 2);
         assert_eq!(large.size(1).width.0, 600 + pad);
         assert_eq!(large.size(1).height.0, 400 + pad);
-        let small = premultiply_fitted(&frames(30, 20), Some(PREVIEW_PIXELS));
+        let small = pad_fitted(&frames(30, 20), Some(PREVIEW_PIXELS));
         assert_eq!(small.size(0).width.0, 30 + pad);
     }
 
@@ -1220,8 +1263,8 @@ mod preview_tests {
 }
 
 #[cfg(test)]
-mod premultiply_tests {
-    use super::premultiply_frames;
+mod padding_tests {
+    use super::{pad_fitted, pad_frames};
 
     /// A 1x1 BGRA frame with `(b, g, r, a)`.
     fn one_pixel(bgra: [u8; 4]) -> std::sync::Arc<gpui_kit::RenderImage> {
@@ -1252,25 +1295,44 @@ mod premultiply_tests {
     }
 
     #[test]
-    fn premultiplies_bgra_by_alpha() {
-        // A "hidden" colour: opaque-ish white stored with alpha 0 -> transparent black.
-        let image = one_pixel([255, 255, 255, 0]);
-        assert_eq!(centre(&premultiply_frames(&image), 0, 0), [0, 0, 0, 0]);
-        // Premultiplied by half: 200 * 128 / 255 ≈ 100.
-        let image = one_pixel([200, 100, 50, 128]);
-        assert_eq!(
-            centre(&premultiply_frames(&image), 0, 0),
-            [100, 50, 25, 128]
-        );
-        // Opaque pixels are unchanged.
-        let image = one_pixel([10, 20, 30, 255]);
-        assert_eq!(centre(&premultiply_frames(&image), 0, 0), [10, 20, 30, 255]);
+    fn leaves_visible_pixels_unchanged() {
+        for bgra in [[200, 100, 50, 128], [10, 20, 30, 255], [255, 255, 255, 1]] {
+            assert_eq!(centre(&pad_frames(&one_pixel(bgra)), 0, 0), bgra);
+        }
+    }
+
+    #[test]
+    fn replaces_hidden_colour_with_the_neighbours() {
+        let buffer = image::RgbaImage::from_raw(2, 1, vec![10, 20, 30, 255, 255, 255, 255, 0]);
+        let frame = image::Frame::new(buffer.unwrap());
+        let image = std::sync::Arc::new(gpui_kit::RenderImage::new(vec![frame]));
+        let out = pad_frames(&image);
+        assert_eq!(centre(&out, 1, 0), [10, 20, 30, 0]);
+        // A hidden colour with nothing visible around it becomes black.
+        let out = pad_frames(&one_pixel([255, 255, 255, 0]));
+        assert_eq!(centre(&out, 0, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn shrinking_ignores_hidden_colour() {
+        let buffer = image::RgbaImage::from_fn(4, 4, |x, _| {
+            image::Rgba(if x % 2 == 0 {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 0]
+            })
+        });
+        let image =
+            std::sync::Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(buffer)]));
+        let out = pad_fitted(&image, Some((2, 2)));
+        assert_eq!(centre(&out, 0, 0), [0, 0, 0, 128]);
+        assert_eq!(centre(&out, 1, 1), [0, 0, 0, 128]);
     }
 
     #[test]
     fn adds_a_transparent_border_around_every_frame() {
         let image = one_pixel([10, 20, 30, 255]);
-        let out = premultiply_frames(&image);
+        let out = pad_frames(&image);
         let pad = super::IMAGE_PAD;
         let size = out.size(0);
         assert_eq!(size.width.0, 1 + 2 * pad as i32);
@@ -1285,11 +1347,7 @@ mod premultiply_tests {
                     || x >= w - pad as usize
                     || y >= h - pad as usize
                 {
-                    assert_eq!(
-                        pixel(&out, 0, x, y),
-                        [0, 0, 0, 0],
-                        "border pixel ({x}, {y})"
-                    );
+                    assert_eq!(pixel(&out, 0, x, y)[3], 0, "border pixel ({x}, {y})");
                 }
             }
         }

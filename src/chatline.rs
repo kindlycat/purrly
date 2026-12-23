@@ -803,12 +803,11 @@ impl Element for ChatLineElement {
                 let bounds = Bounds::new(atom_origin, size(atom_w, atom_h));
                 let copy_text = text.clone();
                 if let ImageSource::Resource(resource) = source {
-                    // Decoded and premultiplied through the asset system (which
+                    // Decoded and padded through the asset system (which
                     // notifies the view when loading finishes); skipped until
                     // loaded. We paint it ourselves so animation frames are
                     // paced by the image's own delays.
-                    if let Some(data) = crate::image_cache::use_premultiplied(resource, window, cx)
-                    {
+                    if let Some(data) = crate::image_cache::use_padded(resource, window, cx) {
                         atoms.push(PreparedAtom {
                             item_ix: atom.item_ix,
                             bounds,

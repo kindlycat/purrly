@@ -465,9 +465,7 @@ impl Element for Preview {
         };
         let source = crate::image_cache::image_source(url, cx);
         let data = match &source {
-            ImageSource::Resource(resource) => {
-                crate::image_cache::use_premultiplied(resource, window, cx)
-            }
+            ImageSource::Resource(resource) => crate::image_cache::use_padded(resource, window, cx),
             ImageSource::Render(data) => Some(data.clone()),
             _ => None,
         };
@@ -804,7 +802,7 @@ fn preview_ready(url: &str, window: &mut Window, cx: &mut App) -> bool {
             // The asset is registered with this view (`use_asset`), so the
             // asset system notifies it once the load finishes.
             let decoded = window
-                .use_asset::<crate::image_cache::PremultipliedLoader>(resource, cx)
+                .use_asset::<crate::image_cache::PaddedLoader>(resource, cx)
                 .is_some_and(|r| r.is_ok());
             // The card's box size comes from the cached file's pixel size:
             // without it `Preview` would fall back to a placeholder size and

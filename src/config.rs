@@ -85,6 +85,13 @@ pub struct Settings {
     /// Play a notification sound when someone mentions the signed-in user.
     #[serde(default = "default_true")]
     pub mention_sound: bool,
+    /// Volume of the mention notification sound, from 0.0 (silent) to 1.0.
+    #[serde(default = "default_mention_sound_volume")]
+    pub mention_sound_volume: f32,
+    /// Custom mention notification sound file (absolute path or `~/...`).
+    /// `None` plays the bundled sound.
+    #[serde(default)]
+    pub mention_sound_file: Option<String>,
     /// Where the channel tabs live: "top" (a single horizontal strip in the
     /// title bar), "top_wrapped" (wrapping rows of tabs below a row of app
     /// buttons), "left" or "right" (a vertical sidebar).
@@ -281,6 +288,9 @@ fn default_side_tab_width() -> f32 {
 fn default_emoji_style() -> String {
     "twitter".to_string()
 }
+fn default_mention_sound_volume() -> f32 {
+    1.0
+}
 fn default_timestamp_format() -> String {
     "hh_mm".to_string()
 }
@@ -313,6 +323,8 @@ impl Default for Settings {
             mention_username_colors: true,
             timestamp_format: default_timestamp_format(),
             mention_sound: true,
+            mention_sound_volume: default_mention_sound_volume(),
+            mention_sound_file: None,
             tab_bar_position: default_tab_bar_position(),
             side_tab_width: default_side_tab_width(),
             theme: ThemeOverrides::default(),
@@ -472,6 +484,31 @@ pub fn migrate_legacy_data() {
     }
 }
 
+/// Expands a leading `~` or `~/` to the user's home directory.
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        return home_dir().join(rest);
+    }
+    PathBuf::from(path)
+}
+
+/// The mention notification sound to play: the bundled sound bytes, or a
+/// custom sound file's bytes when one is configured and readable.
+pub fn mention_sound_bytes() -> std::borrow::Cow<'static, [u8]> {
+    // Pop-up Sound by BeezleFM -- https://freesound.org/s/512135/ --
+    // License: Attribution 4.0
+    const BUNDLED: &[u8] = include_bytes!("../assets/pop-up-sound.wav");
+    if let Some(path) = settings().mention_sound_file
+        && let Ok(bytes) = std::fs::read(expand_tilde(path.trim()))
+    {
+        return bytes.into();
+    }
+    BUNDLED.into()
+}
+
 pub fn config_path() -> PathBuf {
     data_dir().join("Purrly").join("config.json")
 }
@@ -628,6 +665,20 @@ mod tests {
         assert_eq!(saved.login.as_deref(), Some("kindlycat"));
         assert_eq!(saved.display_name.as_deref(), Some("KindlyCat"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_config_gets_default_mention_sound_volume() {
+        let settings: Settings = serde_json::from_str("{\"mention_sound\": true}").unwrap();
+        assert_eq!(settings.mention_sound_volume, 1.0);
+        assert_eq!(settings.mention_sound_file, None);
+    }
+
+    #[test]
+    fn expand_tilde_expands_home() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| home_dir().display().to_string());
+        assert_eq!(expand_tilde("~/a.wav"), PathBuf::from(&home).join("a.wav"));
+        assert_eq!(expand_tilde("/abs/a.wav"), PathBuf::from("/abs/a.wav"));
     }
 
     fn tokens(access: &str, expires_at: u64) -> crate::oauth::Tokens {

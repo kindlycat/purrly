@@ -1854,7 +1854,7 @@ impl App {
             if config::settings().mention_sound
                 && mention_sound_applies(tab_active, this.window_active)
             {
-                play_mention_sound();
+                play_mention_sound(config::settings().mention_sound_volume);
                 this.changed(cx);
             }
         })
@@ -8223,7 +8223,11 @@ fn mention_sound_applies(tab_active: bool, window_active: bool) -> bool {
 
 /// Plays the notification sound when someone mentions us, debounced so a
 /// burst of mentions does not stack sounds.
-fn play_mention_sound() {
+fn play_mention_sound(volume: f32) {
+    let volume = effective_volume(volume);
+    if volume <= 0.0 {
+        return;
+    }
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     static LAST: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
@@ -8234,9 +8238,7 @@ fn play_mention_sound() {
         }
         *last = Some(Instant::now());
     }
-    // Pop-up Sound by BeezleFM -- https://freesound.org/s/512135/ --
-    // License: Attribution 4.0
-    const WAV: &[u8] = include_bytes!("../assets/pop-up-sound.wav");
+    let bytes = crate::config::mention_sound_bytes();
 
     use std::sync::OnceLock;
     // The output stream must stay alive, so keep one sink for the process and
@@ -8261,11 +8263,28 @@ fn play_mention_sound() {
             .ok();
     }
     let Some(sink) = mixer.as_ref() else { return };
-    let Ok(decoder) = rodio::Decoder::new(std::io::Cursor::new(WAV)) else {
+    let Ok(decoder) = rodio::Decoder::new(std::io::Cursor::new(bytes)) else {
         return;
     };
     use rodio::Source as _;
-    sink.mixer().add(decoder.amplify(0.6));
+    sink.mixer().add(decoder.amplify(volume));
+}
+
+/// Clamps the mention-sound volume setting to 0..=1 (NaN counts as silent).
+pub(crate) fn effective_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Checks that `path` decodes as audio, returning an error message otherwise.
+pub(crate) fn validate_sound_file(path: &std::path::Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Could not read file: {e}"))?;
+    rodio::Decoder::new(std::io::Cursor::new(bytes))
+        .map(|_| ())
+        .map_err(|_| "Not a playable audio file (supported: WAV, MP3, FLAC, OGG, M4A)".to_string())
 }
 
 /// The mentions archive panel and its click-outside backdrop.
@@ -8541,7 +8560,7 @@ struct UpdateNotification;
 
 #[cfg(test)]
 mod tests {
-    use super::split_highlighted;
+    use super::{effective_volume, split_highlighted, validate_sound_file};
 
     #[test]
     fn splits_blocked_terms_in_text() {
@@ -8576,5 +8595,42 @@ mod tests {
                 ("y".to_string(), false),
             ]
         );
+    }
+
+    #[test]
+    fn mention_volume_is_clamped() {
+        assert_eq!(effective_volume(0.5), 0.5);
+        assert_eq!(effective_volume(-1.0), 0.0);
+        assert_eq!(effective_volume(2.0), 1.0);
+        assert_eq!(effective_volume(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn sound_file_validation_accepts_bundled_wav_and_rejects_garbage() {
+        let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("pop-up-sound.wav");
+        assert_eq!(validate_sound_file(&bundled), Ok(()));
+
+        let garbage =
+            std::env::temp_dir().join(format!("purrly-bad-sound-{}.wav", std::process::id()));
+        std::fs::write(&garbage, b"not audio at all").unwrap();
+        assert!(validate_sound_file(&garbage).is_err());
+        let _ = std::fs::remove_file(&garbage);
+
+        let missing = std::env::temp_dir().join("purrly-does-not-exist.wav");
+        assert!(validate_sound_file(&missing).is_err());
+    }
+
+    #[test]
+    fn sound_file_validation_accepts_mp3() {
+        // One silent MPEG-1 Layer III frame: 44.1 kHz, 128 kbps, stereo
+        // (417 bytes: 4-byte header + 413 zero payload bytes).
+        let mut mp3 = vec![0xFF, 0xFB, 0x90, 0x00];
+        mp3.resize(417, 0);
+        let path = std::env::temp_dir().join(format!("purrly-ok-sound-{}.mp3", std::process::id()));
+        std::fs::write(&path, &mp3).unwrap();
+        assert_eq!(validate_sound_file(&path), Ok(()));
+        let _ = std::fs::remove_file(&path);
     }
 }

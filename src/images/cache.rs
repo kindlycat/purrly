@@ -755,7 +755,7 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
 /// the tooltip) and, when a chat image lands, the body view.
 fn refresh_after_download(cx: &mut gpui_kit::App) {
     crate::ui::emote_tip::notify_overlay_view(cx);
-    crate::app::notify_body_view(cx);
+    crate::app::body::notify_body_view(cx);
 }
 
 /// Delay before a failed image download is retried (triggered by a window

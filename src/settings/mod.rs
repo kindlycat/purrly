@@ -18,8 +18,9 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::app::PresetOp;
+use crate::app::presets::PresetOp;
 use crate::config::{self, Settings};
+use crate::platform::window::TITLEBAR_HEIGHT;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -76,9 +77,6 @@ struct Controls {
     /// One name field per preset.
     preset_inputs: Vec<Entity<InputState>>,
 }
-
-/// Height of the custom title bar (matches the main window's tab strip).
-const TITLEBAR_HEIGHT: f32 = 34.0;
 
 /// Key context of the main chat window's root (where the configurable
 /// shortcuts are matched).
@@ -271,7 +269,7 @@ pub fn open(cx: &mut App) {
                 let on_top = config::settings().always_on_top;
                 let _ = handle.update(cx, |_, window, _| {
                     if on_top {
-                        crate::app::set_window_always_on_top(window, true);
+                        crate::platform::window::set_window_always_on_top(window, true);
                     }
                 });
             });
@@ -287,7 +285,7 @@ pub fn presets_changed(cx: &mut App) {
         return;
     };
     let _ = handle.update(cx, |_, window, cx| {
-        crate::app::set_window_always_on_top(window, config::settings().always_on_top);
+        crate::platform::window::set_window_always_on_top(window, config::settings().always_on_top);
         let Some(view) = view.upgrade() else {
             return;
         };
@@ -788,7 +786,7 @@ impl SettingsWindow {
             // the settings window.
             let validate_path = path.clone();
             let result = cx
-                .background_spawn(async move { crate::app::validate_sound_file(&validate_path) })
+                .background_spawn(async move { crate::sound::validate_sound_file(&validate_path) })
                 .await;
             let _ = weak.update(cx, |this, cx| match result {
                 Ok(()) => {
@@ -1363,7 +1361,7 @@ impl SettingsWindow {
                             .when(active, |b| b.primary())
                             .label(if active { "Active" } else { "Use" })
                             .on_click(move |_, _, cx| {
-                                crate::app::run_preset_op(cx, PresetOp::Select(index));
+                                crate::app::presets::run_preset_op(cx, PresetOp::Select(index));
                             }),
                     )
                     .child(div().flex_1().min_w_0().child(Input::new(input).small()))
@@ -1375,7 +1373,7 @@ impl SettingsWindow {
                             .tooltip("Delete preset")
                             .disabled(only_one)
                             .on_click(move |_, _, cx| {
-                                crate::app::run_preset_op(cx, PresetOp::Delete(index));
+                                crate::app::presets::run_preset_op(cx, PresetOp::Delete(index));
                             }),
                     )
             });
@@ -1401,7 +1399,7 @@ impl SettingsWindow {
                     Button::new("preset-add")
                         .small()
                         .label("Add preset")
-                        .on_click(|_, _, cx| crate::app::run_preset_op(cx, PresetOp::Add)),
+                        .on_click(|_, _, cx| crate::app::presets::run_preset_op(cx, PresetOp::Add)),
                 ),
             )
             .into_any_element()
@@ -1794,9 +1792,13 @@ impl Render for SettingsWindow {
             .bg(colors.tab_bar)
             .border_b_1()
             .border_color(colors.border)
-            .child(crate::app::window_drag_area().flex_1().h_full())
             .child(
-                crate::app::window_drag_area()
+                crate::platform::window::window_drag_area()
+                    .flex_1()
+                    .h_full(),
+            )
+            .child(
+                crate::platform::window::window_drag_area()
                     .h_full()
                     .flex()
                     .items_center()
@@ -1814,8 +1816,12 @@ impl Render for SettingsWindow {
                     .flex_1()
                     .h_full()
                     .justify_end()
-                    .child(crate::app::window_drag_area().flex_1().h_full())
-                    .child(crate::app::WindowCaptionButtons),
+                    .child(
+                        crate::platform::window::window_drag_area()
+                            .flex_1()
+                            .h_full(),
+                    )
+                    .child(crate::platform::window::WindowCaptionButtons),
             );
         v_flex()
             .id("settings-root")

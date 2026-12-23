@@ -1,0 +1,359 @@
+//! Opening, closing, selecting, reordering and connecting channel tabs.
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogFooter};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::*;
+
+use super::App;
+use super::status_bar::AuthNotice;
+use crate::chat::{self, ChatTab, ChatTabEvent};
+use crate::config;
+use crate::sound::{mention_sound_applies, play_mention_sound};
+use crate::twitch::oauth;
+
+impl App {
+    /// Reconnects every tab with the current credentials.
+    pub(super) fn reconnect_tabs(&mut self, cx: &mut Context<Self>) {
+        // Refresh before reconnecting so an expired access token does not
+        // make every IRC session fail with `Login authentication failed`.
+        let Some(expired) = self.expired_tokens() else {
+            self.reconnect_task = None;
+            self.restart_tabs(self.config.tokens.clone(), cx);
+            return;
+        };
+        self.reconnect_task = Some(cx.spawn(async move |weak, cx| {
+            let fresh = smol::unblock(move || oauth::force_fresh(oauth::CLIENT_ID, expired)).await;
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.adopt_tokens(fresh.as_ref());
+                        this.restart_tabs(fresh, cx);
+                    });
+                }
+            });
+        }));
+    }
+
+    fn restart_tabs(&mut self, tokens: Option<oauth::Tokens>, cx: &mut Context<Self>) {
+        for tab in self.tabs.clone() {
+            tab.update(cx, |tab, _| tab.close());
+            chat::start(
+                &tab,
+                cx,
+                self.http.clone(),
+                oauth::CLIENT_ID.to_string(),
+                tokens.clone(),
+                self.config.login.clone(),
+                self.account_emotes.clone(),
+            );
+        }
+        self.changed(cx);
+    }
+
+    /// Makes the tab at `idx` the active one and clears its unread-mention
+    /// dot; remembers it as the last used channel.
+    pub(super) fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.active = idx;
+        self.mod_popup = None;
+        let tab = self.tabs[idx].clone();
+        tab.update(cx, |tab, cx| {
+            if tab.unread_mentions {
+                tab.unread_mentions = false;
+                cx.notify();
+            }
+        });
+        let login = tab.read(cx).login.clone();
+        self.config.last_channel = Some(login);
+        self.config.save();
+        self.changed(cx);
+    }
+
+    /// Closes the tab at `idx`: stops its chat, removes it from the tab list
+    /// and the saved channels. The previously active tab stays active; if it
+    /// was the one closed, the tab taking its slot (or the last one) becomes
+    /// active.
+    pub(super) fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.hovered_tab = None;
+        let active_tab = self.tabs.get(self.active).cloned();
+        let tab = self.tabs.remove(idx);
+        tab.update(cx, |tab, _| tab.close());
+        let login = tab.read(cx).login.clone();
+        self.config.channels.retain(|c| c != &login);
+        if self.tabs.is_empty() {
+            self.active = 0;
+            self.config.last_channel = None;
+            self.config.save();
+            self.changed(cx);
+            return;
+        }
+        self.active = active_tab
+            .and_then(|t| self.tabs.iter().position(|x| *x == t))
+            .unwrap_or_else(|| idx.min(self.tabs.len() - 1));
+        if let Some(tab) = self.tabs.get(self.active) {
+            let login = tab.read(cx).login.clone();
+            self.config.last_channel = Some(login);
+        }
+        self.mod_popup = None;
+        self.config.save();
+        self.changed(cx);
+    }
+
+    /// Moves the tab at `from` to position `to` (drag-reordering the tab
+    /// strip). The active tab stays the same one.
+    pub(super) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        self.hovered_tab = None;
+        let active_tab = self.tabs.get(self.active).cloned();
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(a) = active_tab
+            && let Some(ix) = self.tabs.iter().position(|t| *t == a)
+        {
+            self.active = ix;
+        }
+        self.config.channels = self.tabs.iter().map(|t| t.read(cx).login.clone()).collect();
+        self.config.save();
+        self.changed(cx);
+    }
+
+    pub(super) fn add_tab(
+        &mut self,
+        login: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let count = self.tabs.len();
+        let idx = self.create_tab(login, window, cx);
+        // An already open channel is only selected.
+        if self.tabs.len() > count {
+            self.connect_tabs(vec![self.tabs[idx].clone()], cx);
+        }
+        idx
+    }
+
+    pub(super) fn create_tab(
+        &mut self,
+        login: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let login = login.trim().trim_start_matches('#').to_lowercase();
+        if login.is_empty() {
+            return self.active;
+        }
+        if let Some(idx) = self.tabs.iter().position(|t| t.read(cx).login == login) {
+            self.select_tab(idx, cx);
+            return idx;
+        }
+        let tab = cx.new(|cx| ChatTab::new(login.clone(), cx));
+        // A mention plays a notification sound unless it is in the active tab
+        // of the focused window (where it is read right away). In the active
+        // tab it is seen immediately, so it leaves no unread dot.
+        cx.subscribe(&tab, |this, tab, event: &ChatTabEvent, cx| {
+            if matches!(event, ChatTabEvent::ChannelLoaded) {
+                // The channel id is known now: subscribe to its chat
+                // notifications (announcements) and stream online/offline
+                // events when the EventSub session is up, and check
+                // whether it is live right away.
+                if let Some(session) = this.eventsub_session.clone()
+                    && let Some(id) = tab.read(cx).broadcaster_id.clone()
+                {
+                    this.subscribe(crate::twitch::eventsub::CHANNEL_TOPICS, &[id], &session, cx);
+                }
+                this.check_live(cx);
+                return;
+            }
+            if matches!(event, ChatTabEvent::RoleKnown) {
+                // Our channel role is known now: subscribe to the channel's
+                // AutoMod events only when we may moderate it (moderator or
+                // broadcaster), so Twitch never gets a subscription it
+                // would reject with 403.
+                if tab.read(cx).can_moderate()
+                    && let Some(session) = this.eventsub_session.clone()
+                    && let Some(id) = tab.read(cx).broadcaster_id.clone()
+                {
+                    this.subscribe(
+                        crate::twitch::eventsub::MODERATOR_TOPICS,
+                        &[id],
+                        &session,
+                        cx,
+                    );
+                }
+                return;
+            }
+            if matches!(event, ChatTabEvent::AuthFailed) {
+                this.replace_rejected_tokens(cx);
+                return;
+            }
+            let tab_active = this.tabs.get(this.active) == Some(&tab);
+            if tab_active {
+                tab.update(cx, |tab, cx| {
+                    if tab.unread_mentions {
+                        tab.unread_mentions = false;
+                        cx.notify();
+                    }
+                });
+            }
+            if config::settings().mention_sound
+                && mention_sound_applies(tab_active, this.window_active)
+            {
+                play_mention_sound(config::settings().mention_sound_volume);
+                this.changed(cx);
+            }
+        })
+        .detach();
+        self.tabs.push(tab.clone());
+        let idx = self.tabs.len() - 1;
+        self.config.add_channel(&login);
+        self.select_tab(idx, cx);
+        idx
+    }
+
+    /// Loads the history of new tabs, then connects them to chat with a token
+    /// refreshed once for all of them.
+    pub(super) fn connect_tabs(&mut self, tabs: Vec<Entity<ChatTab>>, cx: &mut Context<Self>) {
+        let client_id = oauth::CLIENT_ID.to_string();
+        let tokens = self.sync_tokens();
+        let login_user = self.config.login.clone();
+        for tab in &tabs {
+            tab.update(cx, |tab, cx| {
+                tab.load_history(login_user.as_deref(), self.http.clone(), cx)
+            });
+        }
+
+        // Refresh expired tokens before connecting, then start the tabs.
+        let http = self.http.clone();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            // `force_fresh` serializes refreshes and re-reads the saved
+            // refresh token under the lock, so it doesn't race another
+            // refresh over Twitch's refresh-token rotation. `None` means the
+            // token is expired and could not be refreshed: connect read-only
+            // instead of sending a dead token (which Twitch rejects with
+            // `Login authentication failed`).
+            let fresh = match tokens {
+                Some(t) if !client_id.is_empty() => {
+                    let client_id = client_id.clone();
+                    smol::unblock(move || oauth::force_fresh(&client_id, t)).await
+                }
+                other => other,
+            };
+            // Persist a refreshed token if it changed.
+            cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if fresh.is_some() {
+                            this.adopt_tokens(fresh.as_ref());
+                        } else if this.config.tokens.is_some() {
+                            // Expired and unrefreshable: prompt to sign in
+                            // again rather than silently failing in chat.
+                            this.auth_notice = Some(AuthNotice::SessionExpired);
+                        }
+                        for tab in &tabs {
+                            chat::start(
+                                tab,
+                                cx,
+                                http.clone(),
+                                client_id.clone(),
+                                fresh.clone(),
+                                login_user.clone(),
+                                this.account_emotes.clone(),
+                            );
+                        }
+                        this.changed(cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_new_channel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Channel nickname"));
+        self.channel_input = Some(input.clone());
+
+        let enter_input = input.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    let value = enter_input.read(cx).value().to_string();
+                    if !value.trim().is_empty() {
+                        this.add_tab(value, window, cx);
+                    }
+                    this.channel_input = None;
+                    this.changed(cx);
+                    window.close_dialog(cx);
+                    this.focus_message_input(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        let weak_ok = cx.weak_entity();
+        let ok_input = input.clone();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let input = ok_input.clone();
+            let ok_input = ok_input.clone();
+            let weak = weak_ok.clone();
+            dialog
+                .title("Add channel")
+                .content(move |content, _window, _cx| content.child(Input::new(&input).w_full()))
+                .footer(DialogFooter::new().child(
+                    DialogAction::new().child(Button::new("add-channel-ok").primary().label("Add")),
+                ))
+                .on_ok(move |_, window, cx| {
+                    let value = ok_input.read(cx).value().to_string();
+                    if let Some(app) = weak.upgrade() {
+                        app.update(cx, |this, cx| {
+                            if !value.trim().is_empty() {
+                                this.add_tab(value, window, cx);
+                            }
+                            this.channel_input = None;
+                            this.focus_message_input(window, cx);
+                            this.changed(cx);
+                        });
+                    }
+                    true
+                })
+        });
+    }
+
+    /// A click on the tab at `idx`: selects it, or, when it is the second
+    /// click of a double click on that tab, opens the streamer's Twitch page
+    /// in the browser.
+    pub(super) fn click_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let login = self.tabs[idx].read(cx).login.clone();
+        let now = std::time::Instant::now();
+        let double = self.last_tab_click.as_ref().is_some_and(|(t, l)| {
+            *l == login && now.duration_since(*t) < std::time::Duration::from_millis(400)
+        });
+        self.last_tab_click = if double {
+            None
+        } else {
+            Some((now, login.clone()))
+        };
+        if double {
+            cx.open_url(&format!("https://www.twitch.tv/{login}"));
+            return;
+        }
+        self.select_tab(idx, cx);
+        self.focus_message_input(window, cx);
+        self.changed(cx);
+    }
+}

@@ -2036,14 +2036,14 @@ impl App {
         let target = tab.read(cx).reply_target.clone();
         match target {
             Some(target) => {
-                tab.read(cx).send_reply(text, &target.id);
                 tab.update(cx, |tab, cx| {
+                    tab.send_reply(text, &target.id);
                     tab.reply_target = None;
                     cx.notify();
                 });
             }
             None => {
-                tab.read(cx).send(text);
+                tab.update(cx, |tab, _| tab.send(text));
             }
         }
     }
@@ -2067,7 +2067,7 @@ impl App {
             }
             ChatCommand::Me(text) => {
                 // Twitch turns `/me` into a CTCP ACTION and echoes it back.
-                tab.read(cx).send(&format!("/me {text}"));
+                tab.update(cx, |tab, _| tab.send(&format!("/me {text}")));
             }
             ChatCommand::Pasta { query } => {
                 if query.trim().is_empty() {
@@ -2260,7 +2260,7 @@ impl App {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
         // Sends as a plain message, not as a reply.
         if let Some(tab) = self.tabs.get(self.active).cloned() {
-            tab.read(cx).send(&text);
+            tab.update(cx, |tab, _| tab.send(&text));
         }
         self.changed(cx);
     }
@@ -2663,7 +2663,8 @@ impl App {
         // The bans API needs the target's user id; without one (e.g. a locally
         // echoed message) fall back to the IRC chat command.
         if matches!(action, ModAction::Timeout(_) | ModAction::Ban) && popup.user_id.is_empty() {
-            tab.read(cx).send(&moderation_command(action, &popup));
+            let command = moderation_command(action, &popup);
+            tab.update(cx, |tab, _| tab.send(&command));
             self.changed(cx);
             return;
         }
@@ -2673,7 +2674,8 @@ impl App {
         let helix = self.helix_authed().filter(|_| !local_id);
         let Some(helix) = helix else {
             if !local_id {
-                tab.read(cx).send(&moderation_command(action, &popup));
+                let command = moderation_command(action, &popup);
+                tab.update(cx, |tab, _| tab.send(&command));
             }
             self.changed(cx);
             return;
@@ -7058,7 +7060,7 @@ fn line_items(
         crate::chat::TimestampFormat::from_key(&config::settings().timestamp_format);
     if row.ts != 0 && timestamp_format != crate::chat::TimestampFormat::Disabled {
         let time_color = readable_on(cx.theme().colors.muted_foreground, row_bg);
-        // Plain proportional text, like Chatterino: no fixed column.
+        // Plain proportional text: no fixed column.
         items.push(LineItem::Text {
             text: format!("{} ", chat::format_time_with(row.ts, timestamp_format)).into(),
             color: time_color,
@@ -7093,8 +7095,7 @@ fn line_items(
         });
     }
     // `/me` actions have no colon after the name and are coloured like the
-    // name (the whole message is the sender's emote), as Chatterino shows
-    // them.
+    // name (the whole message is the sender's emote).
     let message_color = if row.action { name_color } else { text_color };
     // The sender's name is clickable: clicking it inserts a mention of them
     // into the message box at the cursor (`name:<display name>` tags it for

@@ -113,6 +113,12 @@ pub struct Settings {
     /// the whole time the window is visible).
     #[serde(default = "default_true")]
     pub animate_when_focused: bool,
+    /// When a message equals the last one sent in the channel, nudge it so
+    /// Twitch's unique-chat check no longer sees a duplicate: double the
+    /// first space, or append an invisible combining grapheme joiner to a
+    /// single word.
+    #[serde(default = "default_true")]
+    pub allow_duplicate_messages: bool,
 }
 
 /// Theme colour overrides (`#rrggbb` each; `None` keeps the bundled
@@ -306,6 +312,7 @@ impl Default for Settings {
             emoji_tone: 0,
             animate_emotes: true,
             animate_when_focused: true,
+            allow_duplicate_messages: true,
         }
     }
 }

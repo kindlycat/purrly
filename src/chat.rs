@@ -207,6 +207,10 @@ pub struct ChatTab {
     /// GLOBALUSERSTATE), used for messages we send ourselves.
     my_color: Option<String>,
     my_badges: Vec<(String, String)>,
+    /// The last chat message actually sent in this tab, so an immediate
+    /// repeat can be nudged past Twitch's unique-chat check. Only set for
+    /// sent messages.
+    last_sent_message: Option<String>,
     /// Our channel role became known (USERSTATE badges or an own message).
     role_known: bool,
     irc: Option<IrcClient>,
@@ -281,6 +285,7 @@ impl ChatTab {
             me: None,
             my_color: None,
             my_badges: Vec::new(),
+            last_sent_message: None,
             role_known: false,
             irc: None,
             seventv_task: None,
@@ -299,10 +304,37 @@ impl ChatTab {
         }
     }
 
-    pub fn send(&self, text: &str) {
+    pub fn send(&mut self, text: &str) {
+        let text = self.prepare_outgoing(text);
         if let Some(irc) = &self.irc {
-            irc.send(text.to_string());
+            irc.send(text.clone());
         }
+        // Only real chat messages are remembered for the unique-chat nudge:
+        // a moderation command (`/ban`, `/timeout`, `/delete`) is not a chat
+        // message and must not become the one a later repeat is compared to.
+        if Self::is_chat_message(&text) {
+            self.last_sent_message = Some(text);
+        }
+    }
+
+    /// Nudges an immediate repeat of the last sent message so Twitch's
+    /// unique-chat check does not drop it (see `irc::avoid_duplicate`).
+    fn prepare_outgoing(&self, text: &str) -> String {
+        let last = self.last_sent_message.as_deref().unwrap_or("");
+        crate::irc::avoid_duplicate(
+            text,
+            last,
+            crate::config::settings().allow_duplicate_messages,
+        )
+    }
+
+    /// Whether `text` is an actual chat message (not a `/command` sent over
+    /// IRC, like a moderation fallback): `/me` counts, `/ban` does not.
+    fn is_chat_message(text: &str) -> bool {
+        !text.starts_with('/')
+            || text
+                .strip_prefix('/')
+                .is_some_and(|rest| rest == "me" || rest.starts_with("me "))
     }
 
     /// Whether the signed-in user may moderate this channel: they carry a
@@ -329,9 +361,13 @@ impl ChatTab {
     }
 
     /// Sends `text` as a reply to the message with id `reply_to`.
-    pub fn send_reply(&self, text: &str, reply_to: &str) {
+    pub fn send_reply(&mut self, text: &str, reply_to: &str) {
+        let text = self.prepare_outgoing(text);
         if let Some(irc) = &self.irc {
-            irc.send_reply(text.to_string(), reply_to.to_string());
+            irc.send_reply(text.clone(), reply_to.to_string());
+        }
+        if Self::is_chat_message(&text) {
+            self.last_sent_message = Some(text);
         }
     }
 
@@ -1518,7 +1554,7 @@ fn moderation_notice(name: &str, duration_secs: Option<u64>) -> String {
     }
 }
 
-/// Formats a duration in seconds compactly, like Chatterino
+/// Formats a duration in seconds compactly
 /// (`1d2h3m4s`, omitting zero components).
 fn format_duration(total_secs: u64) -> String {
     let mut out = String::new();

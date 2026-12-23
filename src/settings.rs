@@ -27,7 +27,6 @@ enum Section {
     Chat,
     Theme,
     Emotes,
-    Proxy,
     Shortcuts,
     Presets,
     About,
@@ -545,7 +544,6 @@ impl SettingsWindow {
                 "Emotes",
                 IconName::FaceSlightlySmiling,
             ))
-            .child(item(Section::Proxy, "Proxy", IconName::Globe))
             .child(item(Section::Shortcuts, "Shortcuts", IconName::Keyboard))
             .child(item(Section::Presets, "Presets", IconName::Copy))
             .child(item(Section::About, "About", IconName::Info))
@@ -1094,6 +1092,7 @@ impl SettingsWindow {
                     )
                     .child(tone),
             )
+            .child(self.render_proxy(cx))
             .into_any_element()
     }
 
@@ -1739,7 +1738,6 @@ impl Render for SettingsWindow {
             Section::Chat => self.render_chat(cx),
             Section::Theme => self.render_theme(cx),
             Section::Emotes => self.render_emotes(cx),
-            Section::Proxy => self.render_proxy(cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::Presets => self.render_presets(cx),
             Section::About => self.render_about(cx),

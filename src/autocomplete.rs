@@ -627,11 +627,7 @@ where
                         crate::emoji::resolve_glyph(emoji, crate::config::settings().emoji_tone);
                     row = row.child(div().text_lg().child(glyph));
                 }
-                Some(
-                    ListItem::new(ix.row)
-                        .rounded(px(6.))
-                        .child(row.child(name)),
-                )
+                Some(ListItem::new(ix.row).rounded(px(6.)).child(row.child(name)))
             }
             _ => {
                 // A nickname is drawn in the user's chat colour, when known.

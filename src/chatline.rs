@@ -498,6 +498,7 @@ struct LayoutKey {
     font_size: Pixels,
     line_height: Pixels,
     scale: f32,
+    font_family: SharedString,
 }
 
 fn layout_key(
@@ -506,6 +507,7 @@ fn layout_key(
     font_size: Pixels,
     line_height: Pixels,
     scale: f32,
+    font_family: SharedString,
 ) -> LayoutKey {
     LayoutKey {
         items: items
@@ -537,6 +539,7 @@ fn layout_key(
         font_size,
         line_height,
         scale,
+        font_family,
     }
 }
 
@@ -604,7 +607,14 @@ impl Element for ChatLineElement {
         let line_height = window.line_height();
         let scale = window.scale_factor();
         let items = self.items.clone();
-        let key_items = layout_key(&items, Pixels::ZERO, font_size, line_height, scale);
+        let key_items = layout_key(
+            &items,
+            Pixels::ZERO,
+            font_size,
+            line_height,
+            scale,
+            text_style.font_family.clone(),
+        );
 
         let (handle, cache, copy_text, reported_tip) = window.with_element_state(
             global_id.expect("ChatLine must have a stable element id"),
@@ -1464,5 +1474,15 @@ mod tests {
             copy_text_of(&segments, &[Some(0..5), Some(0..5)], &atoms),
             "test wires 67 test"
         );
+    }
+
+    #[test]
+    fn layout_cache_key_tracks_the_font_family() {
+        // Switching the UI font family must invalidate a line's cached wrap
+        // and shape, or existing messages would stay in the old font.
+        let key =
+            |family: &str| super::layout_key(&[], px(200.), px(15.), px(20.), 1.0, family.into());
+        assert!(key("Apple Chancery") == key("Apple Chancery"));
+        assert!(key("Apple Chancery") != key("Helvetica"));
     }
 }

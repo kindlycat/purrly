@@ -323,9 +323,11 @@ impl SettingsWindow {
         };
         let before = shortcuts(&settings);
         let theme_before = serde_json::to_string(&settings.theme).unwrap_or_default();
+        let font_family_before = settings.font_family.clone();
         f(&mut settings);
         let after = shortcuts(&settings);
         let theme_after = serde_json::to_string(&settings.theme).unwrap_or_default();
+        let font_family_changed = settings.font_family != font_family_before;
         // Publish the new settings first: `Config::save` writes the shared
         // settings. The rest of the config is read without resetting the
         // shared copy (as `Config::load` would).
@@ -339,7 +341,7 @@ impl SettingsWindow {
             let cx_app: &mut App = cx;
             cx_app.defer(bind_shortcuts);
         }
-        if theme_before != theme_after {
+        if theme_before != theme_after || font_family_changed {
             let cx_app: &mut App = cx;
             cx_app.defer(crate::theme::apply);
         }

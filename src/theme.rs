@@ -8,7 +8,7 @@ use crate::config;
 
 /// Loads the bundled Catppuccin Frappé theme and applies the settings'
 /// colour overrides on top of it. Called once at startup and again whenever
-/// a theme colour changes.
+/// a theme colour or the font family changes.
 pub fn apply(cx: &mut App) {
     // Load the bundled theme into the registry once: re-registering it
     // notifies the registry observers, which reload the active theme and
@@ -22,21 +22,30 @@ pub fn apply(cx: &mut App) {
         .themes()
         .get("Catppuccin Frappé")
         .cloned();
-    let overrides = config::settings().theme;
+    let settings = config::settings();
+    let overrides = settings.theme;
+    // The font family setting is the app-wide UI family: the component Root
+    // sets it on the window surface, so every element inherits it (chat,
+    // message box, autocomplete, mentions, settings, tooltips).
+    let font_family = configured_font_family(settings.font_family.as_deref());
     match frappe {
         Some(frappe) => {
             Theme::update(cx, |theme| {
                 theme.apply_config(&frappe);
                 apply_overrides(&mut theme.colors, &overrides);
+                theme.font_family = font_family.clone();
             });
         }
         None => {
             Theme::change(ThemeMode::Dark, None, cx);
-            Theme::update(cx, |theme| apply_overrides(&mut theme.colors, &overrides));
+            Theme::update(cx, |theme| {
+                apply_overrides(&mut theme.colors, &overrides);
+                theme.font_family = font_family.clone();
+            });
         }
     }
     // Bump the theme revision: the chat lists key their element on it, so
-    // their (cached) rows are rebuilt with the new colours.
+    // their (cached) rows are rebuilt with the new colours/font family.
     REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Notify the revision entity rows depend on, then repaint the views.
     let revision = revision(cx);
@@ -148,6 +157,16 @@ pub fn tab_mention_color(colors: ThemeColor) -> Hsla {
         .unwrap_or(colors.danger)
 }
 
+/// The UI font family for the settings value: the chosen family, or the
+/// theme's default `.SystemUIFont` (which GPUI maps to the platform UI font)
+/// when none is set ("Default").
+pub fn configured_font_family(family: Option<&str>) -> SharedString {
+    match family {
+        Some(family) => family.into(),
+        None => ".SystemUIFont".into(),
+    }
+}
+
 /// The current value of a theme colour slot (by name) on `colors`.
 pub fn slot_color(colors: ThemeColor, slot: &str) -> Option<Hsla> {
     Some(match slot {
@@ -184,4 +203,19 @@ pub fn default_slot_color(cx: &App, slot: &str) -> Option<Hsla> {
         return slot_color(theme.colors, "danger");
     }
     slot_color(theme.colors, slot)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn configured_font_family_defaults_to_the_system_ui_font() {
+        assert_eq!(
+            super::configured_font_family(None).as_ref(),
+            ".SystemUIFont"
+        );
+        assert_eq!(
+            super::configured_font_family(Some("Apple Chancery")).as_ref(),
+            "Apple Chancery"
+        );
+    }
 }

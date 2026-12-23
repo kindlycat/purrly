@@ -1,0 +1,426 @@
+//! The active tab's chat: the message list with the status bar and the
+//! composer.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::input::{TextareaMode, TextareaState};
+use gpui_kit::component::list::ListState;
+use gpui_kit::component::message_scroller::MessageScroller;
+use gpui_kit::component::v_flex;
+use gpui_kit::http_client::HttpClient;
+use gpui_kit::*;
+
+use super::App;
+use super::composer_view::render_composer;
+use super::live_events::AutoModAction;
+use super::message_row::render_line;
+use super::moderation::ModClickFn;
+use super::status_bar::{AuthNotice, STATUS_ROW_HEIGHT, chat_status_rows, render_status_bar};
+use crate::chat::{self, ChatTab, ReplyTarget};
+use crate::config;
+use crate::ui::autocomplete::NickDelegate;
+
+type OnAutoModActionFn = Rc<dyn Fn(&str, AutoModAction, &mut Window, &mut gpui_kit::App)>;
+
+pub(super) type OnReplyFn = Rc<dyn Fn(ReplyTarget, &mut Window, &mut gpui_kit::App)>;
+
+pub(super) type OnThreadFn = Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>;
+
+pub(super) type OnOpenThreadFn = Rc<dyn Fn(String, ReplyTarget, &mut Window, &mut gpui_kit::App)>;
+
+pub(super) type OnRowHoverFn = Rc<dyn Fn(usize, bool, &mut Window, &mut gpui_kit::App)>;
+
+/// A tab's lines and user colours, converted for rendering.
+pub(super) struct ChatSnapshot {
+    version: u64,
+    pub(super) rows: Rc<Vec<LineRow>>,
+    pub(super) user_colors: Rc<std::collections::HashMap<String, String>>,
+}
+
+/// Called when the sender's name is clicked: inserts a mention of that login
+/// into the message box at the cursor, or starts a reply to the message when
+/// Shift is held.
+pub(super) type NameClickFn = Rc<dyn Fn(&str, ReplyTarget, bool, &mut Window, &mut gpui_kit::App)>;
+
+/// Called when an AutoMod "Allow"/"Deny"/"Ban" button is clicked: the held
+/// message's id and the action.
+pub(super) type AutoModActionFn = OnAutoModActionFn;
+
+impl App {
+    /// Records the hovered message row (from the row's hover listener).
+    fn set_row_hover(&mut self, tab: EntityId, ix: usize, hovered: bool, cx: &mut Context<Self>) {
+        let next = if hovered { Some((tab, ix)) } else { None };
+        if hovered {
+            if self.hovered_row != next {
+                self.hovered_row = next;
+                self.changed(cx);
+            }
+        } else if self.hovered_row == Some((tab, ix)) {
+            self.hovered_row = None;
+            self.changed(cx);
+        }
+    }
+
+    /// The render snapshot for `tab`, reusing the cached one when the tab has
+    /// not changed since it was built.
+    pub(super) fn snapshot_for(
+        &mut self,
+        tab: &Entity<ChatTab>,
+        cx: &mut Context<Self>,
+    ) -> Rc<ChatSnapshot> {
+        let version = tab.read(cx).version;
+        if let Some((id, snapshot)) = &self.snapshot
+            && *id == tab.entity_id()
+            && snapshot.version == version
+        {
+            return snapshot.clone();
+        }
+        let t = tab.read(cx);
+        let base = t.line_base;
+        let snapshot = Rc::new(ChatSnapshot {
+            version,
+            rows: Rc::new(
+                t.lines
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, line)| {
+                        let mut row = LineRow::from(line.clone());
+                        row.stream_ix = base + ix;
+                        row
+                    })
+                    .collect(),
+            ),
+            user_colors: t.user_colors.clone(),
+        });
+        self.snapshot = Some((tab.entity_id(), snapshot.clone()));
+        snapshot
+    }
+
+    /// Renders the chat view of `tab_entity` (the active tab's content).
+    pub fn render_chat_panel(
+        &mut self,
+        tab_entity: &Entity<ChatTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let authorized = self.config.tokens.is_some();
+        let tab_entity = tab_entity.clone();
+        let snapshot = self.snapshot_for(&tab_entity, cx);
+        let hovered_row = self
+            .hovered_row
+            .filter(|(id, _)| *id == tab_entity.entity_id())
+            .map(|(_, ix)| ix);
+        let autocomplete_visible = authorized
+            && self.message_input.focus_handle(cx).is_focused(window)
+            && self.nick_list.read(cx).delegate().visible_count(cx) > 0;
+        render_chat(
+            ChatRenderArgs {
+                tab: tab_entity,
+                snapshot,
+                hovered_row,
+                message_input: self.message_input.clone(),
+                nick_list: self.nick_list.clone(),
+                authorized,
+                uploads_in_flight: self.uploads.len(),
+                upload_error: self.upload_error.clone(),
+                auth_notice: self.auth_notice.clone(),
+                http: self.http.clone(),
+                input_bounds: self.input_bounds.clone(),
+                autocomplete_visible,
+            },
+            window,
+            cx,
+        )
+        .into_any_element()
+    }
+}
+
+/// Everything `render_chat` needs to draw the chat view.
+pub(super) struct ChatRenderArgs {
+    pub(super) tab: Entity<ChatTab>,
+    snapshot: Rc<ChatSnapshot>,
+    hovered_row: Option<usize>,
+    pub(super) message_input: Entity<TextareaState>,
+    pub(super) nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
+    pub(super) authorized: bool,
+    pub(super) uploads_in_flight: usize,
+    pub(super) upload_error: Option<String>,
+    pub(super) auth_notice: Option<AuthNotice>,
+    /// For retrying the recent messages from the status bar.
+    pub(super) http: Arc<dyn HttpClient>,
+    /// Bounds of the message box (measured each frame).
+    pub(super) input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Whether the autocomplete popup is showing for the message box.
+    pub(super) autocomplete_visible: bool,
+}
+
+/// Row-level callbacks handed to the message scroller and the popups.
+pub(super) struct ChatHandlers {
+    pub(super) on_reply: OnReplyFn,
+    pub(super) on_thread: OnThreadFn,
+    pub(super) on_copy_send: OnThreadFn,
+    pub(super) on_row_hover: OnRowHoverFn,
+    pub(super) on_mod_click: ModClickFn,
+    on_automod: AutoModActionFn,
+    pub(super) on_name_click: NameClickFn,
+}
+
+impl ChatHandlers {
+    pub(super) fn new(tab: Entity<ChatTab>, cx: &mut Context<App>) -> Self {
+        let tab_id = tab.entity_id();
+        let weak = cx.weak_entity();
+        let weak2 = cx.weak_entity();
+        let weak3 = cx.weak_entity();
+        let weak4 = cx.weak_entity();
+        let weak5 = cx.weak_entity();
+        let weak6 = cx.weak_entity();
+        let weak7 = cx.weak_entity();
+        Self {
+            on_reply: Rc::new(move |target, window, cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| this.start_reply(target, window, cx));
+                }
+            }),
+            on_thread: Rc::new(move |thread_id, _window, cx| {
+                if let Some(app) = weak2.upgrade() {
+                    app.update(cx, |this, cx| this.open_thread(thread_id, cx));
+                }
+            }),
+            on_copy_send: Rc::new(move |text, _window, cx| {
+                if let Some(app) = weak3.upgrade() {
+                    app.update(cx, |this, cx| this.copy_and_send(text, cx));
+                }
+            }),
+            on_row_hover: Rc::new(move |ix, hovered, _window, cx| {
+                if let Some(app) = weak4.upgrade() {
+                    app.update(cx, |this, cx| this.set_row_hover(tab_id, ix, hovered, cx));
+                }
+            }),
+            on_mod_click: Rc::new(move |target, position, window, cx| {
+                if let Some(app) = weak5.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.open_mod_popup(target, position, window, cx);
+                        if this.mod_popup.is_some() {
+                            // Focus the popup so Esc closes it.
+                            window.focus(&this.mod_popup_focus, cx);
+                        }
+                    });
+                }
+            }),
+            on_automod: Rc::new(move |msg_id, action, _window, cx| {
+                if let Some(app) = weak6.upgrade() {
+                    app.update(cx, |this, cx| this.automod_action(msg_id, action, cx));
+                }
+            }),
+            on_name_click: Rc::new(move |login, reply_target, shift, window, cx| {
+                if let Some(app) = weak7.upgrade() {
+                    app.update(cx, |this, cx| {
+                        if shift {
+                            this.start_reply(reply_target, window, cx);
+                        } else {
+                            this.insert_mention(login, window, cx);
+                        }
+                    });
+                }
+            }),
+        }
+    }
+}
+
+/// Colours derived from the theme for the chat rows and panels.
+#[derive(Clone, Copy)]
+pub(super) struct ChatRowStyles {
+    pub(super) alt_bg: Hsla,
+    pub(super) border: Hsla,
+    pub(super) link: Hsla,
+}
+
+impl ChatRowStyles {
+    pub(super) fn new(colors: gpui_kit::component::theme::ThemeColor) -> Self {
+        // Slightly lighter background for every other message row.
+        let mut alt_bg = colors.background;
+        alt_bg.l = (alt_bg.l + 0.04).min(1.0);
+        Self {
+            alt_bg,
+            border: colors.border,
+            link: colors.link,
+        }
+    }
+}
+
+fn render_chat(
+    args: ChatRenderArgs,
+    window: &mut Window,
+    cx: &mut Context<App>,
+) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    let reply_target = args.tab.read(cx).reply_target.clone();
+    let handlers = ChatHandlers::new(args.tab.clone(), cx);
+    let styles = ChatRowStyles::new(colors);
+
+    let status_rows = chat_status_rows(&args, cx);
+    let status_height = STATUS_ROW_HEIGHT * status_rows.len() as f32;
+    let status_bar = render_status_bar(status_rows, colors, cx);
+
+    v_flex()
+        .size_full()
+        .relative()
+        .child(
+            // The status bar floats over the end of the transcript, so that
+            // showing and hiding it does not move the messages.
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .child(render_message_list(
+                    &args,
+                    &handlers,
+                    styles,
+                    status_height,
+                    window,
+                    cx,
+                ))
+                .children(status_bar.map(|bar| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .occlude()
+                        .child(bar)
+                        // Painted after the transcript, so its emotes are
+                        // registered by now.
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                |bounds, (), _, _| crate::ui::chatline::cover_emotes(bounds),
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                })),
+        )
+        .child(render_composer(&args, reply_target, colors, window, cx))
+}
+
+/// The scrolling transcript of message rows.
+fn render_message_list(
+    args: &ChatRenderArgs,
+    handlers: &ChatHandlers,
+    styles: ChatRowStyles,
+    status_height: f32,
+    _window: &mut Window,
+    cx: &mut Context<App>,
+) -> impl IntoElement {
+    let settings = config::settings();
+    let scroller = args.tab.read(cx).scroller.clone();
+    let previews = crate::images::preview::layout_state();
+    if args.tab.read(cx).previews_seen != previews {
+        args.tab
+            .update(cx, |tab, cx| tab.remeasure_previews(previews, cx));
+    }
+    // The scrollbar shows itself on any change of scroll position, so it is
+    // only present while scrolled up: following new messages would flash it.
+    let scrolled_up = scroller.read(cx).is_scrolled_up();
+    let rows = args.snapshot.rows.clone();
+    let user_colors = args.snapshot.user_colors.clone();
+    let hovered_row = args.hovered_row;
+    // The font family is inherited from the window root (the theme's UI font,
+    // set from the font family setting); only the message text size is the
+    // chat-specific setting.
+    let list = div().flex_1();
+    list.text_size(px(settings.font_size)).child(
+        // The list's element id carries the theme revision: when theme
+        // colours change, a fresh id makes the list rebuild its rows
+        // instead of reusing the cached ones.
+        MessageScroller::new(
+            ElementId::Name(format!("chat-list-{}", crate::ui::theme::revision_id()).into()),
+            scroller,
+            {
+                let on_reply = handlers.on_reply.clone();
+                let on_thread = handlers.on_thread.clone();
+                let on_copy_send = handlers.on_copy_send.clone();
+                let on_row_hover = handlers.on_row_hover.clone();
+                let on_mod_click = handlers.on_mod_click.clone();
+                let on_name_click = handlers.on_name_click.clone();
+                let on_automod = handlers.on_automod.clone();
+                move |ix, _window, cx| {
+                    // Read the theme-revision entity so the list's row
+                    // cache re-renders this row when theme colours change.
+                    let _ = crate::ui::theme::revision(cx).read(cx);
+                    rows.get(ix)
+                        .map(|row| {
+                            // Key the row by its stable stream index, not the
+                            // list position: trimming the oldest lines shifts
+                            // every position by one, which would move the
+                            // hovered-row highlight and row ids to the wrong
+                            // message.
+                            let row_ix = row.stream_ix;
+                            render_line(
+                                row_ix,
+                                hovered_row == Some(row_ix),
+                                row,
+                                &user_colors,
+                                styles.alt_bg,
+                                styles.border,
+                                styles.link,
+                                &on_reply,
+                                &on_thread,
+                                &on_copy_send,
+                                &on_row_hover,
+                                &on_mod_click,
+                                &on_name_click,
+                                &on_automod,
+                                true,
+                                cx,
+                            )
+                        })
+                        .unwrap_or_else(|| div().into_any_element())
+                }
+            },
+        )
+        .scrollbar(scrolled_up)
+        // Keep the jump-to-latest button above the status bar.
+        .with_jump_button_style(StyleRefinement::default().mb(px(status_height)))
+        // Strip the scroller's row padding so the alternating background
+        // can span the full row width (padding is applied per line).
+        .with_row_style(
+            StyleRefinement::default()
+                .pt(px(0.0))
+                .pb(px(0.0))
+                .px(px(0.0)),
+        )
+        // No list inset above the first / below the last message (the
+        // scroller would otherwise pad them by 8px).
+        .with_list_style(StyleRefinement::default().pt(px(0.0)).pb(px(0.0))),
+    )
+}
+
+/// A line as a row shows it: the tab's line, shared rather than copied, and
+/// the row's place in its list.
+#[derive(Clone)]
+pub(super) struct LineRow {
+    line: Rc<chat::Line>,
+    /// Position of the line in its list, stable while older lines are trimmed
+    /// off the front (the chat transcript numbers from `ChatTab::line_base`):
+    /// the alternating row background's stripe, the hovered-row match and the
+    /// row's element ids all key off it, so a row keeps its background and its
+    /// hovered state as the list shifts under it.
+    pub(super) stream_ix: usize,
+}
+
+impl std::ops::Deref for LineRow {
+    type Target = chat::Line;
+
+    fn deref(&self) -> &chat::Line {
+        &self.line
+    }
+}
+
+impl From<Rc<chat::Line>> for LineRow {
+    fn from(line: Rc<chat::Line>) -> Self {
+        Self { line, stream_ix: 0 }
+    }
+}

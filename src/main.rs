@@ -12,6 +12,7 @@ mod net;
 mod pasta;
 mod platform;
 mod settings;
+mod sound;
 mod time;
 mod twitch;
 mod ui;

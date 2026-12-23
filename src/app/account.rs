@@ -1,0 +1,404 @@
+//! Signing in and out, keeping the access token fresh, and the account's emotes.
+
+use std::sync::Arc;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::v_flex;
+use gpui_kit::*;
+
+use super::App;
+use super::follows::FollowsState;
+use super::status_bar::AuthNotice;
+use crate::config::Config;
+use crate::twitch::oauth::{self, PendingAuth};
+
+/// Refreshes the saved access token when it is (nearly) expired, persisting
+/// the new tokens to the config file. Runs on a background thread (the Helix
+/// 401 refresher), so it goes through the config file rather than `Config` on
+/// the app. Returns the token to use now; `None` when signed out or the
+/// refresh failed.
+pub(super) fn refresh_saved_tokens() -> Option<String> {
+    let client_id = oauth::CLIENT_ID;
+    if client_id.is_empty() {
+        return None;
+    }
+    let tokens = Config::read_file().tokens?;
+    // `force_fresh` serializes with other refreshers, re-reads the saved
+    // refresh token under the lock, persists the new tokens and returns
+    // `None` on failure (so a 401 is not retried with the same token).
+    let fresh = oauth::force_fresh(client_id, tokens)?;
+    Some(fresh.access_token)
+}
+
+impl App {
+    /// Returns a Helix client authenticated with the saved tokens. A 401
+    /// refreshes the token (from the saved tokens, persisting the new ones to
+    /// the config file) and retries once, so actions taken after the access
+    /// token's ~1 hour lifetime still work. `None` when signed out.
+    pub(super) fn helix_authed(&mut self) -> Option<crate::twitch::Helix> {
+        let tokens = self.sync_tokens()?;
+        let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
+        Some(
+            crate::twitch::Helix::new(
+                oauth::CLIENT_ID,
+                tokens.access_token.clone(),
+                self.http.clone(),
+            )
+            .with_refresher(refresher),
+        )
+    }
+
+    /// Fetches the signed-in account's Twitch emotes (global + every emote
+    /// usable across all channels) into `self.account_emotes` and applies
+    /// them to every open tab. Nothing happens when signed out; an in-flight
+    /// fetch is invalidated when the account changes (sign-out / re-login /
+    /// another reload) by the generation counter.
+    pub(super) fn reload_account_emotes(&mut self, cx: &mut Context<Self>) {
+        self.account_emotes_gen = self.account_emotes_gen.wrapping_add(1);
+        let generation = self.account_emotes_gen;
+        let Some(helix) = self.helix_authed() else {
+            return;
+        };
+        cx.spawn(async move |weak, cx| {
+            let data = async {
+                let me = helix
+                    .current_user()
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
+                crate::chat::AccountEmotes::load(&helix, &me.id).await
+            }
+            .await;
+            let Ok(emotes) = data else {
+                return;
+            };
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        if this.account_emotes_gen != generation || this.config.tokens.is_none() {
+                            return;
+                        }
+                        *this.account_emotes.borrow_mut() = Some(Arc::new(emotes));
+                        this.apply_account_emotes_to_tabs(cx);
+                        this.changed(cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Drops the account's Twitch emotes (sign-out / auth failure) and
+    /// re-applies the empty store to every tab, so emotes from the previous
+    /// account stop rendering and completing.
+    fn clear_account_emotes(&mut self, cx: &mut Context<Self>) {
+        self.account_emotes_gen = self.account_emotes_gen.wrapping_add(1);
+        if self.account_emotes.borrow_mut().take().is_some() {
+            self.apply_account_emotes_to_tabs(cx);
+        }
+    }
+
+    /// Re-applies `self.account_emotes` to every open tab's registry.
+    fn apply_account_emotes_to_tabs(&mut self, cx: &mut Context<Self>) {
+        let account = self.account_emotes.borrow().clone();
+        for tab in self.tabs.clone() {
+            tab.update(cx, |tab, cx| {
+                tab.apply_account_emotes(account.as_deref(), cx)
+            });
+        }
+    }
+
+    /// The current tokens when they need a refresh before use.
+    pub(super) fn expired_tokens(&mut self) -> Option<oauth::Tokens> {
+        self.sync_tokens().filter(|t| t.expired())
+    }
+
+    /// Takes over tokens refreshed (and saved) on a background thread, unless
+    /// the user signed out in the meantime.
+    pub(super) fn adopt_tokens(&mut self, fresh: Option<&oauth::Tokens>) {
+        if let (Some(current), Some(fresh)) = (&self.config.tokens, fresh)
+            && current.access_token != fresh.access_token
+        {
+            self.config.tokens = Some(fresh.clone());
+            self.config.save();
+            crate::images::preview::set_helix_auth(
+                oauth::CLIENT_ID,
+                Some(fresh.access_token.as_str()),
+            );
+        }
+    }
+
+    /// Chat rejected the token: it is expired, revoked, or its scopes changed,
+    /// regardless of the saved expiry. Refreshes it and reconnects the tabs
+    /// with the new one. If Twitch refuses, the session can't be recovered:
+    /// the dead credentials are dropped and the user is asked to sign in again.
+    /// After any other failure (e.g. a network error) they are kept: the tabs
+    /// keep reconnecting, which leads back here.
+    pub(super) fn replace_rejected_tokens(&mut self, cx: &mut Context<Self>) {
+        if self.replacing_tokens {
+            return;
+        }
+        let Some(rejected) = self.sync_tokens() else {
+            return;
+        };
+        self.replacing_tokens = true;
+        cx.spawn(async move |weak, cx| {
+            let access_token = rejected.access_token.clone();
+            let result =
+                smol::unblock(move || oauth::replace_rejected(oauth::CLIENT_ID, &rejected)).await;
+            cx.update(|cx| {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                app.update(cx, |this, cx| {
+                    this.replacing_tokens = false;
+                    let Some(current) = &this.config.tokens else {
+                        return;
+                    };
+                    match result {
+                        Ok(fresh) => {
+                            this.adopt_tokens(Some(&fresh));
+                            this.auth_notice = None;
+                            this.reconnect_tabs(cx);
+                        }
+                        Err(oauth::TokenError::Rejected(_))
+                            if current.access_token == access_token =>
+                        {
+                            this.config.tokens = None;
+                            this.config.save();
+                            crate::images::preview::set_helix_auth(oauth::CLIENT_ID, None);
+                            this.auth_notice = Some(AuthNotice::SessionExpired);
+                            this.stop_eventsub(cx);
+                            this.clear_account_emotes(cx);
+                            this.reconnect_tabs(cx);
+                        }
+                        Err(_) => {}
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Picks up tokens refreshed on a background thread (a Helix 401 retry)
+    /// into the in-memory config, so later actions and the account menu see
+    /// the new access token instead of the stale one. Only a strictly newer
+    /// pair on disk wins, so an in-memory sign-out is not undone. Returns the
+    /// current tokens, or `None` when signed out.
+    pub(super) fn sync_tokens(&mut self) -> Option<crate::twitch::oauth::Tokens> {
+        let on_disk = Config::read_file().tokens;
+        let newer = Config::newer_tokens(self.config.tokens.as_ref(), on_disk.as_ref());
+        if newer.as_ref().map(|t| t.expires_at) > self.config.tokens.as_ref().map(|t| t.expires_at)
+        {
+            crate::images::preview::set_helix_auth(
+                oauth::CLIENT_ID,
+                newer.as_ref().map(|t| t.access_token.as_str()),
+            );
+            self.config.tokens = newer;
+        }
+        self.config.tokens.clone()
+    }
+
+    /// Signs the user out: forgets the tokens/login and reconnects the open
+    /// tabs without credentials (read-only).
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.config.tokens = None;
+        crate::images::preview::set_helix_auth(oauth::CLIENT_ID, None);
+        self.config.login = None;
+        self.config.display_name = None;
+        self.config.save();
+        self.auth_notice = None;
+        self.pending_auth = None;
+        self.follows = FollowsState {
+            generation: self.follows.generation + 1,
+            ..Default::default()
+        };
+        self.follows_popover_open = false;
+        self.stop_eventsub(cx);
+        self.clear_account_emotes(cx);
+        self.reconnect_tabs(cx);
+        self.changed(cx);
+    }
+
+    pub(super) fn start_auth(&mut self, cx: &mut Context<Self>) {
+        self.account_popover_open = false;
+        let pending = PendingAuth::new(oauth::CLIENT_ID.to_string());
+        let url = pending.authorize_url();
+        let state = pending.state.clone();
+        let verifier = pending.verifier.clone();
+        let client_id = pending.client_id.clone();
+        self.pending_auth = Some(pending);
+        self.auth_notice = Some(AuthNotice::Waiting);
+        cx.open_url(&url);
+
+        let http = self.http.clone();
+        cx.spawn(async move |weak, cx| {
+            let pending = PendingAuth {
+                state,
+                verifier,
+                client_id: client_id.clone(),
+            };
+            let result = smol::unblock(move || oauth::wait_for_code_and_exchange(&pending)).await;
+            let result = match result {
+                Ok(tokens) => {
+                    // Fetch the account login so the IRC connection can
+                    // authenticate as this user and send messages.
+                    let helix = crate::twitch::Helix::new(
+                        client_id.clone(),
+                        tokens.access_token.clone(),
+                        http.clone(),
+                    );
+                    let user = helix.current_user().await.ok().flatten();
+                    Ok((tokens, user))
+                }
+                Err(e) => Err(e),
+            };
+            cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        match result {
+                            Ok((tokens, user)) => {
+                                crate::images::preview::set_helix_auth(
+                                    oauth::CLIENT_ID,
+                                    Some(tokens.access_token.as_str()),
+                                );
+                                this.config.tokens = Some(tokens);
+                                if let Some(user) = user {
+                                    this.config.login = Some(user.login);
+                                    this.config.display_name = Some(user.display_name);
+                                }
+                                this.config.save();
+                                this.auth_notice = None;
+                                this.pending_auth = None;
+                                // Reconnect open tabs with the new credentials
+                                // so sending works without reopening them.
+                                // EventSub starts in parallel with IRC.
+                                this.start_eventsub(cx);
+                                // The signed-in account may differ from any
+                                // previous one: drop the old account's emotes
+                                // and load the new account's.
+                                this.clear_account_emotes(cx);
+                                this.reconnect_tabs(cx);
+                                this.reload_account_emotes(cx);
+                            }
+                            Err(e) => {
+                                // Nothing is listening for that browser tab any more.
+                                this.pending_auth = None;
+                                this.auth_notice = Some(AuthNotice::Failed(e.to_string()));
+                            }
+                        }
+                        this.changed(cx);
+                    });
+                }
+            });
+        })
+        .detach();
+        self.changed(cx);
+    }
+
+    /// The account popover (person icon in the tab bar): a sign-in button
+    /// when signed out; the login and a log-out button when signed in.
+    pub(super) fn render_account_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::popover::Popover;
+        let colors = cx.theme().colors;
+        let logged_in = self.config.tokens.is_some();
+        let login = self
+            .config
+            .display_name
+            .clone()
+            .or_else(|| self.config.login.clone())
+            .unwrap_or_default();
+        // A token obtained before scopes were added lacks them until signing
+        // in again (moderation needs the extra scopes).
+        let needs_reauth = self
+            .config
+            .tokens
+            .as_ref()
+            .is_some_and(|t| !oauth::has_required_scopes(&t.scopes));
+
+        let weak_open = cx.weak_entity();
+        let weak_sign_in = cx.weak_entity();
+        let weak_reauth = cx.weak_entity();
+        let weak_sign_out = cx.weak_entity();
+        Popover::new("account-popover")
+            .anchor(Anchor::TopRight)
+            .open(self.account_popover_open)
+            .on_open_change(move |open: &bool, _, cx| {
+                if let Some(app) = weak_open.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.account_popover_open = *open;
+                        this.changed(cx);
+                    });
+                }
+            })
+            .trigger(
+                Button::new("account")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::component::Icon::new(
+                        gpui_kit::assets::IconName::User,
+                    ))
+                    .tooltip("Account"),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .min_w(px(180.0))
+                    .when(!logged_in, |el| {
+                        el.child(Button::new("sign-in").primary().label("Sign in").on_click(
+                            move |_, _, cx| {
+                                if let Some(app) = weak_sign_in.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.account_popover_open = false;
+                                        this.start_auth(cx);
+                                    });
+                                }
+                            },
+                        ))
+                    })
+                    .when(logged_in, |el| {
+                        el.child(div().text_sm().child(if login.is_empty() {
+                            "Signed in".to_string()
+                        } else {
+                            format!("Signed in as {login}")
+                        }))
+                        .when(needs_reauth, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child("Sign in again to grant moderation permissions"),
+                            )
+                            .child(
+                                Button::new("reauth")
+                                    .xsmall()
+                                    .label("Re-authorize")
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(app) = weak_reauth.upgrade() {
+                                            app.update(cx, |this, cx| {
+                                                this.account_popover_open = false;
+                                                this.start_auth(cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new("sign-out").xsmall().label("Log out").on_click(
+                                move |_, _, cx| {
+                                    if let Some(app) = weak_sign_out.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.account_popover_open = false;
+                                            this.sign_out(cx);
+                                        });
+                                    }
+                                },
+                            ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+}

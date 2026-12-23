@@ -13,6 +13,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
+use crate::platform::window::TITLEBAR_HEIGHT;
+
 /// The share of the display's visible area the viewer may use at most.
 const MAX_DISPLAY_FRACTION: f32 = 0.9;
 /// The smallest content area (below the title bar) the window opens at.
@@ -84,7 +86,7 @@ pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
                     let on_top = crate::config::settings().always_on_top;
                     let _ = window.update(cx, |_, window, _| {
                         if on_top {
-                            crate::app::set_window_always_on_top(window, true);
+                            crate::platform::window::set_window_always_on_top(window, true);
                         }
                         window.activate_window();
                     });
@@ -94,9 +96,6 @@ pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
         .detach();
     });
 }
-
-/// Height of the custom title bar (matches the main and settings windows).
-const TITLEBAR_HEIGHT: f32 = 34.0;
 
 /// The window size for an image: `min(image size, max available space)`, the
 /// image size in pixels, fit within [`MAX_DISPLAY_FRACTION`] of the display's
@@ -483,9 +482,13 @@ impl Render for ImageViewer {
             // The empty space beside the buttons moves the window on
             // Windows (a control area under the caption buttons would win the
             // hit-test over them).
-            .child(crate::app::window_drag_area().flex_1().h_full())
+            .child(
+                crate::platform::window::window_drag_area()
+                    .flex_1()
+                    .h_full(),
+            )
             .child(self.toolbar(window, cx))
-            .child(crate::app::WindowCaptionButtons);
+            .child(crate::platform::window::WindowCaptionButtons);
         v_flex()
             .id("image-viewer")
             .track_focus(&self.focus)

@@ -151,11 +151,11 @@ fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
         (settings.shortcut_pin.as_str(), "pin"),
     ] {
         let action: Box<dyn Action> = match action_name {
-            "reply" => Box::new(crate::ReplyMentions),
-            "mentions" => Box::new(crate::ToggleMentions),
-            "open-stream" => Box::new(crate::OpenTabStream),
-            "pin" => Box::new(crate::TogglePin),
-            _ => Box::new(crate::ResyncEmotes),
+            "reply" => Box::new(crate::actions::ReplyMentions),
+            "mentions" => Box::new(crate::actions::ToggleMentions),
+            "open-stream" => Box::new(crate::actions::OpenTabStream),
+            "pin" => Box::new(crate::actions::TogglePin),
+            _ => Box::new(crate::actions::ResyncEmotes),
         };
         push(keys, action);
     }
@@ -180,7 +180,7 @@ fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
         for index in 1..=9 {
             push(
                 &format!("{prefix}-{index}"),
-                Box::new(crate::SelectTab { index }),
+                Box::new(crate::actions::SelectTab { index }),
             );
         }
     }
@@ -201,10 +201,13 @@ fn preset_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
             .ok()
             .map(std::rc::Rc::new);
         let actions: [(&str, Box<dyn Action>); 2] = [
-            (&settings.shortcut_next_preset, Box::new(crate::NextPreset)),
+            (
+                &settings.shortcut_next_preset,
+                Box::new(crate::actions::NextPreset),
+            ),
             (
                 &settings.shortcut_previous_preset,
-                Box::new(crate::PreviousPreset),
+                Box::new(crate::actions::PreviousPreset),
             ),
         ];
         for (keys, action) in actions {
@@ -373,7 +376,7 @@ impl Controls {
 
         let proxy_url = config::settings().proxy_url.clone();
         let proxy_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(crate::proxy::DEFAULT_URL));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::net::proxy::DEFAULT_URL));
         proxy_input.update(cx, |state, cx| {
             state.set_value(proxy_url, window, cx);
         });
@@ -456,7 +459,7 @@ impl SettingsWindow {
         let controls = Controls::new(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        crate::theme::register_view(cx);
+        crate::ui::theme::register_view(cx);
         Self {
             focus,
             section: Section::Appearance,
@@ -505,9 +508,9 @@ impl SettingsWindow {
         }
         if theme_before != theme_after || font_family_changed {
             let cx_app: &mut App = cx;
-            cx_app.defer(crate::theme::apply);
+            cx_app.defer(crate::ui::theme::apply);
         }
-        crate::proxy::apply(&config::settings());
+        crate::net::proxy::apply(&config::settings());
         // Re-render this window (controls are controlled: they show the
         // values read back from the settings) and the chat windows.
         cx.notify();
@@ -1000,7 +1003,7 @@ impl SettingsWindow {
                                 // Bring the picker back to the bundled
                                 // palette's colour (`cx.theme()` still holds
                                 // the override until `theme::apply` runs).
-                                if let Some(color) = crate::theme::default_slot_color(cx, slot)
+                                if let Some(color) = crate::ui::theme::default_slot_color(cx, slot)
                                     && let Some((_, _, picker)) = this
                                         .controls
                                         .theme_pickers
@@ -1045,7 +1048,7 @@ impl SettingsWindow {
         let colors = cx.theme().colors;
         let settings = config::settings();
 
-        let current_style = crate::emoji::Style::from_key(&settings.emoji_style);
+        let current_style = crate::emotes::emoji::Style::from_key(&settings.emoji_style);
         let weak = cx.weak_entity();
         let style = Button::new("emoji-style")
             .ghost()
@@ -1053,7 +1056,7 @@ impl SettingsWindow {
             .label(current_style.label())
             .dropdown_menu(move |menu, _window, _cx| {
                 let mut menu = menu;
-                for style in crate::emoji::Style::ALL {
+                for style in crate::emotes::emoji::Style::ALL {
                     let weak = weak.clone();
                     menu =
                         menu.item(PopupMenuItem::new(style.label()).on_click(move |_, _, cx| {
@@ -1075,8 +1078,8 @@ impl SettingsWindow {
             let weak = cx.weak_entity();
             // The neutral option (0) shows the base hand (yellow), the
             // others the same hand in each skin tone.
-            let glyph = crate::emoji::shortcode("wave")
-                .map(|e| crate::emoji::resolve_glyph(e, t))
+            let glyph = crate::emotes::emoji::shortcode("wave")
+                .map(|e| crate::emotes::emoji::resolve_glyph(e, t))
                 .unwrap_or_default();
             Button::new(ElementId::Name(format!("emoji-tone-{t}").into()))
                 .xsmall()
@@ -1138,8 +1141,8 @@ impl SettingsWindow {
     fn render_proxy(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let settings = config::settings();
-        let valid = crate::proxy::is_valid_base(&settings.proxy_url);
-        let is_default = settings.proxy_url.trim() == crate::proxy::DEFAULT_URL;
+        let valid = crate::net::proxy::is_valid_base(&settings.proxy_url);
+        let is_default = settings.proxy_url.trim() == crate::net::proxy::DEFAULT_URL;
         v_flex()
             .gap_4()
             .child(
@@ -1173,7 +1176,7 @@ impl SettingsWindow {
                                 .xsmall()
                                 .label("Reset")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    let value = crate::proxy::DEFAULT_URL.to_string();
+                                    let value = crate::net::proxy::DEFAULT_URL.to_string();
                                     this.controls.proxy_input.update(cx, |state, cx| {
                                         state.set_value(value.clone(), window, cx);
                                     });
@@ -1886,7 +1889,7 @@ impl Render for SettingsWindow {
 /// The current value of a theme colour slot on `colors` (for a picker's
 /// initial value when no override is set).
 fn theme_slot_color(c: gpui_kit::component::theme::ThemeColor, slot: &str) -> Hsla {
-    crate::theme::slot_color(c, slot).unwrap_or(c.background)
+    crate::ui::theme::slot_color(c, slot).unwrap_or(c.background)
 }
 
 #[cfg(test)]

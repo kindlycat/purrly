@@ -14,7 +14,7 @@ use gpui_kit::http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request, http,
 };
 
-use crate::image_cache::FetchError;
+use crate::images::cache::FetchError;
 
 /// Counts the finished lookups that can change what a message previews.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -387,12 +387,12 @@ async fn probe_image(http: &Arc<dyn HttpClient>, url: &str) -> Result<bool, Fetc
         .method(http::Method::GET)
         .uri(url)
         .follow_redirects(RedirectPolicy::FollowAll)
-        .extension(crate::http::HeadersOnly)
+        .extension(crate::net::http::HeadersOnly)
         .body(AsyncBody::empty())
         .map_err(|_| FetchError::Permanent)?;
     let resp = http.send(req).await.map_err(|_| FetchError::Transient)?;
     if !resp.status().is_success() {
-        return Err(crate::image_cache::status_error(resp.status()));
+        return Err(crate::images::cache::status_error(resp.status()));
     }
     let is_image = resp
         .headers()
@@ -483,14 +483,14 @@ async fn load_file(
     url: &str,
     max_bytes: usize,
 ) -> Result<ImageFile, FetchError> {
-    let path = crate::image_cache::preview_path(url);
+    let path = crate::images::cache::preview_path(url);
     let read = |path: &PathBuf| {
         let bytes = std::fs::read(path).map_err(|_| FetchError::Transient)?;
         if bytes.len() > max_bytes {
             return Err(FetchError::TooLarge(Some(bytes.len() as u64)));
         }
         let (width, height) =
-            crate::image_cache::image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
+            crate::images::cache::image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
         Ok(ImageFile {
             path: path.clone(),
             width,
@@ -498,17 +498,17 @@ async fn load_file(
         })
     };
     let cached = read(&path);
-    if !crate::image_cache::preview_is_stale(&path)
+    if !crate::images::cache::preview_is_stale(&path)
         && matches!(cached, Ok(_) | Err(FetchError::TooLarge(_)))
     {
         return cached;
     }
     let downloaded = async {
-        let bytes = crate::image_cache::download_image(http, url, max_bytes).await?;
+        let bytes = crate::images::cache::download_image(http, url, max_bytes).await?;
         let (width, height) =
-            crate::image_cache::image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
+            crate::images::cache::image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
         let path =
-            crate::image_cache::store_preview(url, &bytes).map_err(|_| FetchError::Transient)?;
+            crate::images::cache::store_preview(url, &bytes).map_err(|_| FetchError::Transient)?;
         Ok(ImageFile {
             path,
             width,

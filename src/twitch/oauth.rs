@@ -216,7 +216,7 @@ impl std::fmt::Display for TokenError {
 
 fn post_form(url: &str, body: String) -> Result<TokenResponse, TokenError> {
     let full = format!("https://id.twitch.tv{url}");
-    let (status, text) = crate::http::post_form(&full, body).map_err(TokenError::Failed)?;
+    let (status, text) = crate::net::http::post_form(&full, body).map_err(TokenError::Failed)?;
     parse_token_response(status, &text)
 }
 

@@ -28,7 +28,7 @@ const DOUBLE_CLICK_ZOOM: f32 = 2.0;
 /// display `origin` is on. The window opens at the image's pixel size, shrunk
 /// to fit the display and never smaller than [`MIN_CONTENT_SIZE`].
 pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
-    crate::image_cache::fetch_image_bytes(url, cx, move |bytes, cx| {
+    crate::images::cache::fetch_image_bytes(url, cx, move |bytes, cx| {
         // Only decodable images open; the format is detected from the bytes.
         let format = match image::guess_format(&bytes) {
             Ok(f) => f,
@@ -45,7 +45,7 @@ pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
         });
         let display = display.or_else(|| cx.primary_display());
         let image_size =
-            crate::image_cache::image_dimensions(&bytes).map(|(w, h)| (w as f32, h as f32));
+            crate::images::cache::image_dimensions(&bytes).map(|(w, h)| (w as f32, h as f32));
         let window_bounds = Bounds::centered(
             display.as_ref().map(|d| d.id()),
             viewer_window_size(image_size, display.as_deref()),

@@ -113,7 +113,7 @@ impl HttpClient for ReqwestClient {
             // body eagerly: bodies here are small (or empty for GETs).
             let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
                 .with_context(|| format!("invalid method {}", req.method()))?;
-            let url = crate::proxy::rewrite(&req.uri().to_string())
+            let url = crate::net::proxy::rewrite(&req.uri().to_string())
                 .unwrap_or_else(|| req.uri().to_string());
             let timeout = req
                 .extensions()

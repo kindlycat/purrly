@@ -7,8 +7,8 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
-use crate::irc::{ChatMessage, IrcClient, IrcEvent, ReplyInfo, UserNotice};
-use crate::oauth::Tokens;
+use crate::twitch::irc::{ChatMessage, IrcClient, IrcEvent, ReplyInfo, UserNotice};
+use crate::twitch::oauth::Tokens;
 use crate::twitch::{EmoteRegistry, Helix};
 
 /// One rendered chunk of a message: plain text or an inline emote image.
@@ -301,8 +301,8 @@ pub struct ChatTab {
     /// badge in the tab's top-right corner.
     pub live: bool,
     pub scroller: Entity<MessageScrollerState>,
-    /// [`crate::preview::layout_state`] the rows were last measured at.
-    pub previews_seen: crate::preview::LayoutState,
+    /// [`crate::images::preview::layout_state`] the rows were last measured at.
+    pub previews_seen: crate::images::preview::LayoutState,
     /// Bumped whenever `lines` or `user_colors` change, so views can cache
     /// their per-frame snapshots of them.
     pub version: u64,
@@ -465,7 +465,7 @@ impl ChatTab {
     /// unique-chat check does not drop it (see `irc::avoid_duplicate`).
     fn prepare_outgoing(&self, text: &str) -> String {
         let last = self.last_sent_message.as_deref().unwrap_or("");
-        crate::irc::avoid_duplicate(
+        crate::twitch::irc::avoid_duplicate(
             text,
             last,
             crate::config::settings().allow_duplicate_messages,
@@ -615,11 +615,11 @@ impl ChatTab {
     /// when known), and re-renders the transcript.
     pub fn apply_seventv_update(
         &mut self,
-        update: &crate::seventv::SetUpdate,
+        update: &crate::emotes::seventv::SetUpdate,
         cache_file: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        use crate::seventv::SetChange;
+        use crate::emotes::seventv::SetChange;
         let mut notices = Vec::new();
         for change in &update.changes {
             match change {
@@ -698,7 +698,7 @@ impl ChatTab {
         let mut added = 0usize;
         let mut merged_ids = existing;
         for raw in raw_lines {
-            match crate::irc::handle_line(raw) {
+            match crate::twitch::irc::handle_line(raw) {
                 Some(IrcEvent::Message(msg)) => {
                     if !msg.id.is_empty()
                         && (merged_ids.contains(&msg.id) || self.announcement_ids.contains(&msg.id))
@@ -788,7 +788,7 @@ impl ChatTab {
     /// scrolling up to a row that has gained a preview since would jump.
     pub fn remeasure_previews(
         &mut self,
-        state: crate::preview::LayoutState,
+        state: crate::images::preview::LayoutState,
         cx: &mut Context<Self>,
     ) {
         self.previews_seen = state;
@@ -985,7 +985,7 @@ impl ChatTab {
     /// it arrives) is skipped, and a duplicate event is ignored.
     pub fn push_announcement(
         &mut self,
-        ann: &crate::eventsub::ChatAnnouncement,
+        ann: &crate::twitch::eventsub::ChatAnnouncement,
         cx: &mut Context<Self>,
     ) {
         if self.announcement_seen(&ann.message_id) {
@@ -1021,7 +1021,7 @@ impl ChatTab {
 
     /// The line for an announcement received over IRC, live or from the recent
     /// messages; `None` when it is already shown.
-    fn irc_announcement_line(&mut self, a: &crate::irc::Announcement) -> Option<Line> {
+    fn irc_announcement_line(&mut self, a: &crate::twitch::irc::Announcement) -> Option<Line> {
         if self.announcement_seen(&a.id) {
             return None;
         }
@@ -1076,7 +1076,11 @@ impl ChatTab {
 
     /// Adds a line for a message AutoMod held for review: shown in chat with
     /// Allow/Deny buttons. A repeated hold for the same message is ignored.
-    pub fn push_automod(&mut self, hold: &crate::eventsub::AutoModHold, cx: &mut Context<Self>) {
+    pub fn push_automod(
+        &mut self,
+        hold: &crate::twitch::eventsub::AutoModHold,
+        cx: &mut Context<Self>,
+    ) {
         if self.lines.iter().any(|l| {
             l.automod
                 .as_ref()
@@ -1255,7 +1259,7 @@ impl ChatTab {
             // retry failures.
             let mut delays = RECENT_RETRY_DELAYS_SECS.iter();
             let lines = loop {
-                match crate::recent::fetch(&http, &channel, newest).await {
+                match crate::twitch::recent::fetch(&http, &channel, newest).await {
                     Ok(lines) => break Some(lines),
                     Err(err) => {
                         eprintln!("recent messages #{channel}: {err:#}");
@@ -1273,8 +1277,8 @@ impl ChatTab {
                         match lines {
                             Some(lines) => {
                                 tab.recent = RecentFetch::Idle;
-                                tab.recent_newest =
-                                    crate::recent::newest_time(&lines).max(tab.recent_newest);
+                                tab.recent_newest = crate::twitch::recent::newest_time(&lines)
+                                    .max(tab.recent_newest);
                                 tab.merge_recent(&lines, cx);
                             }
                             None => tab.recent = RecentFetch::Failed,
@@ -1340,7 +1344,7 @@ fn split_text_emotes(text: &str, registry: &EmoteRegistry, out: &mut Vec<Fragmen
                     registry.zero_width.contains(token) && strip_space_before_emote(out);
                 out.push(Fragment::Emote {
                     name: token.to_string(),
-                    url: crate::image_cache::animated_url(&emote.images.url_2x).into_owned(),
+                    url: crate::images::cache::animated_url(&emote.images.url_2x).into_owned(),
                     width,
                     height,
                     zero_width,
@@ -1395,7 +1399,7 @@ fn split_text_emotes(text: &str, registry: &EmoteRegistry, out: &mut Vec<Fragmen
 fn has_shortcode(token: &str) -> bool {
     token
         .match_indices(':')
-        .any(|(i, _)| crate::emoji::shortcode_at(&token[i..]).is_some())
+        .any(|(i, _)| crate::emotes::emoji::shortcode_at(&token[i..]).is_some())
 }
 
 /// Splits `token` into plain text and emoji fragments, replacing known
@@ -1405,7 +1409,7 @@ fn split_shortcodes(token: &str, plain: &mut String, out: &mut Vec<Fragment>) {
     while let Some(i) = rest.find(':') {
         plain.push_str(&rest[..i]);
         rest = &rest[i..];
-        if let Some((len, emoji)) = crate::emoji::shortcode_at(rest) {
+        if let Some((len, emoji)) = crate::emotes::emoji::shortcode_at(rest) {
             if !plain.is_empty() {
                 out.push(Fragment::Text(std::mem::take(plain)));
             }
@@ -1426,7 +1430,7 @@ fn split_shortcodes(token: &str, plain: &mut String, out: &mut Vec<Fragment>) {
 fn has_raw_emoji(token: &str) -> bool {
     let mut rest = token;
     while let Some(c) = rest.chars().next() {
-        if crate::emoji::parse_raw(rest).is_some() {
+        if crate::emotes::emoji::parse_raw(rest).is_some() {
             return true;
         }
         rest = &rest[c.len_utf8()..];
@@ -1439,7 +1443,7 @@ fn has_raw_emoji(token: &str) -> bool {
 fn split_raw_emoji(token: &str, plain: &mut String, out: &mut Vec<Fragment>) {
     let mut rest = token;
     while !rest.is_empty() {
-        if let Some((emoji, tone, len)) = crate::emoji::parse_raw(rest) {
+        if let Some((emoji, tone, len)) = crate::emotes::emoji::parse_raw(rest) {
             if !plain.is_empty() {
                 out.push(Fragment::Text(std::mem::take(plain)));
             }
@@ -1606,7 +1610,7 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
         let (name, url, source, scope) = match registry.by_id.get(&id) {
             Some(emote) => (
                 emote.name.clone(),
-                crate::image_cache::animated_url(&emote.images.url_2x).into_owned(),
+                crate::images::cache::animated_url(&emote.images.url_2x).into_owned(),
                 registry
                     .source_of(&emote.name)
                     .unwrap_or(crate::emotes::EmoteSource::Twitch),
@@ -2261,12 +2265,12 @@ pub fn start(
                 // Global and channel-scoped third-party fetches all run
                 // concurrently; fresh cache hits return at once.
                 let (ch_ffz, ch_bttv, ch_seven, g_ffz, g_bttv, g_seven) = futures::join!(
-                    crate::ffz::channel_emotes(&http, &broadcaster_id),
-                    crate::bttv::channel_emotes(&http, &broadcaster_id),
-                    crate::seventv::channel_emotes(&http, &broadcaster_id),
-                    crate::ffz::global_emotes(&http),
-                    crate::bttv::global_emotes(&http),
-                    crate::seventv::global_emotes(&http),
+                    crate::emotes::ffz::channel_emotes(&http, &broadcaster_id),
+                    crate::emotes::bttv::channel_emotes(&http, &broadcaster_id),
+                    crate::emotes::seventv::channel_emotes(&http, &broadcaster_id),
+                    crate::emotes::ffz::global_emotes(&http),
+                    crate::emotes::bttv::global_emotes(&http),
+                    crate::emotes::seventv::global_emotes(&http),
                 );
                 let mut sets = (
                     g_ffz.unwrap_or_default(),
@@ -2281,8 +2285,8 @@ pub fn start(
                 // the global set and this channel's set.
                 // set id -> emote-set cache file (for persisting live updates)
                 let (global_id, channel_id) = futures::join!(
-                    crate::seventv::global_set_id(&http),
-                    crate::seventv::channel_set_id(&http, &broadcaster_id),
+                    crate::emotes::seventv::global_set_id(&http),
+                    crate::emotes::seventv::channel_set_id(&http, &broadcaster_id),
                 );
                 let mut seven_sets: Vec<(String, String)> = Vec::new();
                 if let Ok(id) = global_id {
@@ -2334,14 +2338,15 @@ pub fn start(
                             if !seven_sets.is_empty() && tab.seventv_task.is_none() {
                                 let set_ids: Vec<String> =
                                     seven_sets.iter().map(|(id, _)| id.clone()).collect();
-                                let updates = crate::seventv::connect_events(set_ids);
+                                let updates = crate::emotes::seventv::connect_events(set_ids);
                                 tab.seventv_task = Some(cx.spawn(async move |weak, cx| {
                                     while let Ok(update) = updates.recv().await {
-                                        let cache_file = crate::seventv::cache_file_for_set(
-                                            &seven_sets,
-                                            &update.set_id,
-                                        )
-                                        .map(str::to_string);
+                                        let cache_file =
+                                            crate::emotes::seventv::cache_file_for_set(
+                                                &seven_sets,
+                                                &update.set_id,
+                                            )
+                                            .map(str::to_string);
                                         cx.update(|cx| {
                                             if let Some(tab) = weak.upgrade() {
                                                 tab.update(cx, |tab, cx| {
@@ -2494,15 +2499,15 @@ mod tests {
     }
 
     fn text_of(text: &str) -> String {
-        crate::emoji::ensure_test_catalogue();
+        crate::emotes::emoji::ensure_test_catalogue();
         let mut out = Vec::new();
         split_text_emotes(text, &EmoteRegistry::default(), &mut out);
         out.into_iter()
             .map(|f| match f {
                 Fragment::Text(t) => t,
                 Fragment::Emoji { code, tone } => {
-                    let emoji = crate::emoji::by_code(code).unwrap();
-                    crate::emoji::resolve_glyph(emoji, tone)
+                    let emoji = crate::emotes::emoji::by_code(code).unwrap();
+                    crate::emotes::emoji::resolve_glyph(emoji, tone)
                 }
                 _ => String::new(),
             })
@@ -2734,8 +2739,8 @@ mod tests {
             let raw = format!(
                 "@msg-id={msg_id};login=bob;msg-param-community-gift-id={batch};msg-param-recipient-user-name={to};system-msg=gift :tmi.twitch.tv USERNOTICE #chan"
             );
-            match crate::irc::handle_line(&raw) {
-                Some(crate::irc::IrcEvent::UserNotice(notice)) => notice,
+            match crate::twitch::irc::handle_line(&raw) {
+                Some(crate::twitch::irc::IrcEvent::UserNotice(notice)) => notice,
                 other => panic!("unexpected: {other:?}"),
             }
         };

@@ -198,9 +198,10 @@ where
         && let Some(emoji) = name
             .strip_prefix(':')
             .and_then(|n| n.strip_suffix(':'))
-            .and_then(crate::emoji::shortcode)
+            .and_then(crate::emotes::emoji::shortcode)
     {
-        let glyph = crate::emoji::resolve_glyph(emoji, crate::config::settings().emoji_tone);
+        let glyph =
+            crate::emotes::emoji::resolve_glyph(emoji, crate::config::settings().emoji_tone);
         input.update(cx, |input, cx| {
             input.input_set_selected_range(range, cx);
             input.input_replace(format!("{glyph} ").into(), window, cx);
@@ -620,11 +621,13 @@ where
                 } else if let Some(emoji) = name
                     .strip_prefix(':')
                     .and_then(|n| n.strip_suffix(':'))
-                    .and_then(crate::emoji::shortcode)
+                    .and_then(crate::emotes::emoji::shortcode)
                 {
                     // Native emoji style: show the glyph in the row.
-                    let glyph =
-                        crate::emoji::resolve_glyph(emoji, crate::config::settings().emoji_tone);
+                    let glyph = crate::emotes::emoji::resolve_glyph(
+                        emoji,
+                        crate::config::settings().emoji_tone,
+                    );
                     row = row.child(div().text_lg().child(glyph));
                 }
                 Some(ListItem::new(ix.row).rounded(px(6.)).child(row.child(name)))
@@ -725,7 +728,7 @@ fn emoji_matches(prefix: &str) -> Vec<String> {
     if prefix.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<(String, &'static crate::emoji::Emoji)> = crate::emoji::all()
+    let mut out: Vec<(String, &'static crate::emotes::emoji::Emoji)> = crate::emotes::emoji::all()
         .iter()
         .filter_map(|e| {
             let name = e.names.iter().find(|n| n.starts_with(&prefix))?;

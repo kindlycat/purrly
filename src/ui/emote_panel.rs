@@ -71,7 +71,7 @@ pub struct PanelItem {
     pub section: String,
     /// The hover tooltip: the emote's name and source, or an emoji's
     /// shortcode and category.
-    pub tooltip: Option<crate::emote_tip::EmoteTip>,
+    pub tooltip: Option<crate::ui::emote_tip::EmoteTip>,
 }
 
 impl PanelItem {
@@ -135,8 +135,8 @@ impl Element for PanelImage {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let data = match crate::image_cache::in_panel(|| {
-            crate::image_cache::use_padded(&self.resource, window, cx)
+        let data = match crate::images::cache::in_panel(|| {
+            crate::images::cache::use_padded(&self.resource, window, cx)
         }) {
             Some(data) => data,
             None => {
@@ -159,8 +159,8 @@ impl Element for PanelImage {
             (0, None)
         } else {
             let now = std::time::Instant::now();
-            let elapsed = now.duration_since(crate::chatline::animation_epoch());
-            crate::chatline::animation_frame(&data, elapsed)
+            let elapsed = now.duration_since(crate::ui::chatline::animation_epoch());
+            crate::ui::chatline::animation_frame(&data, elapsed)
         };
         PanelImagePrepaint {
             data: Some(data),
@@ -182,7 +182,7 @@ impl Element for PanelImage {
         let Some(data) = prepaint.data.clone() else {
             return;
         };
-        let image_bounds = crate::image_cache::padded_bounds(bounds, data.size(prepaint.frame));
+        let image_bounds = crate::images::cache::padded_bounds(bounds, data.size(prepaint.frame));
         let _ = window.paint_image(
             image_bounds,
             image_bounds,
@@ -192,7 +192,7 @@ impl Element for PanelImage {
             false,
         );
         if let Some(until) = prepaint.until {
-            crate::chatline::schedule_animation_notify(
+            crate::ui::chatline::schedule_animation_notify(
                 std::time::Instant::now() + until,
                 window.current_view(),
                 cx,
@@ -371,15 +371,19 @@ fn visible_rows_at(rows: &[GridRow], offset: f32, viewport_h: f32, laid_out: boo
 /// An emoji entry as a grid item: `name` is the glyph (shown natively and
 /// searched by its shortcodes), `image` the selected set's URL (None for the
 /// native style), and `text` the glyph inserted when picked.
-pub fn emoji_item(e: &crate::emoji::Emoji, tone: u8, style: crate::emoji::Style) -> PanelItem {
-    let glyph = crate::emoji::resolve_glyph(e, tone);
+pub fn emoji_item(
+    e: &crate::emotes::emoji::Emoji,
+    tone: u8,
+    style: crate::emotes::emoji::Style,
+) -> PanelItem {
+    let glyph = crate::emotes::emoji::resolve_glyph(e, tone);
     PanelItem {
         name: glyph.clone(),
-        image: crate::emoji::variant_image_url(e, tone, style),
+        image: crate::emotes::emoji::variant_image_url(e, tone, style),
         text: glyph,
-        search: crate::emoji::search_text(e).to_lowercase(),
+        search: crate::emotes::emoji::search_text(e).to_lowercase(),
         section: String::new(),
-        tooltip: Some(crate::emote_tip::EmoteTip::emoji(e, tone, style)),
+        tooltip: Some(crate::ui::emote_tip::EmoteTip::emoji(e, tone, style)),
     }
 }
 
@@ -391,19 +395,19 @@ pub fn emoji_item(e: &crate::emoji::Emoji, tone: u8, style: crate::emoji::Style)
 /// include the scroll container's offset.
 struct PanelTooltip {
     id: ElementId,
-    tip: crate::emote_tip::EmoteTip,
+    tip: crate::ui::emote_tip::EmoteTip,
 }
 
 /// Per-cell retained state: the target this cell last reported to the shared
 /// hover state, so it only clears its own tooltip.
 #[derive(Default)]
 struct PanelTooltipState {
-    reported: std::rc::Rc<std::cell::RefCell<Option<crate::emote_tip::TipTarget>>>,
+    reported: std::rc::Rc<std::cell::RefCell<Option<crate::ui::emote_tip::TipTarget>>>,
 }
 
 struct PanelTooltipPrepaint {
-    target: crate::emote_tip::TipTarget,
-    reported: std::rc::Rc<std::cell::RefCell<Option<crate::emote_tip::TipTarget>>>,
+    target: crate::ui::emote_tip::TipTarget,
+    reported: std::rc::Rc<std::cell::RefCell<Option<crate::ui::emote_tip::TipTarget>>>,
 }
 
 impl Element for PanelTooltip {
@@ -452,7 +456,7 @@ impl Element for PanelTooltip {
         _cx: &mut App,
     ) -> Self::PrepaintState {
         PanelTooltipPrepaint {
-            target: crate::emote_tip::TipTarget {
+            target: crate::ui::emote_tip::TipTarget {
                 bounds,
                 tip: self.tip.clone(),
             },
@@ -470,7 +474,7 @@ impl Element for PanelTooltip {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        crate::emote_tip::track_hover(
+        crate::ui::emote_tip::track_hover(
             std::rc::Rc::new(vec![prepaint.target.clone()]),
             None,
             prepaint.reported.clone(),
@@ -533,8 +537,8 @@ pub fn render_panel(
                     let on_tone = on_tone.cloned();
                     // The neutral option (0) shows the base hand (yellow),
                     // the others the same hand in each skin tone.
-                    let glyph = crate::emoji::shortcode("wave")
-                        .map(|e| crate::emoji::resolve_glyph(e, tone))
+                    let glyph = crate::emotes::emoji::shortcode("wave")
+                        .map(|e| crate::emotes::emoji::resolve_glyph(e, tone))
                         .unwrap_or_default();
                     let selected = tone == current;
                     div()
@@ -591,7 +595,7 @@ pub fn render_panel(
                         .into_any_element()
                 };
                 let source =
-                    crate::image_cache::in_panel(|| crate::image_cache::image_source(url, cx));
+                    crate::images::cache::in_panel(|| crate::images::cache::image_source(url, cx));
                 match source {
                     gpui_kit::ImageSource::Resource(resource)
                         if matches!(

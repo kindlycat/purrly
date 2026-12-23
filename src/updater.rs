@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::http::{client, runtime};
+use crate::net::http::{client, runtime};
 
 const RELEASES_URL: &str = "https://api.github.com/repos/kindlycat/purrly/releases";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");

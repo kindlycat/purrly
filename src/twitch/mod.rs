@@ -1,6 +1,11 @@
 //! Twitch Helix API client (users, chat settings, emotes, badges) plus the
 //! emote/badge lookup tables used by the chat renderer.
 
+pub mod eventsub;
+pub mod irc;
+pub mod oauth;
+pub mod recent;
+
 use std::collections::HashMap;
 
 use std::sync::Arc;
@@ -130,9 +135,9 @@ impl EmoteRegistry {
             // Twitch does not send emote dimensions; take the aspect ratio
             // from the cached image when it is on disk (third-party sets
             // carry their own, see `insert_third_party`).
-            let e_url = crate::image_cache::animated_url(&e.images.url_2x);
+            let e_url = crate::images::cache::animated_url(&e.images.url_2x);
             if !self.dims.contains_key(&e.name)
-                && let Some(dims) = crate::image_cache::image_dims(&e_url)
+                && let Some(dims) = crate::images::cache::image_dims(&e_url)
             {
                 self.dims.insert(e.name.clone(), dims);
             }
@@ -151,8 +156,8 @@ impl EmoteRegistry {
         if let Some(dims) = self.dims.get(name) {
             return Some(*dims);
         }
-        let url = crate::image_cache::animated_url(&self.by_name.get(name)?.images.url_2x);
-        crate::image_cache::image_dims(&url)
+        let url = crate::images::cache::animated_url(&self.by_name.get(name)?.images.url_2x);
+        crate::images::cache::image_dims(&url)
     }
 
     /// Inserts third-party (7TV / BTTV / FFZ) emotes, keeping their source
@@ -424,9 +429,9 @@ impl Helix {
     ) -> Result<()> {
         let url = format!(
             "{API}/moderation/chat?broadcaster_id={}&moderator_id={}&message_id={}",
-            crate::oauth::urlencode(broadcaster_id),
-            crate::oauth::urlencode(moderator_id),
-            crate::oauth::urlencode(message_id),
+            crate::twitch::oauth::urlencode(broadcaster_id),
+            crate::twitch::oauth::urlencode(moderator_id),
+            crate::twitch::oauth::urlencode(message_id),
         );
         self.send_authorized(http::Method::DELETE, &url, None).await
     }
@@ -443,8 +448,8 @@ impl Helix {
     ) -> Result<()> {
         let url = format!(
             "{API}/moderation/bans?broadcaster_id={}&moderator_id={}",
-            crate::oauth::urlencode(broadcaster_id),
-            crate::oauth::urlencode(moderator_id),
+            crate::twitch::oauth::urlencode(broadcaster_id),
+            crate::twitch::oauth::urlencode(moderator_id),
         );
         let mut data = serde_json::Map::new();
         data.insert("user_id".into(), serde_json::json!(user_id));
@@ -468,9 +473,9 @@ impl Helix {
     ) -> Result<()> {
         let url = format!(
             "{API}/moderation/bans?broadcaster_id={}&moderator_id={}&user_id={}",
-            crate::oauth::urlencode(broadcaster_id),
-            crate::oauth::urlencode(moderator_id),
-            crate::oauth::urlencode(user_id),
+            crate::twitch::oauth::urlencode(broadcaster_id),
+            crate::twitch::oauth::urlencode(moderator_id),
+            crate::twitch::oauth::urlencode(user_id),
         );
         self.send_authorized(http::Method::DELETE, &url, None).await
     }
@@ -504,7 +509,7 @@ impl Helix {
         for _ in 0..20 {
             let mut url = format!("{API}/eventsub/subscriptions");
             if let Some(c) = &cursor {
-                url.push_str(&format!("?after={}", crate::oauth::urlencode(c)));
+                url.push_str(&format!("?after={}", crate::twitch::oauth::urlencode(c)));
             }
             let data: serde_json::Value = self.get_json(&url).await?;
             if let Some(arr) = data["data"].as_array() {
@@ -522,7 +527,7 @@ impl Helix {
     pub async fn delete_eventsub_subscription(&self, id: &str) -> Result<()> {
         let url = format!(
             "{API}/eventsub/subscriptions?id={}",
-            crate::oauth::urlencode(id)
+            crate::twitch::oauth::urlencode(id)
         );
         self.send_authorized(http::Method::DELETE, &url, None).await
     }
@@ -560,7 +565,7 @@ impl Helix {
         for chunk in logins.chunks(100) {
             let q = chunk
                 .iter()
-                .map(|l| format!("user_login={}", crate::oauth::urlencode(l)))
+                .map(|l| format!("user_login={}", crate::twitch::oauth::urlencode(l)))
                 .collect::<Vec<_>>()
                 .join("&");
             let url = format!("{API}/streams?{q}");
@@ -579,10 +584,13 @@ impl Helix {
     ) -> Result<FollowedStreamsPage> {
         let mut url = format!(
             "{API}/streams/followed?user_id={}&first=100",
-            crate::oauth::urlencode(user_id)
+            crate::twitch::oauth::urlencode(user_id)
         );
         if let Some(cursor) = after {
-            url.push_str(&format!("&after={}", crate::oauth::urlencode(cursor)));
+            url.push_str(&format!(
+                "&after={}",
+                crate::twitch::oauth::urlencode(cursor)
+            ));
         }
         let data: PagedData<Vec<FollowedStream>> = self.get_json(&url).await?;
         Ok(FollowedStreamsPage {
@@ -592,7 +600,10 @@ impl Helix {
     }
 
     pub async fn user_by_login(&self, login: &str) -> Result<Option<User>> {
-        let url = format!("{API}/users?login={}", crate::oauth::urlencode(login));
+        let url = format!(
+            "{API}/users?login={}",
+            crate::twitch::oauth::urlencode(login)
+        );
         let data: Data<Vec<User>> = self.get_json(&url).await?;
         Ok(data.data.into_iter().next())
     }
@@ -610,7 +621,7 @@ impl Helix {
         for chunk in ids.chunks(100) {
             let q = chunk
                 .iter()
-                .map(|id| format!("id={}", crate::oauth::urlencode(id)))
+                .map(|id| format!("id={}", crate::twitch::oauth::urlencode(id)))
                 .collect::<Vec<_>>()
                 .join("&");
             let url = format!("{API}/users?{q}");
@@ -624,7 +635,7 @@ impl Helix {
 
     /// Metadata for one clip, by its slug (id).
     pub async fn clip(&self, slug: &str) -> Result<Option<Clip>> {
-        let url = format!("{API}/clips?id={}", crate::oauth::urlencode(slug));
+        let url = format!("{API}/clips?id={}", crate::twitch::oauth::urlencode(slug));
         let data: Data<Vec<Clip>> = self.get_json(&url).await?;
         Ok(data.data.into_iter().next())
     }
@@ -635,7 +646,7 @@ impl Helix {
         struct Game {
             name: String,
         }
-        let url = format!("{API}/games?id={}", crate::oauth::urlencode(id));
+        let url = format!("{API}/games?id={}", crate::twitch::oauth::urlencode(id));
         let data: Data<Vec<Game>> = self.get_json(&url).await?;
         Ok(data.data.into_iter().next().map(|g| g.name))
     }
@@ -687,13 +698,16 @@ impl Helix {
         for _ in 0..50 {
             let mut url = format!(
                 "{API}/chat/emotes/user?user_id={}",
-                crate::oauth::urlencode(user_id)
+                crate::twitch::oauth::urlencode(user_id)
             );
             if let Some(bc) = broadcaster_id {
-                url.push_str(&format!("&broadcaster_id={}", crate::oauth::urlencode(bc)));
+                url.push_str(&format!(
+                    "&broadcaster_id={}",
+                    crate::twitch::oauth::urlencode(bc)
+                ));
             }
             if let Some(c) = &cursor {
-                url.push_str(&format!("&after={}", crate::oauth::urlencode(c)));
+                url.push_str(&format!("&after={}", crate::twitch::oauth::urlencode(c)));
             }
             let page: Page = self.get_json(&url).await?;
             for e in page.data {

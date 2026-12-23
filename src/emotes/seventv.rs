@@ -195,7 +195,7 @@ pub fn connect_events(set_ids: Vec<String>) -> async_channel::Receiver<SetUpdate
                     if tx.is_closed() {
                         return;
                     }
-                    if started.elapsed() >= crate::eventsub::STABLE_SESSION {
+                    if started.elapsed() >= crate::twitch::eventsub::STABLE_SESSION {
                         backoff_ms = 1000;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
@@ -221,7 +221,7 @@ fn events_session(
     tx: &async_channel::Sender<SetUpdate>,
 ) -> SessionOutcome {
     use tungstenite::Message;
-    let url = crate::proxy::ws_rewrite(EVENTS_URL).unwrap_or_else(|| EVENTS_URL.to_string());
+    let url = crate::net::proxy::ws_rewrite(EVENTS_URL).unwrap_or_else(|| EVENTS_URL.to_string());
     let (mut ws, _resp) = match tungstenite::connect(&url) {
         Ok(c) => c,
         Err(_) => return SessionOutcome::Lost,

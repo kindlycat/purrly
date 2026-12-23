@@ -16,7 +16,7 @@ pub fn apply(cx: &mut App) {
     static LOADED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     LOADED.get_or_init(|| {
         let _ = ThemeRegistry::global_mut(cx)
-            .load_themes_from_str(include_str!("../themes/catppuccin.json"));
+            .load_themes_from_str(include_str!("../../themes/catppuccin.json"));
     });
     let frappe = ThemeRegistry::global(cx)
         .themes()

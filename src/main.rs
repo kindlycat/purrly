@@ -1,132 +1,39 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
 mod app;
-mod autocomplete;
-mod bttv;
+mod assets;
 mod chat;
-mod chatline;
 mod command;
 mod config;
-mod emoji;
-mod emote_panel;
-mod emote_tip;
 mod emotes;
-mod eventsub;
-mod ffz;
-mod http;
-mod image_cache;
-mod image_viewer;
-mod irc;
-mod oauth;
+mod images;
+mod net;
 mod pasta;
-mod preview;
-mod proxy;
-mod recent;
+mod platform;
 mod settings;
-mod seventv;
-mod theme;
 mod time;
 mod twitch;
+mod ui;
 mod updater;
-mod upload;
-mod window_place;
 
 use gpui_kit::*;
 
-actions!(
-    purrly,
-    [
-        Quit,
-        Cut,
-        Copy,
-        Paste,
-        SelectAll,
-        ResyncEmotes,
-        IgnoreTab,
-        ReplyMentions,
-        ToggleMentions,
-        TogglePin,
-        NextPreset,
-        PreviousPreset
-    ]
-);
-
-/// Switch to the tab at `index` (1-based, Cmd+1..9).
-#[derive(Clone, PartialEq, Eq, gpui_kit::Action)]
-#[action(namespace = purrly, no_json)]
-pub struct SelectTab {
-    pub index: usize,
-}
-
-/// Open the active tab's stream in the browser (Cmd+O).
-#[derive(Clone, PartialEq, Eq, gpui_kit::Action)]
-#[action(namespace = purrly, no_json)]
-pub struct OpenTabStream;
-
-// The default component icon bundle plus the extra icons the message-row
-// and image viewer buttons and the preview note use.
-gpui_kit::assets::icon_assets!(
-    ExtraIcons,
-    [
-        CornerUpLeft,
-        ImageOff,
-        ZoomIn,
-        ZoomOut,
-        Scan,
-        RotateCcw,
-        RotateCw,
-        Send,
-        Copy,
-        Archive,
-        MessageCircleReply,
-        FaceSlightlySmiling,
-        Cog,
-        MessageSquare,
-        Keyboard,
-        SwatchBook,
-        Pin,
-        PinOff,
-        Trash
-    ]
-);
-
-/// The app icon (also the source for the macOS Dock icon), embedded so the UI
-/// can draw it regardless of the working directory or install location.
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
-
-#[derive(Clone, Copy, Debug, Default)]
-struct AppAssets;
-
-impl AssetSource for AppAssets {
-    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        if path == "icon.png" {
-            return Ok(Some(std::borrow::Cow::Borrowed(APP_ICON_PNG)));
-        }
-        if let Some(bytes) = ExtraIcons.load(path)? {
-            return Ok(Some(bytes));
-        }
-        gpui_kit::assets::Assets.load(path)
-    }
-
-    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
-        let mut paths = gpui_kit::assets::Assets.list(path)?;
-        paths.extend(ExtraIcons.list(path)?);
-        paths.push("icon.png".into());
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
-    }
-}
+use actions::{Copy, Cut, IgnoreTab, Paste, Quit, SelectAll};
+use assets::AppAssets;
+use net::{http, proxy};
+use platform::{dock_icon::set_dock_icon, window_place};
+use ui::theme;
 
 fn main() {
     config::migrate_legacy_data();
     // Scan the emote image cache in the background so the first chat frame
     // does not stat the filesystem per emote (and decode them synchronously).
-    image_cache::warm_image_cache();
+    images::cache::warm_image_cache();
     // Preview files expire while the app runs too.
     std::thread::spawn(|| {
         loop {
-            image_cache::prune_previews();
+            images::cache::prune_previews();
             std::thread::sleep(std::time::Duration::from_secs(60 * 60));
         }
     });
@@ -180,7 +87,7 @@ fn main() {
             proxy::apply(&config_before_theme.settings);
             // Load the emoji catalogue (disk cache now, refreshed from the
             // network in the background).
-            emoji::init(cx);
+            emotes::emoji::init(cx);
             let _ = &config_before_theme;
             // Catppuccin Frappé (base #303446), loaded from the bundled theme
             // file, with any user colour overrides from the settings applied.
@@ -251,140 +158,3 @@ fn load_binding(
     KeyBinding::load(keystrokes, action, predicate, false, None, cx)
         .unwrap_or_else(|e| panic!("invalid key binding {keystrokes:?}: {e:?}"))
 }
-
-/// Sets the Dock icon of the running app (the PNG embedded in the binary), so
-/// the icon also shows when the app is launched as a plain executable (e.g.
-/// `cargo run`) rather than from the `.app` bundle.
-#[cfg(target_os = "macos")]
-fn set_dock_icon() {
-    use std::ffi::{CString, c_char, c_void};
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
-        fn sel_registerName(name: *const c_char) -> *mut c_void;
-        fn objc_msgSend();
-    }
-    unsafe fn class(name: &str) -> *mut c_void {
-        let name = CString::new(name).unwrap();
-        unsafe { objc_getClass(name.as_ptr()) }
-    }
-    unsafe fn sel(name: &str) -> *mut c_void {
-        let name = CString::new(name).unwrap();
-        unsafe { sel_registerName(name.as_ptr()) }
-    }
-    unsafe fn send0(obj: *mut c_void, s: *mut c_void) -> *mut c_void {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        unsafe { f(obj, s) }
-    }
-    unsafe fn send1(obj: *mut c_void, s: *mut c_void, a: *mut c_void) -> *mut c_void {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
-            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        unsafe { f(obj, s, a) }
-    }
-    unsafe fn send_bytes(
-        obj: *mut c_void,
-        s: *mut c_void,
-        bytes: *const c_void,
-        len: usize,
-    ) -> *mut c_void {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, usize) -> *mut c_void =
-            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-        unsafe { f(obj, s, bytes, len) }
-    }
-    unsafe {
-        let app = send0(class("NSApplication"), sel("sharedApplication"));
-        if app.is_null() {
-            return;
-        }
-        let data = send_bytes(
-            class("NSData"),
-            sel("dataWithBytes:length:"),
-            APP_ICON_PNG.as_ptr() as *const c_void,
-            APP_ICON_PNG.len(),
-        );
-        let image = send0(class("NSImage"), sel("alloc"));
-        let image = send1(image, sel("initWithData:"), data);
-        if !image.is_null() {
-            let _ = send1(app, sel("setApplicationIconImage:"), image);
-        }
-    }
-}
-
-/// Sets the window icon of every top-level window of this process from the
-/// icon resource (`assets/purrly.rc`) embedded by `build.rs`.
-///
-/// gpui loads resource `#1` for its window class, but the icon is only a
-/// fallback when the window has no `WM_SETICON` icon of its own (which is the
-/// case for the taskbar button and Alt-Tab); set it explicitly so those match
-/// the exe icon.
-#[cfg(target_os = "windows")]
-fn set_dock_icon() {
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2,
-        IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SendMessageW, WM_SETICON,
-    };
-    use windows_sys::core::{BOOL, PCWSTR};
-
-    // `IDI_ICON1` from `assets/purrly.rc`, as a `MAKEINTRESOURCEW` pointer.
-    const IDI_APP_ICON: PCWSTR = 1 as PCWSTR;
-
-    struct Ctx {
-        pid: u32,
-        small: HICON,
-        big: HICON,
-    }
-
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: `lparam` is the `&mut Ctx` passed to EnumWindows below.
-        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
-        let mut pid = 0u32;
-        // SAFETY: `hwnd` is a live window.
-        unsafe {
-            GetWindowThreadProcessId(hwnd, &mut pid);
-        }
-        if pid == ctx.pid {
-            for (kind, hicon) in [
-                (ICON_SMALL as usize, ctx.small),
-                (ICON_SMALL2 as usize, ctx.small),
-                (ICON_BIG as usize, ctx.big),
-            ] {
-                // Skip missing sizes instead of clearing the icon gpui may
-                // have set from the window class.
-                if hicon.is_null() {
-                    continue;
-                }
-                // SAFETY: the icons live for the lifetime of the process and
-                // are owned by `hwnd` from here on.
-                unsafe {
-                    SendMessageW(hwnd, WM_SETICON, kind, hicon as LPARAM);
-                }
-            }
-        }
-        1
-    }
-
-    let pid = unsafe { GetCurrentProcessId() };
-    // Load the icon from the resource embedded by build.rs (the same one
-    // Explorer shows for purrly.exe). `LoadImageW` picks the closest size from
-    // the ICO group, so the 16/32 px frames are used for the caption buttons
-    // and taskbar.
-    let hmodule = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let small = unsafe { LoadImageW(hmodule, IDI_APP_ICON, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR) };
-    let big = unsafe { LoadImageW(hmodule, IDI_APP_ICON, IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR) };
-    let mut ctx = Ctx {
-        pid,
-        small: small as HICON,
-        big: big as HICON,
-    };
-    // SAFETY: `enum_proc` only touches `ctx` during this call.
-    unsafe {
-        EnumWindows(Some(enum_proc), &mut ctx as *mut Ctx as LPARAM);
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn set_dock_icon() {}

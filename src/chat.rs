@@ -241,8 +241,9 @@ pub struct ChatTab {
     seventv_task: Option<gpui_kit::Task<()>>,
     /// Task applying background emote/badge cache refreshes to the tab.
     refresh_task: Option<gpui_kit::Task<()>>,
-    /// A recent-messages fetch is in flight for the current connection.
-    recent_loading: bool,
+    /// The recent-messages fetch of the current connection; replacing or
+    /// dropping it cancels the previous one.
+    recent_task: Option<Task<()>>,
     /// The message the next sent message replies to, if any.
     pub reply_target: Option<ReplyTarget>,
     /// The scroller was not updated because auto-scrolling was suppressed;
@@ -363,7 +364,7 @@ impl ChatTab {
             irc: None,
             seventv_task: None,
             refresh_task: None,
-            recent_loading: false,
+            recent_task: None,
             reply_target: None,
             scroller_stale: false,
             unread_mentions: false,
@@ -1108,7 +1109,7 @@ impl ChatTab {
     }
 
     pub fn close(&mut self) {
-        self.recent_loading = false;
+        self.recent_task = None;
         self.seventv_task = None;
         if let Some(irc) = &self.irc {
             irc.close();
@@ -1832,6 +1833,9 @@ impl AccountEmotes {
     }
 }
 
+/// Waits between attempts to fetch recent messages after a failure.
+const RECENT_RETRY_DELAYS_SECS: [u64; 4] = [1, 2, 4, 8];
+
 /// Spawn the IRC connection and API loading for a tab. Returns a task that
 /// feeds events into the entity.
 pub fn start(
@@ -2089,25 +2093,37 @@ pub fn start(
                                 tab.status = String::new();
                                 // Prepopulate the transcript with recent
                                 // messages (and catch up after a reconnect).
-                                if !tab.recent_loading {
-                                    tab.recent_loading = true;
-                                    let channel = tab.login.clone();
-                                    let http = recent_http.clone();
-                                    cx.spawn(async move |weak_tab, cx| {
-                                        let lines = crate::recent::fetch(&http, &channel, 800)
-                                            .await
-                                            .unwrap_or_default();
-                                        cx.update(|cx| {
-                                            if let Some(tab) = weak_tab.upgrade() {
-                                                tab.update(cx, |tab, cx| {
-                                                    tab.recent_loading = false;
-                                                    tab.merge_recent(&lines, cx);
-                                                });
+                                // Always start a new fetch: one left over from
+                                // the previous connection may predate the drop.
+                                let channel = tab.login.clone();
+                                let http = recent_http.clone();
+                                tab.recent_task = Some(cx.spawn(async move |weak_tab, cx| {
+                                    // Right after a reconnect the network may
+                                    // not be fully back, so retry failures.
+                                    let mut delays = RECENT_RETRY_DELAYS_SECS.iter();
+                                    let lines = loop {
+                                        match crate::recent::fetch(&http, &channel, 800).await {
+                                            Ok(lines) => break lines,
+                                            Err(err) => {
+                                                eprintln!("recent messages #{channel}: {err:#}");
+                                                let Some(&secs) = delays.next() else {
+                                                    return;
+                                                };
+                                                smol::Timer::after(std::time::Duration::from_secs(
+                                                    secs,
+                                                ))
+                                                .await;
                                             }
-                                        });
-                                    })
-                                    .detach();
-                                }
+                                        }
+                                    };
+                                    cx.update(|cx| {
+                                        if let Some(tab) = weak_tab.upgrade() {
+                                            tab.update(cx, |tab, cx| {
+                                                tab.merge_recent(&lines, cx);
+                                            });
+                                        }
+                                    });
+                                }));
                                 cx.notify();
                             }
                             IrcEvent::SelfState {

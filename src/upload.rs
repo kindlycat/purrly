@@ -4,33 +4,12 @@
 //! the public `link`, which is then pasted into the message box.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use serde::Deserialize;
 
+use crate::http::{client, runtime};
+
 const UPLOAD_URL: &str = "https://kappalol.com/api/upload";
-
-/// Shared runtime driving the async reqwest calls, created lazily on first
-/// upload (the app's own HTTP client has its own).
-fn runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("build upload runtime")
-    })
-}
-
-fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(concat!("purrly/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("build upload client")
-    })
-}
 
 #[derive(Debug, Deserialize)]
 struct UploadResponse {

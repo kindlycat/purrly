@@ -4,9 +4,9 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use gpui_kit::http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request, http,
 };
@@ -21,16 +21,9 @@ fn file_is_stale(path: &std::path::Path, ttl_secs: u64) -> bool {
         return true;
     };
     match modified.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => now_secs().saturating_sub(d.as_secs()) >= ttl_secs,
+        Ok(d) => crate::time::now_secs().saturating_sub(d.as_secs()) >= ttl_secs,
         Err(_) => true,
     }
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn image_cache_dir() -> PathBuf {
@@ -643,13 +636,13 @@ fn download_permits() -> &'static tokio::sync::Semaphore {
 /// Starts one background download for `url` (at most one at a time per
 /// session), caching the file on disk and repainting when it lands. Requests
 /// wait for one of [`MAX_CONCURRENT_DOWNLOADS`] permits before fetching.
-/// A failed download releases its claim and retries after a delay: a URL must
-/// not stay stuck because one request happened to fail (e.g. while offline).
+/// A download that failed for a passing reason (e.g. while offline) is retried
+/// after a delay.
 fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
     let Some(path) = cached_image_path(url) else {
         return;
     };
-    if claim_download(url).is_none() {
+    if !claim_download(url) {
         return;
     }
     let http = cx.http_client();
@@ -667,7 +660,7 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
             futures_lite::future::or(
                 async {
                     timeout.await;
-                    Err(anyhow!("image download timed out"))
+                    Err(FetchError::Transient)
                 },
                 download,
             )
@@ -695,15 +688,16 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
                 // Repaint so the refreshed file is picked up by the image loader.
                 cx.update(refresh_after_download);
             }
-            Err(_) => {
-                // Release the claim so a later attempt can retry (the next
-                // window refresh re-runs `image_source` on the visible cells),
-                // and schedule such a refresh so a failure does not stick
-                // until the user interacts again.
-                release_download(&url_owned);
+            Err(FetchError::Transient) => {
+                // Keep the claim during the delay, or every repaint until then
+                // would request the image again. The refresh re-runs
+                // `image_source` on the visible cells.
                 cx.background_executor().timer(DOWNLOAD_RETRY_DELAY).await;
+                release_download(&url_owned);
                 cx.update(refresh_after_download);
             }
+            // Stays claimed: asking again would fail the same way.
+            Err(FetchError::Permanent) => {}
         }
     })
     .detach();
@@ -750,49 +744,69 @@ pub fn is_cached(url: &str) -> bool {
     }
 }
 
-fn claim_download(url: &str) -> Option<()> {
-    use std::collections::HashSet;
-    use std::sync::Mutex;
-    static IN_FLIGHT: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
-    let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
-    let inserted = in_flight
-        .lock()
-        .map(|mut set| set.insert(url.to_string()))
-        .unwrap_or(true);
-    inserted.then_some(())
+/// The image at `url` when it can be drawn now; `None` while it is not
+/// available locally (the download is started) or when there is none.
+pub fn ready_source(url: &str, cx: &mut gpui_kit::App) -> Option<gpui_kit::ImageSource> {
+    if url.is_empty() {
+        return None;
+    }
+    let source = image_source(url, cx);
+    let ready = match &source {
+        gpui_kit::ImageSource::Resource(gpui_kit::Resource::Uri(_)) => is_cached(url),
+        gpui_kit::ImageSource::Custom(_) => false,
+        _ => true,
+    };
+    ready.then_some(source)
 }
 
-/// Releases the in-flight claim on `url`, so a later `image_source` call may
-/// download it again.
+/// URLs being downloaded, waiting for a retry, or that failed for good.
+fn claimed_downloads() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static CLAIMED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    CLAIMED.get_or_init(Default::default)
+}
+
+/// Claims the download of `url`; false when it is already claimed.
+fn claim_download(url: &str) -> bool {
+    claimed_downloads()
+        .lock()
+        .is_ok_and(|mut set| set.insert(url.to_string()))
+}
+
+/// Releases the claim on `url`, so a later `image_source` call may download it
+/// again.
 fn release_download(url: &str) {
-    use std::collections::HashSet;
-    use std::sync::Mutex;
-    static IN_FLIGHT: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
-    let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(mut set) = in_flight.lock() {
+    if let Ok(mut set) = claimed_downloads().lock() {
         set.remove(url);
     }
 }
 
-async fn download_to(http: &Arc<dyn HttpClient>, url: &str, path: &PathBuf) -> Result<()> {
+async fn download_to(
+    http: &Arc<dyn HttpClient>,
+    url: &str,
+    path: &PathBuf,
+) -> std::result::Result<(), FetchError> {
     let req = Request::builder()
         .method(http::Method::GET)
         .uri(url)
-        .body(AsyncBody::empty())?;
-    let resp = http.send(req).await?;
+        .body(AsyncBody::empty())
+        .map_err(|_| FetchError::Permanent)?;
+    let resp = http.send(req).await.map_err(|_| FetchError::Transient)?;
     if !resp.status().is_success() {
-        return Err(anyhow!("image HTTP {}", resp.status()));
+        return Err(status_error(resp.status()));
     }
     let mut body = resp.into_body();
     use futures_lite::io::AsyncReadExt as _;
     let mut bytes = Vec::new();
-    body.read_to_end(&mut bytes).await?;
+    body.read_to_end(&mut bytes)
+        .await
+        .map_err(|_| FetchError::Transient)?;
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     remember_image_dims(url, &bytes);
-    std::fs::write(path, bytes)?;
-    Ok(())
+    // A full or read-only disk: downloading again would not help.
+    std::fs::write(path, bytes).map_err(|_| FetchError::Permanent)
 }
 
 /// Pixel size of an emote image, keyed by its URL. Filled when an image is
@@ -994,16 +1008,12 @@ pub fn fetch_image_bytes(
     cx: &mut gpui_kit::App,
     loaded: impl FnOnce(Vec<u8>, &mut gpui_kit::App) + 'static,
 ) {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
     type LoadedFn = Box<dyn FnOnce(Vec<u8>, &mut gpui_kit::App)>;
-    // Waiters hold `App`-bound closures, so they are only touched on the
-    // foreground thread; a `Mutex` is used for the static's Sync.
-    struct NotSend(LoadedFn);
-    unsafe impl Send for NotSend {}
-    static WAITERS: std::sync::OnceLock<Mutex<HashMap<String, Vec<NotSend>>>> =
-        std::sync::OnceLock::new();
-    let waiters = WAITERS.get_or_init(|| Mutex::new(HashMap::new()));
+    thread_local! {
+        /// The callbacks waiting for each URL being downloaded.
+        static WAITERS: std::cell::RefCell<std::collections::HashMap<String, Vec<LoadedFn>>> =
+            std::cell::RefCell::default();
+    }
 
     let on_disk = resolved_images()
         .lock()
@@ -1015,17 +1025,12 @@ pub fn fetch_image_bytes(
         return;
     }
     let url_owned = url.to_string();
-    let should_download = {
-        let mut map = waiters.lock().unwrap();
-        if let Some(list) = map.get_mut(url) {
-            list.push(NotSend(Box::new(loaded)));
-            false
-        } else {
-            map.insert(url_owned.clone(), vec![NotSend(Box::new(loaded))]);
-            true
-        }
-    };
-    if !should_download {
+    let waiting = WAITERS.with_borrow_mut(|waiters| {
+        let list = waiters.entry(url_owned.clone()).or_default();
+        list.push(Box::new(loaded));
+        list.len()
+    });
+    if waiting > 1 {
         return;
     }
 
@@ -1040,11 +1045,11 @@ pub fn fetch_image_bytes(
             Ok::<Vec<u8>, FetchError>(bytes)
         });
         let result = fetch.await;
-        let queued = waiters.lock().ok().and_then(|mut w| w.remove(&url_owned));
+        let queued = WAITERS.with_borrow_mut(|waiters| waiters.remove(&url_owned));
         if let Ok(bytes) = result {
             let all = queued.unwrap_or_default();
             cx.update(|cx| {
-                for NotSend(f) in all {
+                for f in all {
                     f(bytes.clone(), cx);
                 }
             });
@@ -1056,6 +1061,16 @@ pub fn fetch_image_bytes(
 #[cfg(test)]
 mod tests {
     use super::cached_image_path;
+
+    #[test]
+    fn released_download_can_be_claimed_again() {
+        let url = "https://example.com/claim-test";
+        assert!(super::claim_download(url));
+        assert!(!super::claim_download(url));
+        super::release_download(url);
+        assert!(super::claim_download(url));
+        super::release_download(url);
+    }
 
     #[test]
     fn caches_ffz_animated_urls() {

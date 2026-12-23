@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, http};
@@ -155,13 +154,6 @@ struct CacheFile {
     emotes: Vec<Emote>,
 }
 
-pub fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// Directory holding the cached emote sets (`*.json`) and images (`img/`).
 pub fn cache_dir() -> PathBuf {
     crate::config::data_dir().join("Purrly").join("emotes")
@@ -201,7 +193,7 @@ fn write_cache(path: &PathBuf, emotes: &[Emote]) {
         let _ = std::fs::create_dir_all(dir);
     }
     let file = CacheFile {
-        fetched_at: now_secs(),
+        fetched_at: crate::time::now_secs(),
         emotes: emotes.to_vec(),
     };
     if let Ok(bytes) = serde_json::to_vec(&file) {
@@ -227,7 +219,7 @@ pub fn update_cached_set(file_name: &str, f: impl FnOnce(&mut Vec<Emote>)) {
 }
 
 fn is_fresh(cache: &CacheFile) -> bool {
-    now_secs().saturating_sub(cache.fetched_at) < CACHE_TTL_SECS
+    crate::time::now_secs().saturating_sub(cache.fetched_at) < CACHE_TTL_SECS
 }
 
 /// Subscribers notified (by cache file name) when a background refresh has
@@ -295,7 +287,7 @@ pub fn write_badges(file_name: &str, sets: &[crate::twitch::BadgeSet]) {
         let _ = std::fs::create_dir_all(dir);
     }
     let file = BadgeCacheFile {
-        fetched_at: now_secs(),
+        fetched_at: crate::time::now_secs(),
         sets: sets.to_vec(),
     };
     if let Ok(bytes) = serde_json::to_vec(&file) {
@@ -315,7 +307,7 @@ where
         .ok()
         .and_then(|b| serde_json::from_slice::<BadgeCacheFile>(&b).ok());
     if let Some(cache) = &cached {
-        let fresh = now_secs().saturating_sub(cache.fetched_at) < CACHE_TTL_SECS;
+        let fresh = crate::time::now_secs().saturating_sub(cache.fetched_at) < CACHE_TTL_SECS;
         // Refresh in the background when the TTL expired, and also the first
         // time a set is read this run (startup check for new emotes).
         if !fresh || first_read_this_run(file_name) {

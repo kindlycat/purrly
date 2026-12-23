@@ -12,6 +12,40 @@ use std::time::Duration;
 
 const EVENTS_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
 
+/// An event type to subscribe to, with its version.
+pub type Topic = (&'static str, &'static str);
+
+/// What the app listens to in every open channel.
+pub const CHANNEL_TOPICS: &[Topic] = &[
+    // Announcements, with their colour.
+    ("channel.chat.notification", "1"),
+    // The live dot.
+    ("stream.online", "1"),
+    ("stream.offline", "1"),
+];
+
+/// What the app listens to in the channels the user moderates (Twitch answers
+/// 403 elsewhere). Version 2 carries the reason of a hold.
+pub const MODERATOR_TOPICS: &[Topic] = &[
+    ("automod.message.hold", "2"),
+    ("automod.message.update", "2"),
+];
+
+/// The condition of a subscription to `topic` in a channel, for `user_id`.
+pub fn condition(topic: &str, broadcaster_id: &str, user_id: &str) -> serde_json::Value {
+    let mut condition = serde_json::json!({ "broadcaster_user_id": broadcaster_id });
+    if topic.starts_with("automod.") {
+        condition["moderator_user_id"] = user_id.into();
+    } else if topic == "channel.chat.notification" {
+        condition["user_id"] = user_id.into();
+    }
+    condition
+}
+
+/// A session that lasted this long was a working one: the next reconnect
+/// starts again with the shortest delay.
+pub const STABLE_SESSION: Duration = Duration::from_secs(60);
+
 /// A message held by AutoMod for review.
 #[derive(Debug, Clone)]
 pub struct AutoModHold {
@@ -79,6 +113,7 @@ pub fn connect_events() -> async_channel::Receiver<Event> {
         let mut backoff_ms = 1000u64;
         let mut url = EVENTS_URL.to_string();
         loop {
+            let started = std::time::Instant::now();
             match session(&url, &tx) {
                 SessionOutcome::Closed => return,
                 SessionOutcome::Reconnect(next) => {
@@ -92,6 +127,11 @@ pub fn connect_events() -> async_channel::Receiver<Event> {
                 SessionOutcome::Lost => {
                     if tx.is_closed() {
                         return;
+                    }
+                    // A reconnect URL is only good for one move.
+                    url = EVENTS_URL.to_string();
+                    if started.elapsed() >= STABLE_SESSION {
+                        backoff_ms = 1000;
                     }
                     std::thread::sleep(Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(30_000);
@@ -197,36 +237,10 @@ fn blocked_terms(event: &serde_json::Value) -> Vec<String> {
     out
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// Parses an RFC3339 timestamp (like `2026-01-02T03:04:05.678Z`) to unix ms.
 fn parse_rfc3339_ms(s: &str) -> Option<u64> {
-    // Time is not a dependency here: parse the fixed `YYYY-MM-DDTHH:MM:SS`
-    // prefix as if UTC (ignoring any fractional/offset suffix).
-    let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
-        return None;
-    }
-    let num = |a: usize, z: usize| s.get(a..z)?.parse::<i64>().ok();
-    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
-    let (h, mi, se) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
-        return None;
-    }
-    // Days since 1970-01-01 (Howard Hinnant's civil date algorithm).
-    let y = if mo <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    let secs = days * 86_400 + h * 3_600 + mi * 60 + se;
-    Some((secs.max(0) as u64) * 1000)
+    let time: jiff::Timestamp = s.parse().ok()?;
+    time.as_millisecond().try_into().ok()
 }
 
 fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
@@ -358,7 +372,7 @@ fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
                             ts: event["message"]["sent_at"]
                                 .as_str()
                                 .and_then(parse_rfc3339_ms)
-                                .unwrap_or_else(now_ms),
+                                .unwrap_or_else(crate::time::now_ms),
                             color: color.to_string(),
                         };
                         if !ann.message_id.is_empty()
@@ -452,5 +466,31 @@ mod tests {
 
         let unknown = json!({ "reason": "unknown", "message": { "text": "x" } });
         assert_eq!(describe_hold_reason(&unknown), "unknown");
+    }
+
+    #[test]
+    fn parses_event_times() {
+        assert_eq!(parse_rfc3339_ms("1970-01-02T00:00:01Z"), Some(86_401_000));
+        assert_eq!(
+            parse_rfc3339_ms("1970-01-01T00:00:01.678912345Z"),
+            Some(1_678)
+        );
+        assert_eq!(parse_rfc3339_ms("yesterday"), None);
+    }
+
+    #[test]
+    fn conditions_carry_only_what_the_topic_takes() {
+        assert_eq!(
+            condition("stream.online", "1", "2"),
+            serde_json::json!({ "broadcaster_user_id": "1" })
+        );
+        assert_eq!(
+            condition("channel.chat.notification", "1", "2"),
+            serde_json::json!({ "broadcaster_user_id": "1", "user_id": "2" })
+        );
+        assert_eq!(
+            condition("automod.message.hold", "1", "2"),
+            serde_json::json!({ "broadcaster_user_id": "1", "moderator_user_id": "2" })
+        );
     }
 }

@@ -53,7 +53,7 @@ async fn read_body(mut resp: reqwest::Response, max: Option<usize>) -> Result<Ve
 
 /// Shared tokio runtime that drives reqwest's async client. GPUI runs on its
 /// own executor, so the runtime is created lazily and reused.
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -65,7 +65,8 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn client() -> &'static reqwest::Client {
+/// The shared client: follows redirects and has no default timeout.
+pub fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| build_client(reqwest::redirect::Policy::limited(10)))
 }
@@ -185,25 +186,25 @@ impl HttpClient for ReqwestClient {
 }
 
 /// POST an `application/x-www-form-urlencoded` body and return the response
-/// body as text. Used for Twitch's OAuth token endpoint.
-pub fn post_form(url: &str, form: String) -> Result<String, String> {
-    let resp = runtime()
-        .block_on(async {
-            client()
-                .post(url)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                )
-                .body(form)
-                .send()
-                .await
-        })
-        .map_err(|e| format!("request: {e}"))?;
-    let text = runtime()
-        .block_on(async { resp.text().await })
-        .map_err(|e| format!("read body: {e}"))?;
-    Ok(text)
+/// status and body text. Used for Twitch's OAuth token endpoint. Blocks: call
+/// it on a background thread.
+pub fn post_form(url: &str, form: String) -> Result<(u16, String), String> {
+    runtime().block_on(async {
+        let resp = client()
+            .post(url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .timeout(Duration::from_secs(30))
+            .body(form)
+            .send()
+            .await
+            .map_err(|e| format!("request: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        Ok((status, text))
+    })
 }
 
 #[cfg(test)]

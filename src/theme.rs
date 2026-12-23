@@ -23,7 +23,7 @@ pub fn apply(cx: &mut App) {
         .get("Catppuccin Frappé")
         .cloned();
     let settings = config::settings();
-    let overrides = settings.theme;
+    let overrides = settings.theme.clone();
     // The font family setting is the app-wide UI family: the component Root
     // sets it on the window surface, so every element inherits it (chat,
     // message box, autocomplete, mentions, settings, tooltips).

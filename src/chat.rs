@@ -283,6 +283,9 @@ pub struct ChatTab {
     /// The recent-messages fetch of the current connection; replacing or
     /// dropping it cancels the previous one.
     recent_task: Option<Task<()>>,
+    /// The connection came up while the first fetch was still running: fetch
+    /// again once it is done, for what was sent in between.
+    recent_catch_up: bool,
     /// The newest message of the recent messages fetched so far (unix ms): the
     /// next fetch only asks for what came after it.
     recent_newest: Option<u64>,
@@ -412,6 +415,7 @@ impl ChatTab {
             seventv_task: None,
             refresh_task: None,
             recent_task: None,
+            recent_catch_up: false,
             recent_newest: None,
             reply_target: None,
             scroller_stale: false,
@@ -1180,11 +1184,46 @@ impl ChatTab {
         }
     }
 
-    /// Fetches the channel's recent messages and merges them in. Always a new
-    /// fetch: one left over from the previous connection may predate a drop.
+    /// The connection is up: fetches what the transcript is missing. A fetch
+    /// still running on the first connection is left to finish, so that history
+    /// shows as early as possible; after a drop it is replaced, since it may
+    /// predate the drop.
+    fn catch_up_recent(
+        &mut self,
+        after_drop: bool,
+        http: Arc<dyn HttpClient>,
+        cx: &mut Context<Self>,
+    ) {
+        if !after_drop && self.recent_task.is_some() {
+            self.recent_catch_up = true;
+            return;
+        }
+        self.recent = RecentFetch::Idle;
+        self.fetch_recent(http, cx);
+    }
+
+    /// Starts loading the history of a tab that has none yet. It needs no
+    /// token, so it does not wait for the connection. `login` is the signed-in
+    /// account, to mark its messages and mentions of it.
+    pub fn load_history(
+        &mut self,
+        login: Option<&str>,
+        http: Arc<dyn HttpClient>,
+        cx: &mut Context<Self>,
+    ) {
+        self.me = login.map(str::to_lowercase);
+        if self.recent_task.is_none() && self.recent_newest.is_none() {
+            self.recent = RecentFetch::Idle;
+            self.fetch_recent(http, cx);
+        }
+    }
+
+    /// Fetches the channel's recent messages and merges them in, replacing any
+    /// fetch still running.
     fn fetch_recent(&mut self, http: Arc<dyn HttpClient>, cx: &mut Context<Self>) {
         let channel = self.login.clone();
         let newest = self.recent_newest;
+        self.recent_catch_up = false;
         self.recent_task = Some(cx.spawn(async move |weak_tab, cx| {
             // Right after a reconnect the network may not be fully back, so
             // retry failures.
@@ -1204,6 +1243,7 @@ impl ChatTab {
             cx.update(|cx| {
                 if let Some(tab) = weak_tab.upgrade() {
                     tab.update(cx, |tab, cx| {
+                        tab.recent_task = None;
                         match lines {
                             Some(lines) => {
                                 tab.recent = RecentFetch::Idle;
@@ -1212,6 +1252,10 @@ impl ChatTab {
                                 tab.merge_recent(&lines, cx);
                             }
                             None => tab.recent = RecentFetch::Failed,
+                        }
+                        if std::mem::take(&mut tab.recent_catch_up) {
+                            tab.recent = RecentFetch::Idle;
+                            tab.fetch_recent(http, cx);
                         }
                         cx.notify();
                     });
@@ -1230,6 +1274,7 @@ impl ChatTab {
     pub fn close(&mut self) {
         self.reconnected_task = None;
         self.recent_task = None;
+        self.recent_catch_up = false;
         self.recent = RecentFetch::Idle;
         self.seventv_task = None;
         self.irc = None;
@@ -2063,7 +2108,9 @@ pub fn start(
         tab.irc = Some(irc);
         tab.connection = ConnectionState::Connecting;
         tab.reconnected_task = None;
-        tab.me = login.as_ref().map(|l| l.to_lowercase());
+        // Unless already under way. What is sent from now until the connection
+        // is up is fetched then.
+        tab.load_history(login.as_deref(), recent_http.clone(), cx);
         // Install the disk-cached third-party emote sets and badges right
         // away, so recent messages render with emotes and emote autocomplete
         // works before any network call finishes. Reading the cached JSON
@@ -2290,22 +2337,15 @@ pub fn start(
             .detach();
         }
 
-        // Show the recent messages without waiting for the connection. They are
-        // fetched again once it is up, for what was sent in between.
-        tab.recent = RecentFetch::Idle;
-        tab.fetch_recent(recent_http.clone(), cx);
-
         cx.spawn(async move |weak, cx| {
             while let Ok(ev) = events.recv().await {
                 cx.update(|cx| {
                     if let Some(tab) = weak.upgrade() {
                         tab.update(cx, |tab, cx| match ev {
                             IrcEvent::Connected => {
+                                let after_drop = tab.dropped;
                                 tab.set_connected(cx);
-                                // Prepopulate the transcript with recent
-                                // messages (and catch up after a reconnect).
-                                tab.recent = RecentFetch::Idle;
-                                tab.fetch_recent(recent_http.clone(), cx);
+                                tab.catch_up_recent(after_drop, recent_http.clone(), cx);
                                 cx.notify();
                             }
                             IrcEvent::SelfState {

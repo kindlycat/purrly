@@ -939,8 +939,9 @@ impl App {
         // last channel), so remember the last-used one and re-select it after.
         let last_channel = app.config.last_channel.clone();
         for ch in channels {
-            app.add_tab(ch, window, cx);
+            app.create_tab(ch, window, cx);
         }
+        app.connect_tabs(app.tabs.clone(), cx);
         if let Some(last) = &last_channel {
             if let Some(idx) = app.tabs.iter().position(|t| t.read(cx).login == *last) {
                 app.select_tab(idx, cx);
@@ -1699,7 +1700,17 @@ impl App {
         self.changed(cx);
     }
 
-    fn add_tab(&mut self, login: String, _window: &mut Window, cx: &mut Context<Self>) -> usize {
+    fn add_tab(&mut self, login: String, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let count = self.tabs.len();
+        let idx = self.create_tab(login, window, cx);
+        // An already open channel is only selected.
+        if self.tabs.len() > count {
+            self.connect_tabs(vec![self.tabs[idx].clone()], cx);
+        }
+        idx
+    }
+
+    fn create_tab(&mut self, login: String, _window: &mut Window, cx: &mut Context<Self>) -> usize {
         let login = login.trim().trim_start_matches('#').to_lowercase();
         if login.is_empty() {
             return self.active;
@@ -1760,21 +1771,32 @@ impl App {
             }
         })
         .detach();
-        let client_id = oauth::CLIENT_ID.to_string();
-        let tokens = self.sync_tokens();
-        let login_user = self.config.login.clone();
         self.tabs.push(tab.clone());
         let idx = self.tabs.len() - 1;
         self.config.add_channel(&login);
         self.select_tab(idx, cx);
+        idx
+    }
 
-        // Refresh expired tokens before connecting, then start the tab.
+    /// Loads the history of new tabs, then connects them to chat with a token
+    /// refreshed once for all of them.
+    fn connect_tabs(&mut self, tabs: Vec<Entity<ChatTab>>, cx: &mut Context<Self>) {
+        let client_id = oauth::CLIENT_ID.to_string();
+        let tokens = self.sync_tokens();
+        let login_user = self.config.login.clone();
+        for tab in &tabs {
+            tab.update(cx, |tab, cx| {
+                tab.load_history(login_user.as_deref(), self.http.clone(), cx)
+            });
+        }
+
+        // Refresh expired tokens before connecting, then start the tabs.
         let http = self.http.clone();
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
             // `force_fresh` serializes refreshes and re-reads the saved
-            // refresh token under the lock, so opening several tabs at once
-            // doesn't race Twitch's refresh-token rotation. `None` means the
+            // refresh token under the lock, so it doesn't race another
+            // refresh over Twitch's refresh-token rotation. `None` means the
             // token is expired and could not be refreshed: connect read-only
             // instead of sending a dead token (which Twitch rejects with
             // `Login authentication failed`).
@@ -1785,7 +1807,6 @@ impl App {
                 }
                 other => other,
             };
-            let tokens = fresh.clone();
             // Persist a refreshed token if it changed.
             cx.update(|cx| {
                 if let Some(view) = weak.upgrade() {
@@ -1796,25 +1817,24 @@ impl App {
                             // Expired and unrefreshable: prompt to sign in
                             // again rather than silently failing in chat.
                             this.auth_notice = Some(AuthNotice::SessionExpired);
-                            this.changed(cx);
                         }
-                        let http = http.clone();
-                        chat::start(
-                            &tab,
-                            cx,
-                            http,
-                            client_id.clone(),
-                            tokens.clone(),
-                            login_user.clone(),
-                            this.account_emotes.clone(),
-                        );
+                        for tab in &tabs {
+                            chat::start(
+                                tab,
+                                cx,
+                                http.clone(),
+                                client_id.clone(),
+                                fresh.clone(),
+                                login_user.clone(),
+                                this.account_emotes.clone(),
+                            );
+                        }
                         this.changed(cx);
                     });
                 }
             });
         })
         .detach();
-        idx
     }
 
     fn open_new_channel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {

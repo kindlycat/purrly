@@ -7,7 +7,7 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
-use crate::irc::{ChatMessage, IrcClient, IrcEvent, ReplyInfo};
+use crate::irc::{ChatMessage, IrcClient, IrcEvent, ReplyInfo, UserNotice};
 use crate::oauth::Tokens;
 use crate::twitch::{EmoteRegistry, Helix};
 
@@ -173,6 +173,11 @@ pub struct Line {
     /// A `/announce` message, with its colour (`PRIMARY` when none): shown
     /// highlighted.
     pub announcement: Option<String>,
+    /// Twitch's description of a subscription, gift, raid or watch streak.
+    /// `text` is what the user wrote with it, often empty.
+    pub event: Option<String>,
+    /// The event is a raid, which has its own highlight colour.
+    pub raid: bool,
     /// Set when the line is a message held by AutoMod for review (shown with
     /// Allow/Deny buttons).
     pub automod: Option<AutoModInfo>,
@@ -256,6 +261,8 @@ pub struct ChatTab {
     /// Message ids of announcements EventSub already rendered, so the IRC
     /// PRIVMSG for the same message is skipped (and vice versa).
     announcement_ids: std::collections::HashSet<String>,
+    /// Mass gifts whose summary is shown, to leave out their single gifts.
+    gift_batches: std::collections::HashSet<String>,
     /// The signed-in user's login (lowercase), used to detect mentions.
     me: Option<String>,
     /// Our own chat colour and badges, as Twitch reports them (USERSTATE /
@@ -395,6 +402,7 @@ impl ChatTab {
             registry: EmoteRegistry::default(),
             cached_third_party: Default::default(),
             announcement_ids: std::collections::HashSet::new(),
+            gift_batches: std::collections::HashSet::new(),
             me: None,
             my_color: None,
             my_badges: Vec::new(),
@@ -705,6 +713,13 @@ impl ChatTab {
                         added += 1;
                     }
                 }
+                Some(IrcEvent::UserNotice(notice)) => {
+                    if let Some(line) = self.user_notice_line(&notice) {
+                        merged_ids.insert(line.id.clone());
+                        insert_at(&mut self.lines, line);
+                        added += 1;
+                    }
+                }
                 Some(IrcEvent::ClearMsg { msg_id, ts }) => {
                     if let Some(line) = self.clear_message(&msg_id, ts) {
                         insert_at(&mut self.lines, line);
@@ -858,10 +873,7 @@ impl ChatTab {
     fn push_message(&mut self, msg: &ChatMessage, cx: &mut Context<Self>) {
         self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
         let line = self.build_line(msg);
-        if line.mentions_me {
-            self.unread_mentions = true;
-            cx.emit(ChatTabEvent::Mention);
-        }
+        self.notify_mention(&line, cx);
         if line.own && !self.role_known {
             self.role_known = true;
             cx.emit(ChatTabEvent::RoleKnown);
@@ -870,6 +882,31 @@ impl ChatTab {
         self.version = self.version.wrapping_add(1);
         self.scroller_added_line(cx);
         cx.notify();
+    }
+
+    /// Marks the tab and raises the mention event for a new line naming us.
+    fn notify_mention(&mut self, line: &Line, cx: &mut Context<Self>) {
+        if line.mentions_me {
+            self.unread_mentions = true;
+            cx.emit(ChatTabEvent::Mention);
+        }
+    }
+
+    /// The line for a subscription, gift, raid or watch streak; `None` when it
+    /// is already shown or covered by the summary of a mass gift.
+    fn user_notice_line(&mut self, notice: &UserNotice) -> Option<Line> {
+        if hidden_gift(&mut self.gift_batches, notice, self.me.as_deref()) {
+            return None;
+        }
+        let msg = &notice.message;
+        if !msg.id.is_empty() && self.lines.iter().any(|l| l.id == msg.id) {
+            return None;
+        }
+        self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
+        let mut line = self.build_line(msg);
+        line.event = Some(notice.system_msg.clone());
+        line.raid = notice.msg_id == "raid";
+        Some(line)
     }
 
     /// Builds a highlighted announcement line from an IRC `USERNOTICE`
@@ -1700,6 +1737,8 @@ pub fn to_line(msg: &ChatMessage, registry: &EmoteRegistry) -> Line {
         action: msg.action,
         automod: None,
         announcement: None,
+        event: None,
+        raid: false,
         source: msg.clone(),
     }
 }
@@ -1724,6 +1763,31 @@ pub fn plain_line(id: &str, display_name: &str, text: &str) -> Line {
     let mut line = to_line(&msg, &EmoteRegistry::default());
     line.fragments = vec![Fragment::Text(text.to_string())];
     line
+}
+
+/// Whether `notice` is one gift of a mass gift whose summary was seen, and not
+/// a gift to us. Records the summaries in `batches`.
+fn hidden_gift(
+    batches: &mut std::collections::HashSet<String>,
+    notice: &UserNotice,
+    me: Option<&str>,
+) -> bool {
+    let Some(batch) = &notice.community_gift_id else {
+        return false;
+    };
+    match notice.msg_id.as_str() {
+        "submysterygift" | "anonsubmysterygift" => {
+            batches.insert(batch.clone());
+            false
+        }
+        "subgift" | "anonsubgift" => {
+            let to_me = me
+                .zip(notice.recipient.as_deref())
+                .is_some_and(|(me, to)| me.eq_ignore_ascii_case(to));
+            !to_me && batches.contains(batch)
+        }
+        _ => false,
+    }
 }
 
 /// Dims the message `msg_id` and returns the text of its notice; `None` when it
@@ -2298,6 +2362,12 @@ pub fn start(
                                     tab.push_line(line, cx);
                                 }
                             }
+                            IrcEvent::UserNotice(notice) => {
+                                if let Some(line) = tab.user_notice_line(&notice) {
+                                    tab.notify_mention(&line, cx);
+                                    tab.push_line(line, cx);
+                                }
+                            }
                             IrcEvent::ClearMsg { msg_id, ts } => {
                                 if let Some(line) = tab.clear_message(&msg_id, or_now(ts)) {
                                     tab.push_line(line, cx);
@@ -2590,6 +2660,28 @@ mod tests {
         assert_eq!(super::dim_user(&mut lines, "bob", "1", 20), "Bob");
         let dimmed: Vec<bool> = lines.iter().map(|l| l.deleted).collect();
         assert_eq!(dimmed, [true, false, false]);
+    }
+
+    #[test]
+    fn a_mass_gift_shows_its_summary_and_our_gift() {
+        let notice = |msg_id: &str, batch: &str, to: &str| {
+            let raw = format!(
+                "@msg-id={msg_id};login=bob;msg-param-community-gift-id={batch};msg-param-recipient-user-name={to};system-msg=gift :tmi.twitch.tv USERNOTICE #chan"
+            );
+            match crate::irc::handle_line(&raw) {
+                Some(crate::irc::IrcEvent::UserNotice(notice)) => notice,
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+        let mut batches = std::collections::HashSet::new();
+        let mut hidden = |msg_id, batch, to| {
+            super::hidden_gift(&mut batches, &notice(msg_id, batch, to), Some("me"))
+        };
+        assert!(!hidden("submysterygift", "1", ""));
+        assert!(hidden("subgift", "1", "amy"));
+        assert!(!hidden("subgift", "1", "me"));
+        // A single gift: no summary was seen for its id.
+        assert!(!hidden("subgift", "2", "amy"));
     }
 
     #[test]

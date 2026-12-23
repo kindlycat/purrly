@@ -126,15 +126,14 @@ impl EmoteTip {
     /// from the emote metadata or 0 when unknown), used to size the preview
     /// box correctly before the larger image has been downloaded.
     pub fn with_aspect(mut self, width: u32, height: u32) -> Self {
-        if width > 0 && height > 0 {
-            self.aspect = Some((width, height));
-        } else {
-            // Unknown in the metadata: the chat image itself (already on
-            // disk, since the emote is displayed) tells its aspect ratio.
-            if let Some(chat) = self.chat_image.as_deref() {
-                self.aspect = crate::image_cache::image_dims(chat);
-            }
-        }
+        // The chat image file (normally on disk, since the emote is
+        // displayed) is the exact size; metadata may describe another scale
+        // (FFZ reports the 1x size).
+        self.aspect = self
+            .chat_image
+            .as_deref()
+            .and_then(crate::image_cache::image_dims)
+            .or_else(|| (width > 0 && height > 0).then_some((width, height)));
         self.box_dims = self
             .image
             .as_deref()
@@ -388,9 +387,22 @@ fn expected_preview_dims(
     ))
 }
 
-/// The scale factor in an emote CDN URL (7TV/BTTV `1x`..`4x`, FFZ `/1`..`/4`,
-/// Twitch `1.0`..`3.0`), if it has one.
+/// The size multiplier of an emote CDN URL relative to the 1x image (7TV
+/// `1x`..`4x`, BTTV `1x`..`3x`, FFZ `/1`..`/4`, Twitch `1.0`..`3.0`), if it
+/// has one. The top BTTV and Twitch scales are four times the 1x size.
 fn emote_url_scale(url: &str) -> Option<f32> {
+    let scale = emote_url_scale_label(url)?;
+    let bttv_or_twitch = url.starts_with("https://cdn.betterttv.net/")
+        || url.starts_with("https://static-cdn.jtvnw.net/");
+    Some(if bttv_or_twitch && scale == 3.0 {
+        4.0
+    } else {
+        scale
+    })
+}
+
+/// The number naming the scale in an emote CDN URL.
+fn emote_url_scale_label(url: &str) -> Option<f32> {
     if let Some((_, rest)) = url.split_once("/emote/") {
         let (_, file) = rest.split_once('/')?;
         if let Some(scale) = file.strip_suffix(".webp")
@@ -830,6 +842,14 @@ pub fn visible(viewport: Size<Pixels>, window: &mut Window, cx: &mut App) -> Opt
         let target = state.hovered.as_ref()?;
         Some((target.bounds, target.tip.clone()))
     })?;
+    // Emote panel tips are built without dimensions (a set can hold thousands
+    // of emotes), so size the preview box now: otherwise the card is laid out
+    // for the chat image and resizes when the larger one lands.
+    let tip = if tip.aspect.is_none() && tip.chat_image.is_some() {
+        tip.with_aspect(0, 0)
+    } else {
+        tip
+    };
     // Download: the larger (tooltip) image is served from the disk cache; if
     // it is not cached yet the card falls back to the cached chat image (see
     // `EmoteTip::preview_url`), so `image_source` on the larger URL here just
@@ -1081,14 +1101,14 @@ mod tests {
             ),
             Some((160, 80))
         );
-        // BTTV: 2x chat -> 3x preview (1.5x).
+        // BTTV: 3x is four times 1x, so twice the 2x chat image.
         assert_eq!(
             expected_preview_dims(
                 "https://cdn.betterttv.net/emote/x/3x.webp",
                 Some("https://cdn.betterttv.net/emote/x/2x.webp"),
                 Some((64, 64))
             ),
-            Some((96, 96))
+            Some((128, 128))
         );
         // FFZ animated: `/4` comes from `/2`.
         assert_eq!(
@@ -1099,14 +1119,14 @@ mod tests {
             ),
             Some((56, 56))
         );
-        // Twitch: 2.0 -> 3.0 (1.5x).
+        // Twitch: 3.0 is four times 1.0, so twice the 2.0 chat image.
         assert_eq!(
             expected_preview_dims(
                 "https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/3.0",
                 Some("https://static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0"),
                 Some((112, 112))
             ),
-            Some((168, 168))
+            Some((224, 224))
         );
         // Unknown URL shapes and unknown aspect give no guess.
         assert_eq!(

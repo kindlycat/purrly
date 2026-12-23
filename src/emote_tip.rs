@@ -173,10 +173,15 @@ impl EmoteTip {
     }
 
     /// The tooltip's content: the preview image above the name and source.
-    fn content(&self, cx: &mut App) -> Div {
+    /// `preview` overrides the automatically chosen preview image (`None`
+    /// picks it via [`Self::preview_url`]).
+    fn content(&self, preview: Option<&str>, cx: &mut App) -> Div {
         let title = self.title();
         let source = self.source_line();
-        let image = self.preview_url().map(str::to_string);
+        let image = match preview {
+            Some(url) => Some(url.to_string()),
+            None => self.preview_url().map(str::to_string),
+        };
         v_flex()
             .gap_2()
             .items_center()
@@ -217,7 +222,8 @@ impl EmoteTip {
 
     /// The tooltip card drawn by the emote overlay above the chat: a popover
     /// panel with generous padding around the preview and the text.
-    fn card(self, cx: &mut App) -> Div {
+    /// `preview` overrides the chosen preview image (`None` = automatic).
+    fn card(self, preview: Option<&str>, cx: &mut App) -> Div {
         let theme = cx.theme();
         div()
             .flex()
@@ -229,7 +235,7 @@ impl EmoteTip {
             .rounded(theme.radius)
             .shadow_md()
             .text_sm()
-            .child(self.content(cx))
+            .child(self.content(preview, cx))
     }
 }
 
@@ -530,22 +536,33 @@ impl TipTarget {
 
 /// Per-window hover state of the emote tooltip. (The app shows one chat
 /// panel at a time, so a thread-local keyed by nothing is enough.)
+///
+/// The tooltip flow is: hover → (after the rest delay) readiness → measure →
+/// position → show. Nothing is painted until the card has been fully
+/// prepared: while the steps run the overlay simply draws no card (it is
+/// notified once the image or the delay is ready, which calls
+/// [`visible`] again), and the card appears — already at its final size and
+/// position — in one go. There is no intermediate "measured but not drawn"
+/// frame and no re-positioning after the fact, so nothing can pop in, vanish
+/// and pop in again.
 #[derive(Default)]
 struct HoverState {
     /// The atom under the pointer as of the last mouse event.
     hovered: Option<TipTarget>,
-    /// Whether the tooltip is visible (show delay passed).
-    shown: bool,
+    /// Whether the pointer has rested on `hovered` long enough that its
+    /// tooltip may be prepared (the rest delay has passed, or the previous
+    /// tooltip was just closed so switching emotes is instant).
+    armed: bool,
     /// Pending delayed-show task.
     show_task: Option<Task<()>>,
     /// Pending grace-period task after the pointer left an atom.
     hide_task: Option<Task<()>>,
     /// The card measured and positioned for the current target: drawn at
-    /// this place from the very first frame it is shown.
+    /// this place from the first frame it is visible.
     placed: Option<PlacedTip>,
 }
 
-/// How long the pointer must rest on an atom before its tooltip shows.
+/// How long the pointer must rest on an atom before its tooltip appears.
 const SHOW_DELAY: Duration = Duration::from_millis(400);
 /// How long after leaving an atom the next one shows its tooltip at once.
 const GRACE_PERIOD: Duration = Duration::from_millis(300);
@@ -554,6 +571,26 @@ const GAP: Pixels = px(6.0);
 
 thread_local! {
     static HOVER: RefCell<HoverState> = RefCell::new(HoverState::default());
+    /// The view that draws the tooltip card (the emote overlay): refreshed on
+    /// every call to [`visible`], which is the only caller. Hover changes
+    /// notify just this view instead of refreshing the whole window (which
+    /// would rebuild the cached chat body and its hover listeners).
+    static OVERLAY_VIEW: std::cell::Cell<Option<EntityId>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notifies the tooltip's view that the hover state changed, so it re-renders
+/// (and calls [`visible`]) without invalidating the cached chat body.
+fn notify_overlay(cx: &mut App) {
+    if let Some(view) = OVERLAY_VIEW.with(|v| v.get()) {
+        cx.notify(view);
+    }
+}
+
+/// Public form for the image cache: after a download completes the tooltip
+/// overlay must repaint (its card may be waiting for the file), without
+/// refreshing the whole window.
+pub fn notify_overlay_view(cx: &mut App) {
+    notify_overlay(cx);
 }
 
 fn with_hover<R>(f: impl FnOnce(&mut HoverState) -> R) -> R {
@@ -571,10 +608,10 @@ pub fn clear_if(target: &TipTarget, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Reports the atom under the pointer (or `None`) on a mouse move. Starts the
-/// show-delay countdown on entering an atom, hides on leaving and shows at
-/// once when switching to another atom within the grace period.
-pub fn set_hovered(target: Option<TipTarget>, window: &mut Window, cx: &mut App) {
+/// Reports the atom under the pointer (or `None`) on a mouse move. Hovering a
+/// new atom starts the rest delay (or arms it at once when the tooltip was
+/// just showing another atom); leaving hides it and starts the grace period.
+pub fn set_hovered(target: Option<TipTarget>, _window: &mut Window, cx: &mut App) {
     with_hover(|state| {
         let same = match (&state.hovered, &target) {
             (Some(a), Some(b)) => a.same(b),
@@ -587,35 +624,36 @@ pub fn set_hovered(target: Option<TipTarget>, window: &mut Window, cx: &mut App)
         match &target {
             Some(target) => {
                 // Switching atoms while the tooltip is up (or right after
-                // leaving one) shows the new tooltip at once.
-                let quick = state.shown || state.hide_task.is_some();
+                // leaving one) starts preparing immediately; otherwise the
+                // rest delay runs.
+                let quick = state.placed.is_some() || state.hide_task.is_some();
                 state.hovered = Some(target.clone());
                 state.hide_task = None;
                 state.placed = None;
+                state.armed = quick;
+                notify_overlay(cx);
                 if quick {
-                    state.shown = true;
                     state.show_task = None;
                 } else {
-                    state.shown = false;
                     let wanted = target.tip.clone();
                     state.show_task = Some(cx.spawn(async move |cx| {
                         cx.background_executor().timer(SHOW_DELAY).await;
                         with_hover(|state| {
                             if state.hovered.as_ref().is_some_and(|h| h.tip == wanted) {
-                                state.shown = true;
+                                state.armed = true;
                                 state.show_task = None;
                             }
                         });
-                        cx.update(|cx| cx.refresh_windows());
+                        cx.update(notify_overlay);
                     }));
                 }
-                window.refresh();
             }
             None => {
+                state.armed = false;
                 state.show_task = None;
+                state.placed = None;
+                notify_overlay(cx);
                 if state.hovered.take().is_some() {
-                    state.shown = false;
-                    state.placed = None;
                     // Keep the tooltip's "recently visible" grace so moving
                     // back over an atom soon shows it without a delay.
                     state.hide_task = Some(cx.spawn(async move |cx| {
@@ -623,9 +661,8 @@ pub fn set_hovered(target: Option<TipTarget>, window: &mut Window, cx: &mut App)
                         with_hover(|state| {
                             state.hide_task = None;
                         });
-                        cx.update(|cx| cx.refresh_windows());
+                        cx.update(notify_overlay);
                     }));
-                    window.refresh();
                 }
             }
         }
@@ -769,69 +806,84 @@ fn preview_ready(url: &str, window: &mut Window, cx: &mut App) -> bool {
 }
 
 /// The tooltip to draw this frame, if it is visible: the tooltip card,
-/// centred horizontally on the emote and placed above or below it. `None`
-/// until the card has been measured and positioned: the first pass measures
-/// the card (without drawing it) and schedules a fresh layout, and the card
-/// is only drawn on the next pass, already at its final place, so it never
-/// appears in one spot and moves to another.
+/// centred horizontally on the emote and placed above or below it.
+///
+/// The tooltip is prepared before it is ever drawn: the preview image is
+/// downloaded to the disk cache and decoded, the card is measured at its
+/// final size, and its position is computed. `None` is returned while any of
+/// those steps is still pending, so the card never appears at a placeholder
+/// size or place and then moves. The overlay is notified when the image
+/// finishes decoding (and by the rest-delay timer), which calls this again.
+///
 /// `viewport` is the window's size, the overlay spans the window.
 ///
 /// The card is laid out by the caller's element tree (the emote overlay), so
 /// this must be called while rendering/counting/estimating an element — not
 /// from a paint pass.
 pub fn visible(viewport: Size<Pixels>, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    OVERLAY_VIEW.with(|v| v.set(Some(window.current_view())));
+    // Hover: the pointer must have rested on the atom long enough (armed).
     let (target_bounds, tip) = with_hover(|state| {
-        if !state.shown {
+        if !state.armed {
             return None;
         }
         let target = state.hovered.as_ref()?;
         Some((target.bounds, target.tip.clone()))
     })?;
-    // The larger (tooltip) image is loaded from the disk cache; when it is
-    // not cached yet the card falls back to the cached chat image (see
+    // Download: the larger (tooltip) image is served from the disk cache; if
+    // it is not cached yet the card falls back to the cached chat image (see
     // `EmoteTip::preview_url`), so `image_source` on the larger URL here just
     // starts its background download into the disk cache for next time.
     if let Some(large) = tip.image.as_deref() {
         let _ = crate::image_cache::image_source(large, cx);
     }
-    // The preview image the card is (or will be) showing: it determines the
-    // card's size, so a placement is only valid for the same preview image.
-    // Without this, when the larger image finishes downloading and the card
-    // switches from the cached chat image to it, the card keeps the smaller
-    // card's placement and, near a window edge, sticks out and is clipped.
-    let preview = tip.preview_url().map(str::to_string);
-    // A placement is only valid for the card of the target it was measured
-    // for (the tip content, the emote's position, its visible area and the
-    // preview image).
-    let cached = with_hover(|state| {
+    // The preferred preview image: the big (4x/3x) image once it is on disk,
+    // else the chat (2x) image, else the big URL (which starts its download).
+    let wanted = tip.preview_url().map(str::to_string);
+    // The placement already on screen for this same target (if any) — it was
+    // measured for `placed.preview`, which may be the 2x image while the big
+    // one is still decoding. Reusing it keeps the card visible across that
+    // swap instead of hiding it for the frames the decode takes.
+    let existing = with_hover(|state| {
         state
             .placed
             .as_ref()
-            .filter(|p| {
-                p.tip == tip
-                    && p.target == target_bounds
-                    && p.viewport == viewport
-                    && p.preview == preview
-            })
-            .map(|p| p.placement())
+            .filter(|p| p.tip == tip && p.target == target_bounds && p.viewport == viewport)
+            .map(|p| (p.placement(), p.preview.clone()))
     });
-    // Wait until the preview image is decoded (from the disk cache) before
-    // measuring the card: the card's size depends on the image, and measuring
-    // it while the image is still loading would place/size it for a
-    // placeholder and clip it at the window edge when the real image lands.
-    // (Once placed, the cached placement is used directly.)
-    if cached.is_none()
-        && let Some(url) = preview.as_deref()
-        && !preview_ready(url, window, cx)
-    {
-        return None;
-    }
-    let placement = match cached {
+    // The preview to show this frame: the wanted one if it can be decoded,
+    // else the one already placed (still loading its replacement), else the
+    // wanted one (measured once its decode lands).
+    let wanted_ready = wanted
+        .as_deref()
+        .is_some_and(|url| preview_ready(url, window, cx));
+    let showing: Option<String> = if wanted_ready {
+        wanted.clone()
+    } else {
+        match &existing {
+            // Keep the preview already on screen while its replacement
+            // decodes; the asset notification re-runs this once it lands.
+            Some((_, placed_preview)) => placed_preview.clone(),
+            // Nothing on screen yet: wait for the image before measuring.
+            None => return None,
+        }
+    };
+    let matched = existing
+        .as_ref()
+        .filter(|(_, placed_preview)| *placed_preview == showing)
+        .map(|(placement, _)| Placement {
+            left: placement.left,
+            bottom: placement.bottom,
+        });
+    let placement = match matched {
         Some(placement) => placement,
         None => {
-            // Not measured yet: measure the card now and come back on the
-            // next layout pass. Nothing is drawn this frame.
-            let mut probe = tip.clone().card(cx).into_any_element();
+            // Not measured for this preview (first show, or the preview
+            // swapped to the decoded big image): measure the card and compute
+            // where it goes, then draw it right here — the measurement and
+            // this frame's card are the same element, so there is no hidden
+            // in-between frame.
+            let mut probe = tip.clone().card(showing.as_deref(), cx).into_any_element();
             let size = probe.layout_as_root(gpui_kit::AvailableSpace::min_size(), window, cx);
             let placement = place(target_bounds, size, viewport);
             with_hover(|state| {
@@ -839,17 +891,18 @@ pub fn visible(viewport: Size<Pixels>, window: &mut Window, cx: &mut App) -> Opt
                     tip: tip.clone(),
                     target: target_bounds,
                     viewport,
-                    preview: preview.clone(),
+                    preview: showing.clone(),
                     left: placement.left,
                     bottom: placement.bottom,
                 });
             });
-            window.refresh();
-            return None;
+            placement
         }
     };
+    // Show: the card has been measured and positioned; draw it there with the
+    // preview it was measured for.
     Some(
-        tip.card(cx)
+        tip.card(showing.as_deref(), cx)
             .absolute()
             .left(placement.left)
             .bottom(placement.bottom)

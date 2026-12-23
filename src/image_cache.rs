@@ -596,12 +596,25 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
         };
         match result {
             Ok(()) => {
+                // Record the new file in BOTH lookup tables: the resolved map
+                // (`image_source`) and the directory listing (`is_cached`,
+                // `cached_image_path` checks). Without the second one a URL
+                // that was not cached when it was first requested stays
+                // "not cached" for the rest of the session — so a tooltip
+                // choosing `choose_preview_url` would keep falling back to the
+                // chat image even after the big image landed on disk.
                 if let Ok(mut map) = resolved_images().lock() {
-                    map.insert(url_owned.clone(), path);
+                    map.insert(url_owned.clone(), path.clone());
+                }
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && let Ok(mut names) = cached_image_names().lock()
+                    && let Some(names) = names.as_mut()
+                {
+                    names.insert(name.to_string());
                 }
                 release_download(&url_owned);
                 // Repaint so the refreshed file is picked up by the image loader.
-                cx.update(|cx| cx.refresh_windows());
+                cx.update(refresh_after_download);
             }
             Err(_) => {
                 // Release the claim so a later attempt can retry (the next
@@ -610,11 +623,23 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
                 // until the user interacts again.
                 release_download(&url_owned);
                 cx.background_executor().timer(DOWNLOAD_RETRY_DELAY).await;
-                cx.update(|cx| cx.refresh_windows());
+                cx.update(refresh_after_download);
             }
         }
     })
     .detach();
+}
+
+/// Repaints after an image finishes downloading: the tooltip overlay and the
+/// chat body need to see the new file. A whole-window refresh (`cx.refresh_
+/// windows()`) would invalidate every view, rebuilding the cached chat body
+/// and re-installing its hover listeners on top of the reused ones — while a
+/// tooltip is open (e.g. hovering an emote whose big image was just
+/// downloaded) that made it close and reopen. Notify the overlay (which draws
+/// the tooltip) and, when a chat image lands, the body view.
+fn refresh_after_download(cx: &mut gpui_kit::App) {
+    crate::emote_tip::notify_overlay_view(cx);
+    crate::app::notify_body_view(cx);
 }
 
 /// Delay before a failed image download is retried (triggered by a window

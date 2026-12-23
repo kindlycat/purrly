@@ -3303,6 +3303,22 @@ pub struct AppBody {
     tab_subscriptions: Vec<Subscription>,
 }
 
+thread_local! {
+    /// The cached chat-body view showing the window's content (registered on
+    /// every render). Image downloads notify it directly instead of refreshing
+    /// the whole window, which would rebuild it and its hover listeners.
+    static BODY_VIEW: std::cell::Cell<Option<gpui_kit::EntityId>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Notifies the cached chat-body view (if any) so it repaints after an image
+/// download, without refreshing the whole window.
+pub fn notify_body_view(cx: &mut gpui_kit::App) {
+    if let Some(view) = BODY_VIEW.with(|v| v.get()) {
+        cx.notify(view);
+    }
+}
+
 impl AppBody {
     fn new(
         app: WeakEntity<App>,
@@ -3345,6 +3361,7 @@ impl AppBody {
 
 impl Render for AppBody {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        BODY_VIEW.with(|v| v.set(Some(window.current_view())));
         let Some(app) = self.app.upgrade() else {
             return div().size_full().into_any_element();
         };

@@ -63,11 +63,16 @@ pub struct SelectTab {
 pub struct OpenTabStream;
 
 // The default component icon bundle plus the extra icons the message-row
-// buttons use.
+// and image viewer buttons use.
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         CornerUpLeft,
+        ZoomIn,
+        ZoomOut,
+        Scan,
+        RotateCcw,
+        RotateCw,
         Send,
         Copy,
         Archive,

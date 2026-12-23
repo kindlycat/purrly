@@ -13,6 +13,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::App;
+use crate::chat::ChatTab;
 use crate::config;
 use crate::platform::window::{TITLEBAR_HEIGHT, WINDOW_CAPTION_INSET, window_drag_area};
 
@@ -60,6 +61,93 @@ struct DraggedTab {
     label: SharedString,
 }
 
+impl DraggedTab {
+    fn preview(
+        &self,
+        _offset: Point<Pixels>,
+        _window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> Entity<TabDragPreview> {
+        let label = self.label.clone();
+        cx.new(|_| TabDragPreview { label })
+    }
+}
+
+/// How a tab looks while another one is dragged over it.
+fn drop_target_style(
+    style: StyleRefinement,
+    _drag: &DraggedTab,
+    _window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> StyleRefinement {
+    style
+        .bg(cx.theme().tokens.tab_active)
+        .border_color(cx.theme().drag_border)
+}
+
+/// What every tab strip shows for a channel tab.
+struct TabInfo {
+    login: String,
+    /// It has unread mentions, and is not the tab being read.
+    mentioned: bool,
+    live: bool,
+    drag: DraggedTab,
+}
+
+impl TabInfo {
+    fn new(tab: &Entity<ChatTab>, active: bool, cx: &gpui_kit::App) -> Self {
+        let t = tab.read(cx);
+        Self {
+            login: t.login.clone(),
+            mentioned: t.unread_mentions && !active,
+            live: t.live,
+            drag: DraggedTab {
+                id: tab.entity_id(),
+                label: t.login.clone().into(),
+            },
+        }
+    }
+}
+
+/// The button closing tab `i`.
+fn close_tab_button(id: &'static str, i: usize, cx: &mut Context<App>) -> Button {
+    Button::new((id, i))
+        .ghost()
+        .xsmall()
+        .icon(gpui_kit::component::Icon::new(
+            gpui_kit::assets::IconName::Close,
+        ))
+        .tooltip("Close tab")
+        .on_click(cx.listener(move |this, _, window, cx| {
+            // Don't select the tab as well.
+            cx.stop_propagation();
+            this.close_tab(i, cx);
+            this.focus_message_input(window, cx);
+        }))
+}
+
+/// Lays the close button over the tab's right edge, so that the tabs don't
+/// shift when it shows.
+fn close_tab_overlay(button: Button) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .child(button)
+}
+
+/// The live dot on a pill's outer top-right corner.
+fn corner_live_dot() -> Div {
+    div()
+        .absolute()
+        .top(px(-2.0))
+        .right(px(-2.0))
+        .child(live_dot())
+}
+
 /// The preview that follows the cursor while a tab is dragged.
 struct TabDragPreview {
     label: SharedString,
@@ -82,6 +170,23 @@ impl Render for TabDragPreview {
 }
 
 impl App {
+    /// Moves the dragged tab to index `to` of the strip.
+    fn drop_tab(&mut self, drag: &DraggedTab, to: usize, cx: &mut Context<Self>) {
+        if let Some(from) = self.tabs.iter().position(|t| t.entity_id() == drag.id) {
+            self.move_tab(from, to, cx);
+        }
+    }
+
+    /// Tracks which tab the pointer is over (only that one shows its close
+    /// button).
+    fn hover_tab(&mut self, i: usize, hovered: bool, cx: &mut Context<Self>) {
+        if hovered == (self.titlebar.hovered_tab == Some(i)) {
+            return;
+        }
+        self.titlebar.hovered_tab = hovered.then_some(i);
+        self.changed(cx);
+    }
+
     /// The title bar / tab strip: a leading space for the macOS traffic
     /// lights, the channel tabs (a `TabBar`), and the trailing app controls
     /// (account, archive, add channel).
@@ -101,12 +206,12 @@ impl App {
         let spans = self.titlebar.tab_spans.clone();
         let mut tabs: Vec<Tab> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
-            let (login, mentioned, live) = {
-                let t = tab.read(cx);
-                (t.login.clone(), t.unread_mentions && i != active, t.live)
-            };
-            let tab_entity = tab.entity_id();
-            let label: SharedString = login.clone().into();
+            let TabInfo {
+                login,
+                mentioned,
+                live,
+                drag,
+            } = TabInfo::new(tab, i == active, cx);
             let live_dot = live.then(live_dot);
             // TabBar tabs can't carry their own hover handler, and the bar's
             // shared `tab-bar` group would light up every tab at once. Each
@@ -154,57 +259,16 @@ impl App {
                                 el.child(div().absolute().top(px(8.)).right(px(5.)).child(dot))
                             })
                             .when(hovered == Some(i), |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .right_0()
-                                        .bottom_0()
-                                        .flex()
-                                        .items_center()
-                                        .child(
-                                            Button::new(("close-tab", i))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(gpui_kit::component::Icon::new(
-                                                    gpui_kit::assets::IconName::Close,
-                                                ))
-                                                .tooltip("Close tab")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        // Don't select the tab as well.
-                                                        cx.stop_propagation();
-                                                        this.close_tab(i, cx);
-                                                        this.focus_message_input(window, cx);
-                                                    },
-                                                )),
-                                        ),
-                                )
+                                el.child(close_tab_overlay(close_tab_button("close-tab", i, cx)))
                             }),
                     )
                     // Drag a tab along the strip to reorder it.
-                    .on_drag(
-                        DraggedTab {
-                            id: tab_entity,
-                            label,
-                        },
-                        |drag: &DraggedTab, _offset, _window, cx| {
-                            let label = drag.label.clone();
-                            cx.new(|_| TabDragPreview { label })
-                        },
-                    )
+                    .on_drag(drag, DraggedTab::preview)
                     // Dropping a dragged tab on this one moves it to this
                     // tab's place in the strip.
-                    .drag_over::<DraggedTab>(|style, _, _, cx| {
-                        style
-                            .bg(cx.theme().tokens.tab_active)
-                            .border_color(cx.theme().drag_border)
-                    })
-                    .on_drop(cx.listener(move |this, drag: &DraggedTab, _window, cx| {
-                        if let Some(from) = this.tabs.iter().position(|t| t.entity_id() == drag.id)
-                        {
-                            this.move_tab(from, i, cx);
-                        }
+                    .drag_over::<DraggedTab>(drop_target_style)
+                    .on_drop(cx.listener(move |this, drag: &DraggedTab, _, cx| {
+                        this.drop_tab(drag, i, cx)
                     })),
             );
         }
@@ -251,15 +315,9 @@ impl App {
                                             .flex_grow_1()
                                             .min_w_16()
                                             .on_drop(cx.listener(
-                                                |this, drag: &DraggedTab, _window, cx| {
-                                                    if let Some(from) = this
-                                                        .tabs
-                                                        .iter()
-                                                        .position(|t| t.entity_id() == drag.id)
-                                                    {
-                                                        let to = this.tabs.len().saturating_sub(1);
-                                                        this.move_tab(from, to, cx);
-                                                    }
+                                                |this, drag: &DraggedTab, _, cx| {
+                                                    let last = this.tabs.len().saturating_sub(1);
+                                                    this.drop_tab(drag, last, cx)
                                                 },
                                             )),
                                     )
@@ -329,12 +387,12 @@ impl App {
             .w_full()
             .min_w_0();
         for (i, tab) in self.tabs.iter().enumerate() {
-            let (login, mentioned, live) = {
-                let t = tab.read(cx);
-                (t.login.clone(), t.unread_mentions && i != active, t.live)
-            };
-            let tab_entity = tab.entity_id();
-            let label: SharedString = login.clone().into();
+            let TabInfo {
+                login,
+                mentioned,
+                live,
+                drag,
+            } = TabInfo::new(tab, i == active, cx);
             let selected = i == active;
             let mention_color = crate::ui::theme::tab_mention_color(colors);
             // Each pill is its own id'd wrapper so GPUI element ids don't
@@ -375,82 +433,28 @@ impl App {
                                 window.prevent_default();
                                 this.click_tab(i, window, cx);
                             }))
-                            .on_drag(
-                                DraggedTab {
-                                    id: tab_entity,
-                                    label,
-                                },
-                                |drag: &DraggedTab, _offset, _window, cx| {
-                                    let label = drag.label.clone();
-                                    cx.new(|_| TabDragPreview { label })
-                                },
-                            ),
+                            .on_drag(drag, DraggedTab::preview),
                     )
                     .when(live, |el| {
                         // Live dot: top-right corner, overlaying the pill.
                         // Offset by the pill's `px_1` padding so the dot sits
                         // on the pill's outer edge, not inside the padding.
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(-2.0))
-                                .right(px(-2.0))
-                                .child(live_dot()),
-                        )
+                        el.child(corner_live_dot())
                     })
                     .when(hovered == Some(i), |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .bottom_0()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    Button::new(("close-tab-wrap", i))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(gpui_kit::component::Icon::new(
-                                            gpui_kit::assets::IconName::Close,
-                                        ))
-                                        .tooltip("Close tab")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.close_tab(i, cx);
-                                            this.focus_message_input(window, cx);
-                                        })),
-                                ),
-                        )
+                        el.child(close_tab_overlay(close_tab_button("close-tab-wrap", i, cx)))
                     })
-                    .drag_over::<DraggedTab>(|style, _, _, cx| {
-                        style
-                            .bg(cx.theme().tokens.tab_active)
-                            .border_color(cx.theme().drag_border)
-                    })
-                    .on_drop(cx.listener(move |this, drag: &DraggedTab, _window, cx| {
-                        if let Some(from) = this.tabs.iter().position(|t| t.entity_id() == drag.id)
-                        {
-                            this.move_tab(from, i, cx);
-                        }
-                    }))
+                    .drag_over::<DraggedTab>(drop_target_style)
+                    .on_drop(
+                        cx.listener(move |this, drag: &DraggedTab, _, cx| {
+                            this.drop_tab(drag, i, cx)
+                        }),
+                    )
                     // Per-pill hover (not a whole-bar group): only the pill
                     // under the pointer shows its close button.
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        let next = if *hovered { Some(i) } else { None };
-                        let changed = match next {
-                            Some(ix) => this.titlebar.hovered_tab != Some(ix),
-                            None => this.titlebar.hovered_tab == Some(i),
-                        };
-                        if changed {
-                            if let Some(ix) = next {
-                                this.titlebar.hovered_tab = Some(ix);
-                            } else if this.titlebar.hovered_tab == Some(i) {
-                                this.titlebar.hovered_tab = None;
-                            }
-                            this.changed(cx);
-                        }
-                    })),
+                    .on_hover(
+                        cx.listener(move |this, hovered, _, cx| this.hover_tab(i, *hovered, cx)),
+                    ),
             );
         }
 
@@ -547,12 +551,12 @@ impl App {
         let active = self.active;
         let mut rows: Vec<AnyElement> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
-            let (login, mentioned, live) = {
-                let t = tab.read(cx);
-                (t.login.clone(), t.unread_mentions && i != active, t.live)
-            };
-            let tab_entity = tab.entity_id();
-            let label: SharedString = login.clone().into();
+            let TabInfo {
+                login,
+                mentioned,
+                live,
+                drag,
+            } = TabInfo::new(tab, i == active, cx);
             let selected = i == active;
             let mention_color = crate::ui::theme::tab_mention_color(colors);
             // The row is its own id'd wrapper so GPUI element ids don't
@@ -602,29 +606,10 @@ impl App {
                         // Live dot: top-right corner, overlaying the row.
                         // Offset by the row's `px_1` padding so the dot sits
                         // on the row's outer edge, not inside the padding.
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(-2.0))
-                                .right(px(-2.0))
-                                .child(live_dot()),
-                        )
+                        el.child(corner_live_dot())
                     })
                     .when(self.titlebar.hovered_tab == Some(i), |el| {
-                        el.child(
-                            Button::new(("close-tab-side", i))
-                                .ghost()
-                                .xsmall()
-                                .icon(gpui_kit::component::Icon::new(
-                                    gpui_kit::assets::IconName::Close,
-                                ))
-                                .tooltip("Close tab")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.close_tab(i, cx);
-                                    this.focus_message_input(window, cx);
-                                })),
-                        )
+                        el.child(close_tab_button("close-tab-side", i, cx))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         // Double clicking a tab selects it and opens its
@@ -632,42 +617,16 @@ impl App {
                         window.prevent_default();
                         this.click_tab(i, window, cx);
                     }))
-                    .on_drag(
-                        DraggedTab {
-                            id: tab_entity,
-                            label,
-                        },
-                        |drag: &DraggedTab, _offset, _window, cx| {
-                            let label = drag.label.clone();
-                            cx.new(|_| TabDragPreview { label })
-                        },
+                    .on_drag(drag, DraggedTab::preview)
+                    .on_hover(
+                        cx.listener(move |this, hovered, _, cx| this.hover_tab(i, *hovered, cx)),
                     )
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        let next = if *hovered { Some(i) } else { None };
-                        let changed = match next {
-                            Some(ix) => this.titlebar.hovered_tab != Some(ix),
-                            None => this.titlebar.hovered_tab == Some(i),
-                        };
-                        if changed {
-                            if let Some(ix) = next {
-                                this.titlebar.hovered_tab = Some(ix);
-                            } else if this.titlebar.hovered_tab == Some(i) {
-                                this.titlebar.hovered_tab = None;
-                            }
-                            this.changed(cx);
-                        }
-                    }))
-                    .drag_over::<DraggedTab>(|style, _, _, cx| {
-                        style
-                            .bg(cx.theme().tokens.tab_active)
-                            .border_color(cx.theme().drag_border)
-                    })
-                    .on_drop(cx.listener(move |this, drag: &DraggedTab, _window, cx| {
-                        if let Some(from) = this.tabs.iter().position(|t| t.entity_id() == drag.id)
-                        {
-                            this.move_tab(from, i, cx);
-                        }
-                    }))
+                    .drag_over::<DraggedTab>(drop_target_style)
+                    .on_drop(
+                        cx.listener(move |this, drag: &DraggedTab, _, cx| {
+                            this.drop_tab(drag, i, cx)
+                        }),
+                    )
                     .into_any_element(),
             );
         }
@@ -687,11 +646,9 @@ impl App {
                 .w_full()
                 .min_h(px(24.0))
                 .flex_grow_1()
-                .on_drop(cx.listener(|this, drag: &DraggedTab, _window, cx| {
-                    if let Some(from) = this.tabs.iter().position(|t| t.entity_id() == drag.id) {
-                        let to = this.tabs.len().saturating_sub(1);
-                        this.move_tab(from, to, cx);
-                    }
+                .on_drop(cx.listener(|this, drag: &DraggedTab, _, cx| {
+                    let last = this.tabs.len().saturating_sub(1);
+                    this.drop_tab(drag, last, cx)
                 })),
         );
         let left = config::settings().tab_bar_position == "left";

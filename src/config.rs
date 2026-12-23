@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::oauth::Tokens;
+use crate::twitch::oauth::Tokens;
 
 /// Saved window position and size, in logical pixels (top-left origin).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -332,7 +332,7 @@ fn default_timestamp_format() -> String {
     "hh_mm".to_string()
 }
 pub fn default_proxy_url() -> String {
-    crate::proxy::DEFAULT_URL.to_string()
+    crate::net::proxy::DEFAULT_URL.to_string()
 }
 
 impl Default for Settings {
@@ -851,9 +851,9 @@ impl Config {
     /// The fresher of two token pairs: the one with the later expiry. A
     /// `None` in `current` is a sign-out and wins over anything on disk.
     pub fn newer_tokens(
-        current: Option<&crate::oauth::Tokens>,
-        on_disk: Option<&crate::oauth::Tokens>,
-    ) -> Option<crate::oauth::Tokens> {
+        current: Option<&crate::twitch::oauth::Tokens>,
+        on_disk: Option<&crate::twitch::oauth::Tokens>,
+    ) -> Option<crate::twitch::oauth::Tokens> {
         match (current, on_disk) {
             (None, _) => None,
             (Some(cur), Some(disk)) if disk.expires_at > cur.expires_at => Some(disk.clone()),
@@ -1065,8 +1065,8 @@ mod tests {
         assert_eq!(expand_tilde("/abs/a.wav"), PathBuf::from("/abs/a.wav"));
     }
 
-    fn tokens(access: &str, expires_at: u64) -> crate::oauth::Tokens {
-        crate::oauth::Tokens {
+    fn tokens(access: &str, expires_at: u64) -> crate::twitch::oauth::Tokens {
+        crate::twitch::oauth::Tokens {
             access_token: access.into(),
             refresh_token: Some(format!("refresh-{access}")),
             expires_at,

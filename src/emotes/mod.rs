@@ -1,6 +1,11 @@
 //! Third-party emotes (7TV, BTTV, FFZ): shared emote type and on-disk caches
 //! for emote and badge indexes.
 
+pub mod bttv;
+pub mod emoji;
+pub mod ffz;
+pub mod seventv;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -161,7 +166,7 @@ pub fn cache_dir() -> PathBuf {
 
 /// Drops the cached emote sets and images, so the next load refetches them.
 pub fn clear_cache() {
-    crate::image_cache::clear_cache();
+    crate::images::cache::clear_cache();
     for dir in [cache_dir()] {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;

@@ -754,7 +754,7 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
 /// downloaded) that made it close and reopen. Notify the overlay (which draws
 /// the tooltip) and, when a chat image lands, the body view.
 fn refresh_after_download(cx: &mut gpui_kit::App) {
-    crate::emote_tip::notify_overlay_view(cx);
+    crate::ui::emote_tip::notify_overlay_view(cx);
     crate::app::notify_body_view(cx);
 }
 
@@ -945,16 +945,15 @@ pub async fn download_image(
         .method(http::Method::GET)
         .uri(url)
         .follow_redirects(RedirectPolicy::FollowAll)
-        .extension(crate::http::MaxBodyBytes(max_bytes))
+        .extension(crate::net::http::MaxBodyBytes(max_bytes))
         .body(AsyncBody::empty())
         .map_err(|_| FetchError::Permanent)?;
-    let resp =
-        http.send(req)
-            .await
-            .map_err(|e| match e.downcast_ref::<crate::http::BodyTooLarge>() {
-                Some(too_large) => FetchError::TooLarge(too_large.content_length),
-                None => FetchError::Transient,
-            })?;
+    let resp = http.send(req).await.map_err(|e| {
+        match e.downcast_ref::<crate::net::http::BodyTooLarge>() {
+            Some(too_large) => FetchError::TooLarge(too_large.content_length),
+            None => FetchError::Transient,
+        }
+    })?;
     if !resp.status().is_success() {
         return Err(status_error(resp.status()));
     }
@@ -987,7 +986,7 @@ pub fn prune_previews() {
         std::time::Duration::from_secs(PREVIEW_TTL_SECS),
     );
     if !removed.is_empty() {
-        crate::preview::forget(&removed);
+        crate::images::preview::forget(&removed);
     }
 }
 

@@ -39,7 +39,7 @@ pub async fn fetch(
 fn request_url(channel_login: &str, newest: Option<u64>) -> String {
     let mut url = format!(
         "{API_BASE}{}?limit={LIMIT}&hide_moderation_messages=false&hide_moderated_messages=false",
-        crate::oauth::urlencode(channel_login)
+        crate::twitch::oauth::urlencode(channel_login)
     );
     if let Some(newest) = newest {
         url.push_str(&format!("&after={}", newest.saturating_sub(OVERLAP_MS)));

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::http::{client, runtime};
+use crate::net::http::{client, runtime};
 
 const UPLOAD_URL: &str = "https://kappalol.com/api/upload";
 

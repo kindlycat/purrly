@@ -93,7 +93,7 @@ impl EmoteTip {
         scope: Option<crate::twitch::TwitchEmoteScope>,
         url: &str,
     ) -> Self {
-        let url = crate::image_cache::animated_url(url);
+        let url = crate::images::cache::animated_url(url);
         let url = url.as_ref();
         Self {
             kind: TipKind::Emote {
@@ -110,13 +110,17 @@ impl EmoteTip {
 
     /// A tooltip for the emoji `emoji` (its primary shortcode and category),
     /// with the image of the variant `tone` in `style` (when there is one).
-    pub fn emoji(emoji: &crate::emoji::Emoji, tone: u8, style: crate::emoji::Style) -> Self {
+    pub fn emoji(
+        emoji: &crate::emotes::emoji::Emoji,
+        tone: u8,
+        style: crate::emotes::emoji::Style,
+    ) -> Self {
         Self {
             kind: TipKind::Emoji {
                 shortcode: emoji.names.first().copied().unwrap_or("").to_string(),
                 category: human_category(emoji.category),
             },
-            image: crate::emoji::variant_image_url(emoji, tone, style),
+            image: crate::emotes::emoji::variant_image_url(emoji, tone, style),
             chat_image: None,
             aspect: None,
             box_dims: None,
@@ -133,7 +137,7 @@ impl EmoteTip {
         self.aspect = self
             .chat_image
             .as_deref()
-            .and_then(crate::image_cache::image_dims)
+            .and_then(crate::images::cache::image_dims)
             .or_else(|| (width > 0 && height > 0).then_some((width, height)));
         self.box_dims = self
             .image
@@ -152,7 +156,7 @@ impl EmoteTip {
         choose_preview_url(
             self.image.as_deref(),
             self.chat_image.as_deref(),
-            crate::image_cache::is_cached,
+            crate::images::cache::is_cached,
         )
     }
 
@@ -353,7 +357,7 @@ impl Preview {
         // does not change when the image arrives; the natural size from the
         // on-disk file as a fallback.
         let dims = box_dims
-            .or_else(|| crate::image_cache::image_dims(url))
+            .or_else(|| crate::images::cache::image_dims(url))
             .or_else(|| expected_preview_dims(url, chat_image, aspect))
             .filter(|&(w, h)| w > 0 && h > 0)
             .map(|(w, h)| size(px(w as f32), px(h as f32)))
@@ -464,9 +468,11 @@ impl Element for Preview {
                 until: None,
             };
         };
-        let source = crate::image_cache::image_source(url, cx);
+        let source = crate::images::cache::image_source(url, cx);
         let data = match &source {
-            ImageSource::Resource(resource) => crate::image_cache::use_padded(resource, window, cx),
+            ImageSource::Resource(resource) => {
+                crate::images::cache::use_padded(resource, window, cx)
+            }
             ImageSource::Render(data) => Some(data.clone()),
             _ => None,
         };
@@ -483,8 +489,8 @@ impl Element for Preview {
             (0, None)
         } else {
             let now = std::time::Instant::now();
-            let elapsed = now.duration_since(crate::chatline::animation_epoch());
-            crate::chatline::animation_frame(&data, elapsed)
+            let elapsed = now.duration_since(crate::ui::chatline::animation_epoch());
+            crate::ui::chatline::animation_frame(&data, elapsed)
         };
         PreviewPrepaint {
             data: Some(data),
@@ -508,7 +514,7 @@ impl Element for Preview {
         };
         // The element is sized to the image's natural pixel size; draw it at
         // that size (no scaling) centred in its box.
-        let image_bounds = crate::image_cache::padded_bounds(bounds, data.size(prepaint.frame));
+        let image_bounds = crate::images::cache::padded_bounds(bounds, data.size(prepaint.frame));
         let _ = window.paint_image(
             image_bounds,
             image_bounds,
@@ -518,7 +524,7 @@ impl Element for Preview {
             false,
         );
         if let Some(until) = prepaint.until {
-            crate::chatline::schedule_animation_notify(
+            crate::ui::chatline::schedule_animation_notify(
                 std::time::Instant::now() + until,
                 window.current_view(),
                 cx,
@@ -848,19 +854,19 @@ struct Placement {
 /// Starts the download/load otherwise; the view is notified when it lands,
 /// which re-renders and calls [`visible`] again.
 fn preview_ready(url: &str, window: &mut Window, cx: &mut App) -> bool {
-    let source = crate::image_cache::image_source(url, cx);
+    let source = crate::images::cache::image_source(url, cx);
     match &source {
         ImageSource::Resource(resource) => {
             // The asset is registered with this view (`use_asset`), so the
             // asset system notifies it once the load finishes.
             let decoded = window
-                .use_asset::<crate::image_cache::PaddedLoader>(resource, cx)
+                .use_asset::<crate::images::cache::PaddedLoader>(resource, cx)
                 .is_some_and(|r| r.is_ok());
             // The card's box size comes from the cached file's pixel size:
             // without it `Preview` would fall back to a placeholder size and
             // the card would be measured too small (and overflow the window
             // once the real image lands).
-            decoded && crate::image_cache::image_dims(url).is_some()
+            decoded && crate::images::cache::image_dims(url).is_some()
         }
         ImageSource::Render(_) | ImageSource::Image(_) => true,
         ImageSource::Custom(_) => false,
@@ -909,7 +915,7 @@ pub fn visible(viewport: Size<Pixels>, window: &mut Window, cx: &mut App) -> Opt
     // `EmoteTip::preview_url`), so `image_source` on the larger URL here just
     // starts its background download into the disk cache for next time.
     if let Some(large) = tip.image.as_deref() {
-        let _ = crate::image_cache::image_source(large, cx);
+        let _ = crate::images::cache::image_source(large, cx);
     }
     // The preferred preview image: the big (4x/3x) image once it is on disk,
     // else the chat (2x) image, else the big URL (which starts its download).
@@ -1113,9 +1119,9 @@ mod tests {
 
     #[test]
     fn emoji_tip_shows_shortcode_and_category() {
-        crate::emoji::ensure_test_catalogue();
-        let emoji = crate::emoji::shortcode("point_right").unwrap();
-        let tip = EmoteTip::emoji(emoji, 0, crate::emoji::Style::Twitter);
+        crate::emotes::emoji::ensure_test_catalogue();
+        let emoji = crate::emotes::emoji::shortcode("point_right").unwrap();
+        let tip = EmoteTip::emoji(emoji, 0, crate::emotes::emoji::Style::Twitter);
         assert_eq!(tip.title(), ":point_right:");
         assert_eq!(tip.source_line(), "Emoji · Smileys & Emotion");
     }

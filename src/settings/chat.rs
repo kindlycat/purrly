@@ -4,7 +4,6 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -12,7 +11,7 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::SettingsWindow;
+use super::{SettingsWindow, setting_checkbox};
 use crate::config::{self, Settings};
 
 impl SettingsWindow {
@@ -116,6 +115,40 @@ impl SettingsWindow {
         .detach();
     }
 
+    fn render_timestamp_format(&self, cx: &mut Context<Self>) -> Div {
+        let settings = config::settings();
+        let current = crate::chat::TimestampFormat::from_key(&settings.timestamp_format);
+        let weak = cx.weak_entity();
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().text_sm().child("Message timestamp format"))
+            .child(
+                Button::new("timestamp-format")
+                    .ghost()
+                    .xsmall()
+                    .label(current.label())
+                    .dropdown_menu(move |menu, _window, _cx| {
+                        let mut menu = menu;
+                        for format in crate::chat::TimestampFormat::ALL {
+                            let weak = weak.clone();
+                            menu = menu.item(PopupMenuItem::new(format.label()).on_click(
+                                move |_, _, cx| {
+                                    if let Some(app) = weak.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.update_settings(cx, |s| {
+                                                s.timestamp_format = format.key().to_string()
+                                            });
+                                        });
+                                    }
+                                },
+                            ));
+                        }
+                        menu
+                    }),
+            )
+    }
+
     pub(super) fn render_chat(&self, cx: &mut Context<Self>) -> AnyElement {
         let settings = config::settings();
         let mention_sound_picker = self.render_mention_sound_picker(cx);
@@ -128,14 +161,7 @@ impl SettingsWindow {
             h_flex()
                 .gap_3()
                 .items_center()
-                .child(
-                    Checkbox::new(id)
-                        .label(label)
-                        .checked(checked)
-                        .on_click(cx.listener(move |this, checked: &bool, _window, cx| {
-                            this.update_settings(cx, |s| set(s, *checked));
-                        })),
-                )
+                .child(setting_checkbox(id, label, checked, set, cx))
                 .child(
                     h_flex()
                         .gap_1()
@@ -148,38 +174,34 @@ impl SettingsWindow {
 
         v_flex()
             .gap_4()
-            .child(
-                Checkbox::new("message-separators")
-                    .label("Display messages with separator")
-                    .checked(settings.message_separators)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.message_separators = *checked);
-                    })),
-            )
-            .child(
-                Checkbox::new("alternating-rows")
-                    .label("Display messages with alternating background colors")
-                    .checked(settings.alternating_rows)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.alternating_rows = *checked);
-                    })),
-            )
-            .child(
-                Checkbox::new("mention-username-colors")
-                    .label("Display mentions in chat with username colors")
-                    .checked(settings.mention_username_colors)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.mention_username_colors = *checked);
-                    })),
-            )
-            .child(
-                Checkbox::new("mention-sound")
-                    .label("Play sound on mention")
-                    .checked(settings.mention_sound)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.mention_sound = *checked);
-                    })),
-            )
+            .child(setting_checkbox(
+                "message-separators",
+                "Display messages with separator",
+                settings.message_separators,
+                |s, v| s.message_separators = v,
+                cx,
+            ))
+            .child(setting_checkbox(
+                "alternating-rows",
+                "Display messages with alternating background colors",
+                settings.alternating_rows,
+                |s, v| s.alternating_rows = v,
+                cx,
+            ))
+            .child(setting_checkbox(
+                "mention-username-colors",
+                "Display mentions in chat with username colors",
+                settings.mention_username_colors,
+                |s, v| s.mention_username_colors = v,
+                cx,
+            ))
+            .child(setting_checkbox(
+                "mention-sound",
+                "Play sound on mention",
+                settings.mention_sound,
+                |s, v| s.mention_sound = v,
+                cx,
+            ))
             .child(
                 h_flex()
                     .gap_3()
@@ -212,14 +234,13 @@ impl SettingsWindow {
                 |s, v| s.highlight_own = v,
                 &self.controls.own_picker,
             ))
-            .child(
-                Checkbox::new("preview-images")
-                    .label("Preview images")
-                    .checked(settings.preview_images)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.preview_images = *checked);
-                    })),
-            )
+            .child(setting_checkbox(
+                "preview-images",
+                "Preview images",
+                settings.preview_images,
+                |s, v| s.preview_images = v,
+                cx,
+            ))
             .child(
                 h_flex()
                     .gap_3()
@@ -231,22 +252,20 @@ impl SettingsWindow {
                             .child(Input::new(&self.controls.preview_max_input).xsmall()),
                     ),
             )
-            .child(
-                Checkbox::new("preview-clips")
-                    .label("Preview clips")
-                    .checked(settings.preview_clips)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.preview_clips = *checked);
-                    })),
-            )
-            .child(
-                Checkbox::new("allow-duplicate-messages")
-                    .label("Allow duplicate messages (bypass unique-chat)")
-                    .checked(settings.allow_duplicate_messages)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.allow_duplicate_messages = *checked);
-                    })),
-            )
+            .child(setting_checkbox(
+                "preview-clips",
+                "Preview clips",
+                settings.preview_clips,
+                |s, v| s.preview_clips = v,
+                cx,
+            ))
+            .child(setting_checkbox(
+                "allow-duplicate-messages",
+                "Allow duplicate messages (bypass unique-chat)",
+                settings.allow_duplicate_messages,
+                |s, v| s.allow_duplicate_messages = v,
+                cx,
+            ))
             .child(
                 h_flex()
                     .gap_3()
@@ -258,39 +277,7 @@ impl SettingsWindow {
                             .child(Input::new(&self.controls.scrollback_input).xsmall()),
                     ),
             )
-            .child({
-                let current = crate::chat::TimestampFormat::from_key(&settings.timestamp_format);
-                let weak = cx.weak_entity();
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().text_sm().child("Message timestamp format"))
-                    .child(
-                        Button::new("timestamp-format")
-                            .ghost()
-                            .xsmall()
-                            .label(current.label())
-                            .dropdown_menu(move |menu, _window, _cx| {
-                                let mut menu = menu;
-                                for format in crate::chat::TimestampFormat::ALL {
-                                    let weak = weak.clone();
-                                    menu = menu.item(PopupMenuItem::new(format.label()).on_click(
-                                        move |_, _, cx| {
-                                            if let Some(app) = weak.upgrade() {
-                                                app.update(cx, |this, cx| {
-                                                    this.update_settings(cx, |s| {
-                                                        s.timestamp_format =
-                                                            format.key().to_string()
-                                                    });
-                                                });
-                                            }
-                                        },
-                                    ));
-                                }
-                                menu
-                            }),
-                    )
-            })
+            .child(self.render_timestamp_format(cx))
             .into_any_element()
     }
 }

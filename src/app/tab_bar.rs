@@ -177,6 +177,75 @@ impl App {
         }
     }
 
+    /// The mouse was released: ends moving the window and resizing the side bar.
+    pub(super) fn end_titlebar_drag(&mut self, cx: &mut Context<Self>) {
+        self.titlebar.should_move = false;
+        if self.titlebar.side_tab_drag.take().is_some() {
+            // Persist the new width when the drag ends.
+            let width = config::settings().side_tab_width;
+            let mut config = config::Config::read_file();
+            config.settings.side_tab_width = width;
+            config.save();
+            self.changed(cx);
+        }
+    }
+
+    /// The mouse moved anywhere over the window: moves the window or resizes
+    /// the side bar when either is being dragged.
+    pub(super) fn drag_titlebar(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The tab bar's own mouse-move only fires while the pointer is
+        // over it; once the pointer leaves, clear the hovered tab so
+        // its close button disappears.
+        if self.titlebar.hovered_tab.is_some()
+            && matches!(
+                config::settings().tab_bar_position.as_str(),
+                "top" | "top_wrapped"
+            )
+            && event.position.y > px(self.titlebar.height.get())
+        {
+            self.titlebar.hovered_tab = None;
+            self.changed(cx);
+        }
+        if let Some((start_x, start_width)) = self.titlebar.side_tab_drag {
+            // Drag the side tab bar's inner edge: the bar grows
+            // when the pointer moves away from it (left bar:
+            // rightwards; right bar: leftwards).
+            if event.pressed_button == Some(MouseButton::Left) {
+                let dx = f32::from(event.position.x) - start_x;
+                let delta = if config::settings().tab_bar_position == "left" {
+                    dx
+                } else {
+                    -dx
+                };
+                let width = (start_width + delta).clamp(120.0, 480.0);
+                let mut settings = (*config::settings()).clone();
+                if (settings.side_tab_width - width).abs() > 0.5 {
+                    settings.side_tab_width = width;
+                    config::set_settings(settings);
+                    self.changed(cx);
+                }
+            }
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.titlebar.should_move = false;
+            return;
+        }
+        if cfg!(target_os = "windows") {
+            return;
+        }
+        if self.titlebar.should_move {
+            self.titlebar.should_move = false;
+            cx.stop_active_drag(window);
+            window.start_window_move();
+        }
+    }
+
     /// Tracks which tab the pointer is over (only that one shows its close
     /// button).
     fn hover_tab(&mut self, i: usize, hovered: bool, cx: &mut Context<Self>) {

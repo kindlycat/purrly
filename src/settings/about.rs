@@ -5,16 +5,16 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::link::Link;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::SettingsWindow;
+use super::{SettingsWindow, setting_checkbox};
 use crate::config;
 
 impl SettingsWindow {
-    pub(super) fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The updater's state, and the buttons it offers.
+    fn render_update_state(&self, cx: &mut Context<Self>) -> (Option<AnyElement>, Vec<AnyElement>) {
         use crate::updater::UpdateState;
         let colors = cx.theme().colors;
         let mut actions: Vec<AnyElement> = Vec::new();
@@ -113,6 +113,12 @@ impl SettingsWindow {
                 );
             }
         }
+        (status, actions)
+    }
+
+    pub(super) fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::updater::UpdateState;
+        let (status, actions) = self.render_update_state(cx);
         let checking = matches!(
             self.update,
             UpdateState::Checking | UpdateState::Downloading(..)
@@ -145,14 +151,13 @@ impl SettingsWindow {
                     .href("https://github.com/kindlycat/purrly")
                     .child("GitHub"),
             )
-            .child(
-                Checkbox::new("beta-updates")
-                    .label("Receive beta updates")
-                    .checked(config::settings().beta_updates)
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        this.update_settings(cx, |s| s.beta_updates = *checked);
-                    })),
-            )
+            .child(setting_checkbox(
+                "beta-updates",
+                "Receive beta updates",
+                config::settings().beta_updates,
+                |s, v| s.beta_updates = v,
+                cx,
+            ))
             .child(check_button)
             .child(if status.is_some() {
                 v_flex()

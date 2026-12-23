@@ -168,6 +168,48 @@ fn preset_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
 }
 
 impl SettingsWindow {
+    fn render_pause_modifier(&self, cx: &mut Context<Self>) -> Div {
+        let colors = cx.theme().colors;
+        let settings = config::settings();
+        v_flex()
+            .gap_1()
+            .child(div().text_sm().child("Pause scrolling"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child("Modifier that pauses auto-scrolling while held"),
+            )
+            .child(
+                h_flex().gap_2().mt_1().children(
+                    [
+                        ("option", pause_label("Option", "Alt")),
+                        ("cmd", pause_label("Cmd", "Ctrl")),
+                        ("control", "Ctrl"),
+                        ("shift", "Shift"),
+                    ]
+                    .into_iter()
+                    .map(|(value, label)| {
+                        let active = settings.pause_scroll_modifier == value;
+                        let weak = cx.weak_entity();
+                        Button::new(ElementId::Name(format!("pause-modifier-{label}").into()))
+                            .xsmall()
+                            .when(active, |b| b.primary())
+                            .label(label)
+                            .on_click(move |_, _, cx| {
+                                if let Some(app) = weak.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.update_settings(cx, |s| {
+                                            s.pause_scroll_modifier = value.to_string()
+                                        });
+                                    });
+                                }
+                            })
+                    }),
+                ),
+            )
+    }
+
     pub(super) fn render_shortcuts(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let settings = config::settings();
@@ -268,47 +310,7 @@ impl SettingsWindow {
                     "tab-prefix",
                 ),
             ))
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_sm().child("Pause scrolling"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child("Modifier that pauses auto-scrolling while held"),
-                    )
-                    .child(
-                        h_flex().gap_2().mt_1().children(
-                            [
-                                ("option", pause_label("Option", "Alt")),
-                                ("cmd", pause_label("Cmd", "Ctrl")),
-                                ("control", "Ctrl"),
-                                ("shift", "Shift"),
-                            ]
-                            .into_iter()
-                            .map(|(value, label)| {
-                                let active = settings.pause_scroll_modifier == value;
-                                let weak = cx.weak_entity();
-                                Button::new(ElementId::Name(
-                                    format!("pause-modifier-{label}").into(),
-                                ))
-                                .xsmall()
-                                .when(active, |b| b.primary())
-                                .label(label)
-                                .on_click(move |_, _, cx| {
-                                    if let Some(app) = weak.upgrade() {
-                                        app.update(cx, |this, cx| {
-                                            this.update_settings(cx, |s| {
-                                                s.pause_scroll_modifier = value.to_string()
-                                            });
-                                        });
-                                    }
-                                })
-                            }),
-                        ),
-                    ),
-            )
+            .child(self.render_pause_modifier(cx))
             .into_any_element()
     }
 

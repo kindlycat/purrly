@@ -55,10 +55,28 @@ pub struct Announcement {
     pub announcement_color: String,
 }
 
+/// A channel event shown in chat: a `USERNOTICE` for a subscription, gift,
+/// raid or watch streak.
+#[derive(Debug, Clone)]
+pub struct UserNotice {
+    /// The user behind the event. `text` is what they wrote with it, often
+    /// empty.
+    pub message: ChatMessage,
+    /// Twitch's description of the event (`system-msg`).
+    pub system_msg: String,
+    /// The kind of event (`msg-id`).
+    pub msg_id: String,
+    /// Ties the gifts of a mass gift to its summary notice.
+    pub community_gift_id: Option<String>,
+    /// Login of the user who received a gift.
+    pub recipient: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum IrcEvent {
     Connected,
     Message(ChatMessage),
+    UserNotice(UserNotice),
     /// A single message was deleted (`CLEARMSG`): the id of the deleted
     /// message (`target-msg-id`).
     ClearMsg {
@@ -758,8 +776,9 @@ pub fn handle_line(raw: &str) -> Option<IrcEvent> {
             })
         }
         "USERNOTICE" => {
-            if tags.get("msg-id").copied() != Some("announcement") {
-                return None;
+            let msg_id = tags.get("msg-id").copied().unwrap_or("");
+            if msg_id != "announcement" {
+                return user_notice(msg_id, prefix, &tags, rest).map(IrcEvent::UserNotice);
             }
             // `USERNOTICE <channel> [:][text]`
             let (_chan, after) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -873,6 +892,54 @@ fn private_message(prefix: &str, tags: &HashMap<&str, &str>, rest: &str) -> Opti
     })
 }
 
+/// Parses the `USERNOTICE` kinds shown in chat (announcements aside).
+fn user_notice(
+    msg_id: &str,
+    prefix: &str,
+    tags: &HashMap<&str, &str>,
+    rest: &str,
+) -> Option<UserNotice> {
+    if !matches!(
+        msg_id,
+        "sub"
+            | "resub"
+            | "subgift"
+            | "anonsubgift"
+            | "submysterygift"
+            | "anonsubmysterygift"
+            | "giftpaidupgrade"
+            | "anongiftpaidupgrade"
+            | "primepaidupgrade"
+            | "standardpayforward"
+            | "communitypayforward"
+            | "raid"
+            | "viewermilestone"
+    ) {
+        return None;
+    }
+    let tag = |key: &str| tags.get(key).copied().filter(|v| !v.is_empty());
+    let system_msg = unescape_tag(tag("system-msg")?).trim().to_string();
+    if system_msg.is_empty() {
+        return None;
+    }
+    // `USERNOTICE <channel> [:][text]`: without text there is no space.
+    let mut message = if rest.contains(' ') {
+        private_message(prefix, tags, rest)?
+    } else {
+        private_message(prefix, tags, &format!("{rest} "))?
+    };
+    // The prefix is the server; the user is in the tags.
+    message.login = tag("login").unwrap_or_default().to_string();
+    message.display_name = tag("display-name").map_or_else(|| message.login.clone(), unescape_tag);
+    Some(UserNotice {
+        message,
+        system_msg,
+        msg_id: msg_id.to_string(),
+        community_gift_id: tag("msg-param-community-gift-id").map(str::to_string),
+        recipient: tag("msg-param-recipient-user-name").map(str::to_string),
+    })
+}
+
 /// Extracts the Twitch reply tags of a message.
 fn parse_reply(tags: &HashMap<&str, &str>) -> Option<ReplyInfo> {
     let parent_id = tags.get("reply-parent-msg-id").filter(|s| !s.is_empty())?;
@@ -970,6 +1037,50 @@ mod tests {
         }
     }
 
+    fn notice(raw: &str) -> UserNotice {
+        match handle_line(raw) {
+            Some(IrcEvent::UserNotice(notice)) => notice,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_resub_with_text() {
+        let n = notice(
+            "@msg-id=resub;id=r1;login=bob;display-name=Bob;tmi-sent-ts=7;system-msg=Bob\\ssubscribed\\sfor\\s3\\smonths! :tmi.twitch.tv USERNOTICE #chan :still here",
+        );
+        assert_eq!(n.system_msg, "Bob subscribed for 3 months!");
+        assert_eq!(n.message.id, "r1");
+        assert_eq!(n.message.ts, 7);
+        assert_eq!(n.message.login, "bob");
+        assert_eq!(n.message.display_name, "Bob");
+        assert_eq!(n.message.text, "still here");
+    }
+
+    #[test]
+    fn parses_raid_without_text() {
+        let n = notice(
+            "@msg-id=raid;id=r2;login=bob;display-name=Bob;system-msg=5\\sraiders\\sfrom\\sBob! :tmi.twitch.tv USERNOTICE #chan",
+        );
+        assert_eq!(n.system_msg, "5 raiders from Bob!");
+        assert_eq!(n.message.login, "bob");
+        assert_eq!(n.message.text, "");
+    }
+
+    #[test]
+    fn parses_watch_streak_and_gift() {
+        let n = notice(
+            "@msg-id=viewermilestone;msg-param-category=watch-streak;login=bob;system-msg=Bob\\swatched\\s3\\sstreams :tmi.twitch.tv USERNOTICE #chan :hi",
+        );
+        assert_eq!(n.msg_id, "viewermilestone");
+        assert_eq!(n.message.text, "hi");
+        let n = notice(
+            "@msg-id=subgift;login=bob;msg-param-community-gift-id=42;msg-param-recipient-user-name=amy;system-msg=Bob\\sgifted\\sa\\ssub :tmi.twitch.tv USERNOTICE #chan",
+        );
+        assert_eq!(n.community_gift_id.as_deref(), Some("42"));
+        assert_eq!(n.recipient.as_deref(), Some("amy"));
+    }
+
     #[test]
     fn parses_announcement_usernotice() {
         let raw = "@msg-id=announcement;msg-param-color=BLUE;id=abc-1;display-name=KindlyCat;login=kindlycat;tmi-sent-ts=5;color=#B0FFA8 :tmi.twitch.tv USERNOTICE #kindly_kitten :hello all";
@@ -985,7 +1096,7 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
-        // Not an announcement: ignored.
+        // Not an announcement, and no `system-msg` to show: ignored.
         let raw = "@msg-id=sub :tmi.twitch.tv USERNOTICE #kindly_kitten :hi";
         assert!(handle_line(raw).is_none());
         // Announcement without text (empty trailing parameter).

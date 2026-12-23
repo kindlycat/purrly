@@ -7344,6 +7344,13 @@ fn line_items(
         items.push(LineItem::text(row.text.clone(), muted, false));
         return items;
     }
+    // An event without a message (a raid, a gift): only its description.
+    if let Some(event) = &row.event
+        && row.text.is_empty()
+    {
+        items.push(LineItem::text(event.clone(), text_color, false));
+        return items;
+    }
     for url in &row.badges {
         items.push(LineItem::Atom {
             source: crate::image_cache::image_source(url, cx),
@@ -7643,8 +7650,8 @@ struct LineCtx<'a> {
     on_automod: &'a AutoModActionFn,
 }
 
-/// The row background: announcement tint wins, then AutoMod, then our own
-/// message, first-time chatter, mentions and finally the alternating row.
+/// The row background: announcement tint wins, then events (subscriptions,
+/// raids, …), AutoMod, our own message, first-time chatter, mentions and finally the alternating row.
 fn row_style(
     row: &LineRow,
     alt_bg: Hsla,
@@ -7678,6 +7685,10 @@ fn row_style(
     // The tint painted over the row, highest priority first.
     let tint = if let Some(color) = announcement_color {
         Some(color.opacity(0.22))
+    } else if row.raid {
+        Some(cx.theme().colors.blue.opacity(0.22))
+    } else if row.event.is_some() {
+        Some(Hsla::from(gpui::rgb(0xf4b8e4u32)).opacity(0.18))
     } else if row.automod.is_some() {
         Some(automod_tint)
     } else if row.own && highlight_own {
@@ -7849,6 +7860,18 @@ fn announcement_header(color: Hsla, row_bg: Hsla, muted_color: Hsla) -> AnyEleme
         .into_any_element()
 }
 
+/// Twitch's description of an event, above the message sent with it.
+fn event_header(event: &str, muted_color: Hsla) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .pb(px(2.0))
+        .text_xs()
+        .text_color(muted_color)
+        .child(event.to_string())
+        .into_any_element()
+}
+
 /// Full-width badge above a first-time chatter's message.
 fn first_msg_header(muted_color: Hsla) -> AnyElement {
     div()
@@ -8016,7 +8039,8 @@ fn hover_buttons(
     ctx: &LineCtx<'_>,
     cx: &mut gpui_kit::App,
 ) -> Option<AnyElement> {
-    if !hovered || row.system || row.automod.is_some() {
+    let textless_event = row.event.is_some() && row.text.is_empty();
+    if !hovered || row.system || row.automod.is_some() || textless_event {
         return None;
     }
     let target = ReplyTarget {
@@ -8208,6 +8232,11 @@ fn render_line(
         .when_some(style.announcement_color, |el, color| {
             el.child(announcement_header(color, style.row_bg, muted_color))
         })
+        // Without a message the description is the row itself.
+        .when_some(
+            row.event.as_ref().filter(|_| !row.text.is_empty()),
+            |el, event| el.child(event_header(event, muted_color)),
+        )
         .when(row.first_msg && !row.own, |el| {
             el.child(first_msg_header(muted_color))
         })

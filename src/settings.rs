@@ -14,6 +14,7 @@ use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPick
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::link::Link;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
@@ -47,6 +48,10 @@ pub struct SettingsWindow {
     section: Section,
     mention_picker: Entity<ColorPickerState>,
     own_picker: Entity<ColorPickerState>,
+    mention_volume: Entity<SliderState>,
+    /// Error shown under the custom mention-sound picker (unreadable or
+    /// undecodable file).
+    sound_error: Option<String>,
     scrollback_input: Entity<InputState>,
     proxy_input: Entity<InputState>,
     /// One colour picker per theme slot: (slot key, label, picker).
@@ -248,6 +253,23 @@ impl SettingsWindow {
         })
         .detach();
 
+        let mention_volume = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value((config::settings().mention_sound_volume.clamp(0.0, 1.0)) * 100.0)
+        });
+        cx.subscribe(&mention_volume, |this, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Change(value) = event {
+                let volume = (value.end() / 100.0).clamp(0.0, 1.0);
+                if (volume - config::settings().mention_sound_volume).abs() > f32::EPSILON {
+                    this.update_settings(cx, |s| s.mention_sound_volume = volume);
+                }
+            }
+        })
+        .detach();
+
         let scrollback = config::settings().scrollback_lines.to_string();
         let scrollback_input = cx.new(|cx| InputState::new(window, cx).placeholder("1000"));
         scrollback_input.update(cx, |state, cx| {
@@ -318,6 +340,8 @@ impl SettingsWindow {
             section: Section::Appearance,
             mention_picker,
             own_picker,
+            mention_volume,
+            sound_error: None,
             scrollback_input,
             proxy_input,
             theme_pickers,
@@ -557,8 +581,102 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    /// The custom mention-sound row: a native file picker button, the chosen
+    /// file's name, and a reset to the bundled sound.
+    fn render_mention_sound_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let settings = config::settings();
+        let custom = settings
+            .mention_sound_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let display = custom
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p)
+                    .to_string()
+            })
+            .unwrap_or_else(|| "Default".to_string());
+        h_flex()
+            .gap_3()
+            .items_center()
+            .child(div().text_sm().child("Mention sound"))
+            .child(
+                Button::new("mention-sound-choose")
+                    .ghost()
+                    .xsmall()
+                    .label("Choose file…")
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.pick_mention_sound_file(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(display),
+            )
+            .when(custom.is_some(), |el| {
+                el.child(
+                    Button::new("mention-sound-reset")
+                        .ghost()
+                        .xsmall()
+                        .label("Reset")
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.sound_error = None;
+                            this.update_settings(cx, |s| s.mention_sound_file = None);
+                        })),
+                )
+            })
+            .when_some(self.sound_error.clone(), |el, error| {
+                el.child(div().text_xs().text_color(colors.danger).child(error))
+            })
+            .into_any_element()
+    }
+
+    /// Opens the platform file chooser for a custom mention sound, validates
+    /// the picked file decodes as audio, then saves it to the settings.
+    fn pick_mention_sound_file(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            // Decode off the UI thread; a big file's read must not stall
+            // the settings window.
+            let validate_path = path.clone();
+            let result = cx
+                .background_spawn(async move { crate::app::validate_sound_file(&validate_path) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.sound_error = None;
+                    let path = path.to_string_lossy().to_string();
+                    this.update_settings(cx, |s| s.mention_sound_file = Some(path));
+                }
+                Err(error) => {
+                    this.sound_error = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn render_chat(&self, cx: &mut Context<Self>) -> AnyElement {
         let settings = config::settings();
+        let mention_sound_picker = self.render_mention_sound_picker(cx);
 
         let highlight_row = |id: &'static str,
                              label: &'static str,
@@ -620,6 +738,24 @@ impl SettingsWindow {
                         this.update_settings(cx, |s| s.mention_sound = *checked);
                     })),
             )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().text_sm().child("Mention sound volume"))
+                    .child(
+                        div()
+                            .w(px(160.0))
+                            .child(Slider::new(&self.mention_volume).horizontal()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{:.0}%", settings.mention_sound_volume * 100.0)),
+                    ),
+            )
+            .child(mention_sound_picker)
             .child(highlight_row(
                 "highlight-mentions",
                 "Highlight mentions",

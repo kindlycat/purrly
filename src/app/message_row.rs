@@ -702,6 +702,8 @@ fn message_body(
     let preview = row
         .fragments
         .iter()
+        // A notice quotes a deleted message, links included: show only text.
+        .filter(|_| !row.system)
         .find_map(|fragment| match fragment {
             Fragment::Link { url, .. } => {
                 if crate::images::preview::clip_slug(url).is_some() {

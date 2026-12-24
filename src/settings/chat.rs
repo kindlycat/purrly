@@ -8,7 +8,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::*;
 
-use super::layout::{Card, Row, cards, dropdown_button, pill_button, switch_row};
+use super::layout::{Card, Row, dropdown_button, pill_button, switch_row};
 use super::{SettingsWindow, reset_button};
 use crate::config;
 
@@ -57,6 +57,7 @@ impl SettingsWindow {
                     })),
             );
         Row::new("Sound file", control)
+            .keywords("notification custom")
             .error(self.sound_error.clone())
             .reset(reset_button(
                 "mention-sound-file",
@@ -126,14 +127,16 @@ impl SettingsWindow {
                 menu
             },
         );
-        Row::new("Timestamp format", format).reset(reset_button(
-            "timestamp-format",
-            |s| &mut s.timestamp_format,
-            cx,
-        ))
+        Row::new("Timestamp format", format)
+            .keywords("time clock hours")
+            .reset(reset_button(
+                "timestamp-format",
+                |s| &mut s.timestamp_format,
+                cx,
+            ))
     }
 
-    pub(super) fn render_chat(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_chat(&self, cx: &mut Context<Self>) -> Vec<Card> {
         let settings = config::settings();
         let number = |input| div().w(px(80.0)).child(Input::new(input).small());
         let volume = h_flex()
@@ -154,18 +157,24 @@ impl SettingsWindow {
             );
 
         let messages = Card::titled("Messages")
-            .row(switch_row(
-                "message-separators",
-                "Lines between messages",
-                |s| &mut s.message_separators,
-                cx,
-            ))
-            .row(switch_row(
-                "alternating-rows",
-                "Alternating background colors",
-                |s| &mut s.alternating_rows,
-                cx,
-            ))
+            .row(
+                switch_row(
+                    "message-separators",
+                    "Lines between messages",
+                    |s| &mut s.message_separators,
+                    cx,
+                )
+                .keywords("separators dividers borders"),
+            )
+            .row(
+                switch_row(
+                    "alternating-rows",
+                    "Alternating background colors",
+                    |s| &mut s.alternating_rows,
+                    cx,
+                )
+                .keywords("stripes rows"),
+            )
             .row(
                 switch_row(
                     "compact-messages",
@@ -173,14 +182,18 @@ impl SettingsWindow {
                     |s| &mut s.compact_messages,
                     cx,
                 )
-                .description("Less space around the text of a message"),
+                .description("Less space around the text of a message")
+                .keywords("padding dense small height"),
             )
-            .row(switch_row(
-                "edge-to-edge",
-                "Edge-to-edge messages",
-                |s| &mut s.edge_to_edge,
-                cx,
-            ))
+            .row(
+                switch_row(
+                    "edge-to-edge",
+                    "Edge-to-edge messages",
+                    |s| &mut s.edge_to_edge,
+                    cx,
+                )
+                .keywords("rounded corners padding full width"),
+            )
             .row(
                 switch_row(
                     "mention-username-colors",
@@ -193,29 +206,40 @@ impl SettingsWindow {
             .row(self.render_timestamp_format(cx))
             .row(
                 Row::new("Scrollback", number(&self.controls.scrollback_input))
+                    .keywords("history messages limit")
                     .description("Lines kept in each tab, at least 50")
                     .reset(reset_button("scrollback", |s| &mut s.scrollback_lines, cx)),
             );
         let sound = Card::titled("Mention sound")
-            .row(switch_row(
-                "mention-sound",
-                "Play a sound when mentioned",
-                |s| &mut s.mention_sound,
-                cx,
-            ))
-            .row(Row::new("Volume", volume).reset(reset_button(
-                "mention-volume",
-                |s| &mut s.mention_sound_volume,
-                cx,
-            )))
+            .row(
+                switch_row(
+                    "mention-sound",
+                    "Play a sound when mentioned",
+                    |s| &mut s.mention_sound,
+                    cx,
+                )
+                .keywords("notification ping mute"),
+            )
+            .row(
+                Row::new("Volume", volume)
+                    .keywords("loudness")
+                    .reset(reset_button(
+                        "mention-volume",
+                        |s| &mut s.mention_sound_volume,
+                        cx,
+                    )),
+            )
             .row(self.render_mention_sound_picker(cx));
         let previews = Card::titled("Previews")
-            .row(switch_row(
-                "preview-images",
-                "Preview images",
-                |s| &mut s.preview_images,
-                cx,
-            ))
+            .row(
+                switch_row(
+                    "preview-images",
+                    "Preview images",
+                    |s| &mut s.preview_images,
+                    cx,
+                )
+                .keywords("links pictures thumbnails"),
+            )
             .row(
                 Row::new("Max image size", number(&self.controls.preview_max_input))
                     .description(format!(
@@ -225,12 +249,15 @@ impl SettingsWindow {
                     ))
                     .reset(reset_button("preview-max", |s| &mut s.preview_max_mb, cx)),
             )
-            .row(switch_row(
-                "preview-clips",
-                "Preview clips",
-                |s| &mut s.preview_clips,
-                cx,
-            ));
+            .row(
+                switch_row(
+                    "preview-clips",
+                    "Preview clips",
+                    |s| &mut s.preview_clips,
+                    cx,
+                )
+                .keywords("links videos thumbnails"),
+            );
         let sending = Card::titled("Sending").row(
             switch_row(
                 "allow-duplicate-messages",
@@ -238,9 +265,10 @@ impl SettingsWindow {
                 |s| &mut s.allow_duplicate_messages,
                 cx,
             )
+            .keywords("same repeat")
             .description("Get repeated messages past Twitch's unique-chat check"),
         );
 
-        cards([messages, sound, previews, sending]).into_any_element()
+        vec![messages, sound, previews, sending]
     }
 }

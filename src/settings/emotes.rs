@@ -5,7 +5,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::*;
 
-use super::layout::{Card, Row, cards, dropdown_button, segmented, switch_row};
+use super::layout::{Card, Row, dropdown_button, segmented, switch_row};
 use super::{SettingsWindow, reset_button};
 use crate::config;
 
@@ -19,7 +19,7 @@ impl SettingsWindow {
         }
     }
 
-    pub(super) fn render_emotes(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_emotes(&self, cx: &mut Context<Self>) -> Vec<Card> {
         let settings = config::settings();
 
         let current_style = crate::emotes::emoji::Style::from_key(&settings.emoji_style);
@@ -44,6 +44,9 @@ impl SettingsWindow {
             },
         );
 
+        let emoji_sets = crate::emotes::emoji::Style::ALL.map(|style| style.label());
+        let emoji_sets = format!("style {}", emoji_sets.join(" "));
+
         let current_tone = settings.emoji_tone;
         let tone = segmented(
             "emoji-tone",
@@ -60,31 +63,37 @@ impl SettingsWindow {
         );
 
         let emotes = Card::titled("Emotes")
-            .row(switch_row(
-                "animate-emotes",
-                "Animate emotes",
-                |s| &mut s.animate_emotes,
-                cx,
-            ))
-            .row(switch_row(
-                "animate-when-focused",
-                "Animate only when Purrly is focused",
-                |s| &mut s.animate_when_focused,
-                cx,
-            ));
+            .row(
+                switch_row(
+                    "animate-emotes",
+                    "Animate emotes",
+                    |s| &mut s.animate_emotes,
+                    cx,
+                )
+                .keywords("animation gif moving"),
+            )
+            .row(
+                switch_row(
+                    "animate-when-focused",
+                    "Animate only when Purrly is focused",
+                    |s| &mut s.animate_when_focused,
+                    cx,
+                )
+                .keywords("animation gif background"),
+            );
         let emoji = Card::titled("Emoji")
-            .row(Row::new("Emoji set", style).reset(reset_button(
-                "emoji-set",
-                |s| &mut s.emoji_style,
-                cx,
-            )))
+            .row(
+                Row::new("Emoji set", style)
+                    .keywords(emoji_sets)
+                    .reset(reset_button("emoji-set", |s| &mut s.emoji_style, cx)),
+            )
             .row(Row::new("Skin tone", tone).reset(reset_button(
                 "skin-tone",
                 |s| &mut s.emoji_tone,
                 cx,
             )));
 
-        cards([emotes, emoji, self.render_proxy(cx)]).into_any_element()
+        vec![emotes, emoji, self.render_proxy(cx)]
     }
 
     fn render_proxy(&self, cx: &mut Context<Self>) -> Card {
@@ -104,6 +113,7 @@ impl SettingsWindow {
             )
             .row(
                 Row::new("Address", address)
+                    .keywords("url server")
                     .error(
                         (!valid).then_some(
                             "Must be an http:// or https:// URL with a host and no path.",

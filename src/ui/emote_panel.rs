@@ -2,10 +2,9 @@
 //! listing the channel's emotes, the user's own/global emotes, and emoji,
 //! with a name search that filters the selected tab.
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::h_flex;
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::theme::ThemeColor;
-use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -554,19 +553,7 @@ pub fn render_panel(
             }
             on_close(window, cx);
         })
-        .child(
-            Input::new(search_input)
-                .small()
-                .cleanable(true)
-                .prefix(
-                    Icon::new(IconName::Search)
-                        .small()
-                        .text_color(colors.muted_foreground),
-                )
-                .bordered(false)
-                .rounded(style::PILL)
-                .bg(style::raised_bg(colors)),
-        )
+        .child(style::search_field(search_input, colors))
         .child(render_tabs(tab, colors, on_tab))
         .children(tone_row)
         .child(

@@ -4,6 +4,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::theme::ThemeColor;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
@@ -121,6 +122,21 @@ pub fn pill_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
         .px(px(11.0))
         .rounded(PILL)
         .label(label)
+}
+
+/// A round search field.
+pub fn search_field(input: &Entity<InputState>, colors: &ThemeColor) -> Input {
+    Input::new(input)
+        .small()
+        .cleanable(true)
+        .prefix(
+            Icon::new(IconName::Search)
+                .small()
+                .text_color(colors.muted_foreground),
+        )
+        .bordered(false)
+        .rounded(PILL)
+        .bg(raised_bg(colors))
 }
 
 /// The panel of a popup.

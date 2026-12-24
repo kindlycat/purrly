@@ -8,7 +8,7 @@ use gpui_kit::component::link::Link;
 use gpui_kit::*;
 
 use super::SettingsWindow;
-use super::layout::{Card, Row, cards, pill_button, switch_row};
+use super::layout::{Card, Row, pill_button, switch_row};
 use crate::config;
 
 impl SettingsWindow {
@@ -49,7 +49,7 @@ impl SettingsWindow {
         (title, detail, failed)
     }
 
-    pub(super) fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_about(&self, cx: &mut Context<Self>) -> Vec<Card> {
         use crate::updater::UpdateState;
         let checking = matches!(
             self.update,
@@ -82,6 +82,7 @@ impl SettingsWindow {
         // The icon is embedded in the binary (see `AppAssets`), not read from
         // the checkout: an installed build has no `assets/` directory.
         let status = Row::new(title, buttons)
+            .keywords("check for updates version install")
             .icon(gpui::img(gpui::ImageSource::from("icon.png")).size(px(40.0)))
             .map(|row| {
                 if failed {
@@ -99,12 +100,15 @@ impl SettingsWindow {
             ));
         }
         let card = card
-            .row(switch_row(
-                "beta-updates",
-                "Receive beta updates",
-                |s| &mut s.beta_updates,
-                cx,
-            ))
+            .row(
+                switch_row(
+                    "beta-updates",
+                    "Receive beta updates",
+                    |s| &mut s.beta_updates,
+                    cx,
+                )
+                .keywords("prerelease version"),
+            )
             .row(Row::new(
                 "Source code",
                 Link::new("about-github")
@@ -112,7 +116,7 @@ impl SettingsWindow {
                     .href("https://github.com/kindlycat/purrly")
                     .child("GitHub"),
             ));
-        cards([card]).into_any_element()
+        vec![card]
     }
 
     /// Checks GitHub Releases for a newer build in the background.

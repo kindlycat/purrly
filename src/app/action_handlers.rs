@@ -146,6 +146,14 @@ pub(super) fn register_actions(cx: &mut Context<App>) {
         },
     );
 
+    // Cmd+,: open the settings, or bring their window to the front.
+    gpui_kit::App::on_action(
+        cx,
+        |_: &crate::actions::OpenSettings, cx: &mut gpui_kit::App| {
+            cx.defer(crate::settings::open);
+        },
+    );
+
     // Switch to the next or previous settings preset.
     CHAT_APP.with(|app| *app.borrow_mut() = Some(cx.weak_entity()));
     gpui_kit::App::on_action(

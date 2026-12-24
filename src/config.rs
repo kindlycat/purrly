@@ -92,6 +92,9 @@ pub struct Settings {
     /// Shortcut that toggles the window's always-on-top pin.
     #[serde(default = "default_pin_shortcut")]
     pub shortcut_pin: String,
+    /// Opens the settings window.
+    #[serde(default = "default_settings_shortcut")]
+    pub shortcut_settings: String,
     /// Shortcut that switches to the next settings preset.
     #[serde(default = "default_next_preset_shortcut")]
     pub shortcut_next_preset: String,
@@ -308,6 +311,10 @@ fn default_open_stream_shortcut() -> String {
 fn default_resync_shortcut() -> String {
     "f5".to_string()
 }
+fn default_settings_shortcut() -> String {
+    "secondary-,".to_string()
+}
+
 fn default_pin_shortcut() -> String {
     "secondary-p".to_string()
 }
@@ -376,6 +383,7 @@ impl Default for Settings {
             shortcut_open_stream: default_open_stream_shortcut(),
             shortcut_resync: default_resync_shortcut(),
             shortcut_pin: default_pin_shortcut(),
+            shortcut_settings: default_settings_shortcut(),
             shortcut_next_preset: default_next_preset_shortcut(),
             shortcut_previous_preset: default_previous_preset_shortcut(),
             shortcut_tab: default_tab_shortcut(),
@@ -462,6 +470,7 @@ impl Settings {
         self.shortcut_open_stream = current.shortcut_open_stream.clone();
         self.shortcut_resync = current.shortcut_resync.clone();
         self.shortcut_pin = current.shortcut_pin.clone();
+        self.shortcut_settings = current.shortcut_settings.clone();
         self.shortcut_next_preset = current.shortcut_next_preset.clone();
         self.shortcut_previous_preset = current.shortcut_previous_preset.clone();
         self.shortcut_tab = current.shortcut_tab.clone();

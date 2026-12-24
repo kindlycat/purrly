@@ -11,10 +11,13 @@ use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
 use super::SettingsWindow;
-use super::layout::{Card, cards, pill_button};
+use super::layout::{Card, pill_button};
 use super::shortcuts::format_key_binding;
 use crate::app::presets::PresetOp;
 use crate::config::{self, Settings};
+
+/// What else the search finds the presets by.
+const KEYWORDS: &str = "profiles add new delete rename switch";
 
 /// Names the shortcuts that switch presets, as far as they are set.
 fn switch_hint(settings: &Settings) -> String {
@@ -36,7 +39,7 @@ fn switch_hint(settings: &Settings) -> String {
 }
 
 impl SettingsWindow {
-    pub(super) fn render_presets(&self) -> AnyElement {
+    pub(super) fn render_presets(&self) -> Vec<Card> {
         let config = config::Config::read_file();
         let only_one = config.presets.len() <= 1;
         let rows = self
@@ -86,6 +89,9 @@ impl SettingsWindow {
             switch_hint(&config::settings())
         );
 
-        cards([Card::new().rows(rows).row(add).note(note)]).into_any_element()
+        // The names are not searched: a row would vanish while its name is
+        // being changed.
+        let card = rows.fold(Card::new(), |card, row| card.custom_row(KEYWORDS, row));
+        vec![card.custom_row(KEYWORDS, add).note(note)]
     }
 }

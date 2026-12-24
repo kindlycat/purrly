@@ -11,6 +11,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
+use super::search::Query;
 use super::{Field, SettingsWindow, reset_button};
 use crate::config::{self, Settings};
 use crate::ui::style::PILL;
@@ -28,7 +29,8 @@ pub(super) fn cards(cards: impl IntoIterator<Item = Card>) -> Div {
 #[derive(IntoElement)]
 pub(super) struct Card {
     heading: Option<SharedString>,
-    rows: Vec<AnyElement>,
+    /// Each row with the text the search finds it by.
+    rows: Vec<(String, AnyElement)>,
     note: Option<SharedString>,
 }
 
@@ -48,15 +50,33 @@ impl Card {
         }
     }
 
-    pub(super) fn row(mut self, row: impl IntoElement) -> Self {
-        self.rows.push(row.into_any_element());
+    pub(super) fn row(self, row: Row) -> Self {
+        let text = row.search_text();
+        self.custom_row(text, row)
+    }
+
+    pub(super) fn rows(self, rows: impl IntoIterator<Item = Row>) -> Self {
+        rows.into_iter().fold(self, Self::row)
+    }
+
+    /// A row of its own kind, and the text the search finds it by.
+    pub(super) fn custom_row(mut self, text: impl Into<String>, row: impl IntoElement) -> Self {
+        self.rows.push((text.into(), row.into_any_element()));
         self
     }
 
-    pub(super) fn rows(mut self, rows: impl IntoIterator<Item = impl IntoElement>) -> Self {
+    /// The card with only the rows that `query` finds, if there are any. Rows
+    /// are found by the names of their page and card too. The heading says
+    /// where the card is from.
+    pub(super) fn search(mut self, page: &str, query: &Query) -> Option<Self> {
+        let place = match self.heading.take() {
+            Some(heading) if heading != page => format!("{page} › {heading}"),
+            _ => page.to_string(),
+        };
         self.rows
-            .extend(rows.into_iter().map(IntoElement::into_any_element));
-        self
+            .retain(|(text, _)| query.matches(&format!("{place} {text}")));
+        self.heading = Some(place.into());
+        (!self.rows.is_empty()).then_some(self)
     }
 
     /// A small explanation below the card.
@@ -87,7 +107,7 @@ impl RenderOnce for Card {
                     .px(ROW_INSET)
                     .rounded(px(10.0))
                     .bg(colors.secondary.opacity(0.3))
-                    .children(self.rows.into_iter().enumerate().map(|(index, row)| {
+                    .children(self.rows.into_iter().enumerate().map(|(index, (_, row))| {
                         h_flex()
                             .w_full()
                             .min_h(px(40.0))
@@ -119,6 +139,7 @@ pub(super) struct Row {
     icon: Option<AnyElement>,
     label: SharedString,
     description: Option<SharedString>,
+    keywords: SharedString,
     error: Option<SharedString>,
     reset: Option<Button>,
     control: AnyElement,
@@ -131,6 +152,7 @@ impl Row {
             icon: None,
             label: label.into(),
             description: None,
+            keywords: SharedString::default(),
             error: None,
             reset: None,
             control: control.into_any_element(),
@@ -147,6 +169,17 @@ impl Row {
     pub(super) fn description(mut self, description: impl Into<SharedString>) -> Self {
         self.description = Some(description.into());
         self
+    }
+
+    /// Other words the search finds this row by.
+    pub(super) fn keywords(mut self, keywords: impl Into<SharedString>) -> Self {
+        self.keywords = keywords.into();
+        self
+    }
+
+    fn search_text(&self) -> String {
+        let description = self.description.as_deref().unwrap_or_default();
+        format!("{} {description} {}", self.label, self.keywords)
     }
 
     pub(super) fn error(mut self, error: Option<impl Into<SharedString>>) -> Self {

@@ -636,20 +636,45 @@ pub fn set_settings(settings: Settings) {
     }
 }
 
-/// Changes the shared settings with `f` and saves them.
+/// Changes the shared settings with `f` and saves them soon.
 pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     let mut changed = (*settings()).clone();
     f(&mut changed);
     set_settings(changed);
-    save_settings();
+    if !std::mem::replace(&mut *unsaved_settings(), true) {
+        std::thread::spawn(|| {
+            std::thread::sleep(SETTINGS_SAVE_DELAY);
+            save_changed_settings();
+        });
+    }
+}
+
+/// How long after a change the settings are saved, with all changes made by
+/// then: dragging a slider changes them many times a second.
+const SETTINGS_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether the shared settings were changed since they were saved. Locked
+/// while they are being saved.
+fn unsaved_settings() -> std::sync::MutexGuard<'static, bool> {
+    static UNSAVED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    UNSAVED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Saves the settings now if a change by [`update_settings`] is not saved yet.
+/// Called when the app quits, too.
+pub fn save_changed_settings() {
+    let mut unsaved = unsaved_settings();
+    if std::mem::take(&mut *unsaved) {
+        save_settings();
+    }
 }
 
 /// Writes the shared settings to the config file, leaving the rest of it as
 /// it is.
 pub fn save_settings() {
-    // `Config::save` takes the settings from the shared copy. The file is read
-    // without resetting that copy (as `Config::load` would).
-    Config::read_file().save();
+    let _ = Config::update_file(&config_path(), |config| {
+        config.settings = (*settings()).clone();
+    });
 }
 
 /// Whether emote/emoji animations should run in a window with the given
@@ -1075,8 +1100,7 @@ impl Config {
                 file.set_permissions(existing.permissions())?;
             }
             file.write_all(&json)?;
-            // Not synced to disk: saves run on the UI thread, some of them on
-            // every step of a slider drag.
+            // Not synced to disk: most saves run on the UI thread.
             drop(file);
             std::fs::rename(&temp, &target)
         })();

@@ -26,6 +26,8 @@ pub struct AppBody {
     app: WeakEntity<App>,
     /// The tabs currently observed for changes (new messages, live state).
     observed_tabs: Vec<EntityId>,
+    /// What the tab strip shows of each tab, as last rendered.
+    drawn_labels: Vec<TabLabel>,
     /// Subscriptions keeping the observed tabs (and their scrollers) wired to
     /// this view.
     tab_subscriptions: Vec<Subscription>,
@@ -63,14 +65,17 @@ impl AppBody {
         Self {
             app,
             observed_tabs: Vec::new(),
+            drawn_labels: Vec::new(),
             tab_subscriptions: Vec::new(),
         }
     }
 
     /// (Re)wires the observation of the App's tabs: a tab notifies when a new
     /// message arrives or its live state changes, and its scroller when the
-    /// list is reset/remapped.
+    /// list is reset/remapped. A tab that is not the active one repaints the
+    /// body only when that changes something on screen.
     fn observe_tabs(&mut self, tabs: Vec<Entity<ChatTab>>, cx: &mut Context<Self>) {
+        self.drawn_labels = tabs.iter().map(|tab| TabLabel::of(tab, cx)).collect();
         let ids: Vec<EntityId> = tabs.iter().map(|tab| tab.entity_id()).collect();
         if ids == self.observed_tabs {
             return;
@@ -78,12 +83,44 @@ impl AppBody {
         self.tab_subscriptions.clear();
         for tab in &tabs {
             self.tab_subscriptions
-                .push(cx.observe(tab, |_, _, cx| cx.notify()));
+                .push(cx.observe(tab, |this, tab, cx| {
+                    if this.shows_change_of(&tab, cx) {
+                        cx.notify();
+                    }
+                }));
             let scroller = tab.read(cx).scroller.clone();
+            let tab = tab.downgrade();
             self.tab_subscriptions
-                .push(cx.observe(&scroller, |_, _, cx| cx.notify()));
+                .push(cx.observe(&scroller, move |this, _, cx| {
+                    if tab.upgrade().is_some_and(|tab| this.is_active(&tab, cx)) {
+                        cx.notify();
+                    }
+                }));
         }
         self.observed_tabs = ids;
+    }
+
+    fn is_active(&self, tab: &Entity<ChatTab>, cx: &gpui_kit::App) -> bool {
+        self.app.upgrade().is_some_and(|app| {
+            let app = app.read(cx);
+            app.tabs.get(app.active) == Some(tab)
+        })
+    }
+
+    /// Whether a change of `tab` can be seen: it is the active tab, its label
+    /// differs from the one drawn, or the mentions of every tab are listed.
+    fn shows_change_of(&self, tab: &Entity<ChatTab>, cx: &gpui_kit::App) -> bool {
+        self.is_active(tab, cx)
+            || self
+                .app
+                .upgrade()
+                .is_some_and(|app| app.read(cx).popups.archive.is_some())
+            || self
+                .observed_tabs
+                .iter()
+                .position(|id| *id == tab.entity_id())
+                .and_then(|ix| self.drawn_labels.get(ix))
+                != Some(&TabLabel::of(tab, cx))
     }
 }
 
@@ -104,6 +141,23 @@ impl Render for AppBody {
         cx.defer(crate::images::cache::evict_unseen_images);
         app.update(cx, |app, app_cx| app.render_body(window, app_cx))
             .into_any_element()
+    }
+}
+
+/// The part of a tab that the tab strip shows and that changes by itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TabLabel {
+    unread_mentions: bool,
+    live: bool,
+}
+
+impl TabLabel {
+    fn of(tab: &Entity<ChatTab>, cx: &gpui_kit::App) -> Self {
+        let tab = tab.read(cx);
+        Self {
+            unread_mentions: tab.unread_mentions,
+            live: tab.live,
+        }
     }
 }
 

@@ -161,6 +161,9 @@ pub struct ChatTab {
     /// Our channel role became known (USERSTATE badges or an own message).
     role_known: bool,
     irc: Option<IrcClient>,
+    /// Task applying the events of `irc`; dropped with it, so that nothing of
+    /// an earlier connection is applied after a reconnect.
+    events_task: Option<Task<()>>,
     /// Task loading the channel's id, emotes and badges, retried until it
     /// succeeds; replacing or dropping it cancels the previous one.
     load_task: Option<Task<()>>,
@@ -242,6 +245,7 @@ impl ChatTab {
             last_sent_message: None,
             role_known: false,
             irc: None,
+            events_task: None,
             load_task: None,
             seventv_task: None,
             refresh_task: None,
@@ -1151,6 +1155,7 @@ impl ChatTab {
         self.load_task = None;
         self.seventv_task = None;
         self.irc = None;
+        self.events_task = None;
     }
 }
 

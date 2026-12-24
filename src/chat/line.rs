@@ -5,6 +5,7 @@ use std::rc::Rc;
 use gpui_kit::*;
 
 use super::fragments::{Fragment, build_fragments, strip_reply_mention};
+use crate::bounded::BoundedMap;
 use crate::twitch::EmoteRegistry;
 use crate::twitch::irc::{ChatMessage, UserNotice};
 
@@ -173,7 +174,7 @@ pub fn plain_line(id: &str, display_name: &str, text: &str) -> Line {
 /// Whether `notice` is one gift of a mass gift whose summary was seen, and not
 /// a gift to us. Records the summaries in `batches`.
 pub(super) fn hidden_gift(
-    batches: &mut std::collections::HashSet<String>,
+    batches: &mut BoundedMap<String, ()>,
     notice: &UserNotice,
     me: Option<&str>,
 ) -> bool {
@@ -182,14 +183,14 @@ pub(super) fn hidden_gift(
     };
     match notice.msg_id.as_str() {
         "submysterygift" | "anonsubmysterygift" => {
-            batches.insert(batch.clone());
+            batches.insert(batch.clone(), ());
             false
         }
         "subgift" | "anonsubgift" => {
             let to_me = me
                 .zip(notice.recipient.as_deref())
                 .is_some_and(|(me, to)| me.eq_ignore_ascii_case(to));
-            !to_me && batches.contains(batch)
+            !to_me && batches.contains_key(batch)
         }
         _ => false,
     }
@@ -319,6 +320,7 @@ pub fn mentions(text: &str, login: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::bounded::BoundedMap;
 
     fn line(id: &str, user_id: &str, ts: u64) -> std::rc::Rc<super::Line> {
         let mut line = super::plain_line(id, "Bob", "hi");
@@ -355,7 +357,7 @@ mod tests {
                 other => panic!("unexpected: {other:?}"),
             }
         };
-        let mut batches = std::collections::HashSet::new();
+        let mut batches = BoundedMap::new(10);
         let mut hidden = |msg_id, batch, to| {
             super::hidden_gift(&mut batches, &notice(msg_id, batch, to), Some("me"))
         };

@@ -116,6 +116,8 @@ pub enum IrcEvent {
         emote_sets: Option<Vec<String>>,
     },
     Disconnected(String),
+    /// This message was not sent: there is no connection.
+    Unsent(String),
     /// This access token can't be used to connect: it expired, or Twitch
     /// refused it. Reported again on every attempt until the tabs move to a
     /// connection with another token.
@@ -333,6 +335,11 @@ impl Channels {
             }
         }
     }
+
+    /// Tells the tab of `channel` that `text` was not sent.
+    fn not_sent(&self, channel: &str, text: String) {
+        self.dispatch(Some(channel), &IrcEvent::Unsent(text));
+    }
 }
 
 fn sanitize(text: &str) -> String {
@@ -453,7 +460,8 @@ async fn connection_loop(
             match command {
                 IrcCommand::Join(subscription) => channels.add(subscription),
                 IrcCommand::Leave(id) => channels.remove(id, Instant::now()),
-                IrcCommand::Send { .. } | IrcCommand::Reconnect => {}
+                IrcCommand::Send { channel, text, .. } => channels.not_sent(&channel, text),
+                IrcCommand::Reconnect => {}
             }
         }
         channels.dispatch(None, &IrcEvent::Disconnected(reason));
@@ -469,7 +477,7 @@ async fn connection_loop(
         let delay_ms = RECONNECT_DELAYS_MS[attempt.min(RECONNECT_DELAYS_MS.len() - 1)];
         attempt = attempt.saturating_add(1);
         // Wait out the backoff, unless the network comes back, a tab is opened
-        // or asks to retry (messages typed meanwhile are dropped).
+        // or asks to retry (messages typed meanwhile are not sent).
         let closed = smol::future::or(
             async {
                 if online::sleep(Duration::from_millis(delay_ms), &changes).await {
@@ -487,7 +495,9 @@ async fn connection_loop(
                             return false;
                         }
                         Ok(IrcCommand::Leave(id)) => channels.remove(id, Instant::now()),
-                        Ok(IrcCommand::Send { .. }) => {}
+                        Ok(IrcCommand::Send { channel, text, .. }) => {
+                            channels.not_sent(&channel, text)
+                        }
                     }
                 }
             },
@@ -766,7 +776,10 @@ where
                     None => String::new(),
                 };
                 let line = format!("{tags}PRIVMSG #{channel} :{}", sanitize(&text));
-                write_line(&mut write_half, &line).await?;
+                if let Err(e) = write_line(&mut write_half, &line).await {
+                    channels.not_sent(&channel, text);
+                    return Err(e.into());
+                }
             }
             // Already connected: nothing to skip.
             Race::Cmd(Ok(IrcCommand::Reconnect)) => {}
@@ -1675,8 +1688,19 @@ mod connection_tests {
             let (tx, commands) = async_channel::unbounded();
             let (one, events) = subscription(1, "one");
             tx.try_send(IrcCommand::Join(one)).unwrap();
+            tx.try_send(IrcCommand::Send {
+                channel: "one".into(),
+                text: "typed early".into(),
+                reply_to: None,
+            })
+            .unwrap();
             let connection =
                 smol::spawn(connection_loop(Some(tokens), Some("me".into()), commands));
+            // A message that cannot be sent is given back.
+            match events.recv().await {
+                Ok(IrcEvent::Unsent(text)) => assert_eq!(text, "typed early"),
+                other => panic!("unexpected: {other:?}"),
+            }
             // Again on every attempt, so that a failed refresh is retried.
             for _ in 0..2 {
                 match events.recv().await {

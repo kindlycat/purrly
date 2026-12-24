@@ -259,7 +259,7 @@ impl ChatTab {
                 cx.notify();
             }
             IrcEvent::Message(msg) => {
-                if !msg.id.is_empty() && self.announcement_ids.contains(&msg.id) {
+                if !msg.id.is_empty() && self.announcement_ids.contains_key(&msg.id) {
                     // Already rendered from EventSub.
                     return;
                 }
@@ -293,6 +293,10 @@ impl ChatTab {
             }
             IrcEvent::Notice(text) => {
                 self.push_system(text, crate::time::now_ms(), cx);
+            }
+            IrcEvent::Unsent(text) => {
+                self.unsent = true;
+                self.push_system(format!("Not sent: {text}"), crate::time::now_ms(), cx);
             }
             IrcEvent::TokenRejected(token) => cx.emit(ChatTabEvent::AuthFailed(token)),
         }

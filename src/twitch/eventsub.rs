@@ -21,9 +21,8 @@ pub type Topic = (&'static str, &'static str);
 pub const CHANNEL_TOPICS: &[Topic] = &[
     // Announcements, with their colour.
     ("channel.chat.notification", "1"),
-    // The live dot.
-    ("stream.online", "1"),
-    ("stream.offline", "1"),
+    // Not `stream.online`/`stream.offline`: in channels that have not
+    // authorised the app they cost 1 each, out of 10 for all subscriptions.
 ];
 
 /// What the app listens to in the channels the user moderates (Twitch answers
@@ -91,43 +90,60 @@ pub enum Event {
     /// A new WebSocket session is ready; the app creates the subscriptions
     /// for its open channels against this session id.
     Session(String),
+    /// The session goes on over a new connection, with its subscriptions. Holds
+    /// its id there.
+    Moved(String),
     /// A message was held by AutoMod.
     AutoModHold(AutoModHold),
     /// A held message was approved or denied.
     AutoModUpdate(AutoModUpdate),
     /// An announcement was shown in chat (carries its colour).
     Announcement(ChatAnnouncement),
-    /// A channel went live (`stream.online`).
-    StreamOnline { broadcaster_login: String },
-    /// A channel went offline (`stream.offline`).
-    StreamOffline { broadcaster_login: String },
 }
 
 /// Connects to EventSub in the background and returns the receiver of its
 /// events. Reconnects (with backoff) until the receiver is dropped.
 pub fn connect_events() -> async_channel::Receiver<Event> {
     let (tx, rx) = async_channel::unbounded();
-    smol::spawn(async move {
-        let mut backoff = ws::Backoff::new();
-        let mut url = EVENTS_URL.to_string();
-        while !tx.is_closed() {
-            let started = std::time::Instant::now();
-            match session(&url, &tx).await {
-                SessionOutcome::Closed => return,
-                SessionOutcome::Reconnect(next) => {
-                    url = next;
-                    backoff.reset();
-                }
-                SessionOutcome::Lost => {
-                    // A reconnect URL is only good for one move.
-                    url = EVENTS_URL.to_string();
-                    backoff.wait(started).await;
+    smol::spawn(keep_connected(EVENTS_URL.to_string(), tx)).detach();
+    rx
+}
+
+async fn keep_connected(url: String, tx: async_channel::Sender<Event>) {
+    let mut backoff = ws::Backoff::new();
+    while !tx.is_closed() {
+        let started = std::time::Instant::now();
+        if let Some((mut ws, id)) = open(&url).await {
+            if tx.send(Event::Session(id)).await.is_err() {
+                return;
+            }
+            loop {
+                match listen(&mut ws, &tx).await {
+                    SessionOutcome::Closed => return,
+                    SessionOutcome::Lost => break,
+                    SessionOutcome::Reconnect(next) => {
+                        // Events keep coming over the old connection until the
+                        // new one is welcomed.
+                        let moved = smol::future::or(open(&next), async {
+                            listen(&mut ws, &tx).await;
+                            smol::future::pending().await
+                        })
+                        .await;
+                        // What it received by then.
+                        let _ = smol::future::poll_once(listen(&mut ws, &tx)).await;
+                        let Some((new, id)) = moved else {
+                            break;
+                        };
+                        ws = new;
+                        if tx.send(Event::Moved(id)).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         }
-    })
-    .detach();
-    rx
+        backoff.wait(started).await;
+    }
 }
 
 enum SessionOutcome {
@@ -228,39 +244,32 @@ fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     time.as_millisecond().try_into().ok()
 }
 
-async fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
-    let Some(mut ws) = ws::connect(url).await else {
-        return SessionOutcome::Lost;
-    };
+/// Connects and waits for the welcome. Returns the connection and the session's
+/// id.
+async fn open(url: &str) -> Option<(ws::Connection, String)> {
+    let mut ws = ws::connect(url).await?;
     // The first message must be session_welcome; it gives the session id and
     // the keepalive interval.
-    let mut keepalive = 10u64;
     loop {
-        let Some(v) = ws.read_json().await else {
-            return SessionOutcome::Lost;
-        };
+        let v = ws.read_json().await?;
         match v["metadata"]["message_type"].as_str() {
             Some("session_welcome") => {
-                if let Some(t) = v["payload"]["session"]["keepalive_timeout_seconds"].as_u64() {
-                    keepalive = t.max(1);
-                }
-                let sid = v["payload"]["session"]["id"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-                if !sid.is_empty() && tx.send(Event::Session(sid)).await.is_err() {
-                    return SessionOutcome::Closed;
-                }
-                break;
+                let session = &v["payload"]["session"];
+                let keepalive = session["keepalive_timeout_seconds"].as_u64();
+                // The server sends a keepalive at least every `keepalive`
+                // seconds; a connection silent for longer is dead.
+                ws.set_silence_limit(Duration::from_secs(keepalive.unwrap_or(10).max(1) * 2));
+                let id = session["id"].as_str().filter(|id| !id.is_empty())?;
+                return Some((ws, id.to_string()));
             }
             Some("session_keepalive") => continue,
-            _ => return SessionOutcome::Lost,
+            _ => return None,
         }
     }
-    // The server sends a keepalive at least every `keepalive` seconds; a
-    // connection silent for longer is dead.
-    ws.set_silence_limit(Duration::from_secs(keepalive * 2));
+}
 
+/// Passes the events of a session on until it ends or moves.
+async fn listen(ws: &mut ws::Connection, tx: &async_channel::Sender<Event>) -> SessionOutcome {
     loop {
         let Some(v) = ws.read_json().await else {
             return SessionOutcome::Lost;
@@ -315,22 +324,6 @@ async fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome
                     }
                     _ => {}
                 }
-                if matches!(sub_type, "stream.online" | "stream.offline") {
-                    let broadcaster_login = event["broadcaster_user_login"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
-                    if !broadcaster_login.is_empty() {
-                        let ev = if sub_type == "stream.online" {
-                            Event::StreamOnline { broadcaster_login }
-                        } else {
-                            Event::StreamOffline { broadcaster_login }
-                        };
-                        if tx.send(ev).await.is_err() {
-                            return SessionOutcome::Closed;
-                        }
-                    }
-                }
                 if sub_type == "channel.chat.notification" {
                     let notice_type = event["notice_type"].as_str().unwrap_or("");
                     if matches!(notice_type, "announcement" | "shared_chat_announcement") {
@@ -379,6 +372,77 @@ async fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn moves_to_a_new_connection_without_losing_events() {
+        use std::net::{TcpListener, TcpStream};
+        type Server = tungstenite::WebSocket<TcpStream>;
+        let listen = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}/", listener.local_addr().unwrap());
+            (listener, url)
+        };
+        let accept = |l: &TcpListener| tungstenite::accept(l.accept().unwrap().0).unwrap();
+        let send = |server: &mut Server, value: serde_json::Value| {
+            let _ = server.send(tungstenite::Message::text(value.to_string()));
+        };
+        let welcome = |id: &str| {
+            json!({ "metadata": { "message_type": "session_welcome" },
+                "payload": { "session": { "id": id, "keepalive_timeout_seconds": 10 } } })
+        };
+        let update = |id: &str| {
+            json!({ "metadata": { "message_type": "notification",
+                    "subscription_type": "automod.message.update" },
+                "payload": { "event": { "message_id": id, "status": "approved" } } })
+        };
+        let (old, old_url) = listen();
+        let (new, new_url) = listen();
+        std::thread::spawn(move || {
+            let mut first = accept(&old);
+            send(&mut first, welcome("a"));
+            send(
+                &mut first,
+                json!({ "metadata": { "message_type": "session_reconnect" },
+                    "payload": { "session": { "reconnect_url": new_url } } }),
+            );
+            let mut second = accept(&new);
+            // The app is connected but not welcomed yet.
+            send(&mut first, update("over the old one"));
+            std::thread::sleep(Duration::from_millis(200));
+            send(&mut second, welcome("b"));
+            // The old connection is closed by the app.
+            while first.read().is_ok() {}
+            send(&mut second, update("over the new one"));
+            let _ = second.read();
+        });
+        let (tx, rx) = async_channel::unbounded();
+        let mut seen = Vec::new();
+        let watch = async {
+            while seen.len() < 4 {
+                seen.push(match rx.recv().await.unwrap() {
+                    Event::Session(id) => format!("session {id}"),
+                    Event::Moved(id) => format!("moved {id}"),
+                    Event::AutoModUpdate(update) => update.message_id,
+                    other => panic!("unexpected: {other:?}"),
+                });
+            }
+        };
+        smol::block_on(smol::future::or(
+            watch,
+            smol::future::or(keep_connected(old_url, tx), async {
+                smol::Timer::after(Duration::from_secs(10)).await;
+            }),
+        ));
+        assert_eq!(
+            seen,
+            [
+                "session a",
+                "over the old one",
+                "moved b",
+                "over the new one"
+            ]
+        );
+    }
 
     #[test]
     fn describes_hold_reasons() {
@@ -432,10 +496,6 @@ mod tests {
 
     #[test]
     fn conditions_carry_only_what_the_topic_takes() {
-        assert_eq!(
-            condition("stream.online", "1", "2"),
-            serde_json::json!({ "broadcaster_user_id": "1" })
-        );
         assert_eq!(
             condition("channel.chat.notification", "1", "2"),
             serde_json::json!({ "broadcaster_user_id": "1", "user_id": "2" })

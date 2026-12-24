@@ -269,8 +269,8 @@ impl App {
         app.restore_tabs(window, cx);
         app.fetch_missing_login(cx);
 
-        // EventSub session (AutoMod review, chat notifications, stream
-        // online/offline): started at app startup in parallel with the IRC
+        // EventSub session (AutoMod review, chat notifications) and live
+        // checks: started at app startup in parallel with the IRC
         // connections; per-channel topics are subscribed as each tab's
         // broadcaster id becomes known.
         app.start_eventsub(cx);

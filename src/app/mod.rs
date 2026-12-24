@@ -17,6 +17,7 @@ mod message_row;
 mod moderation;
 mod pasta_popup;
 pub mod presets;
+mod side_panel;
 mod status_bar;
 mod tab_bar;
 mod tabs;
@@ -140,8 +141,10 @@ struct Popups {
     timeout_input: Option<Entity<InputState>>,
     /// Whether the account menu popover (person icon in the tab bar) is open.
     account_open: bool,
-    /// Whether the followed-live-channels popover (heart icon) is open.
+    /// Whether the panel with the followed live channels (heart icon) is open.
     follows_open: bool,
+    /// The side panel that the last press closed, and where that press was.
+    closed_by_press: Option<(side_panel::SidePanel, Point<Pixels>)>,
 }
 
 /// Applies the theme again when the system went from light to dark mode or
@@ -249,6 +252,7 @@ impl App {
                 timeout_input: None,
                 account_open: false,
                 follows_open: false,
+                closed_by_press: None,
             },
             emote_picker: EmotePicker::default(),
             uploads: Uploads::default(),
@@ -360,8 +364,7 @@ impl App {
     fn overlay_open(&self, cx: &gpui_kit::App) -> bool {
         self.emote_picker.open
             || self.popups.moderation.is_some()
-            || self.popups.archive.is_some()
-            || self.popups.thread.is_some()
+            || self.side_panel_open()
             || self.popups.pasta.is_some()
             || self
                 .tabs
@@ -546,12 +549,14 @@ impl App {
     }
 
     /// The popups drawn over the chat body and the emote overlay: the
-    /// autocomplete list, the reply thread, the mentions archive, the
+    /// followed channels, the autocomplete list, the reply thread, the mentions archive, the
     /// copypasta search and the moderation popup.
     fn render_popups(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = cx.theme().colors;
         let styles = ChatRowStyles::new(colors);
         let mut popups: Vec<AnyElement> = Vec::new();
+        // It needs no open tab.
+        popups.extend(self.render_follows_overlay(cx));
         let Some(tab_entity) = self.tabs.get(self.active).cloned() else {
             return popups;
         };
@@ -614,13 +619,12 @@ impl App {
             hovered_row,
             &handlers,
             styles,
-            colors,
             snapshot.user_colors.clone(),
             cx,
         ) {
             popups.push(popup);
         }
-        if let Some(popup) = render_archive_overlay(archive, styles, colors, cx) {
+        if let Some(popup) = render_archive_overlay(archive, styles, cx) {
             popups.push(popup);
         }
         if let Some(popup) = render_pasta_overlay(pasta, colors, cx) {
@@ -646,10 +650,8 @@ impl App {
             self.close_mod_popup(window, cx);
         } else if self.popups.pasta.is_some() {
             self.close_pasta(cx);
-        } else if self.popups.archive.is_some() {
-            self.close_archive(cx);
-        } else if self.popups.thread.is_some() {
-            self.close_thread(cx);
+        } else if self.side_panel_open() {
+            self.close_side_panels(cx);
         } else {
             self.cancel_reply(cx);
         }

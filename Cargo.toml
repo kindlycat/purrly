@@ -39,3 +39,9 @@ embed-resource = "3"
 # frame and is far too slow unoptimized.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Smaller release binaries, at the cost of a slower release build.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

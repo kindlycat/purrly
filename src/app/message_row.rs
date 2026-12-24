@@ -982,42 +982,9 @@ pub(super) fn render_line(
         }
     };
 
-    div()
-        .id(("chat-row", ix))
-        .on_hover(move |hovered: &bool, window, cx| {
-            if !is_system {
-                on_row_hover(ix, *hovered, window, cx);
-            }
-        })
-        .on_click({
-            let mod_click = mod_click.clone();
-            move |event: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
-                // Ctrl+Option+click on macOS arrives as a right click
-                // (handled below); elsewhere it stays a left click.
-                if cfg!(not(target_os = "macos")) {
-                    let modifiers = event.modifiers();
-                    if modifiers.control && modifiers.alt {
-                        cx.stop_propagation();
-                        mod_click(event.position(), window, cx);
-                    }
-                }
-            }
-        })
-        .on_mouse_up(
-            MouseButton::Right,
-            move |event: &MouseUpEvent, window, cx| {
-                if cfg!(target_os = "macos") && event.modifiers.alt {
-                    // Don't open the popup when a right click ends a text
-                    // selection drag.
-                    if gpui_kit::base::TextSelection::has_selection(window, cx) {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    mod_click(event.position, window, cx);
-                }
-            },
-        )
-        .relative()
+    // The buttons sit beside the content, not in it, so that dimming a deleted
+    // message leaves them at full strength.
+    let content = div()
         .w_full()
         .min_w_0()
         .pl_1()
@@ -1064,7 +1031,46 @@ pub(super) fn render_line(
                 .items_start()
                 .gap_1()
                 .child(message_body(ix, row, &style, &ctx, external_emotes, cx)),
+        );
+    div()
+        .id(("chat-row", ix))
+        .on_hover(move |hovered: &bool, window, cx| {
+            if !is_system {
+                on_row_hover(ix, *hovered, window, cx);
+            }
+        })
+        .on_click({
+            let mod_click = mod_click.clone();
+            move |event: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
+                // Ctrl+Option+click on macOS arrives as a right click
+                // (handled below); elsewhere it stays a left click.
+                if cfg!(not(target_os = "macos")) {
+                    let modifiers = event.modifiers();
+                    if modifiers.control && modifiers.alt {
+                        cx.stop_propagation();
+                        mod_click(event.position(), window, cx);
+                    }
+                }
+            }
+        })
+        .on_mouse_up(
+            MouseButton::Right,
+            move |event: &MouseUpEvent, window, cx| {
+                if cfg!(target_os = "macos") && event.modifiers.alt {
+                    // Don't open the popup when a right click ends a text
+                    // selection drag.
+                    if gpui_kit::base::TextSelection::has_selection(window, cx) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    mod_click(event.position, window, cx);
+                }
+            },
         )
+        .relative()
+        .w_full()
+        .min_w_0()
+        .child(content)
         .children(buttons)
         .into_any_element()
 }

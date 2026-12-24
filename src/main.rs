@@ -3,6 +3,7 @@
 mod actions;
 mod app;
 mod assets;
+mod bounded;
 mod chat;
 mod command;
 mod config;

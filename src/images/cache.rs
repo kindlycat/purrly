@@ -11,6 +11,8 @@ use gpui_kit::http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request, http,
 };
 
+use crate::bounded::BoundedMap;
+
 /// How long a cached image file is considered fresh before it is refreshed
 /// in the background (still served from disk meanwhile).
 const IMAGE_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -482,6 +484,11 @@ pub fn clear_cache() {
     if let Ok(mut names) = cached_image_names().lock() {
         *names = Some(std::collections::HashSet::new());
     }
+    // What failed is asked for again.
+    if let Ok(mut claimed) = claimed_downloads().lock() {
+        claimed.retain(|_, claim| *claim == Claim::Active);
+    }
+    crate::images::preview::forget_failed();
     let Ok(entries) = std::fs::read_dir(image_cache_dir()) else {
         return;
     };
@@ -498,6 +505,10 @@ pub fn clear_cache() {
 /// The disk cache path for an emote/badge image URL, if the URL is from one
 /// of the known image CDNs (7TV, BTTV, FFZ or Twitch's own CDN).
 pub fn cached_image_path(url: &str) -> Option<PathBuf> {
+    // The picture of a live stream changes all the time.
+    if url.contains("/previews-ttv/") {
+        return None;
+    }
     if url.starts_with("https://static-cdn.jtvnw.net/") {
         // Twitch emotes/badges: hash the URL into a flat, safe file name.
         let hash = fnv1a(url);
@@ -779,7 +790,11 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
                 cx.update(refresh_after_download);
             }
             // Stays claimed: asking again would fail the same way.
-            Err(FetchError::Permanent | FetchError::TooLarge(_)) => {}
+            Err(_) => {
+                if let Ok(mut claimed) = claimed_downloads().lock() {
+                    claimed.insert(url_owned, Claim::Failed);
+                }
+            }
         }
     })
     .detach();
@@ -841,18 +856,31 @@ pub fn ready_source(url: &str, cx: &mut gpui_kit::App) -> Option<gpui_kit::Image
     ready.then_some(source)
 }
 
-/// URLs being downloaded, waiting for a retry, or that failed for good.
-fn claimed_downloads() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static CLAIMED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
+/// Why an image is not to be downloaded.
+#[derive(Clone, Copy, PartialEq)]
+enum Claim {
+    /// It is being downloaded, or waits for a retry.
+    Active,
+    /// It failed for good.
+    Failed,
+}
+
+type ClaimedDownloads = std::sync::Mutex<std::collections::HashMap<String, Claim>>;
+
+fn claimed_downloads() -> &'static ClaimedDownloads {
+    static CLAIMED: std::sync::OnceLock<ClaimedDownloads> = std::sync::OnceLock::new();
     CLAIMED.get_or_init(Default::default)
 }
 
 /// Claims the download of `url`; false when it is already claimed.
 fn claim_download(url: &str) -> bool {
-    claimed_downloads()
-        .lock()
-        .is_ok_and(|mut set| set.insert(url.to_string()))
+    claimed_downloads().lock().is_ok_and(|mut claimed| {
+        let free = !claimed.contains_key(url);
+        if free {
+            claimed.insert(url.to_string(), Claim::Active);
+        }
+        free
+    })
 }
 
 /// Releases the claim on `url`, so a later `image_source` call may download it
@@ -909,12 +937,12 @@ pub fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
 /// downloaded and, for images already on disk, decoded on first lookup.
 /// Twitch's API does not send emote dimensions (third-party sets do), so
 /// this is how they get an aspect ratio for display.
-fn image_dims_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u32, u32)>> {
-    static DIMS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (u32, u32)>>,
-    > = std::sync::OnceLock::new();
-    DIMS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn image_dims_cache() -> &'static ImageDims {
+    static DIMS: std::sync::OnceLock<ImageDims> = std::sync::OnceLock::new();
+    DIMS.get_or_init(|| std::sync::Mutex::new(BoundedMap::new(20_000)))
 }
+
+type ImageDims = std::sync::Mutex<BoundedMap<String, (u32, u32)>>;
 
 /// Reads the dimensions out of encoded image bytes (PNG, GIF, WebP, JPEG).
 fn remember_image_dims(url: &str, bytes: &[u8]) {
@@ -979,6 +1007,18 @@ pub enum FetchError {
     TooLarge(Option<u64>),
 }
 
+/// Why a request for an address from chat got no response.
+pub fn no_response(error: anyhow::Error) -> FetchError {
+    use crate::net::http::{BodyTooLarge, NotPublic};
+    if let Some(too_large) = error.downcast_ref::<BodyTooLarge>() {
+        FetchError::TooLarge(too_large.content_length)
+    } else if error.is::<NotPublic>() {
+        FetchError::Permanent
+    } else {
+        FetchError::Transient
+    }
+}
+
 /// What an HTTP status means for retrying.
 pub fn status_error(status: http::StatusCode) -> FetchError {
     if status.is_server_error() || status == http::StatusCode::TOO_MANY_REQUESTS {
@@ -988,7 +1028,8 @@ pub fn status_error(status: http::StatusCode) -> FetchError {
     }
 }
 
-/// Downloads an image of at most `max_bytes`, following redirects.
+/// Downloads an image of at most `max_bytes` from a public server, following
+/// redirects.
 pub async fn download_image(
     http: &Arc<dyn HttpClient>,
     url: &str,
@@ -999,14 +1040,10 @@ pub async fn download_image(
         .uri(url)
         .follow_redirects(RedirectPolicy::FollowAll)
         .extension(crate::net::http::MaxBodyBytes(max_bytes))
+        .extension(crate::net::http::PublicOnly)
         .body(AsyncBody::empty())
         .map_err(|_| FetchError::Permanent)?;
-    let resp = http.send(req).await.map_err(|e| {
-        match e.downcast_ref::<crate::net::http::BodyTooLarge>() {
-            Some(too_large) => FetchError::TooLarge(too_large.content_length),
-            None => FetchError::Transient,
-        }
-    })?;
+    let resp = http.send(req).await.map_err(no_response)?;
     if !resp.status().is_success() {
         return Err(status_error(resp.status()));
     }
@@ -1229,6 +1266,15 @@ mod preview_tests {
         let dir = std::env::temp_dir().join(format!("purrly-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn stream_pictures_are_not_kept() {
+        let cached = |path: &str| {
+            super::cached_image_path(&format!("https://static-cdn.jtvnw.net/{path}")).is_some()
+        };
+        assert!(!cached("previews-ttv/live_user_bob-440x248.jpg"));
+        assert!(cached("badges/v1/abc/3"));
     }
 
     #[test]

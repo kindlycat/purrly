@@ -16,6 +16,7 @@ use super::live_events::AutoModAction;
 use super::moderation::{ModClickFn, ModTarget};
 use crate::chat::{self, Fragment, ReplyTarget};
 use crate::config;
+use crate::images::preview::Found;
 use crate::ui::style::{self, BLOCK_RADIUS, PILL};
 use crate::ui::theme;
 
@@ -709,6 +710,7 @@ fn message_body(
     external_emotes: bool,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
+    use crate::images::preview;
     use crate::ui::chatline::ChatLine;
     let settings = config::settings();
     let items = line_items(
@@ -718,31 +720,71 @@ fn message_body(
         row_style.link_color,
         cx,
     );
-    let mut clip_preview = None;
-    let preview = row
+    // The links that may have a preview, and whether each is a clip.
+    let links: Vec<(&String, bool)> = row
         .fragments
         .iter()
         // A notice quotes a deleted message, links included: show only text.
         .filter(|_| !row.system)
-        .find_map(|fragment| match fragment {
-            Fragment::Link { url, .. } => {
-                if crate::images::preview::clip_slug(url).is_some() {
-                    if !settings.preview_clips {
-                        return None;
-                    }
-                    let clip = crate::images::preview::resolve_clip(url, cx)?;
-                    let card_bg = row_style.card_bg;
-                    clip_preview = Some(render_clip_card(ix, &clip, card_bg, external_emotes, cx));
-                    return None;
-                }
-                if !settings.preview_images {
-                    return None;
-                }
-                crate::images::preview::resolve_preview_url(url, cx)
-            }
+        .filter_map(|fragment| match fragment {
+            Fragment::Link { url, .. } => Some((url, preview::clip_slug(url).is_some())),
             _ => None,
         })
-        .and_then(|url| preview_element(ix, url, external_emotes, cx));
+        .filter(|(_, is_clip)| match is_clip {
+            true => settings.preview_clips,
+            false => settings.preview_images,
+        })
+        .collect();
+    let mut clip_preview = None;
+    let mut preview = None;
+    if links.iter().any(|(url, _)| preview::waits_for_click(url)) {
+        let urls: Vec<String> = links.iter().map(|(url, _)| url.to_string()).collect();
+        let button = style::pill_button(("show-preview", ix), "Show preview")
+            .on_click(move |_: &ClickEvent, _window, cx| preview::show(&urls, cx));
+        // Not stretched to the width of the message.
+        preview = Some(h_flex().child(button).into_any_element());
+    } else {
+        let mut loading = false;
+        for (url, is_clip) in &links {
+            if *is_clip {
+                match preview::resolve_clip(url, cx) {
+                    Found::Ready(clip) => {
+                        let card_bg = row_style.card_bg;
+                        clip_preview =
+                            Some(render_clip_card(ix, &clip, card_bg, external_emotes, cx));
+                    }
+                    Found::Loading => loading = true,
+                    Found::Nothing => {}
+                }
+                continue;
+            }
+            match preview::resolve_preview_url(url, cx) {
+                Found::Ready(url) => {
+                    match preview_element(ix, url, external_emotes, cx) {
+                        Found::Ready(element) => preview = Some(element),
+                        Found::Loading => loading = true,
+                        Found::Nothing => {}
+                    }
+                    // Only one image is shown.
+                    break;
+                }
+                Found::Loading => loading = true,
+                Found::Nothing => {}
+            }
+        }
+        // Who clicked waits for an answer.
+        if settings.preview_on_click
+            && !links.is_empty()
+            && clip_preview.is_none()
+            && preview.is_none()
+        {
+            let text = match loading {
+                true => "Loading preview…",
+                false => "No preview available",
+            };
+            preview = Some(preview_note(None, text.into(), cx));
+        }
+    }
     let on_name_click = ctx.on_name_click.clone();
     let deleted = row.deleted;
     div()
@@ -782,33 +824,32 @@ fn message_body(
         .into_any_element()
 }
 
-/// The image preview below a message: nothing until the image is downloaded,
-/// or when that fails. Clicking the image opens the full-size one in its own
+/// The image preview below a message. Clicking the image opens the full-size one in its own
 /// window; Esc closes it.
 fn preview_element(
     ix: usize,
     url: String,
     external_emotes: bool,
     cx: &mut gpui_kit::App,
-) -> Option<AnyElement> {
+) -> Found<AnyElement> {
     use crate::images::preview::Preview;
     let (path, width, height) = match crate::images::preview::preview(&url, cx) {
-        Preview::Loading => return None,
+        Preview::Loading => return Found::Loading,
         Preview::Ready {
             path,
             width,
             height,
         } => (path, width, height),
         Preview::TooLarge { size, max_bytes } => {
-            return Some(oversized_note(size, max_bytes, cx));
+            return Found::Ready(oversized_note(size, max_bytes, cx));
         }
-        Preview::Failed => return None,
+        Preview::Failed => return Found::Nothing,
     };
     let resource = gpui_kit::Resource::from(path);
     // The line takes the image's final size at once, and paints it when it
     // is decoded, so it is resized only once.
     if crate::images::cache::preview_decoded(&resource, cx) == Some(false) {
-        return None;
+        return Found::Nothing;
     }
     let atom = crate::ui::chatline::LineItem::Atom {
         source: gpui_kit::ImageSource::Resource(resource),
@@ -819,7 +860,7 @@ fn preview_element(
         tag: Some(url.clone().into()),
         tooltip: None,
     };
-    Some(
+    Found::Ready(
         crate::ui::chatline::ChatLine::new(("chat-preview", ix), vec![atom])
             .external_emotes(external_emotes)
             .rounded_atoms(BLOCK_RADIUS)
@@ -834,6 +875,16 @@ fn preview_element(
 
 /// Shown in place of a preview whose image is over the size limit.
 fn oversized_note(size: Option<u64>, max_bytes: usize, cx: &mut gpui_kit::App) -> AnyElement {
+    let text = oversized_text(size, max_bytes);
+    preview_note(Some(gpui_kit::assets::IconName::ImageOff), text, cx)
+}
+
+/// A line of text in place of a preview.
+fn preview_note(
+    icon: Option<gpui_kit::assets::IconName>,
+    text: String,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
     let colors = cx.theme().colors;
     h_flex()
         .gap_1()
@@ -843,10 +894,8 @@ fn oversized_note(size: Option<u64>, max_bytes: usize, cx: &mut gpui_kit::App) -
             colors.muted_foreground,
             style::content_bg(&colors),
         ))
-        .child(gpui_kit::component::Icon::new(
-            gpui_kit::assets::IconName::ImageOff,
-        ))
-        .child(oversized_text(size, max_bytes))
+        .children(icon.map(gpui_kit::component::Icon::new))
+        .child(text)
         .into_any_element()
 }
 

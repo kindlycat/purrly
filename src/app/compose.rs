@@ -40,23 +40,7 @@ impl App {
             self.changed(cx);
             return;
         }
-        let id = self.uploads.next_id;
-        self.uploads.next_id += 1;
-        self.uploads.error = None;
-        let weak = cx.weak_entity();
-        let task = cx.spawn(async move |_, cx| {
-            let result = smol::unblock(move || crate::images::upload::upload_file(&path)).await;
-            cx.update(|cx| {
-                if let Some(app) = weak.upgrade() {
-                    app.update(cx, |this, cx| {
-                        this.uploads.in_flight.retain(|(upload, _)| *upload != id);
-                        this.finish_upload(result, cx);
-                    });
-                }
-            });
-        });
-        self.uploads.in_flight.push((id, task));
-        self.changed(cx);
+        self.start_upload(crate::images::upload::upload_file(path), cx);
     }
 
     /// Uploads raw image bytes (e.g. from the clipboard).
@@ -69,14 +53,24 @@ impl App {
         let ext = format.extension();
         let name = format!("image.{ext}");
         let mime = format.mime_type();
+        self.start_upload(
+            async move { crate::images::upload::upload_bytes(bytes, &name, mime).await },
+            cx,
+        );
+    }
+
+    /// Runs `upload` in the background, shown in the status bar until it
+    /// finishes or is cancelled.
+    fn start_upload(
+        &mut self,
+        upload: impl Future<Output = Result<String, String>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let id = self.uploads.next_id;
         self.uploads.next_id += 1;
         self.uploads.error = None;
-        let weak = cx.weak_entity();
-        let task = cx.spawn(async move |_, cx| {
-            let result =
-                smol::unblock(move || crate::images::upload::upload_bytes(bytes, &name, mime))
-                    .await;
+        let task = cx.spawn(async move |weak, cx| {
+            let result = upload.await;
             cx.update(|cx| {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
@@ -95,33 +89,30 @@ impl App {
     fn finish_upload(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
         match result {
             Ok(link) => {
-                // The message box lives on the window; insert the link through
-                // the input entity (needs a window, so defer to the active
-                // window's update).
+                // Changing the message box needs its window, which can only be
+                // updated once this update of the app has finished. The
+                // settings and image viewer windows are left alone.
                 let weak = cx.weak_entity();
+                let handle = self.window.handle;
                 cx.defer(move |cx| {
-                    for window in cx.windows() {
-                        let _ = window.update(cx, |_, window, cx| {
-                            if let Some(app) = weak.upgrade() {
-                                app.update(cx, |this, cx| {
-                                    let value = this.message_input.read(cx).value().to_string();
-                                    let sep = if value.is_empty()
-                                        || value.ends_with(char::is_whitespace)
-                                    {
-                                        ""
-                                    } else {
-                                        " "
-                                    };
-                                    let new_value = format!("{value}{sep}{link}");
-                                    this.message_input.update(cx, |input, cx| {
-                                        input.set_value(new_value, window, cx)
-                                    });
-                                    this.focus_message_input(window, cx);
-                                    this.changed(cx);
-                                });
-                            }
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let Some(app) = weak.upgrade() else {
+                            return;
+                        };
+                        app.update(cx, |this, cx| {
+                            let value = this.message_input.read(cx).value().to_string();
+                            let sep = if value.is_empty() || value.ends_with(char::is_whitespace) {
+                                ""
+                            } else {
+                                " "
+                            };
+                            let new_value = format!("{value}{sep}{link}");
+                            this.message_input
+                                .update(cx, |input, cx| input.set_value(new_value, window, cx));
+                            this.focus_message_input(window, cx);
+                            this.changed(cx);
                         });
-                    }
+                    });
                 });
             }
             Err(e) => {

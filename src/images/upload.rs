@@ -3,13 +3,17 @@
 //! `POST /api/upload` with a multipart `file` field returns JSON containing
 //! the public `link`, which is then pasted into the message box.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::net::http::{client, runtime};
+use crate::net::http::{client, run};
 
 const UPLOAD_URL: &str = "https://kappalol.com/api/upload";
+
+/// How long an upload may take, on a slow connection too.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Deserialize)]
 struct UploadResponse {
@@ -17,17 +21,19 @@ struct UploadResponse {
 }
 
 /// Uploads raw image bytes and returns the public link. `file_name` gives the
-/// uploaded file a name with the right extension.
-pub fn upload_bytes(bytes: Vec<u8>, file_name: &str, mime: &str) -> Result<String, String> {
+/// uploaded file a name with the right extension. Dropping the future stops the
+/// upload.
+pub async fn upload_bytes(bytes: Vec<u8>, file_name: &str, mime: &str) -> Result<String, String> {
     let part = reqwest::multipart::Part::bytes(bytes)
         .file_name(file_name.to_string())
         .mime_str(mime)
         .map_err(|e| format!("mime: {e}"))?;
     let form = reqwest::multipart::Form::new().part("file", part);
-    runtime().block_on(async {
+    run(async {
         let resp = client()
             .post(UPLOAD_URL)
             .multipart(form)
+            .timeout(UPLOAD_TIMEOUT)
             .send()
             .await
             .map_err(|e| format!("upload: {e}"))?;
@@ -43,18 +49,23 @@ pub fn upload_bytes(bytes: Vec<u8>, file_name: &str, mime: &str) -> Result<Strin
             serde_json::from_str(&text).map_err(|e| format!("bad upload json: {e}"))?;
         Ok(parsed.link)
     })
+    .await
+    .unwrap_or_else(|e| Err(format!("upload: {e}")))
 }
 
 /// Uploads the image file at `path`, guessing its MIME type from the path.
-pub fn upload_file(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+pub async fn upload_file(path: PathBuf) -> Result<String, String> {
+    let file = path.clone();
+    let bytes = smol::unblock(move || std::fs::read(file))
+        .await
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("image.png")
         .to_string();
     let mime = mime_for_name(&name);
-    upload_bytes(bytes, &name, mime)
+    upload_bytes(bytes, &name, mime).await
 }
 
 /// Guesses an image MIME type from the file extension.

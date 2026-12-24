@@ -31,6 +31,8 @@ pub(super) struct TitlebarState {
     /// the horizontal spans of the TabBar tabs (window coordinates).
     pub(super) hovered_tab: Option<usize>,
     pub(super) tab_spans: Rc<std::cell::RefCell<Vec<(f32, f32)>>>,
+    /// Scroll position of the compact tab bar.
+    pub(super) tab_scroll: gpui_kit::ScrollHandle,
     /// Scroll position of the vertical tab strip (when the tabs are on a side).
     pub(super) side_tab_scroll: gpui_kit::ScrollHandle,
     /// Open time and channel of the last second-click on a tab; a click
@@ -47,6 +49,7 @@ impl TitlebarState {
             height: Rc::new(std::cell::Cell::new(TITLEBAR_HEIGHT)),
             hovered_tab: None,
             tab_spans: Rc::new(std::cell::RefCell::new(Vec::new())),
+            tab_scroll: gpui_kit::ScrollHandle::new(),
             side_tab_scroll: gpui_kit::ScrollHandle::new(),
             last_tab_click: None,
         }
@@ -368,6 +371,7 @@ impl App {
                                     //.pill()
                                     .segmented()
                                     .selected_index(active)
+                                    .track_scroll(&self.titlebar.tab_scroll)
                                     .children(tabs)
                                     // The (empty) suffix makes the bar lay
                                     // out its `last_empty_space` after the

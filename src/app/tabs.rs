@@ -76,12 +76,19 @@ impl App {
         self.changed(cx);
     }
 
-    /// Makes the tab at `idx` the active one and clears its unread-mention
-    /// dot; remembers it as the last used channel.
+    /// Makes the tab at `idx` the active one and scrolls the compact tab bar
+    /// to it.
     pub(super) fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() {
             return;
         }
+        self.titlebar.tab_scroll.scroll_to_item(idx);
+        self.activate_tab(idx, cx);
+    }
+
+    /// Makes the tab at `idx` the active one and clears its unread-mention
+    /// dot; remembers it as the last used channel.
+    fn activate_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.active = idx;
         self.popups.moderation = None;
         let tab = self.tabs[idx].clone();
@@ -377,7 +384,8 @@ impl App {
             cx.open_url(&format!("https://www.twitch.tv/{login}"));
             return;
         }
-        self.select_tab(idx, cx);
+        // The compact tab bar scrolls to a clicked tab itself, animated.
+        self.activate_tab(idx, cx);
         self.focus_message_input(window, cx);
         self.changed(cx);
     }

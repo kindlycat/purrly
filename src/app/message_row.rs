@@ -832,6 +832,9 @@ fn oversized_text(size: Option<u64>, max_bytes: usize) -> String {
     }
 }
 
+/// Background of the hover action buttons: Catppuccin Frappé crust.
+const BUTTONS_BG: u32 = 0x232634;
+
 /// The hover action buttons (Reply / Copy / Copy & send). They float over the
 /// top-right of the message without taking any layout space, so the message
 /// never reflows when the buttons appear or disappear.
@@ -839,7 +842,6 @@ fn hover_buttons(
     ix: usize,
     hovered: bool,
     row: &LineRow,
-    row_bg: Hsla,
     ctx: &LineCtx<'_>,
     cx: &mut gpui_kit::App,
 ) -> Option<AnyElement> {
@@ -853,11 +855,13 @@ fn hover_buttons(
         body: row.text.clone(),
     };
     let on_reply = ctx.on_reply.clone();
-    // The buttons sit on a solid strip painted in the row's own background, so
-    // they never let the message text show through. The buttons themselves
-    // have no hover/active fill at all (custom variant with the strip colour
-    // in every state): a hover-dependent button background re-renders the
-    // button subtree inside the floating overlay and made it flicker.
+    let bg = Hsla::from(gpui::rgb(BUTTONS_BG));
+    let icon_color = readable_on(cx.theme().colors.foreground, bg);
+    // The buttons sit on a solid strip, so they never let the message text
+    // show through. The buttons themselves have no hover/active fill at all
+    // (custom variant with the strip colour in every state): a hover-dependent
+    // button background re-renders the button subtree inside the floating
+    // overlay and made it flicker.
     let button = |id, icon| {
         use gpui_kit::component::button::ButtonCustomVariant;
         Button::new(id)
@@ -865,11 +869,11 @@ fn hover_buttons(
             .icon(gpui_kit::component::Icon::new(icon))
             .custom(
                 ButtonCustomVariant::new(cx)
-                    .color(row_bg)
-                    .foreground(cx.theme().colors.foreground)
-                    .hover(row_bg)
-                    .active(row_bg)
-                    .hover_foreground(cx.theme().colors.foreground),
+                    .color(bg)
+                    .foreground(icon_color)
+                    .hover(bg)
+                    .active(bg)
+                    .hover_foreground(icon_color),
             )
     };
     Some(
@@ -877,12 +881,12 @@ fn hover_buttons(
             .absolute()
             .top_1()
             .right_3()
-            // Solid, opaque strip matching the row background so the buttons
-            // stay readable over text. No `.occlude()`: the buttons themselves
-            // register their own hitboxes, and an occluding strip made the
-            // row's hover listener see the pointer leave the row when it
-            // entered the buttons (the row then unmounted them -> flicker).
-            .bg(row_bg)
+            // Solid, opaque strip so the buttons stay readable over text. No
+            // `.occlude()`: the buttons themselves register their own
+            // hitboxes, and an occluding strip made the row's hover listener
+            // see the pointer leave the row when it entered the buttons (the
+            // row then unmounted them -> flicker).
+            .bg(bg)
             .rounded_md()
             .gap_1()
             // Without occlusion a press also reaches the text underneath,
@@ -948,17 +952,7 @@ pub(super) fn render_line(
     let is_system = row.system;
     let on_row_hover = on_row_hover.clone();
 
-    // The background actually painted behind the row: the alternating row
-    // background when it applies, otherwise the row tint over the base. The
-    // floating button strip is painted in this same colour so it blends in.
-    let painted_bg = if style.alternate {
-        style.alt_bg
-    } else {
-        style
-            .tint
-            .map_or(style.row_bg, |t| cx.theme().colors.background.blend(t))
-    };
-    let buttons = hover_buttons(ix, hovered, row, painted_bg, &ctx, cx);
+    let buttons = hover_buttons(ix, hovered, row, &ctx, cx);
     let mod_target = ModTarget {
         login: row.login.clone(),
         display_name: row.display_name.clone(),

@@ -129,19 +129,7 @@ impl ChatTab {
                             .or_else(|| crate::config::channel_id(&t.login))
                     });
                     // Only the sets relevant to this tab need re-applying.
-                    let relevant = matches!(
-                        file.as_str(),
-                        "ffz_global.json"
-                            | "bttv_global.json"
-                            | "7tv_global.json"
-                            | "global.badges.json"
-                    ) || broadcaster_id.as_deref().is_some_and(|id| {
-                        file == format!("ffz_room_{id}.json")
-                            || file == format!("bttv_user_{id}.json")
-                            || file == format!("7tv_user_{id}.json")
-                            || file == format!("{id}.badges.json")
-                    });
-                    if !relevant {
+                    if !shown_in_channel(&file, broadcaster_id.as_deref()) {
                         continue;
                     }
                     tab.update(cx, |tab, cx| {
@@ -357,6 +345,22 @@ impl ChatTab {
     }
 }
 
+/// Whether the cache file `file` holds emotes or badges shown in the channel
+/// `broadcaster_id`: a global set or one of the channel's own.
+fn shown_in_channel(file: &str, broadcaster_id: Option<&str>) -> bool {
+    use crate::emotes::badge_cache_file;
+    matches!(
+        file,
+        "ffz_global.json" | "bttv_global.json" | "7tv_global.json"
+    ) || file == badge_cache_file("global")
+        || broadcaster_id.is_some_and(|id| {
+            file == format!("ffz_room_{id}.json")
+                || file == format!("bttv_user_{id}.json")
+                || file == format!("7tv_user_{id}.json")
+                || file == badge_cache_file(id)
+        })
+}
+
 /// A channel's emotes and badges, freshly loaded.
 struct ChannelData {
     broadcaster_id: String,
@@ -438,6 +442,25 @@ impl ChannelData {
             badges,
             sets,
             seven_sets,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_in_channel;
+    use crate::emotes::badge_cache_file;
+
+    #[test]
+    fn channel_shows_global_and_own_sets_only() {
+        for file in ["7tv_global.json", &badge_cache_file("global")] {
+            assert!(shown_in_channel(file, None), "{file}");
+            assert!(shown_in_channel(file, Some("1")), "{file}");
+        }
+        for file in ["ffz_room_1.json", &badge_cache_file("1")] {
+            assert!(shown_in_channel(file, Some("1")), "{file}");
+            assert!(!shown_in_channel(file, Some("2")), "{file}");
+            assert!(!shown_in_channel(file, None), "{file}");
         }
     }
 }

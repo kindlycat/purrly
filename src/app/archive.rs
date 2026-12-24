@@ -2,13 +2,16 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
 use super::chat_view::{ChatRowStyles, LineRow, OnOpenThreadFn};
 use super::message_row::line_items;
+use super::tab_bar::popup_right;
 use super::{App, OnCloseFn};
 use crate::chat::{self, ReplyTarget};
+use crate::platform::window::main_header_height;
+use crate::ui::style;
 
 /// The mentions archive panel: a scrollable list of recent mentions of the
 /// signed-in user across all tabs.
@@ -92,8 +95,6 @@ impl App {
 #[allow(clippy::too_many_arguments)]
 fn render_archive_panel(
     archive: ArchiveView,
-    alt_bg: Hsla,
-    border_color: Hsla,
     link_color: Hsla,
     on_open: &OnOpenThreadFn,
     on_close: &OnCloseFn,
@@ -103,7 +104,7 @@ fn render_archive_panel(
     use crate::ui::chatline::ChatLine;
     let on_close_btn = on_close.clone();
     let scroll = archive.scroll.clone();
-    let base_bg = colors.background;
+    let base_bg = style::raised_bg(colors);
     let user_colors = archive.user_colors.clone();
     // Row element ids are offset so they do not collide with the chat list's
     // or the thread panel's.
@@ -124,11 +125,11 @@ fn render_archive_panel(
             v_flex()
                 .id(("archive-row", ix))
                 .cursor_pointer()
-                .hover(|s| s.bg(alt_bg))
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(border_color)
+                .hover(|s| s.bg(style::popup_row_hover(colors)))
+                .mx(px(4.0))
+                .px(px(6.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_open(channel_click.clone(), target.clone(), window, cx)
                 })
@@ -145,56 +146,28 @@ fn render_archive_panel(
                 .into_any_element()
         })
         .collect();
-    div()
+    let rows = style::separated(rows, colors);
+    let close = style::close_button("archive-close", cx)
+        .tooltip("Close")
+        .on_click(move |_: &ClickEvent, window, cx| on_close_btn(window, cx));
+    style::popup(colors)
         .id("archive-panel")
         .absolute()
-        .top_4()
-        .bottom_4()
-        .right_4()
+        .top(px(main_header_height()))
+        .right(popup_right())
         .w(px(420.0))
-        .occlude()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .bg(colors.background)
-        .border_1()
-        .border_color(colors.border)
-        .rounded_lg()
-        .shadow_lg()
+        .max_h(relative(0.7))
+        .child(style::popup_heading("Mentions", Some(close)))
         .child(
-            h_flex()
-                .px_3()
-                .py_2()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(colors.border)
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(colors.foreground)
-                        .child("Mentions"),
-                )
-                .child(
-                    div()
-                        .id("archive-close")
-                        .px_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_color(colors.muted_foreground)
-                        .hover(|s| s.bg(colors.border))
-                        .child("×")
-                        .on_click(move |_: &ClickEvent, window, cx| on_close_btn(window, cx)),
-                ),
-        )
-        .child(
-            div()
-                .id("archive-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .children(rows),
+            style::popup_card(colors).min_h_0().child(
+                div()
+                    .id("archive-scroll")
+                    .min_h_0()
+                    .py(px(4.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(rows),
+            ),
         )
         .into_any_element()
 }
@@ -225,16 +198,7 @@ pub(super) fn render_archive_overlay(
             }
         })
     };
-    let panel = render_archive_panel(
-        archive,
-        styles.alt_bg,
-        styles.border,
-        styles.link,
-        &on_open,
-        &on_close,
-        &colors,
-        cx,
-    );
+    let panel = render_archive_panel(archive, styles.link, &on_open, &on_close, &colors, cx);
     let on_close_bg = on_close.clone();
     Some(
         div()

@@ -76,6 +76,7 @@ pub struct ChatLine {
     /// painted above the cached chat body) instead of being painted and paced
     /// here: a line inside the cached body must not schedule its own redraw.
     external_emotes: bool,
+    atom_radius: Pixels,
 }
 
 impl ChatLine {
@@ -86,6 +87,7 @@ impl ChatLine {
             nowrap: false,
             on_tag_click: None,
             external_emotes: false,
+            atom_radius: Pixels::ZERO,
         }
     }
 
@@ -98,6 +100,7 @@ impl ChatLine {
             nowrap: true,
             on_tag_click: None,
             external_emotes: false,
+            atom_radius: Pixels::ZERO,
         }
     }
 
@@ -105,6 +108,12 @@ impl ChatLine {
     /// [`paint_registered_emotes`]).
     pub fn external_emotes(mut self, external: bool) -> Self {
         self.external_emotes = external;
+        self
+    }
+
+    /// Rounds the corners of the line's images.
+    pub fn rounded_atoms(mut self, radius: impl Into<Pixels>) -> Self {
+        self.atom_radius = radius.into();
         self
     }
 
@@ -128,6 +137,7 @@ impl IntoElement for ChatLine {
             nowrap: self.nowrap,
             on_tag_click: self.on_tag_click,
             external_emotes: self.external_emotes,
+            atom_radius: self.atom_radius,
         }
     }
 }
@@ -138,6 +148,7 @@ pub struct ChatLineElement {
     nowrap: bool,
     on_tag_click: Option<TagClickFn>,
     external_emotes: bool,
+    atom_radius: Pixels,
 }
 
 /// An animated emote atom registered by a [`ChatLine`] painted inside the
@@ -148,6 +159,7 @@ struct RegisteredEmote {
     /// the overlay paints the emote clipped to it, like the line would.
     clip: Bounds<Pixels>,
     image: std::sync::Arc<RenderImage>,
+    radius: Pixels,
     /// Whether the atom is selected (the overlay repaints the highlight over
     /// the emote).
     selected: bool,
@@ -184,6 +196,31 @@ fn clip_above(mut clip: Bounds<Pixels>, cover: Bounds<Pixels>) -> Bounds<Pixels>
     clip
 }
 
+/// Paints one frame of an atom's image so that it fills `bounds`.
+fn paint_atom(
+    bounds: Bounds<Pixels>,
+    radius: Pixels,
+    data: &std::sync::Arc<RenderImage>,
+    frame: usize,
+    window: &mut Window,
+) {
+    let image_bounds = crate::images::cache::padded_bounds(bounds, data.size(frame));
+    // The transparent border around the image is cut off with the corners.
+    let visible = if radius > Pixels::ZERO {
+        bounds
+    } else {
+        image_bounds
+    };
+    let _ = window.paint_image(
+        visible,
+        image_bounds,
+        Corners::all(radius),
+        data.clone(),
+        frame,
+        false,
+    );
+}
+
 /// Paints every registered emote atom at its current frame and schedules the
 /// next redraw for the view being painted (the emote overlay, an uncached
 /// view above the cached chat body).
@@ -210,17 +247,8 @@ pub fn paint_registered_emotes(window: &mut Window, cx: &mut App) {
             } else {
                 animation_frame(data, elapsed)
             };
-            let image_bounds =
-                crate::images::cache::padded_bounds(emote.bounds, data.size(frame_ix));
             window.with_content_mask(Some(ContentMask { bounds: emote.clip }), |window| {
-                let _ = window.paint_image(
-                    image_bounds,
-                    image_bounds,
-                    Corners::default(),
-                    data.clone(),
-                    frame_ix,
-                    false,
-                );
+                paint_atom(emote.bounds, emote.radius, data, frame_ix, window);
                 if emote.selected {
                     window.paint_quad(PaintQuad {
                         bounds: emote.bounds,
@@ -957,37 +985,20 @@ impl Element for ChatLineElement {
                                     bounds: *bounds,
                                     clip: visible,
                                     image: data.clone(),
+                                    radius: self.atom_radius,
                                     selected,
                                 });
                             });
                             continue;
                         }
-                        let image_bounds =
-                            crate::images::cache::padded_bounds(*bounds, data.size(0));
-                        let _ = window.paint_image(
-                            image_bounds,
-                            image_bounds,
-                            Corners::default(),
-                            data.clone(),
-                            0,
-                            false,
-                        );
+                        paint_atom(*bounds, self.atom_radius, data, 0, window);
                     } else {
                         let (frame_ix, until) = if count <= 1 || !animate || !on_screen {
                             (0, None)
                         } else {
                             animation_frame(data, elapsed)
                         };
-                        let image_bounds =
-                            crate::images::cache::padded_bounds(*bounds, data.size(frame_ix));
-                        let _ = window.paint_image(
-                            image_bounds,
-                            image_bounds,
-                            Corners::default(),
-                            data.clone(),
-                            frame_ix,
-                            false,
-                        );
+                        paint_atom(*bounds, self.atom_radius, data, frame_ix, window);
                         if let Some(until) = until {
                             next_change = Some(match next_change {
                                 Some(c) => c.min(until),

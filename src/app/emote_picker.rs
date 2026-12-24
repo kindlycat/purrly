@@ -406,7 +406,7 @@ pub(super) fn render_emote_panel_overlay(
             gpui_kit::base::Positioner::side(bounds)
                 .placement(gpui_kit::base::Placement::Top)
                 .align(gpui_kit::base::Align::End)
-                .offset(px(4.))
+                .offset(px(6.))
                 .child(panel),
         )
         .with_priority(gpui_kit::base::POPUP_PRIORITY)

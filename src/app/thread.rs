@@ -2,7 +2,6 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
 use super::chat_view::{
@@ -11,7 +10,10 @@ use super::chat_view::{
 };
 use super::message_row::render_line;
 use super::moderation::ModClickFn;
+use super::tab_bar::popup_right;
 use super::{App, OnCloseFn};
+use crate::platform::window::main_header_height;
+use crate::ui::style;
 
 /// A reply thread shown in a popup panel over the chat.
 pub(super) struct ThreadPopup {
@@ -75,9 +77,13 @@ pub(super) fn render_thread_overlay(
         thread,
         hovered_row,
         user_colors,
-        styles.alt_bg,
-        styles.border,
-        styles.link,
+        // The panel has its own margins.
+        ChatRowStyles {
+            side: 4.0,
+            side_padding: crate::config::settings().message_side_padding(false),
+            edge_to_edge: false,
+            ..styles
+        },
         &handlers.on_reply,
         &handlers.on_thread,
         &handlers.on_copy_send,
@@ -112,9 +118,7 @@ fn render_thread_panel(
     thread: ThreadView,
     hovered_row: Option<usize>,
     user_colors: Rc<std::collections::HashMap<String, String>>,
-    alt_bg: Hsla,
-    border_color: Hsla,
-    link_color: Hsla,
+    styles: ChatRowStyles,
     on_reply: &OnReplyFn,
     on_thread: &OnThreadFn,
     on_copy_send: &OnThreadFn,
@@ -130,17 +134,17 @@ fn render_thread_panel(
     let rows: Vec<AnyElement> = thread
         .rows
         .iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(ix, row)| {
             let row_ix = row.stream_ix;
             let no_automod: AutoModActionFn = Rc::new(|_, _, _, _| {});
             render_line(
                 row_ix,
                 hovered_row == Some(row_ix),
+                ix == 0,
                 row,
                 &user_colors,
-                alt_bg,
-                border_color,
-                link_color,
+                styles,
                 on_reply,
                 on_thread,
                 on_copy_send,
@@ -153,56 +157,27 @@ fn render_thread_panel(
             )
         })
         .collect();
-    div()
+    let close = style::close_button("thread-close", cx)
+        .tooltip("Close")
+        .on_click(move |_: &ClickEvent, window, cx| on_close_btn(window, cx));
+    style::popup(colors)
         .id("thread-panel")
         .absolute()
-        .top_4()
-        .bottom_4()
-        .right_4()
+        .top(px(main_header_height()))
+        .right(popup_right())
         .w(px(420.0))
-        .occlude()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .bg(colors.background)
-        .border_1()
-        .border_color(colors.border)
-        .rounded_lg()
-        .shadow_lg()
+        .max_h(relative(0.7))
+        .child(style::popup_heading("Thread", Some(close)))
         .child(
-            h_flex()
-                .px_3()
-                .py_2()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(colors.border)
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(colors.foreground)
-                        .child("Thread"),
-                )
-                .child(
-                    div()
-                        .id("thread-close")
-                        .px_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_color(colors.muted_foreground)
-                        .hover(|s| s.bg(colors.border))
-                        .child("×")
-                        .on_click(move |_: &ClickEvent, window, cx| on_close_btn(window, cx)),
-                ),
-        )
-        .child(
-            div()
-                .id("thread-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                .children(rows),
+            style::popup_card(colors).min_h_0().child(
+                div()
+                    .id("thread-scroll")
+                    .min_h_0()
+                    .py(px(4.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(rows),
+            ),
         )
         .into_any_element()
 }

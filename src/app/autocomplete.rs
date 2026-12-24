@@ -119,7 +119,10 @@ impl App {
                 let tab = this.tabs.get(this.active)?.read(cx);
                 let hex = tab.user_colors.get(&name.to_lowercase())?;
                 let color = crate::chat::parse_color(hex)?;
-                Some(readable_on(color, cx.theme().colors.background))
+                Some(readable_on(
+                    color,
+                    crate::ui::style::raised_bg(&cx.theme().colors),
+                ))
             })
         };
         let on_mention_picked: MentionPickedFn = {
@@ -152,7 +155,7 @@ impl App {
                             Some((row, snap.user_colors.clone()))
                         })
                     };
-                    let base_bg = cx.theme().colors.background;
+                    let base_bg = crate::ui::style::raised_bg(&cx.theme().colors);
                     let link_color = cx.theme().colors.link;
                     let (row, user_colors) = match found {
                         Some(found) => found,

@@ -1,0 +1,191 @@
+//! The look the main window and the image viewer share: colours derived from
+//! the theme, round toolbars and buttons, and the popup panels.
+
+use gpui::prelude::FluentBuilder as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::theme::ThemeColor;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::*;
+
+/// A corner radius larger than any button, which rounds it into a pill.
+pub const PILL: Pixels = px(999.0);
+
+/// The darkest colour of the default theme, for what lies behind or over
+/// pictures and messages: Catppuccin Crust.
+pub const CRUST: u32 = 0x232634;
+
+/// Space between the edges of the chat column and the panels and bars in it.
+pub const EDGE: f32 = 12.0;
+
+/// The corners of the blocks in the chat column: messages, the status bar and
+/// the message box.
+pub const BLOCK_RADIUS: Pixels = px(8.0);
+
+/// Space between the left edge of these blocks and their text, so that all of
+/// it lines up. (Compact and edge-to-edge messages have their own.)
+pub const BLOCK_PADDING: f32 = 10.0;
+
+/// Space between a toolbar button and the popover it opens.
+pub const POPOVER_OFFSET: Pixels = px(10.0);
+
+/// Background of the chat: slightly darker than the theme's background, which
+/// the popups have.
+pub fn content_bg(colors: &ThemeColor) -> Hsla {
+    colors.background.blend(gpui::black().opacity(0.08))
+}
+
+/// A surface that stands out a little from the chat: cards and tabs.
+pub fn card_bg(colors: &ThemeColor) -> Hsla {
+    colors.secondary.opacity(0.3)
+}
+
+/// A surface that stands out clearly: toolbars, the message box and the cards
+/// in popups.
+pub fn raised_bg(colors: &ThemeColor) -> Hsla {
+    content_bg(colors).blend(colors.secondary.opacity(0.67))
+}
+
+/// Thin lines between things.
+pub fn line(colors: &ThemeColor) -> Hsla {
+    colors.border.opacity(0.8)
+}
+
+/// The rounded frame of toolbar buttons.
+pub fn capsule(colors: &ThemeColor) -> Div {
+    h_flex()
+        .flex_shrink_0()
+        .p(px(3.0))
+        .gap(px(2.0))
+        .items_center()
+        .rounded_full()
+        .bg(raised_bg(colors))
+}
+
+/// A [`capsule`] that floats over a picture.
+pub fn floating_capsule(colors: &ThemeColor) -> Div {
+    capsule(colors).bg(floating_bg(colors)).shadow_md()
+}
+
+/// Background of the things that float over a picture.
+pub fn floating_bg(colors: &ThemeColor) -> Hsla {
+    colors.background.opacity(0.94)
+}
+
+fn icon_variant(cx: &App) -> ButtonCustomVariant {
+    let colors = cx.theme().colors;
+    ButtonCustomVariant::new(cx)
+        .foreground(colors.muted_foreground)
+        .hover(colors.secondary_hover)
+        .hover_foreground(colors.foreground)
+        .active(colors.secondary_active)
+}
+
+/// A button in a [`capsule`].
+pub fn toolbar_button(id: impl Into<ElementId>, icon: IconName, cx: &App) -> Button {
+    Button::new(id)
+        .custom(icon_variant(cx))
+        // The icon takes three quarters of this.
+        .with_size(px(20.0))
+        .w(px(26.0))
+        .h(px(24.0))
+        .rounded(PILL)
+        .icon(Icon::new(icon))
+}
+
+/// A button in a [`floating_capsule`].
+pub fn floating_button(id: impl Into<ElementId>, icon: IconName, cx: &App) -> Button {
+    let foreground = cx.theme().colors.foreground;
+    toolbar_button(id, icon, cx).custom(icon_variant(cx).foreground(foreground))
+}
+
+/// A small round button with an X.
+pub fn close_button(id: impl Into<ElementId>, cx: &App) -> Button {
+    let colors = cx.theme().colors;
+    Button::new(id)
+        .custom(icon_variant(cx).foreground(colors.foreground))
+        .with_size(px(15.0))
+        .size(px(18.0))
+        .rounded(PILL)
+        .bg(colors.secondary)
+        .icon(Icon::new(IconName::Close))
+}
+
+/// A small button with a text.
+pub fn pill_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .secondary()
+        .xsmall()
+        .h(px(22.0))
+        .px(px(11.0))
+        .rounded(PILL)
+        .label(label)
+}
+
+/// The panel of a popup.
+pub fn popup(colors: &ThemeColor) -> Div {
+    v_flex()
+        .occlude()
+        .rounded(px(12.0))
+        .bg(colors.background)
+        .border_1()
+        .border_color(line(colors))
+        .shadow_lg()
+        .text_color(colors.foreground)
+}
+
+/// The title row of a popup, with its close button if it has one.
+pub fn popup_heading(title: impl Into<SharedString>, close: Option<Button>) -> Div {
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .justify_between()
+        .items_center()
+        .gap_2()
+        .pt(px(10.0))
+        .pb(px(8.0))
+        .pl(px(14.0))
+        .pr(px(10.0))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .when_some(close, |el, close| el.child(close))
+}
+
+/// The card in a popup that holds its content.
+pub fn popup_card(colors: &ThemeColor) -> Div {
+    v_flex()
+        .mx(px(10.0))
+        .mb(px(10.0))
+        .rounded(px(10.0))
+        .bg(raised_bg(colors))
+}
+
+/// Rows of a [`popup_card`] with thin lines between them.
+pub fn separated(rows: Vec<AnyElement>, colors: &ThemeColor) -> Vec<AnyElement> {
+    let mut children = Vec::with_capacity(rows.len() * 2);
+    for row in rows {
+        if !children.is_empty() {
+            children.push(
+                div()
+                    .mx(px(10.0))
+                    .h(px(1.0))
+                    .bg(line(colors))
+                    .into_any_element(),
+            );
+        }
+        children.push(row);
+    }
+    children
+}
+
+/// Background of a clickable row in a [`popup_card`] under the pointer.
+pub fn popup_row_hover(colors: &ThemeColor) -> Hsla {
+    colors.secondary_hover.opacity(0.5)
+}

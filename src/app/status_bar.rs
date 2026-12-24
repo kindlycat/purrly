@@ -10,9 +10,12 @@ use gpui_kit::*;
 use super::App;
 use super::chat_view::ChatRenderArgs;
 use crate::chat::{ChatTab, ConnectionState, RecentFetch};
+use crate::ui::style::{self, pill_button};
 
-/// Height of one row of the status bar.
-pub(super) const STATUS_ROW_HEIGHT: f32 = 26.0;
+/// Height of one row of the status bar, with the space below it.
+pub(super) const STATUS_ROW_HEIGHT: f32 = 36.0;
+/// Space below each row.
+const STATUS_ROW_GAP: f32 = 6.0;
 
 /// Sign-in progress or trouble.
 #[derive(Clone)]
@@ -172,20 +175,22 @@ fn render_status_row(
         Severity::Error => colors.danger,
     };
     // Opaque, as the bar covers messages.
-    let background = colors.background.blend(accent.opacity(0.18));
+    let background = style::content_bg(&colors).blend(accent.opacity(0.18));
     let foreground = colors.foreground;
     let buttons: Vec<AnyElement> = row
         .actions
         .into_iter()
-        .map(|action| render_status_button(action, foreground, cx))
+        .map(|action| render_status_button(action, cx))
         .collect();
     h_flex()
-        .h(px(STATUS_ROW_HEIGHT))
-        .px_3()
+        .h(px(STATUS_ROW_HEIGHT - STATUS_ROW_GAP))
+        .mx(px(style::EDGE))
+        .mb(px(STATUS_ROW_GAP))
+        .pl(px(style::BLOCK_PADDING))
+        .pr(px(6.0))
         .gap_2()
         .items_center()
-        .border_t_1()
-        .border_color(accent)
+        .rounded(style::BLOCK_RADIUS)
         .bg(background)
         .text_xs()
         .text_color(foreground)
@@ -195,32 +200,20 @@ fn render_status_row(
         .into_any_element()
 }
 
-fn render_status_button(
-    action: StatusAction,
-    foreground: Hsla,
-    cx: &mut Context<App>,
-) -> AnyElement {
-    let (id, label) = match action {
-        StatusAction::Reconnect(_) => ("status-reconnect", "Reconnect now"),
-        StatusAction::RetryRecent(..) => ("status-retry-recent", "Retry"),
-        StatusAction::SignIn => ("status-sign-in", "Sign in"),
-        StatusAction::ReopenBrowser => ("status-reopen-browser", "Reopen browser"),
-        StatusAction::CancelUploads => ("status-cancel-upload", "Cancel"),
-        StatusAction::DismissUnsent(_) => ("status-dismiss-unsent", "×"),
-        StatusAction::DismissRecent(_) => ("status-dismiss-recent", "×"),
-        StatusAction::DismissAuth => ("status-dismiss-auth", "×"),
-        StatusAction::DismissUploadError => ("status-dismiss-upload", "×"),
+fn render_status_button(action: StatusAction, cx: &mut Context<App>) -> AnyElement {
+    let dismiss = |id| style::close_button(id, cx).tooltip("Dismiss");
+    let button = match action {
+        StatusAction::Reconnect(_) => pill_button("status-reconnect", "Reconnect now"),
+        StatusAction::RetryRecent(..) => pill_button("status-retry-recent", "Retry"),
+        StatusAction::SignIn => pill_button("status-sign-in", "Sign in"),
+        StatusAction::ReopenBrowser => pill_button("status-reopen-browser", "Reopen browser"),
+        StatusAction::CancelUploads => pill_button("status-cancel-upload", "Cancel"),
+        StatusAction::DismissUnsent(_) => dismiss("status-dismiss-unsent"),
+        StatusAction::DismissRecent(_) => dismiss("status-dismiss-recent"),
+        StatusAction::DismissAuth => dismiss("status-dismiss-auth"),
+        StatusAction::DismissUploadError => dismiss("status-dismiss-upload"),
     };
-    div()
-        .id(id)
-        .flex_none()
-        .px_2()
-        .rounded_sm()
-        .border_1()
-        .border_color(foreground.opacity(0.4))
-        .cursor_pointer()
-        .hover(|s| s.bg(foreground.opacity(0.15)))
-        .child(label)
+    button
         .on_click(cx.listener(move |this, _, _, cx| {
             match &action {
                 StatusAction::Reconnect(tab) => {

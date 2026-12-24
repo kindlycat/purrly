@@ -26,7 +26,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::config::{self, Settings};
-use crate::platform::window::TITLEBAR_HEIGHT;
+use crate::platform::window::{HEADER_HEIGHT, WindowCaptionButtons, traffic_light_position};
 use shortcuts::Shortcut;
 use theme::theme_slot_color;
 
@@ -76,10 +76,6 @@ impl Section {
         }
     }
 }
-
-/// Height of the strip at the top of the window that moves it. It holds the
-/// page's title and, on macOS, the traffic lights.
-const HEADER_HEIGHT: f32 = 50.0;
 
 pub struct SettingsWindow {
     focus: FocusHandle,
@@ -142,9 +138,11 @@ pub fn open(cx: &mut App) {
         titlebar: Some(TitlebarOptions {
             title: Some("Settings".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(19.), px(18.0))),
+            traffic_light_position: Some(traffic_light_position(HEADER_HEIGHT)),
         }),
         app_owns_titlebar_drag: true,
+        // The same on Linux, where it needs asking for.
+        window_decorations: Some(WindowDecorations::Client),
         // Narrower, the controls would no longer fit next to their labels.
         window_min_size: Some(size(px(680.0), px(400.0))),
         focus: true,
@@ -554,9 +552,9 @@ impl Render for SettingsWindow {
             )
             .child(
                 div()
-                    .h(px(TITLEBAR_HEIGHT))
+                    .h_full()
                     .flex_shrink_0()
-                    .child(crate::platform::window::WindowCaptionButtons),
+                    .child(WindowCaptionButtons::default()),
             );
         h_flex()
             .id("settings-root")
@@ -606,7 +604,7 @@ impl Render for SettingsWindow {
             .size_full()
             .items_start()
             // Slightly darker than the sidebar.
-            .bg(colors.background.blend(gpui::black().opacity(0.08)))
+            .bg(crate::ui::style::content_bg(&colors))
             .text_color(colors.foreground)
             .child(self.render_sidebar(cx))
             .child(

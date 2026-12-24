@@ -7,7 +7,6 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::ElementExt as _;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
 use gpui_kit::component::input::{Textarea, TextareaMode, TextareaState};
 use gpui_kit::component::list::{List, ListDelegate as _, ListState};
@@ -19,22 +18,33 @@ use super::chat_view::ChatRenderArgs;
 use super::input_tokens::{input_token_hover, render_input_token};
 use crate::chat::ReplyTarget;
 use crate::ui::autocomplete::NickDelegate;
+use crate::ui::style::{self, BLOCK_RADIUS};
+
+/// The border around the message box and the autocomplete list. It is opaque,
+/// so that it looks the same where the two overlap.
+fn joined_border(colors: &gpui_kit::component::theme::ThemeColor) -> Hsla {
+    style::raised_bg(colors).blend(style::line(colors))
+}
 
 /// The composer: reply banner, image drop target and message box.
 pub(super) fn render_composer(
     args: &ChatRenderArgs,
     reply_target: Option<ReplyTarget>,
     colors: gpui_kit::component::theme::ThemeColor,
-    window: &mut Window,
     cx: &mut Context<App>,
 ) -> impl IntoElement {
     let reply_deleted = args.tab.read(cx).reply_target_deleted();
-    v_flex()
+    let input_bounds = args.input_bounds.clone();
+    let drop_bg = style::raised_bg(&colors).blend(colors.drop_target);
+    let card = v_flex()
+        .relative()
+        .w_full()
+        .rounded(BLOCK_RADIUS)
+        .when(args.autocomplete_visible, |el| el.rounded_t(px(0.0)))
+        .bg(style::raised_bg(&colors))
         // Dropping image files onto the composer uploads them and
         // pastes the resulting link into the message box.
-        .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
-            style.bg(gpui_kit::hsla(0.6, 0.8, 0.5, 0.15))
-        })
+        .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| style.bg(drop_bg))
         .on_drop::<gpui_kit::ExternalPaths>({
             let weak = cx.weak_entity();
             move |paths, _, cx| {
@@ -59,12 +69,28 @@ pub(super) fn render_composer(
         .when_some(reply_target, |el, target| {
             el.child(render_reply_banner(target, reply_deleted, colors, cx))
         })
-        .child(
-            h_flex()
-                .p_2()
-                .gap_2()
-                .child(render_message_box(args, window, cx)),
-        )
+        .child(render_message_box(args, cx))
+        // The rest of the autocomplete list's border. Drawn over the card, so
+        // that nothing moves when the list opens.
+        .when(args.autocomplete_visible, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_b(BLOCK_RADIUS)
+                    .border_1()
+                    .border_t_0()
+                    .border_color(joined_border(&colors)),
+            )
+        });
+    // Popups line up with the card. It is measured on a wrapper: `on_prepaint`
+    // reports the bounds of the children.
+    div()
+        .flex_shrink_0()
+        .mx(px(style::EDGE))
+        .mb(px(style::EDGE))
+        .on_prepaint(move |b, _, _| input_bounds.set(b))
+        .child(card)
 }
 
 /// What the next message replies to, or why it cannot: `deleted` is whether
@@ -87,8 +113,9 @@ fn render_reply_banner(
         )
     };
     h_flex()
-        .px_3()
-        .pt_2()
+        .pl(px(style::BLOCK_PADDING))
+        .pr(px(8.0))
+        .pt(px(7.0))
         .gap_2()
         .items_center()
         .child(
@@ -101,101 +128,30 @@ fn render_reply_banner(
                 .child(text),
         )
         .child(
-            div()
-                .id("cancel-reply")
-                .px_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_color(colors.muted_foreground)
-                .hover(|s| s.bg(colors.border))
-                .child("×")
+            style::close_button("cancel-reply", cx)
+                .tooltip("Cancel reply")
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_reply(cx))),
         )
         .into_any_element()
 }
 
-/// The message box: borderless wrapper measuring the bounds, opaque surface,
-/// key bindings for the autocomplete, and the textarea.
-fn render_message_box(
-    args: &ChatRenderArgs,
-    _window: &mut Window,
-    cx: &mut Context<App>,
-) -> impl IntoElement {
-    let message_input = args.message_input.clone();
-    let nick_list = args.nick_list.clone();
-    let input_bounds = args.input_bounds.clone();
-    div()
-        .flex_1()
-        .min_w_0()
-        // Measured on a borderless wrapper: `on_prepaint` reports the
-        // children's bounds, which sit inside the box's 1px border.
-        .on_prepaint(move |b, _, _| input_bounds.set(b))
-        .child(
-            render_message_box_inner(args, &nick_list, &message_input, cx)
-                // The textarea keeps the full box width; the editor wraps
-                // every line 20pt short of the box edge (its 10pt right
-                // padding plus a 10pt wrap margin), which leaves the column
-                // for the emote button free at any number of lines.
-                .child(div().flex_1().min_w_0().child(render_textarea(
-                    &message_input,
-                    args.authorized,
-                    cx,
-                )))
-                .child(
-                    // Vertically centered on the first text line (the line
-                    // box starts at the textarea's 8px inner top padding and
-                    // is 20pt tall; the 16pt button has 2pt above its icon).
-                    // 4pt from the right border: the icon keeps its right
-                    // padding.
-                    div().absolute().right(px(4.0)).top(px(10.0)).child(
-                        Button::new("emote-panel-toggle")
-                            .ghost()
-                            .xsmall()
-                            .size(px(16.0))
-                            .icon(gpui_kit::component::Icon::new(
-                                gpui_kit::assets::IconName::FaceSlightlySmiling,
-                            ))
-                            .tooltip("Emotes")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.emote_picker.open {
-                                    this.close_emote_panel(window, cx);
-                                } else {
-                                    this.emote_picker.open = true;
-                                    if let Some(search) = this.emote_picker.search.clone() {
-                                        search.update(cx, |input, cx| input.focus(window, cx));
-                                    }
-                                    this.changed(cx);
-                                }
-                            })),
-                    ),
-                ),
-        )
-}
-
-/// The bordered message box surface with the autocomplete key bindings
-/// attached. The capture actions must sit on this element itself: dispatch
-/// walks the focused textarea's ancestors, so a sibling wrapper would never
-/// see them.
-fn render_message_box_inner(
-    args: &ChatRenderArgs,
-    nick_list: &Entity<ListState<NickDelegate<TextareaMode>>>,
-    message_input: &Entity<TextareaState>,
-    cx: &mut Context<App>,
-) -> Div {
-    // One surface shared with the autocomplete list and a 1px border, both
-    // straight from the theme. The height is the textarea's own (auto):
-    // `size_full()` would make the box exactly as tall as the textarea's
-    // minimum line height, and the border would then eat into the line and
-    // clip its top and bottom (emotes and text alike).
+/// The message box: the textarea with the key bindings for the autocomplete,
+/// and the emote button. The capture actions must sit on an element around the
+/// textarea: dispatch walks the focused textarea's ancestors, so a sibling
+/// would never see them.
+fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl IntoElement {
+    let message_input = &args.message_input;
+    let nick_list = &args.nick_list;
+    // The height is the textarea's own (auto): `size_full()` would make the box
+    // exactly as tall as the textarea's minimum line height.
     h_flex()
         .relative()
         .w_full()
         .min_w_0()
-        .bg(cx.theme().secondary)
-        .border_1()
-        .rounded(px(8.0))
-        .border_color(cx.theme().border)
-        .when(args.autocomplete_visible, |el| el.rounded_t(px(0.)))
+        // The textarea adds 10pt at the sides (`BLOCK_PADDING`) and 8pt at the
+        // top and bottom, and wraps every line another 10pt short of its right
+        // edge. The rest of the column of the emote button is this padding.
+        .pr(px(16.0))
         .capture_action(accept_or_open_on_tab(
             nick_list.clone(),
             message_input.clone(),
@@ -207,6 +163,36 @@ fn render_message_box_inner(
         .capture_action(select_previous_on_up(nick_list.clone()))
         .capture_action(accept_on_enter(nick_list.clone()))
         .capture_action(close_on_escape(nick_list.clone()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(render_textarea(message_input, args.authorized, cx)),
+        )
+        .child(
+            // Centered on the first text line, which is 20pt tall and starts
+            // 8pt from the top.
+            div().absolute().right(px(5.0)).top(px(4.0)).child(
+                style::toolbar_button(
+                    "emote-panel-toggle",
+                    gpui_kit::assets::IconName::FaceSlightlySmiling,
+                    cx,
+                )
+                .size(px(28.0))
+                .tooltip("Emotes")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.emote_picker.open {
+                        this.close_emote_panel(window, cx);
+                    } else {
+                        this.emote_picker.open = true;
+                        if let Some(search) = this.emote_picker.search.clone() {
+                            search.update(cx, |input, cx| input.focus(window, cx));
+                        }
+                        this.changed(cx);
+                    }
+                })),
+            ),
+        )
 }
 
 fn render_textarea(
@@ -317,7 +303,8 @@ fn handle_message_paste(
     true
 }
 
-/// The autocomplete popup: a plain list attached to the message box.
+/// The autocomplete popup: a list joined to the top of the message box, so
+/// that the two look like one panel.
 pub(super) fn render_autocomplete_popup(
     nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
     input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -326,17 +313,17 @@ pub(super) fn render_autocomplete_popup(
     let bounds = input_bounds.get();
     let list = nick_list.clone();
     let weak = cx.weak_entity();
+    let colors = cx.theme().colors;
+    // No shadow: it would fall on the message box.
     let panel = v_flex()
         .occlude()
         .w(bounds.size.width)
-        // Same surface as the box, 1px border, but no bottom border and
-        // no bottom round corners: the list attaches at its bottom edge.
-        .bg(cx.theme().secondary)
+        .bg(style::raised_bg(&colors))
         .border_1()
         .border_b_0()
-        .border_color(cx.theme().border)
-        .rounded(px(8.))
-        .rounded_b(px(0.))
+        .border_color(joined_border(&colors))
+        .rounded_t(BLOCK_RADIUS)
+        .text_color(colors.foreground)
         // Keep the input focused while the popup is clicked.
         .capture_any_mouse_down(|_, window, _| window.prevent_default())
         .on_mouse_down_out(move |event: &MouseDownEvent, window, cx| {
@@ -357,16 +344,15 @@ pub(super) fn render_autocomplete_popup(
                 .with_size(gpui_kit::component::Size::Medium)
                 .max_h(rems(20.))
                 // Inset the rows: the selected row's fill is rounded and must
-                // stay inside the panel's rounded corners.
-                .p_1(),
+                // stay inside the panel's rounded corners. With the border and
+                // the rows' own padding it adds up to `BLOCK_PADDING`.
+                .p(px(3.0)),
         );
     deferred(
         gpui_kit::base::Positioner::side(bounds)
-            // Opens upward: the list's bottom edge joins the box's top edge.
             .placement(gpui_kit::base::Placement::Top)
             .align(gpui_kit::base::Align::Start)
-            // Overlap the box by 1px: the list's bottom edge sits on the box's
-            // top border, hiding the seam.
+            // Overlaps the message box by 1px, so that no seam shows.
             .offset(px(-1.))
             .child(panel),
     )

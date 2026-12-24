@@ -147,9 +147,6 @@ impl App {
         let tab_entity = tab_entity.clone();
         let snapshot = self.snapshot_for(&tab_entity, cx);
         let hovered_row = self.shown_hovered_row(tab_entity.entity_id());
-        let autocomplete_visible = authorized
-            && self.message_input.focus_handle(cx).is_focused(window)
-            && self.nick_list.read(cx).delegate().visible_count(cx) > 0;
         render_chat(
             ChatRenderArgs {
                 tab: tab_entity,
@@ -163,7 +160,7 @@ impl App {
                 auth_notice: self.auth.notice.clone(),
                 http: self.http.clone(),
                 input_bounds: self.input_bounds.clone(),
-                autocomplete_visible,
+                autocomplete_visible: self.autocomplete_visible(window, cx),
             },
             window,
             cx,
@@ -187,7 +184,7 @@ pub(super) struct ChatRenderArgs {
     pub(super) http: Arc<dyn HttpClient>,
     /// Bounds of the message box (measured each frame).
     pub(super) input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
-    /// Whether the autocomplete popup is showing for the message box.
+    /// Whether the autocomplete list is joined to the message box.
     pub(super) autocomplete_visible: bool,
 }
 
@@ -264,23 +261,53 @@ impl ChatHandlers {
     }
 }
 
-/// Colours derived from the theme for the chat rows and panels.
+/// How the chat rows look: the colours derived from the theme, and the shape
+/// from the settings.
 #[derive(Clone, Copy)]
 pub(super) struct ChatRowStyles {
+    /// Background of the row under the pointer.
+    pub(super) hover_bg: Hsla,
+    /// Background of every other row, and of such a row under the pointer.
     pub(super) alt_bg: Hsla,
-    pub(super) border: Hsla,
+    pub(super) alt_hover_bg: Hsla,
+    pub(super) line: Hsla,
     pub(super) link: Hsla,
+    /// Space left and right of the rows.
+    pub(super) side: f32,
+    /// Space above each row, with the line between messages in it.
+    pub(super) gap: f32,
+    pub(super) lines: bool,
+    /// Space above and below the text of a message.
+    pub(super) padding: f32,
+    /// Space between the edges of a message's block and its text.
+    pub(super) side_padding: f32,
+    /// Height of a line of text.
+    pub(super) line_height: f32,
+    /// Rounded blocks, or square ones across the whole width.
+    pub(super) edge_to_edge: bool,
 }
 
 impl ChatRowStyles {
     pub(super) fn new(colors: gpui_kit::component::theme::ThemeColor) -> Self {
-        // Slightly lighter background for every other message row.
-        let mut alt_bg = colors.background;
-        alt_bg.l = (alt_bg.l + 0.04).min(1.0);
+        let settings = config::settings();
         Self {
-            alt_bg,
-            border: colors.border,
+            hover_bg: colors.secondary.opacity(0.2),
+            alt_bg: colors.secondary.opacity(0.35),
+            alt_hover_bg: colors.secondary_hover.opacity(0.45),
+            line: crate::ui::style::line(&colors).opacity(0.6),
             link: colors.link,
+            // As wide as the message box below them.
+            side: if settings.edge_to_edge {
+                0.0
+            } else {
+                crate::ui::style::EDGE
+            },
+            gap: settings.message_gap(),
+            lines: settings.message_separators,
+            padding: settings.message_padding(),
+            side_padding: settings.message_side_padding(settings.edge_to_edge),
+            line_height: settings.line_height(),
+            edge_to_edge: settings.edge_to_edge,
         }
     }
 }
@@ -337,7 +364,7 @@ fn render_chat(
                         )
                 })),
         )
-        .child(render_composer(&args, reply_target, colors, window, cx))
+        .child(render_composer(&args, reply_target, colors, cx))
 }
 
 /// The scrolling transcript of message rows.
@@ -355,6 +382,13 @@ fn render_message_list(
     if args.tab.read(cx).previews_seen != previews {
         args.tab
             .update(cx, |tab, cx| tab.remeasure_previews(previews, cx));
+    }
+    let layout = settings.row_layout();
+    if args.tab.read(cx).layout_seen != layout {
+        args.tab.update(cx, |tab, cx| {
+            tab.layout_seen = layout;
+            tab.remeasure_rows(cx);
+        });
     }
     // The scrollbar shows itself on any change of scroll position, so it is
     // only present while scrolled up: following new messages would flash it.
@@ -396,11 +430,10 @@ fn render_message_list(
                             render_line(
                                 row_ix,
                                 hovered_row == Some(row_ix),
+                                ix == 0,
                                 row,
                                 &user_colors,
-                                styles.alt_bg,
-                                styles.border,
-                                styles.link,
+                                styles,
                                 &on_reply,
                                 &on_thread,
                                 &on_copy_send,
@@ -419,17 +452,14 @@ fn render_message_list(
         .scrollbar(scrolled_up)
         // Keep the jump-to-latest button above the status bar.
         .with_jump_button_style(StyleRefinement::default().mb(px(status_height)))
-        // Strip the scroller's row padding so the alternating background
-        // can span the full row width (padding is applied per line).
+        // The rows have their own padding (`ChatRowStyles::side`).
         .with_row_style(
             StyleRefinement::default()
                 .pt(px(0.0))
                 .pb(px(0.0))
                 .px(px(0.0)),
         )
-        // No list inset above the first / below the last message (the
-        // scroller would otherwise pad them by 8px).
-        .with_list_style(StyleRefinement::default().pt(px(0.0)).pb(px(0.0))),
+        .with_list_style(StyleRefinement::default().pt(px(3.0)).pb(px(6.0))),
     )
 }
 

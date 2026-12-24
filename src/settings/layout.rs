@@ -13,6 +13,7 @@ use gpui_kit::*;
 
 use super::{Field, SettingsWindow, reset_button};
 use crate::config::{self, Settings};
+use crate::ui::style::PILL;
 
 /// Space between the edge of a card and its rows. Headings and the page title
 /// line up with the rows.
@@ -249,9 +250,6 @@ pub(super) fn switch_row(
 pub(super) fn pill_button(id: impl Into<ElementId>) -> Button {
     Button::new(id).secondary().small().px_3().rounded(PILL)
 }
-
-/// A corner radius larger than any button, which rounds it into a pill.
-const PILL: Pixels = px(999.0);
 
 /// A button that opens a menu of choices: the current one, and up and down
 /// arrows in a circle.

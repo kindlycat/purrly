@@ -27,18 +27,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::ElementExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaMode, TextareaState};
 use gpui_kit::component::list::ListState;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
 use crate::chat::{self, ChatTab};
 use crate::config::{self, Config};
-use crate::platform::window::{
-    TITLEBAR_HEIGHT, WINDOW_CAPTION_INSET, WindowCaptionButtons, set_window_always_on_top,
-};
+use crate::platform::window::{WindowCaptionButtons, main_header_height, set_window_always_on_top};
 use crate::twitch::oauth;
 use crate::ui::autocomplete::NickDelegate;
 use account::AuthState;
@@ -369,6 +366,7 @@ impl App {
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hold_scrolling_while_modifier_down(window, cx);
+        self.place_traffic_lights(window, cx);
         let colors = cx.theme().colors;
 
         if self.active >= self.tabs.len() {
@@ -419,7 +417,7 @@ impl Render for App {
             .relative()
             .size_full()
             .text_color(colors.foreground)
-            .bg(colors.background);
+            .bg(crate::ui::style::content_bg(&colors));
         if self.overlay_open(cx) {
             root = root.capture_action(cx.listener(
                 |this, _: &gpui_kit::base::input::Escape, window, cx| {
@@ -511,16 +509,12 @@ impl Render for App {
         // the always-built window root keeps their hitboxes fresh every
         // frame.
         .child(
-            h_flex()
+            div()
                 .absolute()
                 .top_0()
                 .right_0()
-                .h(px(TITLEBAR_HEIGHT))
-                .items_center()
-                .on_prepaint(move |bounds, _, _| {
-                    WINDOW_CAPTION_INSET.with(|inset| inset.set(f32::from(bounds.size.width)));
-                })
-                .child(WindowCaptionButtons),
+                .h(px(main_header_height()))
+                .child(WindowCaptionButtons::default()),
         )
         .child(overlay)
         .children(popups)
@@ -528,6 +522,12 @@ impl Render for App {
 }
 
 impl App {
+    fn autocomplete_visible(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.config.tokens.is_some()
+            && self.message_input.focus_handle(cx).is_focused(window)
+            && self.nick_list.read(cx).delegate().visible_count(cx) > 0
+    }
+
     /// The popups drawn over the chat body and the emote overlay: the
     /// autocomplete list, the reply thread, the mentions archive, the
     /// copypasta search and the moderation popup.
@@ -540,11 +540,7 @@ impl App {
         };
         let snapshot = self.snapshot_for(&tab_entity, cx);
         let hovered_row = self.shown_hovered_row(tab_entity.entity_id());
-        let authorized = self.config.tokens.is_some();
-        let autocomplete_visible = authorized
-            && self.message_input.focus_handle(cx).is_focused(window)
-            && self.nick_list.read(cx).delegate().visible_count(cx) > 0;
-        if autocomplete_visible {
+        if self.autocomplete_visible(window, cx) {
             popups.push(render_autocomplete_popup(
                 self.nick_list.clone(),
                 self.input_bounds.clone(),

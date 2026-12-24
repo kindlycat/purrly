@@ -44,6 +44,13 @@ pub struct Settings {
     /// A thin separator between messages.
     #[serde(default = "default_true")]
     pub message_separators: bool,
+    /// Messages take the whole width of the chat, instead of being rounded
+    /// blocks with space around them.
+    #[serde(default)]
+    pub edge_to_edge: bool,
+    /// Messages have almost no space around their text.
+    #[serde(default)]
+    pub compact_messages: bool,
     /// Tint messages that mention the signed-in user, and with which colour.
     #[serde(default = "default_highlight_mentions")]
     pub highlight_mentions: bool,
@@ -353,6 +360,8 @@ impl Default for Settings {
             font_size: default_font_size(),
             alternating_rows: true,
             message_separators: true,
+            edge_to_edge: false,
+            compact_messages: false,
             highlight_mentions: default_highlight_mentions(),
             mention_color: default_mention_color(),
             highlight_own: default_highlight_own(),
@@ -391,7 +400,52 @@ impl Default for Settings {
     }
 }
 
+/// The settings that change the height of the messages: whether they are
+/// edge-to-edge, whether there are lines between them, and whether they are
+/// compact.
+pub type RowLayout = (bool, bool, bool);
+
 impl Settings {
+    pub fn row_layout(&self) -> RowLayout {
+        (
+            self.edge_to_edge,
+            self.message_separators,
+            self.compact_messages,
+        )
+    }
+
+    /// Height of a line of chat text: GPUI's default line height.
+    pub fn line_height(&self) -> f32 {
+        (self.font_size * 1.618).round()
+    }
+
+    /// Space above and below the text of a message, inside its block.
+    pub fn message_padding(&self) -> f32 {
+        if self.compact_messages { 0.0 } else { 4.0 }
+    }
+
+    /// Space left and right of the text of a message, inside its block.
+    /// Edge-to-edge messages have no space around them, so theirs is larger:
+    /// it keeps the text off the window's edge and the scrollbar.
+    pub fn message_side_padding(&self, edge_to_edge: bool) -> f32 {
+        match (edge_to_edge, self.compact_messages) {
+            (false, false) => crate::ui::style::BLOCK_PADDING,
+            (false, true) => 6.0,
+            (true, false) => 12.0,
+            (true, true) => 8.0,
+        }
+    }
+
+    /// Space between two messages in the chat, with the line in it if there
+    /// is one. The line keeps its distance from rounded messages.
+    pub fn message_gap(&self) -> f32 {
+        match (self.edge_to_edge, self.message_separators) {
+            (true, false) => 0.0,
+            (true, true) | (false, false) => 1.0,
+            (false, true) => 5.0,
+        }
+    }
+
     /// The largest image file that gets a preview, in bytes.
     pub fn preview_max_bytes(&self) -> usize {
         let mb = self
@@ -976,6 +1030,27 @@ mod tests {
         config.settings.font_size = 20.0;
         config.window = Some(geometry(2.0));
         config
+    }
+
+    #[test]
+    fn compact_messages_have_less_padding() {
+        let normal: Settings = serde_json::from_str("{}").unwrap();
+        let compact = Settings {
+            compact_messages: true,
+            ..normal.clone()
+        };
+        assert_eq!(normal.message_padding(), 4.0);
+        assert_eq!(compact.message_padding(), 0.0);
+        for edge_to_edge in [false, true] {
+            let side = |s: &Settings| s.message_side_padding(edge_to_edge);
+            assert!(side(&compact) < side(&normal));
+        }
+        // Without space around the block there is more inside it.
+        for settings in [&normal, &compact] {
+            assert!(settings.message_side_padding(true) > settings.message_side_padding(false));
+        }
+        // The chat measures its rows again when this changes.
+        assert_ne!(normal.row_layout(), compact.row_layout());
     }
 
     #[test]

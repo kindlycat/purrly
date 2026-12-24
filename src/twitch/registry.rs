@@ -1,6 +1,7 @@
 //! Emote and badge lookup tables used by the chat renderer.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -48,8 +49,8 @@ pub enum TwitchEmoteScope {
 
 #[derive(Debug, Default, Clone)]
 pub struct EmoteRegistry {
-    pub by_name: HashMap<String, Emote>,
-    pub by_id: HashMap<String, Emote>,
+    pub by_name: HashMap<String, Arc<Emote>>,
+    pub by_id: HashMap<String, Arc<Emote>>,
     pub badges: HashMap<String, String>, // "set_id/version" -> image URL (4x source)
     /// Source image pixel size per emote name (aspect ratio for display);
     /// emotes without an entry are square.
@@ -66,7 +67,11 @@ pub struct EmoteRegistry {
 impl EmoteRegistry {
     /// Inserts Twitch emotes that all belong to `scope` (Twitch's global set,
     /// or one channel's own set).
-    pub fn insert_emotes_scoped(&mut self, emotes: Vec<Emote>, scope: TwitchEmoteScope) {
+    pub fn insert_emotes_scoped(
+        &mut self,
+        emotes: impl IntoIterator<Item = Arc<Emote>>,
+        scope: TwitchEmoteScope,
+    ) {
         for e in emotes {
             // Twitch does not send emote dimensions; take the aspect ratio
             // from the cached image when it is on disk (third-party sets
@@ -100,23 +105,7 @@ impl EmoteRegistry {
     /// image dimensions and zero-width flag.
     pub fn insert_third_party(&mut self, emotes: Vec<crate::emotes::Emote>) {
         for e in emotes {
-            if e.width > 0 && e.height > 0 {
-                self.dims.insert(e.name.clone(), (e.width, e.height));
-            }
-            if e.zero_width {
-                self.zero_width.insert(e.name.clone());
-            }
-            self.sources.insert(e.name.clone(), e.source());
-            self.twitch_scope.remove(&e.name);
-            let emote = Emote {
-                id: e.id,
-                name: e.name.clone(),
-                images: EmoteImages { url_2x: e.url },
-                emote_type: String::new(),
-                owner_id: String::new(),
-            };
-            self.by_id.insert(emote.id.clone(), emote.clone());
-            self.by_name.insert(emote.name.clone(), emote);
+            self.put_third_party(e);
         }
     }
 
@@ -128,6 +117,10 @@ impl EmoteRegistry {
         {
             self.remove_third_party_emote(&e.id, &old.name);
         }
+        self.put_third_party(e);
+    }
+
+    fn put_third_party(&mut self, e: crate::emotes::Emote) {
         if e.width > 0 && e.height > 0 {
             self.dims.insert(e.name.clone(), (e.width, e.height));
         }
@@ -138,13 +131,13 @@ impl EmoteRegistry {
         }
         self.sources.insert(e.name.clone(), e.source());
         self.twitch_scope.remove(&e.name);
-        let emote = Emote {
+        let emote = Arc::new(Emote {
             id: e.id,
-            name: e.name.clone(),
+            name: e.name,
             images: EmoteImages { url_2x: e.url },
             emote_type: String::new(),
             owner_id: String::new(),
-        };
+        });
         self.by_id.insert(emote.id.clone(), emote.clone());
         self.by_name.insert(emote.name.clone(), emote);
     }

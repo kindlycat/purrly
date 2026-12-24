@@ -439,7 +439,7 @@ mod tests {
             source: Some(EmoteSource::SevenTv),
         }]);
         registry.insert_emotes_scoped(
-            vec![crate::twitch::Emote {
+            [std::sync::Arc::new(crate::twitch::Emote {
                 id: "25".into(),
                 name: "Kappa".into(),
                 images: crate::twitch::EmoteImages {
@@ -447,7 +447,7 @@ mod tests {
                 },
                 emote_type: String::new(),
                 owner_id: String::new(),
-            }],
+            })],
             crate::twitch::TwitchEmoteScope::Global,
         );
         let mut out = Vec::new();
@@ -468,7 +468,7 @@ mod tests {
         use crate::twitch::TwitchEmoteScope;
         let mut registry = EmoteRegistry::default();
         registry.insert_emotes_scoped(
-            vec![crate::twitch::Emote {
+            [std::sync::Arc::new(crate::twitch::Emote {
                 id: "25".into(),
                 name: "Kappa".into(),
                 images: crate::twitch::EmoteImages {
@@ -476,11 +476,11 @@ mod tests {
                 },
                 emote_type: String::new(),
                 owner_id: String::new(),
-            }],
+            })],
             TwitchEmoteScope::Global,
         );
         registry.insert_emotes_scoped(
-            vec![crate::twitch::Emote {
+            [std::sync::Arc::new(crate::twitch::Emote {
                 id: "99".into(),
                 name: "subhype".into(),
                 images: crate::twitch::EmoteImages {
@@ -488,7 +488,7 @@ mod tests {
                 },
                 emote_type: "subscriptions".into(),
                 owner_id: String::new(),
-            }],
+            })],
             TwitchEmoteScope::Channel("xqc".into()),
         );
         registry.insert_third_party(vec![Emote {

@@ -1,7 +1,9 @@
 //! The emotes available in a channel: the account's Twitch emotes and the
 //! cached third-party sets.
 
-use crate::twitch::{EmoteRegistry, Helix};
+use std::sync::Arc;
+
+use crate::twitch::{Emote, EmoteRegistry, Helix};
 
 /// The Twitch emotes available to the signed-in account, loaded once per
 /// login and shared by every tab (Helix `/chat/emotes/global` +
@@ -10,11 +12,11 @@ use crate::twitch::{EmoteRegistry, Helix};
 pub struct AccountEmotes {
     /// Twitch's global emotes (includes the legacy smiley emotes that
     /// `/chat/emotes/user` does not return).
-    pub global: Vec<crate::twitch::Emote>,
+    pub global: Vec<Arc<Emote>>,
     /// Every emote available to the account across all channels
     /// (`/chat/emotes/user`): globals, own channel, and the sub emotes of
     /// every channel they are subscribed to, filtered by tier.
-    pub mine: Vec<crate::twitch::Emote>,
+    pub mine: Vec<Arc<Emote>>,
     /// Owner id -> channel login, for the emotes in `mine` (tooltips and
     /// per-channel grouping in the emote panel).
     pub mine_logins: std::collections::HashMap<String, String>,
@@ -45,7 +47,7 @@ impl AccountEmotes {
                 Some(login) => TwitchEmoteScope::Channel(login.to_string()),
                 None => TwitchEmoteScope::Channel(String::new()),
             };
-            registry.insert_emotes_scoped(vec![e.clone()], scope);
+            registry.insert_emotes_scoped([e.clone()], scope);
         }
     }
 }
@@ -54,15 +56,19 @@ impl AccountEmotes {
 /// tabs clone the handle so their async loaders can read the latest store
 /// when they finish (the account's emotes may arrive before or after the
 /// channel's own emotes).
-pub type AccountEmotesHandle =
-    std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<AccountEmotes>>>>;
+pub type AccountEmotesHandle = std::rc::Rc<std::cell::RefCell<Option<Arc<AccountEmotes>>>>;
 
 /// The active channel's own Twitch emotes (its sub emotes and follower set),
 /// fetched per tab; the account-wide emotes live in [`AccountEmotes`].
 #[derive(Debug, Clone, Default)]
 pub struct TwitchEmoteSets {
     /// The channel's own emotes (its sub emotes and follower set).
-    pub channel: Vec<crate::twitch::Emote>,
+    pub channel: Vec<Arc<Emote>>,
+}
+
+/// Lets the tabs' registries use the same copy of the emotes.
+pub(super) fn share(emotes: Vec<Emote>) -> Vec<Arc<Emote>> {
+    emotes.into_iter().map(Arc::new).collect()
 }
 
 /// Groups the account's usable subscription emotes (the `subscriptions`
@@ -71,10 +77,10 @@ pub struct TwitchEmoteSets {
 /// is `(login, emotes)`; emotes whose owner unknown get a group keyed by the
 /// owner id (or `""`). Used by the emote panel's "My emotes" tab.
 pub fn my_sub_emote_groups(
-    mine: &[crate::twitch::Emote],
+    mine: &[Arc<Emote>],
     logins: &std::collections::HashMap<String, String>,
-) -> Vec<(String, Vec<crate::twitch::Emote>)> {
-    let mut groups: Vec<(String, Vec<crate::twitch::Emote>)> = Vec::new();
+) -> Vec<(String, Vec<Arc<Emote>>)> {
+    let mut groups: Vec<(String, Vec<Arc<Emote>>)> = Vec::new();
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for e in mine.iter().filter(|e| e.emote_type == "subscriptions") {
         let login = logins
@@ -122,28 +128,27 @@ pub(super) type ThirdPartySets = (
     Vec<crate::emotes::Emote>,
 );
 
-/// Inserts third-party sets into `registry` in the priority order (FFZ, BTTV,
-/// 7TV), each set list being its global list followed by its channel list.
-pub(super) fn insert_sets(registry: &mut EmoteRegistry, sets: &ThirdPartySets) {
-    registry.insert_third_party(sets.0.clone());
-    registry.insert_third_party(sets.1.clone());
-    registry.insert_third_party(sets.2.clone());
+/// Replaces all emotes with third-party sets in the priority order (FFZ, BTTV,
+/// 7TV), each set list being its global list followed by its channel list. The
+/// badges stay.
+pub(super) fn replace_third_party(registry: &mut EmoteRegistry, sets: ThirdPartySets) {
+    *registry = EmoteRegistry {
+        badges: std::mem::take(&mut registry.badges),
+        ..Default::default()
+    };
+    registry.insert_third_party(sets.0);
+    registry.insert_third_party(sets.1);
+    registry.insert_third_party(sets.2);
 }
 
-pub(super) fn registry_from_third_party(sets: &ThirdPartySets) -> EmoteRegistry {
-    let mut registry = EmoteRegistry::default();
-    insert_sets(&mut registry, sets);
-    registry
-}
-
-/// Inserts the cached Twitch badge sets (global and, when known, the
-/// channel's) into `registry` so badges render before the badge API call
-/// finishes.
-pub(super) fn insert_cached_badges(registry: &mut EmoteRegistry, broadcaster_id: Option<&str>) {
-    registry.insert_badges(crate::emotes::cached_badges("global"));
+/// The cached Twitch badge sets (global, then the channel's when known), so
+/// that badges render before the badge API call finishes.
+pub(super) fn cached_badges(broadcaster_id: Option<&str>) -> Vec<crate::twitch::BadgeSet> {
+    let mut sets = crate::emotes::cached_badges("global");
     if let Some(id) = broadcaster_id {
-        registry.insert_badges(crate::emotes::cached_badges(id));
+        sets.extend(crate::emotes::cached_badges(id));
     }
+    sets
 }
 
 /// The third-party (7TV / BTTV / FFZ) emote sets for `channel` as far as they
@@ -174,7 +179,7 @@ impl AccountEmotes {
     pub async fn load(helix: &Helix, user_id: &str) -> anyhow::Result<Self> {
         let (global, mine) =
             futures::join!(helix.global_emotes(), helix.user_emotes(user_id, None),);
-        let mine = mine.unwrap_or_default();
+        let mine = share(mine.unwrap_or_default());
         let owner_ids: Vec<String> = {
             let mut ids: Vec<String> = mine
                 .iter()
@@ -191,7 +196,7 @@ impl AccountEmotes {
             Err(_) => std::collections::HashMap::new(),
         };
         Ok(Self {
-            global: global.unwrap_or_default(),
+            global: share(global.unwrap_or_default()),
             mine,
             mine_logins,
         })
@@ -200,11 +205,37 @@ impl AccountEmotes {
 
 #[cfg(test)]
 mod tests {
+    use crate::twitch::EmoteRegistry;
+
+    #[test]
+    fn emotes_missing_from_new_sets_are_gone() {
+        let emote = |id: &str, name: &str, zero_width| crate::emotes::Emote {
+            id: id.into(),
+            name: name.into(),
+            url: String::new(),
+            width: 32,
+            height: 32,
+            zero_width,
+            source: Some(crate::emotes::EmoteSource::SevenTv),
+        };
+        let mut registry = EmoteRegistry::default();
+        registry.badges.insert("vip/1".into(), "url".into());
+        let old = vec![emote("1", "kept", true), emote("2", "gone", false)];
+        super::replace_third_party(&mut registry, (vec![], vec![], old));
+        let new = vec![emote("1", "kept", false), emote("3", "new", false)];
+        super::replace_third_party(&mut registry, (vec![], vec![], new));
+        let mut names: Vec<&String> = registry.by_name.keys().collect();
+        names.sort();
+        assert_eq!(names, ["kept", "new"]);
+        assert!(!registry.by_id.contains_key("2") && !registry.sources.contains_key("gone"));
+        assert!(!registry.zero_width.contains("kept"));
+        assert_eq!(registry.badge_url("vip", "1"), Some("url"));
+    }
 
     #[test]
     fn my_sub_emote_groups_groups_by_owner_login() {
-        fn emote(name: &str, kind: &str, owner: &str) -> crate::twitch::Emote {
-            crate::twitch::Emote {
+        fn emote(name: &str, kind: &str, owner: &str) -> std::sync::Arc<crate::twitch::Emote> {
+            std::sync::Arc::new(crate::twitch::Emote {
                 id: name.into(),
                 name: name.into(),
                 images: crate::twitch::EmoteImages {
@@ -212,7 +243,7 @@ mod tests {
                 },
                 emote_type: kind.into(),
                 owner_id: owner.into(),
-            }
+            })
         }
         let mine = vec![
             emote("subA", "subscriptions", "100"),
@@ -230,7 +261,7 @@ mod tests {
         let groups = super::my_sub_emote_groups(&mine, &logins);
         let summary: Vec<(String, Vec<String>)> = groups
             .into_iter()
-            .map(|(login, es)| (login, es.into_iter().map(|e| e.name).collect()))
+            .map(|(login, es)| (login, es.iter().map(|e| e.name.clone()).collect()))
             .collect();
         assert_eq!(
             summary,

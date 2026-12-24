@@ -1,5 +1,7 @@
 //! The emote panel's state: which items it lists and what picking one does.
 
+use std::sync::Arc;
+
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
@@ -40,7 +42,7 @@ impl App {
     /// The account's usable Twitch sub emotes, grouped by the login of the
     /// channel that owns them, from the shared account emote store. Used by
     /// the emote panel's "My emotes" tab.
-    fn my_sub_emote_groups(&self) -> Vec<(String, Vec<crate::twitch::Emote>)> {
+    fn my_sub_emote_groups(&self) -> Vec<(String, Vec<Arc<crate::twitch::Emote>>)> {
         let account = self.auth.account_emotes.borrow();
         let Some(account) = account.as_deref() else {
             return Vec::new();
@@ -93,7 +95,7 @@ impl App {
             }
         }
         let third_party = |e: crate::emotes::Emote| (e.name, e.url);
-        let twitch_url = |e: &crate::twitch::Emote| {
+        let twitch_url = |e: &Arc<crate::twitch::Emote>| {
             (
                 e.name.clone(),
                 crate::images::cache::animated_url(&e.images.url_2x).into_owned(),

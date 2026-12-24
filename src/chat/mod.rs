@@ -19,11 +19,9 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
-use crate::twitch::EmoteRegistry;
 use crate::twitch::irc::{ChatMessage, IrcClient, IrcEvent, UserNotice};
-use emote_sets::{
-    ThirdPartySets, TwitchEmoteSets, cached_third_party, insert_cached_badges, insert_sets,
-};
+use crate::twitch::{BadgeSet, EmoteRegistry};
+use emote_sets::{ThirdPartySets, TwitchEmoteSets, replace_third_party};
 use line::{
     dim_message, dim_user, hidden_gift, is_deleted, mentions, moderation_notice, notice_shown,
     to_line,
@@ -139,10 +137,12 @@ pub struct ChatTab {
     /// lowercase login or display name.
     pub user_colors: Rc<std::collections::HashMap<String, String>>,
     pub registry: EmoteRegistry,
-    /// The third-party emote sets last loaded for this tab (cached on first
-    /// `start`), so a reconnect does not wait for the disk cache again and
-    /// keeps the channel-scoped sets once the broadcaster id is known.
-    cached_third_party: ThirdPartySets,
+    /// The third-party emote sets were loaded, from disk or fresh.
+    sets_loaded: bool,
+    /// Task reading those sets from disk; replacing it reads them again.
+    sets_task: Option<Task<()>>,
+    /// The account's Twitch emotes, shared by the tabs.
+    account_emotes: AccountEmotesHandle,
     /// Message ids of announcements EventSub already rendered, so the IRC
     /// PRIVMSG for the same message is skipped (and vice versa).
     announcement_ids: std::collections::HashSet<String>,
@@ -236,7 +236,9 @@ impl ChatTab {
             nicknames: Vec::new(),
             user_colors: Default::default(),
             registry: EmoteRegistry::default(),
-            cached_third_party: Default::default(),
+            sets_loaded: false,
+            sets_task: None,
+            account_emotes: Default::default(),
             announcement_ids: std::collections::HashSet::new(),
             gift_batches: std::collections::HashSet::new(),
             me: None,
@@ -399,14 +401,6 @@ impl ChatTab {
         line
     }
 
-    /// Installs the loaded emote/badge registry and re-renders every line
-    /// with it (messages that arrived before it loaded only had plain text).
-    pub fn set_registry(&mut self, registry: EmoteRegistry, cx: &mut Context<Self>) {
-        self.registry = registry;
-        self.registry_version = self.registry_version.wrapping_add(1);
-        self.rerender_lines(cx);
-    }
-
     /// Re-renders every line after the registry changed.
     fn rerender_lines(&mut self, cx: &mut Context<Self>) {
         for line in &mut self.lines {
@@ -419,15 +413,20 @@ impl ChatTab {
         cx.notify();
     }
 
-    /// Merges the cached third-party emote and badge sets into the registry
-    /// and re-renders (used when a background refresh updates them).
-    fn refresh_cached_sets(&mut self, broadcaster_id: Option<&str>, cx: &mut Context<Self>) {
-        let sets = cached_third_party(broadcaster_id);
-        insert_sets(&mut self.registry, &sets);
-        self.cached_third_party = sets;
-        insert_cached_badges(&mut self.registry, broadcaster_id);
-        self.registry_version = self.registry_version.wrapping_add(1);
-        self.rerender_lines(cx);
+    /// Replaces the third-party emotes with `sets`, so that emotes missing from
+    /// them stop working, and adds `badges`. The Twitch emotes come from this
+    /// channel's own set and the account's shared emotes.
+    fn install_sets(
+        &mut self,
+        sets: ThirdPartySets,
+        badges: Vec<BadgeSet>,
+        cx: &mut Context<Self>,
+    ) {
+        replace_third_party(&mut self.registry, sets);
+        self.registry.insert_badges(badges);
+        self.sets_loaded = true;
+        let account = self.account_emotes.borrow().clone();
+        self.apply_account_emotes(account.as_deref(), cx);
     }
 
     /// Rebuilds the tab's Twitch emotes in the registry from the account's
@@ -484,6 +483,10 @@ impl ChatTab {
                     ));
                 }
             }
+        }
+        // The sets being read may be from before the update.
+        if self.sets_task.is_some() {
+            self.reload_sets(cx);
         }
         self.rerender_lines(cx);
         self.registry_version = self.registry_version.wrapping_add(1);
@@ -1130,6 +1133,7 @@ impl ChatTab {
         self.recent_catch_up = false;
         self.recent = RecentFetch::Idle;
         self.load_task = None;
+        self.sets_task = None;
         self.seventv_task = None;
         self.irc = None;
         self.events_task = None;

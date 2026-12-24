@@ -77,6 +77,7 @@ fn main() {
             // Not left to the app's view, which is gone by the time the last
             // window was closed.
             cx.on_app_quit(|_| {
+                config::save_changed_settings();
                 config::save_last_channel();
                 async {}
             })

@@ -120,6 +120,8 @@ struct Controls {
     scrollback_input: Entity<InputState>,
     preview_max_input: Entity<InputState>,
     proxy_input: Entity<InputState>,
+    /// Applies the address typed into `proxy_input` after a pause.
+    proxy_task: Option<Task<()>>,
     /// One colour picker per theme slot: (slot key, label, picker).
     theme_pickers: Vec<(&'static str, &'static str, Entity<ColorPickerState>)>,
     /// One name field per preset.
@@ -205,6 +207,9 @@ pub fn reload_controls(cx: &mut App) {
     });
 }
 
+/// How long after the last letter a typed proxy address is applied.
+const PROXY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl Controls {
     fn new(window: &mut Window, cx: &mut Context<SettingsWindow>) -> Self {
         let settings = config::settings();
@@ -288,12 +293,17 @@ impl Controls {
         cx.subscribe_in(
             &proxy_input,
             window,
-            |this, input, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, _window, cx| {
                 if let InputEvent::Change = event {
-                    let text = input.read(cx).value().to_string();
-                    if text != config::settings().proxy_url {
-                        this.update_settings(cx, |s| s.proxy_url = text);
-                    }
+                    // Not with every letter: requests would go to the hosts
+                    // that a half-typed address names.
+                    this.controls.proxy_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(PROXY_DELAY).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.apply_proxy_address(cx);
+                            cx.notify();
+                        });
+                    }));
                 }
             },
         )
@@ -354,6 +364,7 @@ impl Controls {
             scrollback_input,
             preview_max_input,
             proxy_input,
+            proxy_task: None,
             theme_pickers,
             preset_inputs,
         }
@@ -388,6 +399,9 @@ impl SettingsWindow {
             }
         })
         .detach();
+        // The window may be closed before a typed address is applied.
+        cx.on_release(|this, cx| this.apply_proxy_address(cx))
+            .detach();
         Self {
             focus,
             section: Section::Appearance,
@@ -410,6 +424,15 @@ impl SettingsWindow {
         // The focused field may be one that was just replaced.
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Uses the proxy address in the text field from now on.
+    fn apply_proxy_address(&self, cx: &App) {
+        let address = self.controls.proxy_input.read(cx).value().to_string();
+        if address != config::settings().proxy_url {
+            config::update_settings(|s| s.proxy_url = address);
+            crate::net::proxy::apply(&config::settings());
+        }
     }
 
     /// Applies `f` to the persisted settings and repaints the chat windows.

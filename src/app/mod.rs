@@ -603,24 +603,25 @@ impl App {
             .as_ref()
             .filter(|t| t.channel == tab_entity.read(cx).login)
             .map(|t| {
-                let lines = tab_entity.read(cx).thread_lines(&t.thread_id);
+                let tab = tab_entity.read(cx);
+                let rows = t.rows.get(tab.version, || {
+                    let lines = tab.thread_lines(&t.thread_id).into_iter().enumerate();
+                    let row = |(ix, line)| {
+                        let mut row = LineRow::from(line);
+                        row.stream_ix = THREAD_ROW_OFFSET + ix;
+                        row
+                    };
+                    lines.map(row).collect()
+                });
                 ThreadView {
-                    rows: Rc::new(
-                        lines
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, line)| {
-                                let mut row = LineRow::from(line);
-                                row.stream_ix = THREAD_ROW_OFFSET + ix;
-                                row
-                            })
-                            .collect(),
-                    ),
+                    rows,
                     scroll: t.scroll.clone(),
                 }
             });
         let archive = self.popups.archive.as_ref().map(|a| ArchiveView {
-            rows: Rc::new(self.mention_archive_rows(cx)),
+            rows: a
+                .rows
+                .get(self.tab_versions(cx), || self.mention_archive_rows(cx)),
             user_colors: snapshot.user_colors.clone(),
             scroll: a.scroll.clone(),
         });

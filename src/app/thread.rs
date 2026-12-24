@@ -11,7 +11,7 @@ use super::chat_view::{
 };
 use super::message_row::render_line;
 use super::moderation::ModClickFn;
-use super::side_panel::{SidePanel, render_side_panel};
+use super::side_panel::{RowCache, SidePanel, render_side_panel};
 
 /// A reply thread shown in a popup panel over the chat.
 pub(super) struct ThreadPopup {
@@ -20,6 +20,8 @@ pub(super) struct ThreadPopup {
     /// Id of the thread's root message.
     pub(super) thread_id: String,
     pub(super) scroll: gpui_kit::ScrollHandle,
+    /// The thread's messages, for a version of the channel's tab.
+    pub(super) rows: RowCache<u64, LineRow>,
 }
 
 /// The data needed to render the thread popup in one frame.
@@ -42,6 +44,7 @@ impl App {
             channel,
             thread_id,
             scroll: gpui_kit::ScrollHandle::new(),
+            rows: RowCache::default(),
         });
     }
 }

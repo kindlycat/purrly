@@ -8,7 +8,7 @@ use gpui_kit::*;
 use super::App;
 use super::chat_view::{ChatRowStyles, LineRow, OnOpenThreadFn};
 use super::message_row::line_items;
-use super::side_panel::{SidePanel, panel_note, panel_row, render_side_panel};
+use super::side_panel::{RowCache, SidePanel, panel_note, panel_row, render_side_panel};
 use crate::chat::{self, ReplyTarget};
 use crate::ui::style;
 
@@ -16,6 +16,8 @@ use crate::ui::style;
 /// signed-in user across all tabs.
 pub(super) struct ArchivePopup {
     pub(super) scroll: gpui_kit::ScrollHandle,
+    /// The mentions, for the versions of the tabs they were found in.
+    pub(super) rows: RowCache<Vec<(EntityId, u64)>, (String, LineRow)>,
 }
 
 /// The data needed to render the mentions archive in one frame.
@@ -29,7 +31,7 @@ pub(super) struct ArchiveView {
 impl App {
     /// All recent mentions of the signed-in user across every tab, latest
     /// first: (channel login, message row).
-    pub(super) fn mention_archive_rows(&self, cx: &mut Context<Self>) -> Vec<(String, LineRow)> {
+    pub(super) fn mention_archive_rows(&self, cx: &gpui_kit::App) -> Vec<(String, LineRow)> {
         let mut mentions: Vec<(u64, String, Rc<chat::Line>)> = Vec::new();
         for tab in &self.tabs {
             let t = tab.read(cx);
@@ -46,6 +48,13 @@ impl App {
             .collect()
     }
 
+    /// The open tabs, each with its version: it is another one once the tab's
+    /// messages change.
+    pub(super) fn tab_versions(&self, cx: &gpui_kit::App) -> Vec<(EntityId, u64)> {
+        let version = |tab: &Entity<chat::ChatTab>| (tab.entity_id(), tab.read(cx).version);
+        self.tabs.iter().map(version).collect()
+    }
+
     /// Opens or closes the mentions archive panel.
     pub(super) fn toggle_archive(&mut self, cx: &mut Context<Self>) {
         let open = self.popups.archive.is_none();
@@ -53,6 +62,7 @@ impl App {
         if open {
             self.popups.archive = Some(ArchivePopup {
                 scroll: gpui_kit::ScrollHandle::new(),
+                rows: RowCache::default(),
             });
         }
     }

@@ -1276,9 +1276,8 @@ pub(crate) fn animation_epoch() -> std::time::Instant {
 }
 
 /// Grid the animation clock is sampled on: emote frame delays are usually
-/// 40-100ms, so a ~30fps grid shows every frame at its native pace without
-/// scheduling a separate redraw per emote. Also the main CPU knob for
-/// animated emotes (each tick repaints the chat view).
+/// 40-100ms, so a ~30fps grid shows every frame close to its native pace while
+/// emotes changing at about the same time share a redraw.
 const MIN_ANIMATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
 
 /// The frame to show at `elapsed` since the animation epoch and how long
@@ -1286,9 +1285,7 @@ const MIN_ANIMATION_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 ///
 /// Sampling is quantised to [`MIN_ANIMATION_INTERVAL`]: `elapsed` is snapped
 /// down to a grid so no frame is shown for less than that interval, and the
-/// returned wait is the time to the next grid boundary (not the emote's own
-/// frame boundary), so many emotes share the same redraw instead of each
-/// scheduling its own.
+/// returned wait ends at the first grid boundary that shows another frame.
 pub(crate) fn animation_frame(
     data: &RenderImage,
     elapsed: std::time::Duration,
@@ -1298,19 +1295,24 @@ pub(crate) fn animation_frame(
     if count == 0 || timeline.total == 0 {
         return (0, None);
     }
+    let (frame, until) = frame_at(&timeline.delays, timeline.total, elapsed.as_nanos());
+    (frame, Some(std::time::Duration::from_nanos(until as u64)))
+}
+
+/// The frame of a loop of `delays` (adding up to `total`, not zero) to show at
+/// `elapsed`, and the time until the next one; all in nanoseconds.
+fn frame_at(delays: &[u128], total: u128, elapsed: u128) -> (usize, u128) {
     let grid = MIN_ANIMATION_INTERVAL.as_nanos();
-    let el = elapsed.as_nanos();
-    let snapped = (el / grid) * grid;
-    // Time to the next grid boundary is always in 1..=grid, never zero.
-    let until = std::time::Duration::from_nanos((grid - el % grid) as u64);
-    let mut t = snapped % timeline.total;
-    for (i, &d) in timeline.delays.iter().enumerate() {
+    let past_grid = elapsed % grid;
+    let mut t = (elapsed - past_grid) % total;
+    for (i, &d) in delays.iter().enumerate() {
         if t < d {
-            return (i, Some(until));
+            // At least one grid step, so the wait is never zero.
+            return (i, (d - t).div_ceil(grid) * grid - past_grid);
         }
         t -= d;
     }
-    (count - 1, Some(until))
+    unreachable!("the position is within the loop")
 }
 
 /// Per-frame delays of a `RenderImage`, flattened and cached by image id:
@@ -1336,6 +1338,11 @@ fn frame_timeline(data: &RenderImage) -> std::sync::Arc<FrameTimeline> {
             .collect();
         let total = delays.iter().sum();
         let timeline = Arc::new(FrameTimeline { delays, total });
+        // An image decoded again has a new id: forget the old ones now and
+        // then.
+        if cache.len() >= 1000 {
+            cache.clear();
+        }
         cache.insert(data.id, timeline.clone());
         return timeline;
     }
@@ -1347,8 +1354,8 @@ fn frame_timeline(data: &RenderImage) -> std::sync::Arc<FrameTimeline> {
     Arc::new(FrameTimeline { delays, total })
 }
 
-/// Requests a redraw of `view` at `deadline` (one pending timer at a time;
-/// an earlier deadline replaces a later one).
+/// Requests a redraw of `view` at `deadline` (one pending timer per view; an
+/// earlier deadline replaces a later one).
 pub(crate) fn schedule_animation_notify(
     deadline: std::time::Instant,
     view: EntityId,
@@ -1357,14 +1364,15 @@ pub(crate) fn schedule_animation_notify(
     use std::cell::RefCell;
     use std::time::Instant;
     thread_local! {
-        static PENDING: RefCell<Option<(Instant, Task<()>)>> = const { RefCell::new(None) };
+        static PENDING: RefCell<std::collections::HashMap<EntityId, (Instant, Task<()>)>> =
+            RefCell::new(std::collections::HashMap::new());
     }
     let now = Instant::now();
     PENDING.with(|pending| {
         let mut pending = pending.borrow_mut();
         // A timer that fires no later than `deadline` is already pending (one
-        // whose deadline already passed has fired and leaves the slot free).
-        if let Some((d, _)) = &*pending
+        // whose deadline already passed may have fired: replace it).
+        if let Some((d, _)) = pending.get(&view)
             && *d <= deadline
             && *d > now
         {
@@ -1375,7 +1383,7 @@ pub(crate) fn schedule_animation_notify(
             cx.background_executor().timer(delay).await;
             cx.update(|cx| cx.notify(view));
         });
-        *pending = Some((deadline, task));
+        pending.insert(view, (deadline, task));
     });
 }
 
@@ -1540,6 +1548,29 @@ mod tests {
             copy_text_of(&segments, &[Some(0..5), Some(0..5)], &atoms),
             "test wires 67 test"
         );
+    }
+
+    #[test]
+    fn an_emote_redraws_only_when_its_frame_changes() {
+        const MS: u128 = 1_000_000;
+        // Two frames of 100 ms, on a grid of 33 ms.
+        let at = |ms| super::frame_at(&[100 * MS, 100 * MS], 200 * MS, ms * MS);
+        assert_eq!(at(0), (0, 132 * MS));
+        assert_eq!(at(131), (0, MS));
+        assert_eq!(at(132), (1, 99 * MS));
+        assert_eq!(at(231), (0, 99 * MS));
+        // Following the waits shows every frame, none for less than the grid.
+        let delays = [40 * MS, 0, 70 * MS, 20 * MS, 100 * MS];
+        let (mut now, mut shown) = (0, Vec::new());
+        while now < 10_000 * MS {
+            let (frame, wait) = super::frame_at(&delays, 230 * MS, now);
+            assert!(wait >= 33 * MS);
+            shown.push(frame);
+            now += wait;
+        }
+        for frame in [0, 2, 3, 4] {
+            assert!(shown.contains(&frame), "{frame}");
+        }
     }
 
     #[test]

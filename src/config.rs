@@ -89,7 +89,7 @@ pub struct Settings {
     /// Shortcut that opens the active tab's stream in the browser.
     #[serde(default = "default_open_stream_shortcut")]
     pub shortcut_open_stream: String,
-    /// Shortcut that drops the emote caches and reloads emotes/badges.
+    /// Shortcut that loads emotes and badges again.
     #[serde(default = "default_resync_shortcut")]
     pub shortcut_resync: String,
     /// Shortcut that toggles the window's always-on-top pin.

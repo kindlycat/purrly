@@ -19,13 +19,15 @@ const IMAGE_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Whether a cached file's modification time is older than `ttl_secs`.
 fn file_is_stale(path: &std::path::Path, ttl_secs: u64) -> bool {
-    let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
-        return true;
-    };
-    match modified.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => crate::time::now_secs().saturating_sub(d.as_secs()) >= ttl_secs,
-        Err(_) => true,
-    }
+    modified_secs(path)
+        .is_none_or(|modified| crate::time::now_secs().saturating_sub(modified) >= ttl_secs)
+}
+
+/// When the file was written, in unix seconds.
+fn modified_secs(path: &std::path::Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let since_epoch = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(since_epoch.as_secs())
 }
 
 fn image_cache_dir() -> PathBuf {
@@ -131,10 +133,15 @@ pub fn evict_unseen_images(cx: &mut gpui_kit::App) {
         seen.retain(|resource, _| !evicted_set.contains(resource));
     });
     for resource in evicted {
-        cx.remove_asset::<PaddedLoader>(&resource);
-        cx.remove_asset::<PreviewLoader>(&resource);
-        gpui_kit::ImageSource::Resource(resource).remove_asset(cx);
+        drop_decoded(resource, cx);
     }
+}
+
+/// Drops the decoded copies of an image.
+fn drop_decoded(resource: gpui_kit::Resource, cx: &mut gpui_kit::App) {
+    cx.remove_asset::<PaddedLoader>(&resource);
+    cx.remove_asset::<PreviewLoader>(&resource);
+    gpui_kit::ImageSource::Resource(resource).remove_asset(cx);
 }
 
 /// Drops the decoded images the emote panel loaded that have not been
@@ -161,8 +168,7 @@ pub fn evict_unseen_panel_images(cx: &mut gpui_kit::App) {
     });
     for resource in evicted {
         SEEN.with(|seen| seen.borrow_mut().remove(&resource));
-        cx.remove_asset::<PaddedLoader>(&resource);
-        gpui_kit::ImageSource::Resource(resource).remove_asset(cx);
+        drop_decoded(resource, cx);
     }
 }
 
@@ -475,29 +481,30 @@ pub fn padded_bounds(
     }
 }
 
-/// Drops the cached images (in memory and on disk).
-pub fn clear_cache() {
+/// Images written before this time (unix seconds) are due for a new download.
+static RENEW_BEFORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Downloads every image again when it is next drawn. Until the new one is
+/// there the old one is shown, so nothing is lost without a network.
+pub fn renew_images() {
+    let now = crate::time::now_secs();
+    RENEW_BEFORE.store(now, std::sync::atomic::Ordering::Relaxed);
+    // The age of a file is only looked at while its URL is not in here.
     if let Ok(mut map) = resolved_images().lock() {
         map.clear();
-    }
-    SEEN.with(|seen| seen.borrow_mut().clear());
-    if let Ok(mut names) = cached_image_names().lock() {
-        *names = Some(std::collections::HashSet::new());
     }
     // What failed is asked for again.
     if let Ok(mut claimed) = claimed_downloads().lock() {
         claimed.retain(|_, claim| *claim == Claim::Active);
     }
     crate::images::preview::forget_failed();
-    let Ok(entries) = std::fs::read_dir(image_cache_dir()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+}
+
+/// Whether the image file at `path` is due for a new download.
+fn image_is_stale(path: &std::path::Path) -> bool {
+    let renew_before = RENEW_BEFORE.load(std::sync::atomic::Ordering::Relaxed);
+    file_is_stale(path, IMAGE_CACHE_TTL_SECS)
+        || modified_secs(path).is_none_or(|modified| modified < renew_before)
 }
 
 // ── image cache ───────────────────────────────────────────────────────────
@@ -556,8 +563,6 @@ pub(super) fn fnv1a(text: &str) -> u64 {
     hash
 }
 
-/// URL -> cached file path for emote images already on disk. Avoids a
-/// `PathBuf` allocation and a `stat` syscall per emote per frame.
 /// The URL to fetch for an emote image. Twitch's animated emotes serve the
 /// animated (GIF/WebP) file only under the `default` format; `static` is the
 /// still-frame variant. Everything else is returned unchanged.
@@ -667,8 +672,10 @@ fn delete_unless_shown(
     }
 }
 
-/// Returns an image source for `url`: the cached file when present, else the
-/// URL (and starts a background download that fills the cache for next time).
+/// Returns an image source for `url`: the cached file when present. Otherwise
+/// a download into the cache is started, and the source draws nothing until the
+/// repaint that follows it. An image that is not kept on disk is loaded by GPUI
+/// from its URL.
 /// Every returned source is recorded as visible so the asset eviction pass
 /// keeps images that are on screen and drops the rest.
 pub fn image_source(url: &str, cx: &mut gpui_kit::App) -> gpui_kit::ImageSource {
@@ -698,13 +705,15 @@ pub fn image_source(url: &str, cx: &mut gpui_kit::App) -> gpui_kit::ImageSource 
                 // disk, but refreshed in the background so updated CDN images are
                 // picked up. Checked once per URL (the resolved path is cached
                 // above), not on every frame.
-                if file_is_stale(&path, IMAGE_CACHE_TTL_SECS) {
+                if image_is_stale(&path) {
                     spawn_download(url, cx);
                 }
                 path.into()
+            } else if is_unsaved(url) {
+                url.to_string().into()
             } else {
                 spawn_download(url, cx);
-                url.to_string().into()
+                (|_: &mut gpui_kit::Window, _: &mut gpui_kit::App| None).into()
             }
         } else {
             url.to_string().into()
@@ -760,7 +769,13 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
             .await
         };
         match result {
-            Ok(()) => {
+            Ok(Saved::No) => {
+                if let Ok(mut claimed) = claimed_downloads().lock() {
+                    claimed.insert(url_owned, Claim::Unsaved);
+                }
+                cx.update(refresh_after_download);
+            }
+            Ok(saved) => {
                 // Record the new file in BOTH lookup tables: the resolved map
                 // (`image_source`) and the directory listing (`is_cached`,
                 // `cached_image_path` checks). Without the second one a URL
@@ -779,7 +794,12 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
                 }
                 release_download(&url_owned);
                 // Repaint so the refreshed file is picked up by the image loader.
-                cx.update(refresh_after_download);
+                cx.update(|cx| {
+                    if saved == Saved::Changed {
+                        drop_decoded(gpui_kit::Resource::Path(path.into()), cx);
+                    }
+                    refresh_after_download(cx);
+                });
             }
             Err(FetchError::Transient) => {
                 // Keep the claim during the delay, or every repaint until then
@@ -863,6 +883,25 @@ enum Claim {
     Active,
     /// It failed for good.
     Failed,
+    /// It could not be written to the disk, so it is not kept.
+    Unsaved,
+}
+
+/// Whether the image at `url` could not be written to the disk.
+fn is_unsaved(url: &str) -> bool {
+    let claimed = claimed_downloads().lock();
+    claimed.is_ok_and(|claimed| claimed.get(url) == Some(&Claim::Unsaved))
+}
+
+/// What became of a downloaded image.
+#[derive(Clone, Copy, PartialEq)]
+enum Saved {
+    /// Its file is new, or the same as before.
+    Yes,
+    /// It took the place of a different one.
+    Changed,
+    /// The disk is full or read-only.
+    No,
 }
 
 type ClaimedDownloads = std::sync::Mutex<std::collections::HashMap<String, Claim>>;
@@ -895,7 +934,7 @@ async fn download_to(
     http: &Arc<dyn HttpClient>,
     url: &str,
     path: &std::path::Path,
-) -> std::result::Result<(), FetchError> {
+) -> std::result::Result<Saved, FetchError> {
     let req = Request::builder()
         .method(http::Method::GET)
         .uri(url)
@@ -912,12 +951,20 @@ async fn download_to(
         .await
         .map_err(|_| FetchError::Transient)?;
     let (url, path) = (url.to_string(), path.to_path_buf());
-    smol::unblock(move || {
-        remember_image_dims(&url, &bytes);
-        // A full or read-only disk: downloading again would not help.
-        write_whole(&path, &bytes).map_err(|_| FetchError::Permanent)
+    Ok(smol::unblock(move || {
+        remember_image_dims(&url, std::io::Cursor::new(&bytes));
+        save_image(&path, &bytes)
     })
-    .await
+    .await)
+}
+
+fn save_image(path: &std::path::Path, bytes: &[u8]) -> Saved {
+    let changed = std::fs::read(path).is_ok_and(|old| old != bytes);
+    match write_whole(path, bytes) {
+        Err(_) => Saved::No,
+        Ok(()) if changed => Saved::Changed,
+        Ok(()) => Saved::Yes,
+    }
 }
 
 /// Writes a file by renaming it into place, so a reader never sees half of it.
@@ -934,7 +981,7 @@ pub fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
 }
 
 /// Pixel size of an emote image, keyed by its URL. Filled when an image is
-/// downloaded and, for images already on disk, decoded on first lookup.
+/// downloaded and, for images already on disk, read on first lookup.
 /// Twitch's API does not send emote dimensions (third-party sets do), so
 /// this is how they get an aspect ratio for display.
 fn image_dims_cache() -> &'static ImageDims {
@@ -944,9 +991,10 @@ fn image_dims_cache() -> &'static ImageDims {
 
 type ImageDims = std::sync::Mutex<BoundedMap<String, (u32, u32)>>;
 
-/// Reads the dimensions out of encoded image bytes (PNG, GIF, WebP, JPEG).
-fn remember_image_dims(url: &str, bytes: &[u8]) {
-    if let Some((w, h)) = image::ImageReader::new(std::io::Cursor::new(bytes))
+/// Reads the dimensions from the header of an encoded image (PNG, GIF, WebP,
+/// JPEG).
+fn remember_image_dims(url: &str, image: impl std::io::BufRead + std::io::Seek) {
+    if let Some((w, h)) = image::ImageReader::new(image)
         .with_guessed_format()
         .ok()
         .and_then(|r| r.into_dimensions().ok())
@@ -959,17 +1007,19 @@ fn remember_image_dims(url: &str, bytes: &[u8]) {
 }
 
 /// The pixel size of the emote image at `url`: from the in-memory cache, or
-/// decoded from the on-disk image cache when it is there (which also caches
-/// the result). `None` while the image has not been downloaded yet.
+/// from the header of its file in the on-disk image cache (which also caches the
+/// result). `None` while the image has not been downloaded yet.
 pub fn image_dims(url: &str) -> Option<(u32, u32)> {
     if let Ok(map) = image_dims_cache().lock()
         && let Some(dims) = map.get(url)
     {
         return Some(*dims);
     }
-    let path = cached_image_path(url)?;
-    let bytes = std::fs::read(&path).ok()?;
-    remember_image_dims(url, &bytes);
+    if !is_cached(url) {
+        return None;
+    }
+    let file = std::fs::File::open(cached_image_path(url)?).ok()?;
+    remember_image_dims(url, std::io::BufReader::new(file));
     image_dims_cache().lock().ok()?.get(url).copied()
 }
 
@@ -1197,6 +1247,44 @@ mod tests {
         super::release_download(url);
         assert!(super::claim_download(url));
         super::release_download(url);
+    }
+
+    #[test]
+    fn a_renewed_image_is_stale_until_it_is_written_again() {
+        use super::Saved;
+        let dir = std::env::temp_dir().join(format!("purrly-renew-{}", std::process::id()));
+        let path = dir.join("emote.img");
+        assert!(super::save_image(&path, b"old") == Saved::Yes);
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(hour_ago).unwrap();
+        drop(file);
+
+        assert!(!super::image_is_stale(&path));
+        super::renew_images();
+        assert!(super::image_is_stale(&path));
+        // Still there to be shown.
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(super::save_image(&path, b"new") == Saved::Changed);
+        assert!(!super::image_is_stale(&path));
+        assert!(super::save_image(&path, b"new") == Saved::Yes);
+
+        // A folder in the place of the file.
+        assert!(super::save_image(&dir, b"new") == Saved::No);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_size_of_an_image_is_in_its_header() {
+        let url = "https://example.com/dims-test";
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(30, 20)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let header = &png.into_inner()[..64];
+        super::remember_image_dims(url, std::io::Cursor::new(header));
+        assert_eq!(super::image_dims(url), Some((30, 20)));
+        assert_eq!(super::image_dims("https://example.com/other"), None);
     }
 
     #[test]

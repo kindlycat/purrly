@@ -129,14 +129,11 @@ pub(super) type ThirdPartySets = (
     Vec<crate::emotes::Emote>,
 );
 
-/// Replaces all emotes with third-party sets in the priority order (FFZ, BTTV,
+/// Replaces the third-party emotes with `sets` in the priority order (FFZ, BTTV,
 /// 7TV), each set list being its global list followed by its channel list. The
-/// badges stay.
+/// Twitch emotes and the badges stay.
 pub(super) fn replace_third_party(registry: &mut EmoteRegistry, sets: ThirdPartySets) {
-    *registry = EmoteRegistry {
-        badges: std::mem::take(&mut registry.badges),
-        ..Default::default()
-    };
+    registry.remove_third_party_emotes();
     registry.insert_third_party(sets.0);
     registry.insert_third_party(sets.1);
     registry.insert_third_party(sets.2);
@@ -225,11 +222,10 @@ mod tests {
         super::replace_third_party(&mut registry, (vec![], vec![], old));
         let new = vec![emote("1", "kept", false), emote("3", "new", false)];
         super::replace_third_party(&mut registry, (vec![], vec![], new));
-        let mut names: Vec<&String> = registry.by_name.keys().collect();
+        let mut names: Vec<&String> = registry.names().collect();
         names.sort();
         assert_eq!(names, ["kept", "new"]);
-        assert!(!registry.by_id.contains_key("2") && !registry.sources.contains_key("gone"));
-        assert!(!registry.zero_width.contains("kept"));
+        assert!(!registry.get("kept").unwrap().zero_width);
         assert_eq!(registry.badge_url("vip", "1"), Some("url"));
     }
 

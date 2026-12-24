@@ -6,8 +6,10 @@ pub mod emoji;
 pub mod ffz;
 pub mod seventv;
 
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, http};
@@ -114,19 +116,12 @@ pub fn cache_dir() -> PathBuf {
     crate::config::data_dir().join("Purrly").join("emotes")
 }
 
-/// Drops the cached emote sets and images, so the next load refetches them.
-pub fn clear_cache() {
-    crate::images::cache::clear_cache();
-    for dir in [cache_dir()] {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+/// Makes the next load of every emote set, badge set and image fetch it again.
+/// What is on disk is shown until something newer is there.
+pub fn renew_all() {
+    crate::images::cache::renew_images();
+    if let Ok(mut loaded) = LOADED_THIS_RUN.lock() {
+        loaded.clear();
     }
 }
 
@@ -205,17 +200,42 @@ fn notify_cache_refreshed(file_name: &str) {
     }
 }
 
+/// The cache files read since the start, or since [`renew_all`].
+static LOADED_THIS_RUN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 /// First time `file_name` is read this run? Used to force a background
 /// refresh on startup so newly added emotes/badges are picked up even when
 /// the on-disk cache is still within its TTL.
 fn first_read_this_run(file_name: &str) -> bool {
-    use std::sync::Mutex;
-    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    let seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
-    seen.lock()
+    LOADED_THIS_RUN
+        .lock()
         .map(|mut set| set.insert(file_name.to_string()))
         .unwrap_or(false)
+}
+
+/// Fetches the set `file_name` again in the background and hands it to `save`,
+/// unless that is already under way. Repeated until there is an answer: the set
+/// on disk may be old.
+fn refresh<T, F, Fut>(file_name: &str, fetch: F, save: impl FnOnce(&str, T) + Send + 'static)
+where
+    T: Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+{
+    static UNDER_WAY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let under_way = || UNDER_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    if !under_way().insert(file_name.to_string()) {
+        return;
+    }
+    let name = file_name.to_string();
+    smol::spawn(async move {
+        let fetched = crate::net::retry::retry(fetch, || true).await;
+        under_way().remove(&name);
+        if let Some(set) = fetched {
+            save(&name, set);
+        }
+    })
+    .detach();
 }
 
 /// Cached Twitch badge sets (`*.badges.json`): the global set and one per
@@ -260,8 +280,8 @@ pub fn write_badges(file_name: &str, sets: &[crate::twitch::BadgeSet]) {
 /// refreshing in the background when stale (same scheme as emote sets).
 pub async fn load_badges<F, Fut>(file_name: &str, fetch: F) -> Result<Vec<crate::twitch::BadgeSet>>
 where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<Vec<crate::twitch::BadgeSet>>> + Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Vec<crate::twitch::BadgeSet>>> + Send + 'static,
 {
     let path = badge_cache_path(file_name);
     let cached = std::fs::read(&path)
@@ -271,18 +291,15 @@ where
         let fresh = crate::time::now_secs().saturating_sub(cache.fetched_at) < CACHE_TTL_SECS;
         // Refresh in the background when the TTL expired, and also the first
         // time a set is read this run (startup check for new emotes).
-        if !fresh || first_read_this_run(file_name) {
+        if first_read_this_run(&badge_cache_file(file_name)) || !fresh {
             let name = file_name.to_string();
             let old = cache.sets.clone();
-            smol::spawn(async move {
-                if let Ok(sets) = fetch().await {
-                    write_badges(&name, &sets);
-                    if sets != old {
-                        notify_cache_refreshed(&badge_cache_file(&name));
-                    }
+            refresh(&badge_cache_file(file_name), fetch, move |file, sets| {
+                write_badges(&name, &sets);
+                if sets != old {
+                    notify_cache_refreshed(file);
                 }
-            })
-            .detach();
+            });
         }
         return Ok(cache.sets.clone());
     }
@@ -297,8 +314,8 @@ where
 /// emotes are picked up). With no cache at all the fetch is awaited.
 pub async fn load_set<F, Fut>(file_name: &str, fetch: F) -> Result<Vec<Emote>>
 where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<Vec<Emote>>> + Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Vec<Emote>>> + Send + 'static,
 {
     let cache_path = cache_dir().join(file_name);
     let cached = read_cache(&cache_path);
@@ -307,14 +324,8 @@ where
         // the TTL expired — and the first time a set is read this run
         // (startup check for new emotes) — so new emotes appear without
         // waiting on the network.
-        if !is_fresh(cache) || first_read_this_run(file_name) {
-            let name = file_name.to_string();
-            smol::spawn(async move {
-                if let Ok(emotes) = fetch().await {
-                    replace_cached_set(&name, emotes);
-                }
-            })
-            .detach();
+        if first_read_this_run(file_name) || !is_fresh(cache) {
+            refresh(file_name, fetch, replace_cached_set);
         }
         return Ok(cache.emotes.clone());
     }
@@ -349,8 +360,34 @@ pub async fn get_json<T: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use super::{EmoteSource, source_from_url};
+    use super::{EmoteSource, refresh, source_from_url};
     use crate::twitch::TwitchEmoteScope;
+
+    #[test]
+    fn a_set_is_refreshed_once_at_a_time() {
+        let (answer, answers) = async_channel::unbounded::<u8>();
+        let (save, saved) = async_channel::unbounded();
+        let start = || {
+            let (answers, save) = (answers.clone(), save.clone());
+            let fetch = move || {
+                let answers = answers.clone();
+                async move { Ok(answers.recv().await?) }
+            };
+            refresh("refresh-test.json", fetch, move |file, set| {
+                save.try_send((file.to_string(), set)).unwrap();
+            });
+        };
+        let next = || smol::block_on(saved.recv()).unwrap();
+        start();
+        start();
+        answer.try_send(1).unwrap();
+        assert_eq!(next(), ("refresh-test.json".to_string(), 1));
+        // The second one did not start, and a new one does.
+        start();
+        answer.try_send(2).unwrap();
+        assert_eq!(next().1, 2);
+        assert!(saved.is_empty() && answer.is_empty());
+    }
 
     #[test]
     fn twitch_label_names_its_emote_set() {

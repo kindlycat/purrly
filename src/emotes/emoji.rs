@@ -126,9 +126,20 @@ struct Catalogue {
     by_name: HashMap<&'static str, usize>,
     /// Unified code → index into `emojis` (base codes and variant codes).
     by_code: HashMap<&'static str, usize>,
-    /// First glyph char → (emoji index, variant tone or 0) candidates, to
-    /// match raw unicode emoji in message text.
-    by_first: HashMap<char, Vec<(usize, u8)>>,
+    /// First glyph char → what may start with it, the best match first, to
+    /// find raw unicode emoji in message text.
+    by_first: HashMap<char, Vec<Sequence>>,
+}
+
+/// An emoji, or one of its skin tones, as it is written in text.
+struct Sequence {
+    glyph: String,
+    /// The length of `glyph` in chars.
+    chars: usize,
+    /// Index into the catalogue's `emojis`.
+    emoji: usize,
+    /// The skin tone, 0 for the base form.
+    tone: u8,
 }
 
 /// The loaded catalogue, set by [`init`]. Immutable once built (a refresh
@@ -157,7 +168,18 @@ fn parse(raw: &serde_json::Value) -> &'static Catalogue {
     let mut emojis: Vec<Emoji> = Vec::new();
     let mut by_name: HashMap<&'static str, usize> = HashMap::new();
     let mut by_code: HashMap<&'static str, usize> = HashMap::new();
-    let mut by_first: HashMap<char, Vec<(usize, u8)>> = HashMap::new();
+    let mut by_first: HashMap<char, Vec<Sequence>> = HashMap::new();
+    let mut add_sequence = |code: &str, emoji: usize, tone: u8| {
+        let glyph = glyph(code);
+        if let Some(first) = glyph.chars().next() {
+            by_first.entry(first).or_default().push(Sequence {
+                chars: glyph.chars().count(),
+                glyph,
+                emoji,
+                tone,
+            });
+        }
+    };
 
     let Some(list) = raw["e"].as_array() else {
         return Box::leak(Box::new(Catalogue {
@@ -215,15 +237,19 @@ fn parse(raw: &serde_json::Value) -> &'static Catalogue {
             by_name.entry(name).or_insert(ix);
         }
         by_code.entry(code).or_insert(ix);
-        if let Some(first) = glyph(code).chars().next() {
-            by_first.entry(first).or_default().push((ix, 0));
-        }
-        for v in variants {
+        add_sequence(code, ix, 0);
+        for (n, v) in variants.iter().enumerate() {
             by_code.entry(v.code).or_insert(ix);
-            if let Some(first) = glyph(v.code).chars().next() {
-                by_first.entry(first).or_default().push((ix, v.tone));
+            // The first variant with a tone is the one drawn for it.
+            if v.tone != 0 && !variants[..n].iter().any(|other| other.tone == v.tone) {
+                add_sequence(v.code, ix, v.tone);
             }
         }
+    }
+    // The longest first (sequences like ZWJ combos and flags must win over
+    // their prefixes), and the base form before a tone of the same length.
+    for sequences in by_first.values_mut() {
+        sequences.sort_by_key(|s| std::cmp::Reverse((s.chars, s.tone == 0)));
     }
 
     Box::leak(Box::new(Catalogue {
@@ -360,34 +386,9 @@ pub fn by_code(code: &str) -> Option<&'static Emoji> {
 /// its matched tone (0 = base form) and the matched sequence length in chars.
 pub fn parse_raw(text: &str) -> Option<(&'static Emoji, u8, usize)> {
     let cat = catalogue()?;
-    let first = text.chars().next()?;
-    let candidates = cat.by_first.get(&first)?;
-    // Longest unified code first (multi-codepoint sequences like ZWJ combos
-    // and flags must win over their prefixes).
-    let mut best: Option<(usize, &'static Emoji, u8, usize)> = None;
-    for &(ix, tone) in candidates {
-        let emoji = &cat.emojis[ix];
-        let code = if tone == 0 {
-            emoji.code
-        } else {
-            emoji
-                .variants
-                .iter()
-                .find(|v| v.tone == tone)
-                .map(|v| v.code)
-                .unwrap_or(emoji.code)
-        };
-        let g = glyph(code);
-        let glen = g.chars().count();
-        if g.len() <= text.len() && text.starts_with(&g) {
-            // Prefer the longest match, and the base form over a tone on ties.
-            let score = glen * 2 + (tone == 0) as usize;
-            if best.map(|(b, _, _, _)| score > b).unwrap_or(true) {
-                best = Some((score, emoji, tone, glen));
-            }
-        }
-    }
-    best.map(|(_, emoji, tone, len)| (emoji, tone, len))
+    let sequences = cat.by_first.get(&text.chars().next()?)?;
+    let found = sequences.iter().find(|s| text.starts_with(&s.glyph))?;
+    Some((&cat.emojis[found.emoji], found.tone, found.chars))
 }
 
 /// The image URL of a skin-tone variant in `style`.
@@ -572,6 +573,16 @@ mod tests {
         assert_eq!(emoji.names[0], "wave");
         assert_eq!(tone, 1);
         assert_eq!(resolve_glyph(emoji, tone), "👋🏻");
+
+        // Every emoji and tone is found by its own glyph, whole.
+        for emoji in all() {
+            for tone in std::iter::once(0).chain(emoji.variants.iter().map(|v| v.tone)) {
+                let glyph = resolve_glyph(emoji, tone);
+                let (found, found_tone, len) = parse_raw(&glyph).expect(&glyph);
+                assert_eq!(resolve_glyph(found, found_tone), glyph);
+                assert_eq!(len, glyph.chars().count());
+            }
+        }
 
         // Flag (two codepoints) is matched whole.
         let (emoji, _, len) = parse_raw("🇺🇸!").expect("us flag");

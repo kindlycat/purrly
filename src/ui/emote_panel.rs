@@ -63,8 +63,8 @@ pub struct PanelItem {
     pub image: Option<String>,
     /// Text inserted into the message box when picked.
     pub text: String,
-    /// Extra lowercase search words (emoji keywords; empty for emotes, whose
-    /// name is searched).
+    /// What a search looks in, in lowercase: an emote's name, or an emoji's
+    /// keywords.
     pub search: String,
     /// The heading of the group this item is listed under: the emote source
     /// (7TV, FrankerFaceZ, BetterTTV, Twitch) or the name of the channel
@@ -76,12 +76,12 @@ pub struct PanelItem {
 }
 
 impl PanelItem {
-    /// Whether the item matches a lowercase search query (its name or search
-    /// words contain it).
+    /// Whether the item matches a lowercase search query: the emoji itself, or
+    /// a part of the search words.
     pub fn matches(&self, query_lower: &str) -> bool {
         query_lower.is_empty()
-            || self.name.to_lowercase().contains(query_lower)
             || self.search.contains(query_lower)
+            || self.name.contains(query_lower)
     }
 }
 

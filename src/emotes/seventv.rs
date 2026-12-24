@@ -1,7 +1,7 @@
 //! 7TV emotes: fetch global and per-channel emote sets (cached on disk by
 //! `emotes::load_set`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use gpui_kit::http_client::HttpClient;
 use serde::Deserialize;
 
 use crate::emotes::{self, Emote};
-use crate::net::retry::NotThere;
+use crate::net::retry::{NotThere, missing_is_empty};
 use crate::net::ws;
 
 const API_GLOBAL: &str = "https://7tv.io/v3/emote-sets/global";
@@ -62,7 +62,7 @@ struct SevenTvEmoteSet {
     emotes: Vec<SevenTvRawEmote>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct SevenTvUser {
     #[serde(default)]
     emote_set: Option<SevenTvEmoteSet>,
@@ -105,9 +105,12 @@ fn parse_emotes(set: SevenTvEmoteSet) -> Vec<Emote> {
 
 pub async fn global_emotes(http: &Arc<dyn HttpClient>) -> Result<Vec<Emote>> {
     let http = http.clone();
-    emotes::load_set("7tv_global.json", move || async move {
-        let set: SevenTvEmoteSet = emotes::get_json(&http, API_GLOBAL).await?;
-        Ok(parse_emotes(set))
+    emotes::load_set("7tv_global.json", move || {
+        let http = http.clone();
+        async move {
+            let set: SevenTvEmoteSet = emotes::get_json(&http, API_GLOBAL).await?;
+            Ok(parse_emotes(set))
+        }
     })
     .await
 }
@@ -119,13 +122,12 @@ pub async fn channel_emotes(
     let file = format!("7tv_user_{twitch_user_id}.json");
     let url = format!("{API_USER}{twitch_user_id}");
     let http = http.clone();
-    let twitch_user_id = twitch_user_id.to_string();
-    emotes::load_set(&file, move || async move {
-        let user: SevenTvUser = emotes::get_json(&http, &url).await?;
-        let set = user
-            .emote_set
-            .ok_or_else(|| NotThere(format!("no 7TV emote set for {twitch_user_id}")))?;
-        Ok(parse_emotes(set))
+    emotes::load_set(&file, move || {
+        let (http, url) = (http.clone(), url.clone());
+        async move {
+            let user: SevenTvUser = missing_is_empty(emotes::get_json(&http, &url).await)?;
+            Ok(user.emote_set.map(parse_emotes).unwrap_or_default())
+        }
     })
     .await
 }
@@ -265,6 +267,10 @@ pub fn watch_sets(http: &Arc<dyn HttpClient>, sets: Vec<(String, String)>) -> Se
     }
 }
 
+/// 7TV emote set ids, each with the files the set is saved in: one for every
+/// channel that uses it.
+type FollowedSets = BTreeMap<String, BTreeSet<String>>;
+
 /// Everyone following emote sets.
 #[derive(Default)]
 struct Watchers(Vec<Watcher>);
@@ -277,9 +283,12 @@ impl Watchers {
         }
     }
 
-    /// The followed sets with their files, each once.
-    fn sets(&self) -> BTreeSet<(String, String)> {
-        self.0.iter().flat_map(|w| w.sets.clone()).collect()
+    fn sets(&self) -> FollowedSets {
+        let mut sets = FollowedSets::new();
+        for (id, file) in self.0.iter().flat_map(|w| &w.sets) {
+            sets.entry(id.clone()).or_default().insert(file.clone());
+        }
+        sets
     }
 
     /// Passes an update on to those following its set.
@@ -344,7 +353,7 @@ async fn events_session(
 
     // Measured with the clock, which goes on while the computer sleeps.
     let mut refresh = lost.is_some_and(|at| at.elapsed().is_ok_and(|gap| gap > MAX_GAP));
-    let mut subscribed = BTreeSet::new();
+    let mut subscribed = FollowedSets::new();
     loop {
         while let Ok(command) = commands.try_recv() {
             watchers.apply(command);
@@ -353,20 +362,13 @@ async fn events_session(
             return true;
         }
         let wanted = watchers.sets();
-        // The server closes the connection on a repeated subscription, and on
-        // the end of one it does not have.
-        for (op, sets) in [
-            (OP_SUBSCRIBE, wanted.difference(&subscribed)),
-            (OP_UNSUBSCRIBE, subscribed.difference(&wanted)),
-        ] {
-            for (set_id, _) in sets {
-                let message = serde_json::json!({
-                    "op": op,
-                    "d": { "type": "emote_set.update", "condition": { "object_id": set_id } },
-                });
-                if !ws.send_json(&message).await {
-                    return true;
-                }
+        for (op, set_id) in subscription_changes(&subscribed, &wanted) {
+            let message = serde_json::json!({
+                "op": op,
+                "d": { "type": "emote_set.update", "condition": { "object_id": set_id } },
+            });
+            if !ws.send_json(&message).await {
+                return true;
             }
         }
         subscribed = wanted;
@@ -400,14 +402,26 @@ async fn events_session(
     }
 }
 
-/// Saves an update to its set's file. Done before the tabs hear about it, so
-/// that a tab reading the file afterwards has the change too.
-async fn save_update(update: &SetUpdate, sets: &BTreeSet<(String, String)>) {
-    let files: Vec<String> = sets
-        .iter()
-        .filter(|(id, _)| *id == update.set_id)
-        .map(|(_, file)| file.clone())
-        .collect();
+/// What to send to follow the sets `wanted` instead of `subscribed`, as an
+/// operation and a set id. The server closes the connection on a repeated
+/// subscription, and on the end of one it does not have: a set stays followed
+/// while any channel uses it, whichever that is.
+fn subscription_changes<'a>(
+    subscribed: &'a FollowedSets,
+    wanted: &'a FollowedSets,
+) -> Vec<(u64, &'a str)> {
+    let missing_in = |of: &'a FollowedSets, other: &'a FollowedSets| {
+        of.keys().filter(|id| !other.contains_key(*id))
+    };
+    let new = missing_in(wanted, subscribed).map(|id| (OP_SUBSCRIBE, id.as_str()));
+    let gone = missing_in(subscribed, wanted).map(|id| (OP_UNSUBSCRIBE, id.as_str()));
+    new.chain(gone).collect()
+}
+
+/// Saves an update to its set's files. Done before the tabs hear about it, so
+/// that a tab reading a file afterwards has the change too.
+async fn save_update(update: &SetUpdate, sets: &FollowedSets) {
+    let files = sets.get(&update.set_id).cloned().unwrap_or_default();
     let update = update.clone();
     smol::unblock(move || {
         for file in files {
@@ -418,12 +432,18 @@ async fn save_update(update: &SetUpdate, sets: &BTreeSet<(String, String)>) {
 }
 
 /// Loads the sets again; the tabs hear about those that changed.
-async fn refresh_sets(http: &Arc<dyn HttpClient>, sets: &BTreeSet<(String, String)>) {
-    futures::future::join_all(sets.iter().map(|(id, file)| async move {
+async fn refresh_sets(http: &Arc<dyn HttpClient>, sets: &FollowedSets) {
+    futures::future::join_all(sets.iter().map(|(id, files)| async move {
         let url = format!("{API_SET}{id}");
         if let Ok(set) = emotes::get_json::<SevenTvEmoteSet>(http, &url).await {
-            let file = file.clone();
-            smol::unblock(move || emotes::replace_cached_set(&file, parse_emotes(set))).await;
+            let files = files.clone();
+            smol::unblock(move || {
+                let emotes = parse_emotes(set);
+                for file in files {
+                    emotes::replace_cached_set(&file, emotes.clone());
+                }
+            })
+            .await;
         }
     }))
     .await;
@@ -598,7 +618,8 @@ mod tests {
         };
         let one = watch(1, vec![set("global"), set("a")]);
         let two = watch(2, vec![set("global"), set("b")]);
-        assert_eq!(watchers.sets(), [set("a"), set("b"), set("global")].into());
+        let ids = |watchers: &Watchers| watchers.sets().into_keys().collect::<Vec<_>>();
+        assert_eq!(ids(&watchers), ["a", "b", "global"]);
         let update = |id: &str| SetUpdate {
             set_id: id.into(),
             changes: Vec::new(),
@@ -607,6 +628,38 @@ mod tests {
         watchers.dispatch(update("b"));
         assert_eq!((one.len(), two.len()), (1, 2));
         watchers.apply(Command::Leave(2));
-        assert_eq!(watchers.sets(), [set("a"), set("global")].into());
+        assert_eq!(ids(&watchers), ["a", "global"]);
+    }
+
+    #[test]
+    fn a_set_of_two_channels_is_followed_once() {
+        let watcher = |id, file: &str| {
+            let sets = vec![("shared".to_string(), file.to_string())];
+            let updates = async_channel::unbounded().0;
+            Command::Watch(Watcher { id, sets, updates })
+        };
+        let mut watchers = Watchers::default();
+        let nothing = watchers.sets();
+        watchers.apply(watcher(1, "one.json"));
+        let one = watchers.sets();
+        assert_eq!(
+            subscription_changes(&nothing, &one),
+            [(OP_SUBSCRIBE, "shared")]
+        );
+        watchers.apply(watcher(2, "two.json"));
+        let both = watchers.sets();
+        assert_eq!(subscription_changes(&one, &both), []);
+        // A change is saved for both channels.
+        let files: Vec<_> = both["shared"].iter().collect();
+        assert_eq!(files, ["one.json", "two.json"]);
+
+        watchers.apply(Command::Leave(1));
+        let other = watchers.sets();
+        assert_eq!(subscription_changes(&both, &other), []);
+        watchers.apply(Command::Leave(2));
+        assert_eq!(
+            subscription_changes(&other, &watchers.sets()),
+            [(OP_UNSUBSCRIBE, "shared")]
+        );
     }
 }

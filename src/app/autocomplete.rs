@@ -50,8 +50,7 @@ impl App {
                 let Some(tab) = this.tabs.get(this.active) else {
                     return Vec::new();
                 };
-                let mut names: Vec<String> =
-                    tab.read(cx).registry.by_name.keys().cloned().collect();
+                let mut names: Vec<String> = tab.read(cx).registry.names().cloned().collect();
                 names.sort_unstable();
                 names
             })
@@ -85,11 +84,8 @@ impl App {
                 let (url, dims) = {
                     let this = entity.read(cx);
                     let tab = this.tabs.get(this.active)?.read(cx);
-                    let emote = tab.registry.by_name.get(name)?;
-                    (
-                        crate::images::cache::animated_url(&emote.images.url_2x).into_owned(),
-                        tab.registry.emote_dims(name),
-                    )
+                    let known = tab.registry.get(name)?;
+                    (known.url().into_owned(), known.dims())
                 };
                 if url.is_empty() {
                     return None;
@@ -256,7 +252,7 @@ impl App {
             let is_emote = self
                 .tabs
                 .get(self.active)
-                .is_some_and(|tab| tab.read(cx).registry.by_name.contains_key(word));
+                .is_some_and(|tab| tab.read(cx).registry.contains(word));
             // Skip when the range is already an emote token.
             let already_token = self
                 .message_input

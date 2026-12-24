@@ -435,7 +435,7 @@ impl App {
         if let Some(tab) = self.tabs.get(self.active) {
             let registry = &tab.read(cx).registry;
             for (range, word) in
-                crate::ui::autocomplete::emote_words(&text, &|w| registry.by_name.contains_key(w))
+                crate::ui::autocomplete::emote_words(&text, &|w| registry.contains(w))
             {
                 tokens.push((range, InlineToken::new(word.to_string(), word.to_string())));
             }

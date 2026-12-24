@@ -85,10 +85,9 @@ pub enum ChatTabEvent {
     /// Our moderator/broadcaster status in this channel became known (from
     /// USERSTATE or our own echoed message): AutoMod can be subscribed to.
     RoleKnown,
-    /// Twitch rejected the IRC login (`Login authentication failed`): the
-    /// access token is expired or revoked and must be refreshed or the user
-    /// signed in again.
-    AuthFailed,
+    /// Chat can't be joined with this access token: it expired, or Twitch
+    /// refused it. It must be refreshed or the user signed in again.
+    AuthFailed(String),
 }
 
 impl EventEmitter<ChatTabEvent> for ChatTab {}
@@ -1042,6 +1041,11 @@ impl ChatTab {
                 }
             });
         }));
+    }
+
+    /// Whether the tab is connected, or connecting, with this access token.
+    pub fn uses_token(&self, token: &str) -> bool {
+        self.irc.as_ref().is_some_and(|irc| irc.uses_token(token))
     }
 
     /// Retries a lost connection now instead of waiting out the backoff.

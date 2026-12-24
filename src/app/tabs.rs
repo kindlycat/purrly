@@ -218,8 +218,12 @@ impl App {
                 }
                 return;
             }
-            if matches!(event, ChatTabEvent::AuthFailed) {
-                this.replace_rejected_tokens(cx);
+            if let ChatTabEvent::AuthFailed(token) = event {
+                // Every tab reports it; the first one already moved them all
+                // to another connection if a good token was at hand.
+                if tab.read(cx).uses_token(token) {
+                    this.replace_rejected_tokens(token, cx);
+                }
                 return;
             }
             let tab_active = this.tabs.get(this.active) == Some(&tab);

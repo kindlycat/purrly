@@ -30,7 +30,7 @@ pub fn start(
     tab.update(cx, |tab, cx| {
         let channel = tab.login.clone();
         let token = tokens.as_ref().map(|t| t.access_token.clone());
-        let irc = IrcClient::connect(channel, token.clone(), login.clone());
+        let irc = IrcClient::connect(channel, tokens, login.clone());
         let events = irc.events.clone();
         let recent_http = http.clone();
         tab.irc = Some(irc);
@@ -329,16 +329,9 @@ impl ChatTab {
                 }
             }
             IrcEvent::Notice(text) => {
-                // Twitch answers a bad/expired token with this
-                // notice: the tab is stuck reconnecting with
-                // a dead token, so tell the app to refresh or
-                // prompt for sign-in instead of just showing
-                // the raw line.
-                if text.to_lowercase().contains("login authentication failed") {
-                    cx.emit(ChatTabEvent::AuthFailed);
-                }
                 self.push_system(text, crate::time::now_ms(), cx);
             }
+            IrcEvent::TokenRejected(token) => cx.emit(ChatTabEvent::AuthFailed(token)),
         }
     }
 }

@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use super::oauth::Tokens;
+
 /// Twitch reply information attached to a message that is a reply.
 #[derive(Debug, Clone, Default)]
 pub struct ReplyInfo {
@@ -84,7 +86,7 @@ pub enum IrcEvent {
         ts: u64,
     },
     /// A server notice (`NOTICE`), e.g. the response to a chat command
-    /// (`/ban`, `/timeout`, …) or an authentication error.
+    /// (`/ban`, `/timeout`, …).
     Notice(String),
     /// A user was banned or timed out (`CLEARCHAT` on a user): the banned
     /// user's login and id, and the timeout duration in seconds (`None` for
@@ -113,6 +115,10 @@ pub enum IrcEvent {
         emote_sets: Option<Vec<String>>,
     },
     Disconnected(String),
+    /// This access token can't be used to connect: it expired, or Twitch
+    /// refused it. Reported again on every attempt until the tabs move to a
+    /// connection with another token.
+    TokenRejected(String),
 }
 
 #[derive(Debug)]
@@ -133,33 +139,37 @@ enum IrcCommand {
 /// The connection to Twitch shared by the tabs using the same credentials. It
 /// ends when the last [`IrcClient`] holding it is dropped.
 struct Connection {
-    token: Option<String>,
+    tokens: Option<Tokens>,
     login: Option<String>,
     tx: async_channel::Sender<IrcCommand>,
 }
 
 impl Connection {
     /// The running connection for these credentials, or a new one.
-    fn shared(token: Option<String>, login: Option<String>) -> Arc<Self> {
+    fn shared(tokens: Option<Tokens>, login: Option<String>) -> Arc<Self> {
         static SHARED: Mutex<Weak<Connection>> = Mutex::new(Weak::new());
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = shared.upgrade()
-            && running.token == token
+            && running.token() == tokens.as_ref().map(|t| t.access_token.as_str())
             && running.login == login
         {
             return running;
         }
         let (tx, commands) = async_channel::unbounded();
         let connection = Arc::new(Self {
-            token: token.clone(),
+            tokens: tokens.clone(),
             login: login.clone(),
             tx,
         });
         std::thread::spawn(move || {
-            smol::block_on(connection_loop(token, login, commands));
+            smol::block_on(connection_loop(tokens, login, commands));
         });
         *shared = Arc::downgrade(&connection);
         connection
+    }
+
+    fn token(&self) -> Option<&str> {
+        self.tokens.as_ref().map(|t| t.access_token.as_str())
     }
 }
 
@@ -173,11 +183,11 @@ pub struct IrcClient {
 }
 
 impl IrcClient {
-    pub fn connect(channel: String, token: Option<String>, login: Option<String>) -> Self {
+    pub fn connect(channel: String, tokens: Option<Tokens>, login: Option<String>) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (event_tx, events) = async_channel::unbounded();
-        let connection = Connection::shared(token, login);
+        let connection = Connection::shared(tokens, login);
         let _ = connection.tx.try_send(IrcCommand::Join(Subscription {
             id,
             channel: channel.clone(),
@@ -207,6 +217,11 @@ impl IrcClient {
             text,
             reply_to,
         });
+    }
+
+    /// Whether the connection signs in with this access token.
+    pub fn uses_token(&self, token: &str) -> bool {
+        self.connection.token() == Some(token)
     }
 
     /// Retries at once if the connection is waiting to reconnect.
@@ -379,27 +394,39 @@ enum SessionEnd {
     Closed,
     /// The connection was lost or failed; reconnect.
     Lost { reason: String, had_data: bool },
+    /// The access token expired, or Twitch refused it.
+    TokenRejected,
 }
 
 /// Keeps the channels connected: runs session after session, reconnecting with
 /// exponential backoff when the connection is lost, until no tab is left.
+///
+/// The connection can outlive its access token, so the token is checked before
+/// every attempt: an expired one is reported instead of being sent.
 async fn connection_loop(
-    token: Option<String>,
+    tokens: Option<Tokens>,
     login: Option<String>,
     commands: async_channel::Receiver<IrcCommand>,
 ) {
+    // Without both, the connection is anonymous.
+    let account = tokens.as_ref().zip(login.as_deref());
     let mut channels = Channels::default();
     let mut attempt = 0usize;
     loop {
         channels.reset();
-        let end = match connect(token.as_deref(), login.as_deref()).await {
-            Ok((read, write)) => run_session(read, write, &mut channels, &commands).await,
-            Err(e) => Err(e),
+        let end = if account.is_some_and(|(tokens, _)| tokens.expired()) {
+            Ok(SessionEnd::TokenRejected)
+        } else {
+            match connect(account).await {
+                Ok((read, write)) => run_session(read, write, &mut channels, &commands).await,
+                Err(e) => Err(e),
+            }
         };
-        let (reason, had_data) = match end {
+        let (reason, had_data, rejected) = match end {
             Ok(SessionEnd::Closed) => return,
-            Ok(SessionEnd::Lost { reason, had_data }) => (reason, had_data),
-            Err(e) => (e.to_string(), false),
+            Ok(SessionEnd::Lost { reason, had_data }) => (reason, had_data, false),
+            Ok(SessionEnd::TokenRejected) => ("refreshing credentials".into(), false, true),
+            Err(e) => (e.to_string(), false, false),
         };
         // Tabs opened while connecting have to hear about the failure too.
         while let Ok(command) = commands.try_recv() {
@@ -410,6 +437,10 @@ async fn connection_loop(
             }
         }
         channels.dispatch(None, &IrcEvent::Disconnected(reason));
+        if rejected && let Some((tokens, _)) = account {
+            let token = tokens.access_token.clone();
+            channels.dispatch(None, &IrcEvent::TokenRejected(token));
+        }
         // A session that received data (the server answered) resets the
         // backoff, so a later drop starts again at 1s.
         if had_data {
@@ -468,13 +499,9 @@ fn tls_connector() -> futures_rustls::TlsConnector {
 /// which receives their messages; the second only sends. Twitch broadcasts a
 /// message to the connections joined to the channel except the one that sent
 /// it, so sending from a joined connection would never show our own message.
-async fn connect(
-    token: Option<&str>,
-    login: Option<&str>,
-) -> anyhow::Result<(IrcStream, IrcStream)> {
+async fn connect(account: Option<(&Tokens, &str)>) -> anyhow::Result<(IrcStream, IrcStream)> {
     // Side by side: each takes several round trips.
-    let both =
-        async { futures::try_join!(open_connection(token, login), open_connection(token, login)) };
+    let both = async { futures::try_join!(open_connection(account), open_connection(account)) };
     smol::future::or(both, async {
         smol::Timer::after(CONNECT_TIMEOUT).await;
         Err(anyhow::anyhow!("connecting timed out"))
@@ -484,14 +511,16 @@ async fn connect(
 
 /// Opens and authenticates an IRC connection, encrypted since it carries the
 /// access token.
-async fn open_connection(token: Option<&str>, login: Option<&str>) -> anyhow::Result<IrcStream> {
+async fn open_connection(account: Option<(&Tokens, &str)>) -> anyhow::Result<IrcStream> {
     let tcp = smol::net::TcpStream::connect((IRC_HOST, IRC_TLS_PORT)).await?;
     let mut stream = tls_connector().connect(IRC_HOST.try_into()?, tcp).await?;
-    let credentials = match (token, login) {
-        (Some(token), Some(login)) => {
-            format!("PASS oauth:{token}\r\nNICK {}", login.to_lowercase())
-        }
-        _ => format!("NICK justinfan{}\r\nPASS SCHMOOPIIE", rand_justinfan()),
+    let credentials = match account {
+        Some((tokens, login)) => format!(
+            "PASS oauth:{}\r\nNICK {}",
+            tokens.access_token,
+            login.to_lowercase()
+        ),
+        None => format!("NICK justinfan{}\r\nPASS SCHMOOPIIE", rand_justinfan()),
     };
     let hello = format!("CAP REQ :twitch.tv/tags twitch.tv/commands\r\n{credentials}");
     write_line(&mut stream, &hello).await?;
@@ -513,6 +542,17 @@ fn channel_of(raw: &str) -> Option<&str> {
     words.next_if(|w| w.starts_with(':'));
     let _command = words.next()?;
     words.next()?.strip_prefix('#')
+}
+
+/// Whether Twitch refuses the login with this line: the access token expired,
+/// was revoked, or belongs to another account.
+fn is_login_refusal(raw: &str) -> bool {
+    channel_of(raw).is_none()
+        && matches!(
+            handle_line(raw),
+            Some(IrcEvent::Notice(text))
+                if text.to_lowercase().contains("login authentication failed")
+        )
 }
 
 /// Handles a received line: a server PING is answered on `writer`, other lines
@@ -619,6 +659,9 @@ where
                 received_since_tick = true;
                 had_data = true;
                 let raw = take_line(&mut read_buf);
+                if is_login_refusal(&raw) {
+                    return Ok(SessionEnd::TokenRejected);
+                }
                 on_line(&raw, &mut read_write_half, channels).await;
             }
             Race::Read(Err(e)) => {
@@ -635,6 +678,9 @@ where
             }
             Race::WriteRead(Ok(_)) => {
                 let raw = take_line(&mut write_buf);
+                if is_login_refusal(&raw) {
+                    return Ok(SessionEnd::TokenRejected);
+                }
                 on_line(&raw, &mut write_half, channels).await;
             }
             Race::WriteRead(Err(e)) => {
@@ -1371,6 +1417,78 @@ mod connection_tests {
             // The last tab is gone.
             drop(tx);
             assert!(matches!(session.await, Ok(SessionEnd::Closed)));
+        });
+    }
+
+    #[test]
+    fn a_refused_login_ends_the_session_without_a_chat_line() {
+        smol::block_on(async {
+            // Twitch answers on both connections; either may come first.
+            for refuse_reading in [true, false] {
+                let (read, mut server_read) = socket_pair().await;
+                let (write, mut server_write) = socket_pair().await;
+                let (_tx, commands) = async_channel::unbounded();
+                let (one, events) = subscription(1, "one");
+                let mut channels = Channels::default();
+                channels.add(one);
+                let server = if refuse_reading {
+                    &mut server_read
+                } else {
+                    &mut server_write
+                };
+                let notice = ":tmi.twitch.tv NOTICE * :Login authentication failed";
+                write_line(server, notice).await.unwrap();
+
+                let end = run_session(read, write, &mut channels, &commands).await;
+                assert!(matches!(end, Ok(SessionEnd::TokenRejected)), "{end:?}");
+                while let Ok(event) = events.try_recv() {
+                    assert!(!matches!(event, IrcEvent::Notice(_)), "{event:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn only_the_servers_login_notice_is_a_refusal() {
+        for raw in [
+            ":bob!bob@bob PRIVMSG #chan :Login authentication failed",
+            ":tmi.twitch.tv NOTICE #chan :Login authentication failed",
+            ":tmi.twitch.tv NOTICE * :something else",
+        ] {
+            assert!(!is_login_refusal(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn an_expired_token_is_reported_instead_of_sent() {
+        smol::block_on(async {
+            let tokens = Tokens {
+                access_token: "old".into(),
+                refresh_token: None,
+                expires_at: 0,
+                scopes: Vec::new(),
+            };
+            let (tx, commands) = async_channel::unbounded();
+            let (one, events) = subscription(1, "one");
+            tx.try_send(IrcCommand::Join(one)).unwrap();
+            let connection =
+                smol::spawn(connection_loop(Some(tokens), Some("me".into()), commands));
+            // Again on every attempt, so that a failed refresh is retried.
+            for _ in 0..2 {
+                match events.recv().await {
+                    Ok(IrcEvent::Disconnected(reason)) => {
+                        assert_eq!(reason, "refreshing credentials")
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+                match events.recv().await {
+                    Ok(IrcEvent::TokenRejected(token)) => assert_eq!(token, "old"),
+                    other => panic!("unexpected: {other:?}"),
+                }
+                let _ = tx.try_send(IrcCommand::Reconnect);
+            }
+            drop(tx);
+            connection.await;
         });
     }
 

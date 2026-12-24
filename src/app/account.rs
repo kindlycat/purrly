@@ -217,19 +217,24 @@ impl App {
         }));
     }
 
-    /// Chat rejected the token: it is expired, revoked, or its scopes changed,
-    /// regardless of the saved expiry. Refreshes it and reconnects the tabs
+    /// Chat can't use the access token `token`: it is expired, revoked, or its
+    /// scopes changed, regardless of the saved expiry. Refreshes it, unless
+    /// that already happened elsewhere (a Helix 401), and reconnects the tabs
     /// with the new one. If Twitch refuses, the session can't be recovered:
     /// the dead credentials are dropped and the user is asked to sign in again.
     /// After any other failure (e.g. a network error) they are kept: the tabs
     /// keep reconnecting, which leads back here.
-    pub(super) fn replace_rejected_tokens(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn replace_rejected_tokens(&mut self, token: &str, cx: &mut Context<Self>) {
         if self.auth.replacing_tokens {
             return;
         }
         let Some(rejected) = self.sync_tokens() else {
             return;
         };
+        if rejected.access_token != token && !rejected.expired() {
+            self.reconnect_tabs(cx);
+            return;
+        }
         self.auth.replacing_tokens = true;
         cx.spawn(async move |weak, cx| {
             let access_token = rejected.access_token.clone();

@@ -77,9 +77,9 @@ impl App {
     }
 
     /// The row of `tab` whose action buttons show: the hovered one, or none
-    /// while scrolling.
+    /// while scrolling or with the pointer outside the window.
     pub(super) fn shown_hovered_row(&self, tab: EntityId) -> Option<usize> {
-        if self.scroll_settle.is_some() {
+        if self.scroll_settle.is_some() || self.titlebar.pointer_outside {
             return None;
         }
         self.hovered_row

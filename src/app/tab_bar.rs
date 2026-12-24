@@ -34,9 +34,9 @@ pub(super) struct TitlebarState {
     pub(super) lights_height: f32,
     /// The tab whose close button is showing on hover.
     pub(super) hovered_tab: Option<usize>,
-    /// The pointer is outside the window. GPUI keeps its last position, so a
-    /// tab it left the window from still counts as hovered.
-    pointer_outside: bool,
+    /// The pointer is outside the window. GPUI keeps its last position, so the
+    /// tab or message it left the window from still counts as hovered.
+    pub(super) pointer_outside: bool,
     /// Scroll position of the compact tab bar.
     pub(super) tab_scroll: gpui_kit::ScrollHandle,
     /// Scroll position of the vertical tab strip (when the tabs are on a side).

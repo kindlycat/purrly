@@ -272,8 +272,13 @@ struct BadgeCacheFile {
     sets: Vec<crate::twitch::BadgeSet>,
 }
 
+/// The cache file of the badge sets `name` (`global` or a broadcaster id).
+pub fn badge_cache_file(name: &str) -> String {
+    format!("{name}.badges.json")
+}
+
 fn badge_cache_path(file_name: &str) -> PathBuf {
-    cache_dir().join(format!("{file_name}.badges.json"))
+    cache_dir().join(badge_cache_file(file_name))
 }
 
 /// The cached badge sets (`file_name`: `global` or a broadcaster id),
@@ -320,7 +325,7 @@ where
             smol::spawn(async move {
                 if let Ok(sets) = fetch().await {
                     write_badges(&name, &sets);
-                    notify_cache_refreshed(&name);
+                    notify_cache_refreshed(&badge_cache_file(&name));
                 }
             })
             .detach();

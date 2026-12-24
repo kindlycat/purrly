@@ -10,6 +10,7 @@ use super::App;
 use super::account::{account_id, refresh_saved_tokens};
 use crate::chat::ChatTab;
 use crate::net::retry::retry;
+use crate::twitch::eventsub::Topic;
 use crate::twitch::oauth;
 
 /// How often the live dots are updated.
@@ -27,8 +28,8 @@ pub(super) struct LiveEvents {
     /// re-sign-in).
     pub(super) generation: u64,
     /// Channels (broadcaster ids) and event types subscribed to in the current
-    /// EventSub session.
-    pub(super) subscribed: std::collections::HashSet<(String, &'static str)>,
+    /// EventSub session, and whether Twitch has answered.
+    pub(super) subscribed: std::collections::HashMap<(String, Topic), bool>,
 }
 
 /// What to do with an AutoMod-held message (the header buttons).
@@ -213,7 +214,21 @@ impl App {
                     .collect();
                 self.subscribe(MODERATOR_TOPICS, &ids, &session_id, cx);
             }
-            Event::Moved(session_id) => self.live_events.session = Some(session_id),
+            Event::Moved(session_id) => {
+                self.live_events.session = Some(session_id.clone());
+                // What Twitch accepted moved along. The other requests were for
+                // the old session.
+                let unanswered: Vec<(String, Topic)> = self
+                    .live_events
+                    .subscribed
+                    .iter()
+                    .filter(|(_, answered)| !**answered)
+                    .map(|(subscription, _)| subscription.clone())
+                    .collect();
+                for (broadcaster_id, topic) in unanswered {
+                    self.request_subscription(topic, broadcaster_id, &session_id, cx);
+                }
+            }
             Event::AutoModHold(hold) => {
                 let Some(tab) = self.tab_by_login(&hold.broadcaster_login, cx) else {
                     return;
@@ -342,8 +357,26 @@ impl App {
     /// may pass.
     pub(super) fn subscribe(
         &mut self,
-        topics: &'static [crate::twitch::eventsub::Topic],
+        topics: &[Topic],
         broadcaster_ids: &[String],
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        for broadcaster_id in broadcaster_ids {
+            for &topic in topics {
+                let subscription = (broadcaster_id.clone(), topic);
+                if !self.live_events.subscribed.contains_key(&subscription) {
+                    self.request_subscription(topic, subscription.0, session_id, cx);
+                }
+            }
+        }
+    }
+
+    /// Creates one EventSub subscription, see [`Self::subscribe`].
+    fn request_subscription(
+        &mut self,
+        topic: Topic,
+        broadcaster_id: String,
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
@@ -351,43 +384,30 @@ impl App {
         else {
             return;
         };
-        for broadcaster_id in broadcaster_ids {
-            for &(topic, version) in topics {
-                if !self
-                    .live_events
-                    .subscribed
-                    .insert((broadcaster_id.clone(), topic))
-                {
-                    continue;
+        let (name, version) = topic;
+        let condition = crate::twitch::eventsub::condition(name, &broadcaster_id, &user_id);
+        let subscription = (broadcaster_id, topic);
+        self.live_events
+            .subscribed
+            .insert(subscription.clone(), false);
+        let session_id = session_id.to_string();
+        cx.spawn(async move |weak, cx| {
+            let is_current = |this: &Self| this.live_events.session.as_ref() == Some(&session_id);
+            retry(
+                || {
+                    let condition = condition.clone();
+                    helix.create_eventsub_subscription(name, version, condition, &session_id)
+                },
+                || cx.update(|cx| weak.upgrade().is_some_and(|app| is_current(app.read(cx)))),
+            )
+            .await;
+            let _ = weak.update(cx, |this, _| {
+                if is_current(this) {
+                    this.live_events.subscribed.insert(subscription, true);
                 }
-                let helix = helix.clone();
-                let session_id = session_id.to_string();
-                let condition = crate::twitch::eventsub::condition(topic, broadcaster_id, &user_id);
-                cx.spawn(async move |weak, cx| {
-                    retry(
-                        || {
-                            let condition = condition.clone();
-                            helix.create_eventsub_subscription(
-                                topic,
-                                version,
-                                condition,
-                                &session_id,
-                            )
-                        },
-                        || {
-                            cx.update(|cx| {
-                                weak.upgrade().is_some_and(|app| {
-                                    let current = &app.read(cx).live_events.session;
-                                    current.as_ref() == Some(&session_id)
-                                })
-                            })
-                        },
-                    )
-                    .await;
-                })
-                .detach();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     /// Allows or denies a held AutoMod message (Helix "Manage Held AutoMod

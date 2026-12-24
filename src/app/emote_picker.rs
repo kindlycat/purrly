@@ -7,6 +7,7 @@ use gpui_kit::*;
 
 use super::{App, OnCloseFn, OnPickFn};
 use crate::config;
+use crate::ui::emote_panel::PanelItem;
 
 /// The emote panel.
 #[derive(Default)]
@@ -20,7 +21,10 @@ pub(super) struct EmotePicker {
     /// The emote panel's full item list for the selected tab, loaded when the
     /// panel opens or the tab changes (searching filters it without touching
     /// disk).
-    pub(super) items: Vec<crate::ui::emote_panel::PanelItem>,
+    pub(super) items: Vec<PanelItem>,
+    /// The positions in `items` of those that match a search, and that search.
+    /// Kept because the panel is drawn again for every animation step.
+    matching: Option<(String, Vec<usize>)>,
     /// The (channel tab, its registry version, panel tab, emoji style, emoji
     /// tone) `items` was loaded for; re-loaded when any changes (or when
     /// the panel is reopened).
@@ -37,6 +41,37 @@ pub(super) type EmoteItemsKey = (
     u8,
     u64,
 );
+
+/// One section of the panel: its emotes sorted by name, each name once. Names
+/// that differ only in letter case are different emotes. `scope` is the Twitch
+/// emote set for Twitch sections (global or a channel), `None` for the
+/// third-party sources.
+fn push_section(
+    items: &mut Vec<PanelItem>,
+    section: &str,
+    source: crate::emotes::EmoteSource,
+    scope: Option<crate::twitch::TwitchEmoteScope>,
+    emotes: impl IntoIterator<Item = (String, String)>,
+) {
+    let mut list: Vec<(String, String)> = emotes.into_iter().collect();
+    list.sort_by_cached_key(|(name, _)| (name.to_lowercase(), name.clone()));
+    list.dedup_by(|later, first| later.0 == first.0);
+    for (name, url) in list {
+        items.push(PanelItem {
+            tooltip: Some(crate::ui::emote_tip::EmoteTip::emote_scoped(
+                name.clone(),
+                source,
+                scope.clone(),
+                &url,
+            )),
+            search: name.to_lowercase(),
+            name: name.clone(),
+            image: Some(url),
+            text: name,
+            section: section.to_string(),
+        });
+    }
+}
 
 impl App {
     /// The account's usable Twitch sub emotes, grouped by the login of the
@@ -59,41 +94,7 @@ impl App {
         &mut self,
         tab: crate::ui::emote_panel::EmoteTab,
         cx: &mut Context<Self>,
-    ) -> Vec<crate::ui::emote_panel::PanelItem> {
-        use crate::ui::emote_panel::PanelItem;
-
-        // Adds one section: its emotes sorted by name, each name once.
-        // `scope` is the Twitch emote set for Twitch sections (global or a
-        // channel), `None` for the third-party sources.
-        fn push_section(
-            items: &mut Vec<PanelItem>,
-            section: &str,
-            source: crate::emotes::EmoteSource,
-            scope: Option<crate::twitch::TwitchEmoteScope>,
-            emotes: impl IntoIterator<Item = (String, String)>,
-        ) {
-            let mut list: Vec<(String, String)> = emotes.into_iter().collect();
-            list.sort_by_key(|(name, _)| name.to_lowercase());
-            let mut seen = std::collections::HashSet::new();
-            for (name, url) in list {
-                if !seen.insert(name.to_lowercase()) {
-                    continue;
-                }
-                items.push(PanelItem {
-                    tooltip: Some(crate::ui::emote_tip::EmoteTip::emote_scoped(
-                        name.clone(),
-                        source,
-                        scope.clone(),
-                        &url,
-                    )),
-                    name: name.clone(),
-                    image: Some(url),
-                    text: name,
-                    search: String::new(),
-                    section: section.to_string(),
-                });
-            }
-        }
+    ) -> Vec<PanelItem> {
         let third_party = |e: crate::emotes::Emote| (e.name, e.url);
         let twitch_url = |e: &Arc<crate::twitch::Emote>| {
             (
@@ -231,7 +232,7 @@ impl App {
         let is_emote = self
             .tabs
             .get(self.active)
-            .is_some_and(|tab| tab.read(cx).registry.by_name.contains_key(text));
+            .is_some_and(|tab| tab.read(cx).registry.contains(text));
         let needs_leading_space = is_emote && !text.starts_with(':') && {
             let input = self.message_input.read(cx);
             let sel = input.selected_range();
@@ -322,18 +323,22 @@ pub(super) fn render_emote_panel_overlay(
         // cached emote sets from disk, so it is not done every frame); the
         // search filters it below.
         app.emote_picker.items = app.load_emote_panel_items(tab, cx);
+        app.emote_picker.matching = None;
         app.emote_picker.items_key = Some(item_key);
     }
-    // Filter by reference: the panel only needs the items' fields for the
-    // cells it renders. Cloning the whole list (strings, tooltips) on every
-    // render — including on each scroll and animation tick — was wasteful
-    // for a channel's multi-thousand-emote set.
-    let items: Vec<&crate::ui::emote_panel::PanelItem> = app
-        .emote_picker
-        .items
-        .iter()
-        .filter(|item| item.matches(&query_lower))
-        .collect();
+    if !matches!(&app.emote_picker.matching, Some((q, _)) if *q == query_lower) {
+        let all = app.emote_picker.items.iter().enumerate();
+        let matching = all
+            .filter(|(_, item)| item.matches(&query_lower))
+            .map(|(ix, _)| ix)
+            .collect();
+        app.emote_picker.matching = Some((query_lower, matching));
+    }
+    // By reference: the panel only needs the items' fields for the cells it
+    // renders.
+    let picker = &app.emote_picker;
+    let matching = picker.matching.iter().flat_map(|(_, matching)| matching);
+    let items: Vec<&PanelItem> = matching.map(|&ix| &picker.items[ix]).collect();
     let scroll = app.emote_picker.scroll.clone();
 
     let weak_close = cx.weak_entity();
@@ -423,5 +428,29 @@ impl App {
         self.emote_picker.open = false;
         self.focus_message_input(window, cx);
         self.changed(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui's glob brings its own `#[test]` along.
+    use super::push_section;
+
+    #[test]
+    fn emotes_that_differ_in_letter_case_are_all_listed() {
+        let emotes = ["pog", "Zed", "POG", "Pog", "abc", "pog"];
+        let mut items = Vec::new();
+        push_section(
+            &mut items,
+            "7TV",
+            crate::emotes::EmoteSource::SevenTv,
+            None,
+            emotes.map(|name| (name.to_string(), String::new())),
+        );
+        let names: Vec<_> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["abc", "POG", "Pog", "pog", "Zed"]);
+        // A search finds them in any case.
+        let found = items.iter().filter(|item| item.matches("pog")).count();
+        assert_eq!(found, 3);
     }
 }

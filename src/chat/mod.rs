@@ -462,15 +462,25 @@ impl ChatTab {
         line
     }
 
-    /// Re-renders every line after the registry changed.
-    fn rerender_lines(&mut self, cx: &mut Context<Self>) {
+    /// Renders the lines again that look different since the registry was
+    /// `before`.
+    fn registry_changed(&mut self, before: &EmoteRegistry, cx: &mut Context<Self>) {
+        self.registry_version = self.registry_version.wrapping_add(1);
+        let changes = self.registry.changes_since(before);
+        let mut rendered_any = false;
         for line in &mut self.lines {
+            if !changes.affect(&line.source) {
+                continue;
+            }
             let line = Rc::make_mut(line);
             let rendered = to_line(&line.source, &self.registry);
             line.badges = rendered.badges;
             line.fragments = rendered.fragments;
+            rendered_any = true;
         }
-        self.version = self.version.wrapping_add(1);
+        if rendered_any {
+            self.version = self.version.wrapping_add(1);
+        }
         cx.notify();
     }
 
@@ -483,11 +493,13 @@ impl ChatTab {
         badges: Vec<BadgeSet>,
         cx: &mut Context<Self>,
     ) {
+        let before = self.registry.clone();
         replace_third_party(&mut self.registry, sets);
         self.registry.insert_badges(badges);
         self.sets_loaded = true;
         let account = self.account_emotes.borrow().clone();
-        self.apply_account_emotes(account.as_deref(), cx);
+        self.replace_twitch_emotes(account.as_deref());
+        self.registry_changed(&before, cx);
     }
 
     /// Rebuilds the tab's Twitch emotes in the registry from the account's
@@ -499,6 +511,12 @@ impl ChatTab {
         account: Option<&AccountEmotes>,
         cx: &mut Context<Self>,
     ) {
+        let before = self.registry.clone();
+        self.replace_twitch_emotes(account);
+        self.registry_changed(&before, cx);
+    }
+
+    fn replace_twitch_emotes(&mut self, account: Option<&AccountEmotes>) {
         use crate::twitch::TwitchEmoteScope;
         self.registry.remove_twitch_emotes();
         self.registry.insert_emotes_scoped(
@@ -508,8 +526,6 @@ impl ChatTab {
         if let Some(account) = account {
             account.apply_to(&mut self.registry);
         }
-        self.registry_version = self.registry_version.wrapping_add(1);
-        self.rerender_lines(cx);
     }
 
     /// Applies a live 7TV emote-set update: adds, removes or renames the
@@ -520,6 +536,7 @@ impl ChatTab {
         cx: &mut Context<Self>,
     ) {
         use crate::emotes::seventv::SetChange;
+        let before = self.registry.clone();
         let mut notices = Vec::new();
         for change in &update.changes {
             match change {
@@ -554,8 +571,7 @@ impl ChatTab {
         if hidden || self.sets_task.is_some() {
             self.reload_sets(cx);
         }
-        self.rerender_lines(cx);
-        self.registry_version = self.registry_version.wrapping_add(1);
+        self.registry_changed(&before, cx);
         for notice in notices {
             self.push_system(notice, crate::time::now_ms(), cx);
         }

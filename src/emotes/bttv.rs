@@ -8,6 +8,7 @@ use gpui_kit::http_client::HttpClient;
 use serde::Deserialize;
 
 use crate::emotes::{self, Emote};
+use crate::net::retry::missing_is_empty;
 
 const API_GLOBAL: &str = "https://api.betterttv.net/3/cached/emotes/global";
 const API_USER: &str = "https://api.betterttv.net/3/cached/users/twitch/";
@@ -30,7 +31,7 @@ struct BttvRawEmote {
     code: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct BttvUser {
     #[serde(default, rename = "channelEmotes")]
     channel_emotes: Vec<BttvRawEmote>,
@@ -55,9 +56,12 @@ fn parse_emotes(raw: Vec<BttvRawEmote>) -> Vec<Emote> {
 
 pub async fn global_emotes(http: &Arc<dyn HttpClient>) -> Result<Vec<Emote>> {
     let http = http.clone();
-    emotes::load_set("bttv_global.json", move || async move {
-        let raw: Vec<BttvRawEmote> = emotes::get_json(&http, API_GLOBAL).await?;
-        Ok(parse_emotes(raw))
+    emotes::load_set("bttv_global.json", move || {
+        let http = http.clone();
+        async move {
+            let raw: Vec<BttvRawEmote> = emotes::get_json(&http, API_GLOBAL).await?;
+            Ok(parse_emotes(raw))
+        }
     })
     .await
 }
@@ -69,11 +73,14 @@ pub async fn channel_emotes(
     let file = format!("bttv_user_{twitch_user_id}.json");
     let url = format!("{API_USER}{twitch_user_id}");
     let http = http.clone();
-    emotes::load_set(&file, move || async move {
-        let user: BttvUser = emotes::get_json(&http, &url).await?;
-        let mut raw = user.channel_emotes;
-        raw.extend(user.shared_emotes);
-        Ok(parse_emotes(raw))
+    emotes::load_set(&file, move || {
+        let (http, url) = (http.clone(), url.clone());
+        async move {
+            let user: BttvUser = missing_is_empty(emotes::get_json(&http, &url).await)?;
+            let mut raw = user.channel_emotes;
+            raw.extend(user.shared_emotes);
+            Ok(parse_emotes(raw))
+        }
     })
     .await
 }

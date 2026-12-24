@@ -34,14 +34,10 @@ fn token_tip(
     let app = weak.upgrade()?;
     let this = app.read(cx);
     let tab = this.tabs.get(this.active)?.read(cx);
-    let registry = &tab.registry;
-    let emote = registry.by_name.get(&name)?;
-    let source = registry
-        .source_of(&name)
-        .unwrap_or(crate::emotes::EmoteSource::Twitch);
-    let scope = registry.twitch_scope_of(&name).cloned();
-    let url = crate::images::cache::animated_url(&emote.images.url_2x);
-    Some(crate::ui::emote_tip::EmoteTip::emote_scoped(name, source, scope, &url).with_aspect(0, 0))
+    let known = tab.registry.get(&name)?;
+    let (source, scope) = (known.source, known.scope.clone());
+    let tip = crate::ui::emote_tip::EmoteTip::emote_scoped(name, source, scope, &known.url());
+    Some(tip.with_aspect(0, 0))
 }
 
 /// Reports a message-box token under the pointer to the shared emote tooltip
@@ -272,13 +268,12 @@ impl EmoteToken {
         let registry = &tab.registry;
         let line_height_f = f32::from(ctx.line_height());
         let emote_image = |name: &str| -> Option<EmoteImage> {
-            let emote = registry.by_name.get(name)?;
-            let raw = &emote.images.url_2x;
-            if raw.is_empty() {
+            let known = registry.get(name)?;
+            let url = known.url().into_owned();
+            if url.is_empty() {
                 return None;
             }
-            let url = crate::images::cache::animated_url(raw).into_owned();
-            let (w, h) = registry.emote_dims(name).unwrap_or((0, 0));
+            let (w, h) = known.dims().unwrap_or((0, 0));
             // Natural pixel height, capped at the line height (smaller
             // emotes are not upscaled), keeping the aspect ratio.
             let height = if h > 0 {
@@ -309,7 +304,7 @@ impl EmoteToken {
             }
             let span = &spans[i];
             let name = span.token().text();
-            if !registry.zero_width.contains(name.as_ref()) {
+            if !registry.get(name).is_some_and(|known| known.zero_width) {
                 return false;
             }
             let prev = &spans[i - 1];
@@ -317,7 +312,7 @@ impl EmoteToken {
                 return false;
             }
             let prev_name = prev.token().text();
-            if !registry.by_name.contains_key(prev_name.as_ref()) {
+            if !registry.contains(prev_name) {
                 return false;
             }
             let between = prev.range().end.min(text.len())..span.range().start.min(text.len());

@@ -1,11 +1,15 @@
 //! Emote and badge lookup tables used by the chat renderer.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Deserialize)]
+use super::irc::ChatMessage;
+use crate::emotes::EmoteSource;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Emote {
     pub id: String,
     pub name: String,
@@ -19,7 +23,7 @@ pub struct Emote {
     pub owner_id: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct EmoteImages {
     pub url_2x: String,
 }
@@ -47,24 +51,70 @@ pub enum TwitchEmoteScope {
     Channel(String),
 }
 
+/// An emote that can be used in a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownEmote {
+    pub emote: Arc<Emote>,
+    pub source: EmoteSource,
+    /// The set a Twitch emote belongs to; `None` for third-party emotes.
+    pub scope: Option<TwitchEmoteScope>,
+    /// A third-party emote that is drawn over the preceding one.
+    pub zero_width: bool,
+    /// The size of the source image, when the set tells it: Twitch's do not.
+    dims: Option<(u32, u32)>,
+}
+
+impl KnownEmote {
+    /// The image to show, the animated one if there is one.
+    pub fn url(&self) -> Cow<'_, str> {
+        crate::images::cache::animated_url(&self.emote.images.url_2x)
+    }
+
+    /// The pixel size of the source image, for its aspect ratio. When the set
+    /// does not tell it, it is read (once) from the cached image file; `None`
+    /// while the image has not been downloaded yet.
+    pub fn dims(&self) -> Option<(u32, u32)> {
+        self.dims
+            .or_else(|| crate::images::cache::image_dims(&self.url()))
+    }
+}
+
+/// The emotes and badges known in a channel.
 #[derive(Debug, Default, Clone)]
 pub struct EmoteRegistry {
-    pub by_name: HashMap<String, Arc<Emote>>,
-    pub by_id: HashMap<String, Arc<Emote>>,
+    /// The Twitch emotes and the third-party ones, by name. Apart, because the
+    /// Twitch ones come and go with the account: until then one hides a
+    /// third-party emote with the same name.
+    twitch: HashMap<String, Arc<KnownEmote>>,
+    third_party: HashMap<String, Arc<KnownEmote>>,
+    /// The Twitch emotes by the id that messages refer to them with.
+    twitch_by_id: HashMap<String, Arc<KnownEmote>>,
     pub badges: HashMap<String, String>, // "set_id/version" -> image URL (4x source)
-    /// Source image pixel size per emote name (aspect ratio for display);
-    /// emotes without an entry are square.
-    pub dims: HashMap<String, (u32, u32)>,
-    /// Third-party zero-width emotes (drawn over the preceding emote), by name.
-    pub zero_width: std::collections::HashSet<String>,
-    /// Where each emote comes from (7TV / BTTV / FFZ / Twitch), by name.
-    pub sources: HashMap<String, crate::emotes::EmoteSource>,
-    /// For Twitch emotes: which Twitch set they belong to (global or a
-    /// channel), by name. Absent for third-party emotes.
-    pub twitch_scope: HashMap<String, TwitchEmoteScope>,
 }
 
 impl EmoteRegistry {
+    /// The emote that the word `name` stands for.
+    pub fn get(&self, name: &str) -> Option<&KnownEmote> {
+        let known = self.twitch.get(name).or_else(|| self.third_party.get(name));
+        known.map(Arc::as_ref)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// The Twitch emote with the id that a message gives.
+    pub fn twitch_by_id(&self, id: &str) -> Option<&KnownEmote> {
+        self.twitch_by_id.get(id).map(Arc::as_ref)
+    }
+
+    /// Every emote name, each once.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        let third_party = self.third_party.keys();
+        let shown = third_party.filter(|name| !self.twitch.contains_key(*name));
+        self.twitch.keys().chain(shown)
+    }
+
     /// Inserts Twitch emotes that all belong to `scope` (Twitch's global set,
     /// or one channel's own set).
     pub fn insert_emotes_scoped(
@@ -72,42 +122,22 @@ impl EmoteRegistry {
         emotes: impl IntoIterator<Item = Arc<Emote>>,
         scope: TwitchEmoteScope,
     ) {
-        for e in emotes {
-            // Twitch does not send emote dimensions; take the aspect ratio
-            // from the cached image when it is on disk (third-party sets
-            // carry their own, see `insert_third_party`).
-            if self.sources.get(&e.name) != Some(&crate::emotes::EmoteSource::Twitch) {
-                // Of a third-party emote with this name.
-                self.dims.remove(&e.name);
-                self.zero_width.remove(&e.name);
-            }
-            let e_url = crate::images::cache::animated_url(&e.images.url_2x);
-            if !self.dims.contains_key(&e.name)
-                && let Some(dims) = crate::images::cache::image_dims(&e_url)
-            {
-                self.dims.insert(e.name.clone(), dims);
-            }
-            self.sources
-                .insert(e.name.clone(), crate::emotes::EmoteSource::Twitch);
-            self.twitch_scope.insert(e.name.clone(), scope.clone());
-            self.by_id.insert(e.id.clone(), e.clone());
-            self.by_name.insert(e.name.clone(), e);
+        for emote in emotes {
+            let known = Arc::new(KnownEmote {
+                source: EmoteSource::Twitch,
+                scope: Some(scope.clone()),
+                zero_width: false,
+                dims: None,
+                emote,
+            });
+            let emote = &known.emote;
+            self.twitch_by_id.insert(emote.id.clone(), known.clone());
+            self.twitch.insert(emote.name.clone(), known);
         }
     }
 
-    /// The pixel size of emote `name`, for aspect-ratio scaling. Twitch
-    /// sends no dimensions, so those are read (once) from the cached image
-    /// file; `None` while the image has not been downloaded yet.
-    pub fn emote_dims(&self, name: &str) -> Option<(u32, u32)> {
-        if let Some(dims) = self.dims.get(name) {
-            return Some(*dims);
-        }
-        let url = crate::images::cache::animated_url(&self.by_name.get(name)?.images.url_2x);
-        crate::images::cache::image_dims(&url)
-    }
-
-    /// Inserts third-party (7TV / BTTV / FFZ) emotes, keeping their source
-    /// image dimensions and zero-width flag.
+    /// Inserts third-party (7TV / BTTV / FFZ) emotes; a later one replaces an
+    /// earlier one with the same name.
     pub fn insert_third_party(&mut self, emotes: Vec<crate::emotes::Emote>) {
         for e in emotes {
             self.put_third_party(e);
@@ -117,52 +147,33 @@ impl EmoteRegistry {
     /// Inserts or replaces a single third-party (live-updated 7TV) emote.
     /// A previous emote with the same id under another name is renamed.
     pub fn upsert_third_party(&mut self, e: crate::emotes::Emote) {
-        if let Some(old) = self.by_id.get(&e.id).cloned()
-            && old.name != e.name
-        {
-            self.remove_third_party_emote(&e.id, &old.name);
-        }
+        let source = e.source();
+        self.third_party
+            .retain(|name, old| *name == e.name || old.source != source || old.emote.id != e.id);
         self.put_third_party(e);
     }
 
     fn put_third_party(&mut self, e: crate::emotes::Emote) {
-        if e.width > 0 && e.height > 0 {
-            self.dims.insert(e.name.clone(), (e.width, e.height));
-        } else {
-            self.dims.remove(&e.name);
-        }
-        if e.zero_width {
-            self.zero_width.insert(e.name.clone());
-        } else {
-            self.zero_width.remove(&e.name);
-        }
-        self.sources.insert(e.name.clone(), e.source());
-        self.twitch_scope.remove(&e.name);
-        let emote = Arc::new(Emote {
-            id: e.id,
-            name: e.name,
-            images: EmoteImages { url_2x: e.url },
-            emote_type: String::new(),
-            owner_id: String::new(),
-        });
-        self.by_id.insert(emote.id.clone(), emote.clone());
-        self.by_name.insert(emote.name.clone(), emote);
+        let known = KnownEmote {
+            source: e.source(),
+            scope: None,
+            zero_width: e.zero_width,
+            dims: (e.width > 0 && e.height > 0).then_some((e.width, e.height)),
+            emote: Arc::new(Emote {
+                id: e.id,
+                name: e.name.clone(),
+                images: EmoteImages { url_2x: e.url },
+                emote_type: String::new(),
+                owner_id: String::new(),
+            }),
+        };
+        self.third_party.insert(e.name, Arc::new(known));
     }
 
     /// Which Twitch emote set `name` belongs to (global / a channel), when it
     /// is a known Twitch emote.
     pub fn twitch_scope_of(&self, name: &str) -> Option<&TwitchEmoteScope> {
-        self.twitch_scope.get(name)
-    }
-
-    /// Where emote `name` comes from; falls back to the image host when no
-    /// source was recorded (e.g. a registry built before sources were kept).
-    pub fn source_of(&self, name: &str) -> Option<crate::emotes::EmoteSource> {
-        if let Some(source) = self.sources.get(name) {
-            return Some(*source);
-        }
-        let url = &self.by_name.get(name)?.images.url_2x;
-        Some(crate::emotes::source_from_url(url))
+        self.twitch.get(name)?.scope.as_ref()
     }
 
     /// Removes every Twitch emote (global, account-wide and channel sets),
@@ -170,34 +181,39 @@ impl EmoteRegistry {
     /// of the registry from the account store and the channel's own set when
     /// the account's emotes change (login / logout / F5).
     pub fn remove_twitch_emotes(&mut self) {
-        let names: Vec<String> = self
-            .by_name
-            .iter()
-            .filter(|(name, _)| self.source_of(name) == Some(crate::emotes::EmoteSource::Twitch))
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in names {
-            if let Some(e) = self.by_name.remove(&name) {
-                self.by_id.remove(&e.id);
-            }
-            self.dims.remove(&name);
-            self.zero_width.remove(&name);
-            self.sources.remove(&name);
-            self.twitch_scope.remove(&name);
-        }
+        self.twitch.clear();
+        self.twitch_by_id.clear();
+    }
+
+    /// Removes every third-party emote.
+    pub fn remove_third_party_emotes(&mut self) {
+        self.third_party.clear();
     }
 
     /// Removes a third-party emote (e.g. pulled from a 7TV emote set) when
     /// `id` still belongs to it (a same-named emote from another source is
     /// left alone).
     pub fn remove_third_party_emote(&mut self, id: &str, name: &str) {
-        self.by_id.remove(id);
-        if self.by_name.get(name).is_some_and(|e| e.id == id) {
-            self.by_name.remove(name);
-            self.dims.remove(name);
-            self.zero_width.remove(name);
-            self.sources.remove(name);
-            self.twitch_scope.remove(name);
+        if self.third_party.get(name).is_some_and(|e| e.emote.id == id) {
+            self.third_party.remove(name);
+        }
+    }
+
+    /// What is drawn differently than it was with `old`.
+    pub fn changes_since(&self, old: &Self) -> RegistryChanges {
+        fn changed<'a, V: PartialEq + 'a>(
+            old: &'a HashMap<String, V>,
+            new: &'a HashMap<String, V>,
+        ) -> impl Iterator<Item = String> + 'a {
+            let keys = new.keys().chain(old.keys());
+            keys.filter(|key| new.get(*key) != old.get(*key)).cloned()
+        }
+        RegistryChanges {
+            emotes: changed(&old.twitch, &self.twitch)
+                .chain(changed(&old.twitch_by_id, &self.twitch_by_id))
+                .chain(changed(&old.third_party, &self.third_party))
+                .collect(),
+            badges: changed(&old.badges, &self.badges).collect(),
         }
     }
 
@@ -220,40 +236,144 @@ impl EmoteRegistry {
     }
 }
 
+/// The difference between two registries.
+pub struct RegistryChanges {
+    /// Emote names, and the ids of Twitch emotes.
+    emotes: HashSet<String>,
+    /// Badges, as "set_id/version".
+    badges: HashSet<String>,
+}
+
+impl RegistryChanges {
+    /// Whether `msg` may look different now.
+    pub fn affect(&self, msg: &ChatMessage) -> bool {
+        let emote = |name: &str| self.emotes.contains(name);
+        let badge =
+            |(set, version): &(String, String)| self.badges.contains(&format!("{set}/{version}"));
+        (!self.emotes.is_empty()
+            && (msg.text.split_whitespace().any(emote)
+                || msg.emotes.iter().any(|(id, _)| emote(id))))
+            || (!self.badges.is_empty() && msg.badges.iter().any(badge))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_emote_does_not_keep_the_shape_of_one_it_replaces() {
-        let third_party = |id: &str, width| crate::emotes::Emote {
+    fn third_party(id: &str, name: &str, source: EmoteSource) -> crate::emotes::Emote {
+        crate::emotes::Emote {
             id: id.into(),
-            name: "same".into(),
-            url: "https://cdn.7tv.app/emote/x/2x.webp".into(),
-            width,
-            height: width / 3,
-            zero_width: width > 0,
-            source: None,
-        };
-        let twitch = Arc::new(Emote {
-            id: "3".into(),
-            name: "same".into(),
+            name: name.into(),
+            url: format!("https://example.com/{id}"),
+            width: 96,
+            height: 32,
+            zero_width: true,
+            source: Some(source),
+        }
+    }
+
+    fn twitch(id: &str, name: &str) -> Arc<Emote> {
+        Arc::new(Emote {
+            id: id.into(),
+            name: name.into(),
             images: EmoteImages {
-                url_2x: "https://example.com/never-downloaded".into(),
+                url_2x: format!("https://example.com/twitch/{id}"),
             },
             emote_type: String::new(),
             owner_id: String::new(),
-        });
-        let mut registry = EmoteRegistry::default();
-        registry.insert_third_party(vec![third_party("1", 96)]);
-        assert_eq!(registry.emote_dims("same"), Some((96, 32)));
-        // One whose size is not known.
-        registry.insert_third_party(vec![third_party("2", 0)]);
-        assert_eq!(registry.dims.get("same"), None);
+        })
+    }
 
-        registry.insert_third_party(vec![third_party("1", 96)]);
-        registry.insert_emotes_scoped([twitch], TwitchEmoteScope::Global);
-        assert_eq!(registry.dims.get("same"), None);
-        assert!(!registry.zero_width.contains("same"));
+    #[test]
+    fn a_third_party_emote_is_back_once_the_twitch_one_is_gone() {
+        let source = |registry: &EmoteRegistry| registry.get("same").map(|e| e.source);
+        let seven = || third_party("1", "same", EmoteSource::SevenTv);
+        let mut registry = EmoteRegistry::default();
+        registry.insert_third_party(vec![seven()]);
+        registry.insert_emotes_scoped([twitch("2", "same")], TwitchEmoteScope::Global);
+        assert_eq!(source(&registry), Some(EmoteSource::Twitch));
+        assert_eq!(registry.names().collect::<Vec<_>>(), ["same"]);
+        // A live update does not change which one wins.
+        registry.upsert_third_party(seven());
+        assert_eq!(source(&registry), Some(EmoteSource::Twitch));
+
+        registry.remove_twitch_emotes();
+        assert_eq!(source(&registry), Some(EmoteSource::SevenTv));
+        assert_eq!(registry.twitch_by_id("2"), None);
+
+        // One removed while it was hidden does not come back.
+        registry.insert_emotes_scoped([twitch("2", "same")], TwitchEmoteScope::Global);
+        registry.remove_third_party_emote("1", "same");
+        assert_eq!(source(&registry), Some(EmoteSource::Twitch));
+        registry.remove_twitch_emotes();
+        assert_eq!(source(&registry), None);
+    }
+
+    #[test]
+    fn ids_of_other_services_are_not_twitch_ids() {
+        let mut registry = EmoteRegistry::default();
+        registry.insert_emotes_scoped([twitch("25", "Kappa")], TwitchEmoteScope::Global);
+        registry.insert_third_party(vec![third_party("25", "ffzEmote", EmoteSource::Ffz)]);
+        assert_eq!(registry.twitch_by_id("25").unwrap().emote.name, "Kappa");
+        // A renamed 7TV emote does not take others with its id along.
+        registry.upsert_third_party(third_party("25", "a", EmoteSource::SevenTv));
+        registry.upsert_third_party(third_party("25", "b", EmoteSource::SevenTv));
+        let mut names: Vec<_> = registry.names().collect();
+        names.sort();
+        assert_eq!(names, ["Kappa", "b", "ffzEmote"]);
+    }
+
+    #[test]
+    fn only_messages_with_a_changed_emote_or_badge_are_affected() {
+        let msg = |text: &str, id: Option<&str>| ChatMessage {
+            id: String::new(),
+            ts: 0,
+            login: String::new(),
+            user_id: String::new(),
+            display_name: String::new(),
+            color: None,
+            text: text.into(),
+            badges: vec![("vip".into(), "1".into())],
+            emotes: id.iter().map(|id| (id.to_string(), Vec::new())).collect(),
+            reply: None,
+            first_msg: false,
+            action: false,
+        };
+        let mut registry = EmoteRegistry::default();
+        registry.insert_third_party(vec![
+            third_party("1", "kept", EmoteSource::SevenTv),
+            third_party("2", "gone", EmoteSource::SevenTv),
+        ]);
+        let old = registry.clone();
+        registry.remove_third_party_emote("2", "gone");
+        registry.insert_emotes_scoped([twitch("25", ":)")], TwitchEmoteScope::Global);
+        let changes = registry.changes_since(&old);
+        assert!(changes.affect(&msg("it is gone now", None)));
+        assert!(changes.affect(&msg(":-)", Some("25"))));
+        assert!(!changes.affect(&msg("kept goner", Some("26"))));
+
+        let mut with_badge = registry.clone();
+        with_badge.badges.insert("vip/1".into(), "url".into());
+        assert!(with_badge.changes_since(&registry).affect(&msg("", None)));
+        with_badge.badges.insert("sub/1".into(), "url".into());
+        let same = with_badge.changes_since(&with_badge.clone());
+        assert!(!same.affect(&msg("kept gone", Some("25"))));
+    }
+
+    #[test]
+    fn an_emote_does_not_keep_the_shape_of_one_it_replaces() {
+        let mut registry = EmoteRegistry::default();
+        let emote = third_party("1", "same", EmoteSource::SevenTv);
+        registry.insert_third_party(vec![emote.clone()]);
+        assert_eq!(registry.get("same").unwrap().dims(), Some((96, 32)));
+        // One whose size is not known.
+        registry.insert_third_party(vec![crate::emotes::Emote { width: 0, ..emote }]);
+        assert_eq!(registry.get("same").unwrap().dims(), None);
+
+        registry.insert_third_party(vec![third_party("1", "same", EmoteSource::SevenTv)]);
+        registry.insert_emotes_scoped([twitch("2", "same")], TwitchEmoteScope::Global);
+        let known = registry.get("same").unwrap();
+        assert_eq!((known.dims(), known.zero_width), (None, false));
     }
 }

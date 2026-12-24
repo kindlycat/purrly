@@ -9,7 +9,7 @@ use gpui_kit::http_client::HttpClient;
 use serde::Deserialize;
 
 use crate::emotes::{self, Emote};
-use crate::net::retry::NotThere;
+use crate::net::retry::missing_is_empty;
 
 const API_GLOBAL: &str = "https://api.frankerfacez.com/v1/set/global";
 const API_ROOM: &str = "https://api.frankerfacez.com/v1/room/id/";
@@ -44,7 +44,7 @@ struct FfzGlobal {
     sets: HashMap<String, FfzSet>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct FfzRoom {
     #[serde(default)]
     sets: HashMap<String, FfzSet>,
@@ -67,15 +67,18 @@ fn parse_emote(e: &FfzRawEmote) -> Option<Emote> {
 
 pub async fn global_emotes(http: &Arc<dyn HttpClient>) -> Result<Vec<Emote>> {
     let http = http.clone();
-    emotes::load_set("ffz_global.json", move || async move {
-        let root: FfzGlobal = emotes::get_json(&http, API_GLOBAL).await?;
-        let mut out = Vec::new();
-        for id in &root.default_sets {
-            if let Some(set) = root.sets.get(&id.to_string()) {
-                out.extend(set.emoticons.iter().filter_map(parse_emote));
+    emotes::load_set("ffz_global.json", move || {
+        let http = http.clone();
+        async move {
+            let root: FfzGlobal = emotes::get_json(&http, API_GLOBAL).await?;
+            let mut out = Vec::new();
+            for id in &root.default_sets {
+                if let Some(set) = root.sets.get(&id.to_string()) {
+                    out.extend(set.emoticons.iter().filter_map(parse_emote));
+                }
             }
+            Ok(out)
         }
-        Ok(out)
     })
     .await
 }
@@ -87,17 +90,15 @@ pub async fn channel_emotes(
     let file = format!("ffz_room_{twitch_user_id}.json");
     let url = format!("{API_ROOM}{twitch_user_id}");
     let http = http.clone();
-    let twitch_user_id = twitch_user_id.to_string();
-    emotes::load_set(&file, move || async move {
-        let room: FfzRoom = emotes::get_json(&http, &url).await?;
-        if room.sets.is_empty() {
-            return Err(NotThere(format!("no FFZ emote set for {twitch_user_id}")).into());
+    emotes::load_set(&file, move || {
+        let (http, url) = (http.clone(), url.clone());
+        async move {
+            let room: FfzRoom = missing_is_empty(emotes::get_json(&http, &url).await)?;
+            let sets = room.sets.values();
+            Ok(sets
+                .flat_map(|set| set.emoticons.iter().filter_map(parse_emote))
+                .collect())
         }
-        let mut out = Vec::new();
-        for set in room.sets.values() {
-            out.extend(set.emoticons.iter().filter_map(parse_emote));
-        }
-        Ok(out)
     })
     .await
 }

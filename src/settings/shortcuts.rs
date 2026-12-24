@@ -608,7 +608,7 @@ impl SettingsWindow {
             ));
         let emotes = Card::titled("Emotes").row(shortcut_row(
             Shortcut::Resync,
-            "Drop the emote caches and reload emotes and badges",
+            "Load emotes and badges again",
         ));
 
         vec![chat, window, presets, emotes]

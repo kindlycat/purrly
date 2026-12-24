@@ -65,26 +65,23 @@ fn split_text_emotes(text: &str, registry: &EmoteRegistry, out: &mut Vec<Fragmen
         let (token, tail) = rest.split_at(end);
         rest = tail;
         if !is_ws {
-            if let Some(emote) = registry.by_name.get(token) {
+            if let Some(known) = registry.get(token) {
                 if !plain.is_empty() {
                     out.push(Fragment::Text(std::mem::take(&mut plain)));
                 }
-                let (width, height) = registry.dims.get(token).copied().unwrap_or((0, 0));
+                let (width, height) = known.dims().unwrap_or((0, 0));
                 // A zero-width emote overlays the emote right before it; the
                 // whitespace separating them is not shown. Without a preceding
                 // emote it is an ordinary emote.
-                let zero_width =
-                    registry.zero_width.contains(token) && strip_space_before_emote(out);
+                let zero_width = known.zero_width && strip_space_before_emote(out);
                 out.push(Fragment::Emote {
                     name: token.to_string(),
-                    url: crate::images::cache::animated_url(&emote.images.url_2x).into_owned(),
+                    url: known.url().into_owned(),
                     width,
                     height,
                     zero_width,
-                    source: registry
-                        .source_of(token)
-                        .unwrap_or(crate::emotes::EmoteSource::Twitch),
-                    scope: registry.twitch_scope_of(token).cloned(),
+                    source: known.source,
+                    scope: known.scope.clone(),
                 });
                 continue;
             }
@@ -349,38 +346,28 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
         // A known emote uses the registry's image; an emote from a channel
         // we have not loaded (e.g. someone else's sub emote) is fetched by
         // its id from the Twitch CDN.
-        let (name, url, source, scope) = match registry.by_id.get(&id) {
-            Some(emote) => (
-                emote.name.clone(),
-                crate::images::cache::animated_url(&emote.images.url_2x).into_owned(),
-                registry
-                    .source_of(&emote.name)
-                    .unwrap_or(crate::emotes::EmoteSource::Twitch),
-                registry.twitch_scope_of(&emote.name).cloned(),
+        let (name, url, scope) = match registry.twitch_by_id(&id) {
+            Some(known) => (
+                known.emote.name.clone(),
+                known.url().into_owned(),
+                known.scope.clone(),
             ),
             // An emote from a channel we have not loaded (another channel's
             // sub emote): the registry does not know its set.
             None => (
                 text.clone(),
                 format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
-                crate::emotes::EmoteSource::Twitch,
                 None,
             ),
         };
-        let (width, height) = registry.dims.get(&name).copied().unwrap_or((0, 0));
-        // A zero-width emote overlaps the preceding emote (the range
-        // separated it from it) when there is one.
-        let zero_width = registry.zero_width.contains(&name)
-            && out
-                .last()
-                .is_some_and(|f| matches!(f, Fragment::Emote { .. }));
+        let (width, height) = crate::images::cache::image_dims(&url).unwrap_or((0, 0));
         out.push(Fragment::Emote {
             name,
             url,
             width,
             height,
-            zero_width,
-            source,
+            zero_width: false,
+            source: crate::emotes::EmoteSource::Twitch,
             scope,
         });
         cursor = end + 1;

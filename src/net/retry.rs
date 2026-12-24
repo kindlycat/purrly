@@ -35,6 +35,20 @@ impl std::fmt::Display for NotThere {
 
 impl std::error::Error for NotThere {}
 
+/// `result`, with nothing in place of the answer that there is no such thing.
+pub fn missing_is_empty<T: Default>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    match result {
+        Err(e)
+            if e.is::<NotThere>()
+                || e.downcast_ref::<StatusError>()
+                    .is_some_and(|e| e.status == StatusCode::NOT_FOUND) =>
+        {
+            Ok(T::default())
+        }
+        result => result,
+    }
+}
+
 /// `result`, with nothing in place of an error that would only repeat.
 pub fn or_nothing<T: Default>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     match result {
@@ -66,8 +80,8 @@ impl Retryable for anyhow::Error {
 }
 
 /// Runs `attempt` until it succeeds, waiting longer after each failure (up to
-/// a minute, or until the network comes back). `None` when it failed for good, or when `wanted` says after a
-/// wait that the result is no longer needed.
+/// a minute, or until the network comes back). `None` when it failed for good,
+/// or when `wanted` says after a wait that the result is no longer needed.
 pub async fn retry<T, E, Fut>(
     attempt: impl FnMut() -> Fut,
     wanted: impl FnMut() -> bool,
@@ -159,6 +173,16 @@ mod tests {
         assert_eq!(or_nothing(Ok(3)).unwrap(), 3);
         assert_eq!(or_nothing::<u8>(Err(status(401))).unwrap(), 0);
         assert!(or_nothing::<u8>(Err(status(503))).is_err());
+    }
+
+    #[test]
+    fn only_what_is_not_there_counts_as_empty() {
+        let missing = || NotThere("no emotes".into()).into();
+        assert_eq!(missing_is_empty::<u8>(Err(status(404))).unwrap(), 0);
+        assert_eq!(missing_is_empty::<u8>(Err(missing())).unwrap(), 0);
+        for code in [401, 403, 429, 503] {
+            assert!(missing_is_empty::<u8>(Err(status(code))).is_err());
+        }
     }
 
     #[test]

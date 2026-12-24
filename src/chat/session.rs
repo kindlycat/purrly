@@ -58,6 +58,8 @@ pub fn start(
             });
             let helix = Helix::new(client_id, token, http.clone()).with_refresher(refresher);
             tab.load_channel(helix, http, cx);
+        } else {
+            tab.load_third_party(http, cx);
         }
 
         tab.events_task = Some(cx.spawn(async move |weak, cx| {
@@ -180,10 +182,36 @@ impl ChatTab {
                             }
                         });
                     }
-                    match still_missing {
-                        0 => Ok(()),
-                        n => Err(anyhow::anyhow!("{n} emote or badge sets are missing")),
+                    all_there(still_missing)
+                }
+            };
+            retry(load, || weak.upgrade().is_some()).await;
+        }));
+    }
+
+    /// Loads what needs no account: the third-party emotes, again as long as
+    /// some are missing for a reason that may pass. The channel's own ones need
+    /// its id, which is only known if the channel was open while signed in.
+    fn load_third_party(&mut self, http: Arc<dyn HttpClient>, cx: &mut Context<Self>) {
+        let id = self.known_broadcaster_id();
+        self.load_task = Some(cx.spawn(async move |weak, cx| {
+            let missing = std::cell::Cell::new(usize::MAX);
+            let load = || {
+                let (http, id) = (http.clone(), id.clone());
+                let fetch = cx
+                    .background_executor()
+                    .spawn(async move { ThirdParty::fetch(&http, id.as_deref()).await });
+                let (weak, missing, cx) = (weak.clone(), &missing, cx.clone());
+                async move {
+                    let found = fetch.await;
+                    let still_missing = found.missing;
+                    if still_missing < missing.replace(still_missing) {
+                        let _ = weak.update(&mut cx.clone(), |tab, cx| {
+                            tab.reload_sets(cx);
+                            tab.watch_seventv(found.seven_sets, cx);
+                        });
                     }
+                    all_there(still_missing)
                 }
             };
             retry(load, || weak.upgrade().is_some()).await;
@@ -381,6 +409,77 @@ fn may_come<T>(result: &anyhow::Result<T>) -> bool {
     result.as_ref().is_err_and(|e| e.may_pass())
 }
 
+/// An error worth a retry while `missing` sets are missing.
+fn all_there(missing: usize) -> anyhow::Result<()> {
+    match missing {
+        0 => Ok(()),
+        n => Err(anyhow::anyhow!("{n} emote or badge sets are missing")),
+    }
+}
+
+/// What was loaded for the third-party emotes besides the sets themselves,
+/// which are saved on disk.
+struct ThirdParty {
+    /// See [`ChannelData::seven_sets`].
+    seven_sets: Vec<(String, String)>,
+    /// See [`ChannelData::missing`].
+    missing: usize,
+}
+
+impl ThirdParty {
+    /// Loads the global emotes, and those of the channel if its id is known.
+    async fn fetch(http: &Arc<dyn HttpClient>, broadcaster_id: Option<&str>) -> Self {
+        use crate::emotes::{bttv, ffz, seventv};
+        let global = async {
+            let (ffz, bttv, seventv, set_id) = futures::join!(
+                ffz::global_emotes(http),
+                bttv::global_emotes(http),
+                seventv::global_emotes(http),
+                seventv::global_set_id(http),
+            );
+            let sets = [ffz, bttv, seventv];
+            Self::found(sets, set_id, "7tv_global.json".to_string())
+        };
+        let channel = async {
+            let Some(id) = broadcaster_id else {
+                return Self {
+                    seven_sets: Vec::new(),
+                    missing: 0,
+                };
+            };
+            let (ffz, bttv, seventv, set_id) = futures::join!(
+                ffz::channel_emotes(http, id),
+                bttv::channel_emotes(http, id),
+                seventv::channel_emotes(http, id),
+                seventv::channel_set_id(http, id),
+            );
+            let sets = [ffz, bttv, seventv];
+            Self::found(sets, set_id, format!("7tv_user_{id}.json"))
+        };
+        // All at the same time. Sets that are fresh on disk return at once.
+        let (mut all, channel) = futures::join!(global, channel);
+        all.seven_sets.extend(channel.seven_sets);
+        all.missing += channel.missing;
+        all
+    }
+
+    fn found(
+        sets: [anyhow::Result<Vec<crate::emotes::Emote>>; 3],
+        seven_set_id: anyhow::Result<String>,
+        seven_file: String,
+    ) -> Self {
+        let missing = sets.iter().filter(|set| may_come(set)).count();
+        Self {
+            missing: missing + may_come(&seven_set_id) as usize,
+            seven_sets: seven_set_id
+                .ok()
+                .map(|id| (id, seven_file))
+                .into_iter()
+                .collect(),
+        }
+    }
+}
+
 impl ChannelData {
     async fn fetch(helix: &Helix, http: &Arc<dyn HttpClient>, broadcaster_id: String) -> Self {
         // The channel's own Twitch emotes; the account's come from the shared
@@ -389,49 +488,22 @@ impl ChannelData {
         let (global_helix, channel_helix) = (helix.clone(), helix.clone());
         let id = broadcaster_id.clone();
         // All at the same time. Sets that are fresh on disk return at once.
-        let (
+        let (channel_emotes, global_badges, channel_badges, third_party) = futures::join!(
             channel_emotes,
-            global_badges,
-            channel_badges,
-            ffz_channel,
-            bttv_channel,
-            seventv_channel,
-            ffz_global,
-            bttv_global,
-            seventv_global,
-        ) = futures::join!(
-            channel_emotes,
-            crate::emotes::load_badges("global", move || async move {
-                global_helix.global_badges().await
+            crate::emotes::load_badges("global", move || {
+                let helix = global_helix.clone();
+                async move { helix.global_badges().await }
             }),
-            crate::emotes::load_badges(&broadcaster_id, move || async move {
-                channel_helix.channel_badges(&id).await
+            crate::emotes::load_badges(&broadcaster_id, move || {
+                let (helix, id) = (channel_helix.clone(), id.clone());
+                async move { helix.channel_badges(&id).await }
             }),
-            crate::emotes::ffz::channel_emotes(http, &broadcaster_id),
-            crate::emotes::bttv::channel_emotes(http, &broadcaster_id),
-            crate::emotes::seventv::channel_emotes(http, &broadcaster_id),
-            crate::emotes::ffz::global_emotes(http),
-            crate::emotes::bttv::global_emotes(http),
-            crate::emotes::seventv::global_emotes(http),
-        );
-
-        // The global 7TV set and this channel's set.
-        let (global_id, channel_id) = futures::join!(
-            crate::emotes::seventv::global_set_id(http),
-            crate::emotes::seventv::channel_set_id(http, &broadcaster_id),
+            ThirdParty::fetch(http, Some(&broadcaster_id)),
         );
         let missing = [
             may_come(&channel_emotes),
             may_come(&global_badges),
             may_come(&channel_badges),
-            may_come(&ffz_channel),
-            may_come(&bttv_channel),
-            may_come(&seventv_channel),
-            may_come(&ffz_global),
-            may_come(&bttv_global),
-            may_come(&seventv_global),
-            may_come(&global_id),
-            may_come(&channel_id),
         ];
         let missing = missing.into_iter().filter(|missing| *missing).count();
         // A refused token says nothing about the emotes: the loaded ones stay.
@@ -447,19 +519,11 @@ impl ChannelData {
         .map(|emotes| TwitchEmoteSets {
             channel: share(emotes),
         });
-        let mut seven_sets: Vec<(String, String)> = Vec::new();
-        if let Ok(id) = global_id {
-            seven_sets.push((id, "7tv_global.json".to_string()));
-        }
-        if let Ok(id) = channel_id {
-            seven_sets.push((id, format!("7tv_user_{broadcaster_id}.json")));
-        }
-
         Self {
             broadcaster_id,
             twitch_emotes,
-            seven_sets,
-            missing,
+            seven_sets: third_party.seven_sets,
+            missing: missing + third_party.missing,
         }
     }
 }

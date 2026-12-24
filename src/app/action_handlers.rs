@@ -109,17 +109,14 @@ pub(super) fn register_actions(cx: &mut Context<App>) {
         }
     });
 
-    // F5: drop the emote caches and reload emotes/badges for every
-    // open tab.
+    // F5: load the emotes and badges of every open tab again.
     let weak_resync = cx.weak_entity();
     gpui_kit::App::on_action(cx, move |_: &ResyncEmotes, cx: &mut gpui_kit::App| {
         if let Some(app) = weak_resync.upgrade() {
             app.update(cx, |this, cx| {
-                crate::emotes::clear_cache();
-                // Drop the account's Twitch emotes and reload them fresh;
-                // reload_account_emotes applies the new set to every tab.
-                *this.auth.account_emotes.borrow_mut() = None;
+                crate::emotes::renew_all();
                 this.reconnect_tabs(cx);
+                // Applies the account's emotes to every tab once they are there.
                 this.reload_account_emotes(cx);
             });
         }

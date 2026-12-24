@@ -284,8 +284,7 @@ fn handle_message_paste(
             let this = app.read(cx);
             this.tabs.get(this.active).is_some_and(|tab| {
                 let registry = &tab.read(cx).registry;
-                !crate::ui::autocomplete::emote_words(&text, &|w| registry.by_name.contains_key(w))
-                    .is_empty()
+                !crate::ui::autocomplete::emote_words(&text, &|w| registry.contains(w)).is_empty()
             })
         };
     if !has_tokens {

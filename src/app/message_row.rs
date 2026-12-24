@@ -331,17 +331,20 @@ fn push_fragments(
                 source: source_kind,
                 scope,
             } => {
+                // Twitch does not tell the size of an emote: it is known once
+                // the image is there, which may be after the message.
+                let (width, height) = if *width > 0 && *height > 0 {
+                    (*width, *height)
+                } else {
+                    crate::images::cache::image_dims(url).unwrap_or((0, 0))
+                };
                 // Emotes display at their natural pixel height, capped at
                 // 32px (upscaling smaller ones), keeping their aspect ratio.
-                let h = if *height > 0 {
-                    (*height as f32).min(32.0)
+                let (w, h) = if width > 0 && height > 0 {
+                    let h = (height as f32).min(32.0);
+                    (h * width as f32 / height as f32, h)
                 } else {
-                    32.0
-                };
-                let w = if *height > 0 && *width > 0 {
-                    h * (*width as f32) / (*height as f32)
-                } else {
-                    h
+                    (32.0, 32.0)
                 };
                 // Without an image URL, or when its image is not available
                 // locally yet / never downloaded (e.g. the emote set could not
@@ -371,7 +374,7 @@ fn push_fragments(
                                 scope.clone(),
                                 url,
                             )
-                            .with_aspect(*width, *height),
+                            .with_aspect(width, height),
                         ),
                     })
                 } else {

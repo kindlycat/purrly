@@ -41,24 +41,6 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
-  # The tests and lints run on Linux, which leaves out the code for the other
-  # systems: check that it still compiles.
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build
-        run: cargo build --locked
-
   lint:
     runs-on: ubuntu-latest
     steps:

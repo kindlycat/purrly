@@ -103,56 +103,6 @@ pub fn source_from_url(url: &str) -> EmoteSource {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{EmoteSource, source_from_url};
-    use crate::twitch::TwitchEmoteScope;
-
-    #[test]
-    fn twitch_label_names_its_emote_set() {
-        assert_eq!(
-            EmoteSource::Twitch.label_with_scope(Some(&TwitchEmoteScope::Global)),
-            "Twitch Global"
-        );
-        assert_eq!(
-            EmoteSource::Twitch.label_with_scope(Some(&TwitchEmoteScope::Channel("xqc".into()))),
-            "Twitch xqc"
-        );
-        // Unknown set (or non-Twitch source): the plain source name.
-        assert_eq!(EmoteSource::Twitch.label_with_scope(None), "Twitch");
-        assert_eq!(
-            EmoteSource::Twitch.label_with_scope(Some(&TwitchEmoteScope::Channel(String::new()))),
-            "Twitch"
-        );
-        assert_eq!(
-            EmoteSource::SevenTv.label_with_scope(Some(&TwitchEmoteScope::Global)),
-            "7TV"
-        );
-        assert_eq!(EmoteSource::Bttv.label_with_scope(None), "BetterTTV");
-        assert_eq!(EmoteSource::Ffz.label_with_scope(None), "FrankerFaceZ");
-    }
-
-    #[test]
-    fn guesses_source_from_image_host() {
-        assert_eq!(
-            source_from_url("https://cdn.7tv.app/emote/1/2x.webp"),
-            EmoteSource::SevenTv
-        );
-        assert_eq!(
-            source_from_url("https://cdn.betterttv.net/emote/1/2x.webp"),
-            EmoteSource::Bttv
-        );
-        assert_eq!(
-            source_from_url("https://cdn.frankerfacez.com/emote/1/2"),
-            EmoteSource::Ffz
-        );
-        assert_eq!(
-            source_from_url("https://static-cdn.jtvnw.net/emoticons/v2/1/default/dark/2.0"),
-            EmoteSource::Twitch
-        );
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct CacheFile {
     fetched_at: u64,
@@ -396,4 +346,54 @@ pub async fn get_json<T: serde::de::DeserializeOwned>(
         ));
     }
     serde_json::from_slice(&bytes).with_context(|| format!("bad json from {url}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EmoteSource, source_from_url};
+    use crate::twitch::TwitchEmoteScope;
+
+    #[test]
+    fn twitch_label_names_its_emote_set() {
+        assert_eq!(
+            EmoteSource::Twitch.label_with_scope(Some(&TwitchEmoteScope::Global)),
+            "Twitch Global"
+        );
+        assert_eq!(
+            EmoteSource::Twitch.label_with_scope(Some(&TwitchEmoteScope::Channel("xqc".into()))),
+            "Twitch xqc"
+        );
+        // Unknown set (or non-Twitch source): the plain source name.
+        assert_eq!(EmoteSource::Twitch.label_with_scope(None), "Twitch");
+        assert_eq!(
+            EmoteSource::Twitch.label_with_scope(Some(&TwitchEmoteScope::Channel(String::new()))),
+            "Twitch"
+        );
+        assert_eq!(
+            EmoteSource::SevenTv.label_with_scope(Some(&TwitchEmoteScope::Global)),
+            "7TV"
+        );
+        assert_eq!(EmoteSource::Bttv.label_with_scope(None), "BetterTTV");
+        assert_eq!(EmoteSource::Ffz.label_with_scope(None), "FrankerFaceZ");
+    }
+
+    #[test]
+    fn guesses_source_from_image_host() {
+        assert_eq!(
+            source_from_url("https://cdn.7tv.app/emote/1/2x.webp"),
+            EmoteSource::SevenTv
+        );
+        assert_eq!(
+            source_from_url("https://cdn.betterttv.net/emote/1/2x.webp"),
+            EmoteSource::Bttv
+        );
+        assert_eq!(
+            source_from_url("https://cdn.frankerfacez.com/emote/1/2"),
+            EmoteSource::Ffz
+        );
+        assert_eq!(
+            source_from_url("https://static-cdn.jtvnw.net/emoticons/v2/1/default/dark/2.0"),
+            EmoteSource::Twitch
+        );
+    }
 }

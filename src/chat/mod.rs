@@ -161,6 +161,9 @@ pub struct ChatTab {
     /// Our channel role became known (USERSTATE badges or an own message).
     role_known: bool,
     irc: Option<IrcClient>,
+    /// Task loading the channel's id, emotes and badges, retried until it
+    /// succeeds; replacing or dropping it cancels the previous one.
+    load_task: Option<Task<()>>,
     /// Task forwarding live 7TV emote-set updates into the tab.
     seventv_task: Option<gpui_kit::Task<()>>,
     /// Task applying background emote/badge cache refreshes to the tab.
@@ -237,6 +240,7 @@ impl ChatTab {
             last_sent_message: None,
             role_known: false,
             irc: None,
+            load_task: None,
             seventv_task: None,
             refresh_task: None,
             recent_task: None,
@@ -1129,6 +1133,7 @@ impl ChatTab {
         self.recent_task = None;
         self.recent_catch_up = false;
         self.recent = RecentFetch::Idle;
+        self.load_task = None;
         self.seventv_task = None;
         self.irc = None;
     }

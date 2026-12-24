@@ -207,6 +207,12 @@ pub enum TokenError {
     Failed(String),
 }
 
+impl crate::net::retry::Retryable for TokenError {
+    fn may_pass(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+}
+
 impl std::fmt::Display for TokenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (Self::Rejected(message) | Self::Failed(message)) = self;
@@ -263,7 +269,13 @@ pub fn force_fresh(client_id: &str, tokens: Tokens) -> Option<Tokens> {
     if !tokens.expired() {
         return Some(tokens);
     }
-    refresh_saved_unless(client_id, |saved| !saved.expired()).ok()
+    refresh_expired(client_id).ok()
+}
+
+/// The saved tokens, refreshed first when they are expired. Blocks on the
+/// network: call it on a background thread.
+pub fn refresh_expired(client_id: &str) -> Result<Tokens, TokenError> {
+    refresh_saved_unless(client_id, |saved| !saved.expired())
 }
 
 /// Replaces tokens Twitch refused to accept, whatever their expiry says.

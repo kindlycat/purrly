@@ -1,0 +1,135 @@
+//! Repeating requests that are otherwise made only once, so that what they
+//! load is not missing for good after a start without a network.
+
+use std::future::Future;
+use std::time::Duration;
+
+use gpui_kit::http_client::http::StatusCode;
+
+const MAX_DELAY_SECS: u64 = 60;
+
+/// A response with an error status.
+#[derive(Debug)]
+pub struct StatusError {
+    pub status: StatusCode,
+    pub body: String,
+}
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for StatusError {}
+
+pub trait Retryable {
+    /// Whether the same request may succeed later.
+    fn may_pass(&self) -> bool;
+}
+
+impl Retryable for anyhow::Error {
+    /// Everything but a request the server refused: a network error, a server
+    /// error or a rate limit.
+    fn may_pass(&self) -> bool {
+        self.downcast_ref::<StatusError>().is_none_or(|e| {
+            !e.status.is_client_error()
+                || matches!(
+                    e.status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                )
+        })
+    }
+}
+
+/// Runs `attempt` until it succeeds, waiting longer after each failure (up to
+/// a minute). `None` when it failed for good, or when `wanted` says after a
+/// wait that the result is no longer needed.
+pub async fn retry<T, E, Fut>(
+    attempt: impl FnMut() -> Fut,
+    wanted: impl FnMut() -> bool,
+) -> Option<T>
+where
+    E: Retryable,
+    Fut: Future<Output = Result<T, E>>,
+{
+    retry_after(attempt, wanted, delay).await
+}
+
+/// The wait after `failures` failures in a row: 1s, 2s, 4s, ... 60s.
+fn delay(failures: u32) -> Duration {
+    Duration::from_secs((1 << (failures - 1).min(6)).min(MAX_DELAY_SECS))
+}
+
+/// [`retry`] with explicit waits (used by tests).
+async fn retry_after<T, E, Fut>(
+    mut attempt: impl FnMut() -> Fut,
+    mut wanted: impl FnMut() -> bool,
+    delay: impl Fn(u32) -> Duration,
+) -> Option<T>
+where
+    E: Retryable,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let mut failures = 0;
+    loop {
+        match attempt().await {
+            Ok(value) => return Some(value),
+            Err(err) if !err.may_pass() => return None,
+            Err(_) => {}
+        }
+        failures += 1;
+        smol::Timer::after(delay(failures)).await;
+        if !wanted() {
+            return None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(code: u16) -> anyhow::Error {
+        StatusError {
+            status: StatusCode::from_u16(code).unwrap(),
+            body: String::new(),
+        }
+        .into()
+    }
+
+    /// Runs attempts failing with `errors` in turn, then succeeding. Returns
+    /// the result and the number of attempts.
+    fn run(errors: Vec<anyhow::Error>, wanted: bool) -> (Option<()>, usize) {
+        let mut errors = errors.into_iter();
+        let mut attempts = 0;
+        let result = smol::block_on(retry_after(
+            || {
+                attempts += 1;
+                std::future::ready(errors.next().map_or(Ok(()), Err))
+            },
+            || wanted,
+            |_| Duration::ZERO,
+        ));
+        (result, attempts)
+    }
+
+    #[test]
+    fn retries_until_success_refusal_or_unwanted() {
+        let offline = || anyhow::anyhow!("no route to host");
+        assert_eq!(run(vec![], true), (Some(()), 1));
+        assert_eq!(
+            run(vec![offline(), status(503), status(429)], true),
+            (Some(()), 4)
+        );
+        assert_eq!(run(vec![offline(), status(401)], true), (None, 2));
+        assert_eq!(run(vec![offline()], false), (None, 1));
+    }
+
+    #[test]
+    fn waits_grow_to_a_minute() {
+        let secs: Vec<u64> = (1..=8).map(|n| delay(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(delay(u32::MAX).as_secs(), 60);
+    }
+}

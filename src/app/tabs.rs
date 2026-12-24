@@ -36,6 +36,7 @@ impl App {
 
     /// Reconnects every tab with the current credentials.
     pub(super) fn reconnect_tabs(&mut self, cx: &mut Context<Self>) {
+        self.auth.refresh_task = None;
         // Refresh before reconnecting so an expired access token does not
         // make every IRC session fail with `Login authentication failed`.
         let Some(expired) = self.expired_tokens() else {
@@ -49,6 +50,9 @@ impl App {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
                         this.adopt_tokens(fresh.as_ref());
+                        if fresh.is_none() {
+                            this.refresh_when_possible(cx);
+                        }
                         this.restart_tabs(fresh, cx);
                     });
                 }
@@ -279,6 +283,7 @@ impl App {
                             // Expired and unrefreshable: prompt to sign in
                             // again rather than silently failing in chat.
                             this.auth.notice = Some(AuthNotice::SessionExpired);
+                            this.refresh_when_possible(cx);
                         }
                         for tab in &tabs {
                             chat::start(

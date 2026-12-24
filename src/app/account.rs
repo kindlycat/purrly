@@ -13,6 +13,7 @@ use super::App;
 use super::follows::FollowsState;
 use super::status_bar::AuthNotice;
 use crate::config::Config;
+use crate::net::retry::retry;
 use crate::twitch::oauth::{self, PendingAuth};
 
 /// Signing in, token refreshes and the account's emotes.
@@ -31,6 +32,12 @@ pub(super) struct AuthState {
     /// Waits for an expired token's refresh before reconnecting the tabs;
     /// replaced (cancelled) by a later reconnect.
     pub(super) reconnect_task: Option<Task<()>>,
+    /// Refreshes an expired token once the network is back; cancelled by a
+    /// later reconnect.
+    pub(super) refresh_task: Option<Task<()>>,
+    /// Looks up the account's missing login; cancelled when the account
+    /// changes.
+    login_task: Option<Task<()>>,
     /// Whether a token that chat rejected is being replaced.
     pub(super) replacing_tokens: bool,
 }
@@ -61,8 +68,8 @@ impl App {
             && self.config.tokens.is_some()
         {
             let helix = self.helix_authed().unwrap();
-            cx.spawn(async move |weak, cx| {
-                let user = helix.current_user().await.ok().flatten();
+            self.auth.login_task = Some(cx.spawn(async move |weak, cx| {
+                let user = retry(|| helix.current_user(), || true).await.flatten();
                 cx.update(|cx| {
                     if let Some(view) = weak.upgrade() {
                         view.update(cx, |this, cx| {
@@ -79,8 +86,7 @@ impl App {
                         });
                     }
                 });
-            })
-            .detach();
+            }));
         }
     }
 
@@ -113,15 +119,20 @@ impl App {
             return;
         };
         cx.spawn(async move |weak, cx| {
-            let data = async {
-                let me = helix
-                    .current_user()
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
-                crate::chat::AccountEmotes::load(&helix, &me.id).await
-            }
+            let me = retry(
+                || helix.current_user(),
+                || {
+                    cx.update(|cx| {
+                        weak.upgrade()
+                            .is_some_and(|app| app.read(cx).auth.account_emotes_gen == generation)
+                    })
+                },
+            )
             .await;
-            let Ok(emotes) = data else {
+            let Some(me) = me.flatten() else {
+                return;
+            };
+            let Ok(emotes) = crate::chat::AccountEmotes::load(&helix, &me.id).await else {
                 return;
             };
             cx.update(|cx| {
@@ -180,6 +191,29 @@ impl App {
                 Some(fresh.access_token.as_str()),
             );
         }
+    }
+
+    /// Keeps trying to refresh an expired token that could not be refreshed,
+    /// e.g. for lack of a network, then reconnects the tabs with the new one.
+    /// Gives up when Twitch refuses.
+    pub(super) fn refresh_when_possible(&mut self, cx: &mut Context<Self>) {
+        self.auth.refresh_task = Some(cx.spawn(async move |weak, cx| {
+            let refresh = || smol::unblock(|| oauth::refresh_expired(oauth::CLIENT_ID));
+            let Some(fresh) = retry(refresh, || true).await else {
+                return;
+            };
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.adopt_tokens(Some(&fresh));
+                        if matches!(this.auth.notice, Some(AuthNotice::SessionExpired)) {
+                            this.auth.notice = None;
+                        }
+                        this.reconnect_tabs(cx);
+                    });
+                }
+            });
+        }));
     }
 
     /// Chat rejected the token: it is expired, revoked, or its scopes changed,
@@ -257,6 +291,7 @@ impl App {
     /// tabs without credentials (read-only).
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.config.tokens = None;
+        self.auth.login_task = None;
         crate::images::preview::set_helix_auth(oauth::CLIENT_ID, None);
         self.config.login = None;
         self.config.display_name = None;
@@ -317,6 +352,7 @@ impl App {
                                     Some(tokens.access_token.as_str()),
                                 );
                                 this.config.tokens = Some(tokens);
+                                this.auth.login_task = None;
                                 if let Some(user) = user {
                                     this.config.login = Some(user.login);
                                     this.config.display_name = Some(user.display_name);

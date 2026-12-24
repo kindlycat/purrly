@@ -11,6 +11,7 @@ use super::emote_sets::{
 };
 use super::line::or_now;
 use super::{ChatTab, ChatTabEvent, ConnectionState};
+use crate::net::retry::retry;
 use crate::twitch::irc::{IrcClient, IrcEvent};
 use crate::twitch::oauth::Tokens;
 use crate::twitch::{BadgeSet, EmoteRegistry, Helix};
@@ -150,19 +151,16 @@ impl ChatTab {
         cx: &mut Context<Self>,
     ) {
         let channel = self.login.clone();
-        cx.spawn(async move |weak, cx| {
-            let Ok(user) = helix.user_by_login(&channel).await else {
-                return;
-            };
-            let Some(user) = user else { return };
+        self.load_task = Some(cx.spawn(async move |weak, cx| {
+            let user = retry(|| helix.user_by_login(&channel), || true).await;
+            let Some(user) = user.flatten() else { return };
             let data = ChannelData::fetch(&helix, &http, user.id).await;
             cx.update(|cx| {
                 if let Some(tab) = weak.upgrade() {
                     tab.update(cx, |tab, cx| tab.install_channel(data, &account_emotes, cx));
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Installs freshly loaded emotes and badges, and starts following the

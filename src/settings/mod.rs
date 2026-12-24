@@ -12,7 +12,7 @@ mod search;
 mod shortcuts;
 mod theme;
 
-pub use shortcuts::{APP_KEY_CONTEXT, VIEWER_KEY_CONTEXT, bind_shortcuts};
+pub use shortcuts::{APP_KEY_CONTEXT, VIEWER_KEY_CONTEXT, init_shortcuts};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName;
@@ -31,7 +31,7 @@ use crate::config::{self, Settings};
 use crate::platform::window::{HEADER_HEIGHT, WindowCaptionButtons, traffic_light_position};
 use layout::Card;
 use search::Query;
-use shortcuts::Shortcut;
+use shortcuts::{Shortcut, bind_shortcuts};
 use theme::theme_slot_color;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

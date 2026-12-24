@@ -89,7 +89,7 @@ fn main() {
             // Configurable shortcuts (reply, mentions, open stream, resync,
             // pin, tab switching) are bound from the loaded settings and
             // rebound live — must run after `Config::load` fills them in.
-            settings::bind_shortcuts(cx);
+            settings::init_shortcuts(cx);
             proxy::apply(&config_before_theme.settings);
             // Load the emoji catalogue (disk cache now, refreshed from the
             // network in the background).

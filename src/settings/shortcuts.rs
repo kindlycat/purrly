@@ -255,6 +255,62 @@ pub const APP_KEY_CONTEXT: &str = "PurrlyApp";
 /// settings works there; the others are about the chat.
 pub const VIEWER_KEY_CONTEXT: &str = "PurrlyViewer";
 
+/// The symbols on the keys of a US keyboard, without and with Shift.
+const US_SYMBOLS: &str = "`-=[]\\;',./0123456789~_+{}|:\"<>?)!@#$%^&*(";
+
+/// What the current layout types with the key that has `symbol` on a US
+/// keyboard.
+fn typed_by_us_key(cx: &App, symbol: char) -> String {
+    let keystroke = Keystroke {
+        key: symbol.to_string(),
+        ..Default::default()
+    };
+    cx.keyboard_mapper()
+        .map_key_equivalent(keystroke, true)
+        .inner()
+        .key
+        .clone()
+}
+
+/// Whether a layout has letters of another alphabet on the symbol
+/// keys, like the Russian one with `х` on `[`. Latin layouts can have letters
+/// there too (`ü`), but their users expect the symbols where they are printed.
+/// `typed` is [`typed_by_us_key`] for the layout.
+fn is_non_latin_layout(typed: impl Fn(char) -> String) -> bool {
+    "`[];',.".chars().any(|symbol| {
+        typed(symbol)
+            .chars()
+            .any(|c| c.is_alphabetic() && c > '\u{24f}')
+    })
+}
+
+/// Whether to match shortcuts by the position of their keys on a US keyboard.
+/// Only Windows needs it: there GPUI reports Latin letters in any layout, but
+/// symbol keys as the current layout types them (`ctrl-[` as `ctrl-х`). On
+/// macOS and Linux it falls back to the Latin keys itself.
+fn binds_by_position(cx: &App) -> bool {
+    cfg!(target_os = "windows") && is_non_latin_layout(|symbol| typed_by_us_key(cx, symbol))
+}
+
+/// The US symbol on the key that types `key` in a layout, to record a shortcut
+/// that works in every layout. `typed` is [`typed_by_us_key`] for the layout.
+fn us_symbol(typed: impl Fn(char) -> String, key: &str) -> Option<String> {
+    US_SYMBOLS
+        .chars()
+        .find(|symbol| typed(*symbol) == key)
+        .map(String::from)
+}
+
+/// Binds the configurable shortcuts and keeps them working when the keyboard
+/// layout changes.
+pub fn init_shortcuts(cx: &mut App) {
+    bind_shortcuts(cx);
+    if cfg!(target_os = "windows") {
+        // The bindings hold the keys of the layout they were made in.
+        cx.on_keyboard_layout_change(bind_shortcuts).detach();
+    }
+}
+
 /// (Re)binds the configurable shortcuts from the current settings, replacing
 /// any previous shortcut bindings.
 pub fn bind_shortcuts(cx: &mut App) {
@@ -303,6 +359,7 @@ pub fn bind_shortcuts(cx: &mut App) {
 
 fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
+    let by_position = binds_by_position(cx);
     let mut push_in = |contexts: &[&str], keys: &str, action: Box<dyn Action>| {
         let keys = keys.trim();
         if keys.is_empty() {
@@ -313,7 +370,7 @@ fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
                 .ok()
                 .map(std::rc::Rc::new);
             if let Ok(binding) =
-                KeyBinding::load(keys, action.boxed_clone(), context, false, None, cx)
+                KeyBinding::load(keys, action.boxed_clone(), context, by_position, None, cx)
             {
                 bindings.push(binding);
             }
@@ -393,6 +450,7 @@ fn key_contexts(keys: &str) -> &'static [&'static str] {
 /// `ctrl-]` for outdent and indent on Windows/Linux.
 fn preset_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
+    let by_position = binds_by_position(cx);
     for context in INPUT_KEY_CONTEXTS {
         let context = gpui_kit::KeyBindingContextPredicate::parse(context)
             .ok()
@@ -411,7 +469,7 @@ fn preset_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
             let keys = keys.trim();
             if !keys.is_empty()
                 && let Ok(binding) =
-                    KeyBinding::load(keys, action, context.clone(), false, None, cx)
+                    KeyBinding::load(keys, action, context.clone(), by_position, None, cx)
             {
                 bindings.push(binding);
             }
@@ -660,7 +718,12 @@ impl SettingsWindow {
         let Some(shortcut) = self.capturing else {
             return false;
         };
-        let key = event.keystroke.key.to_ascii_lowercase();
+        let mut key = event.keystroke.key.to_ascii_lowercase();
+        if binds_by_position(cx)
+            && let Some(symbol) = us_symbol(|symbol| typed_by_us_key(cx, symbol), &key)
+        {
+            key = symbol;
+        }
         // Escape cancels, plain modifiers are ignored (wait for the key).
         if key == "escape" {
             self.capturing = None;
@@ -763,13 +826,82 @@ mod tests {
     // Not `super::*`: gpui's glob brings its own `#[test]` along.
     use super::{
         APP_KEY_CONTEXT, INPUT_KEY_CONTEXTS, NAVIGATION_KEYS, Settings, Shortcut, assign,
-        conflict_question, key_contexts, shortcut_conflicts,
+        conflict_question, is_non_latin_layout, key_contexts, shortcut_conflicts, us_symbol,
     };
     use gpui_kit::{
         KeyBinding, KeyBindingContextPredicate, KeyContext, Keymap, Keystroke, actions,
     };
 
     actions!(preset_test, [Preset, Indent]);
+
+    /// What the Russian Windows layout types with a US keyboard's symbol keys.
+    fn russian(symbol: char) -> String {
+        match symbol {
+            '`' => 'ё',
+            '[' => 'х',
+            ']' => 'ъ',
+            '{' => 'Х',
+            '}' => 'Ъ',
+            ';' => 'ж',
+            ':' => 'Ж',
+            '\'' => 'э',
+            '"' => 'Э',
+            ',' => 'б',
+            '<' => 'Б',
+            '.' => 'ю',
+            '>' => 'Ю',
+            '/' => '.',
+            '?' => ',',
+            '~' => 'Ё',
+            '|' => '/',
+            '@' => '"',
+            '#' => '№',
+            '$' => ';',
+            '^' => ':',
+            '&' => '?',
+            other => other,
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn symbol_keys_are_found_by_position_in_non_latin_layouts() {
+        let german = |symbol| {
+            match symbol {
+                ';' => 'ü',
+                '\'' => 'ä',
+                '`' => 'ö',
+                '[' => 'ß',
+                other => other,
+            }
+            .to_string()
+        };
+        assert!(is_non_latin_layout(russian));
+        assert!(!is_non_latin_layout(german));
+        assert!(!is_non_latin_layout(String::from));
+    }
+
+    #[test]
+    fn recorded_symbol_keys_do_not_depend_on_the_layout() {
+        for (typed, us) in [
+            ("х", "["),
+            ("ъ", "]"),
+            ("Х", "{"),
+            ("б", ","),
+            // These symbols are on other keys than in the US layout.
+            (".", "/"),
+            (",", "?"),
+            ("\"", "@"),
+            ("1", "1"),
+            ("-", "-"),
+        ] {
+            assert_eq!(us_symbol(russian, typed).as_deref(), Some(us), "{typed}");
+        }
+        // Letters and named keys are the same in every layout.
+        for key in ["r", "f5", "home"] {
+            assert_eq!(us_symbol(russian, key), None);
+        }
+    }
 
     #[test]
     fn finds_the_shortcuts_that_use_the_same_keys() {

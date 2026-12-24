@@ -125,7 +125,7 @@ impl TabInfo {
         Self {
             login: t.login.clone(),
             mentioned: t.unread_mentions && !active,
-            live: t.live,
+            live: t.is_live(),
             drag: DraggedTab {
                 id: tab.entity_id(),
                 label: t.login.clone().into(),
@@ -457,7 +457,7 @@ impl App {
         let lights = !left && cfg!(target_os = "macos");
         let channel = self.tabs.get(self.active).map(|tab| {
             let tab = tab.read(cx);
-            (tab.login.clone(), tab.live)
+            (tab.login.clone(), tab.is_live())
         });
         self.titlebar.height.set(HEADER_HEIGHT);
         h_flex()
@@ -726,7 +726,7 @@ fn tab_name(login: String, mentioned: bool, colors: ThemeColor) -> Div {
 }
 
 /// The dot next to the name of a channel that is live.
-fn live_dot(colors: ThemeColor) -> Div {
+pub(super) fn live_dot(colors: ThemeColor) -> Div {
     div()
         .size(px(7.0))
         .flex_shrink_0()

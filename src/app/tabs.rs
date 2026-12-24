@@ -104,6 +104,7 @@ impl App {
         });
         let login = tab.read(cx).login.clone();
         self.config.last_channel = Some(login.clone());
+        self.close_live_notice(&login, cx);
         config::remember_last_channel(Some(login));
         self.changed(cx);
     }
@@ -122,6 +123,7 @@ impl App {
         tab.update(cx, |tab, _| tab.close());
         let login = tab.read(cx).login.clone();
         self.config.channels.retain(|c| c != &login);
+        self.close_live_notice(&login, cx);
         if self.tabs.is_empty() {
             self.active = 0;
             self.config.last_channel = None;

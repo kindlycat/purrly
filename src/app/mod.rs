@@ -13,12 +13,14 @@ mod emote_picker;
 mod follows;
 mod input_tokens;
 mod live_events;
+mod live_notice;
 mod message_row;
 mod moderation;
 mod pasta_popup;
 pub mod presets;
 mod side_panel;
 mod status_bar;
+mod system_notice;
 mod tab_bar;
 mod tabs;
 mod thread;
@@ -49,9 +51,13 @@ use composer_view::render_autocomplete_popup;
 use emote_picker::{EmotePicker, render_emote_panel_overlay};
 use follows::FollowsState;
 use live_events::LiveEvents;
+use live_notice::LiveNotice;
 use moderation::{ModPopup, render_mod_overlay};
 use pasta_popup::{PastaPopup, PastaView, render_pasta_overlay};
-use tab_bar::TitlebarState;
+pub use system_notice::{
+    refused as system_notifications_refused, supported as system_notifications_supported,
+};
+use tab_bar::{TitlebarState, popup_right};
 use thread::{THREAD_ROW_OFFSET, ThreadPopup, ThreadView, render_thread_overlay};
 use update_notice::UpdateNotice;
 
@@ -94,6 +100,10 @@ pub struct App {
     live_events: LiveEvents,
     /// The notice about a new version, while it is shown.
     update_notice: Option<UpdateNotice>,
+    /// The release the last system notification was about.
+    announced_update: Option<crate::updater::Release>,
+    /// The channels in the notice about streams that started.
+    live_notices: Vec<LiveNotice>,
     /// Signing in, token refreshes and the account's emotes.
     auth: AuthState,
     /// The cached view holding the whole window content (title bar, chat list,
@@ -189,6 +199,7 @@ impl App {
         .detach();
 
         Self::watch_window(window, cx);
+        Self::watch_system_notifications(cx);
 
         let nick_list = Self::build_nick_list(&message_input, window, cx);
         cx.subscribe_in(&message_input, window, Self::on_message_event)
@@ -261,6 +272,8 @@ impl App {
             uploads: Uploads::default(),
             live_events: LiveEvents::default(),
             update_notice: None,
+            announced_update: None,
+            live_notices: Vec::new(),
             auth: AuthState::default(),
             body: None,
             emote_overlay: None,
@@ -552,15 +565,15 @@ impl App {
             && self.nick_list.read(cx).delegate().visible_count(cx) > 0
     }
 
-    /// The popups drawn over the chat body and the emote overlay: the update
-    /// notice, the followed channels, the autocomplete list, the reply thread, the mentions archive, the
-    /// copypasta search and the moderation popup.
+    /// The popups drawn over the chat body and the emote overlay: the notices,
+    /// the followed channels, the autocomplete list, the reply thread, the
+    /// mentions archive, the copypasta search and the moderation popup.
     fn render_popups(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = cx.theme().colors;
         let styles = ChatRowStyles::new(colors);
         let mut popups: Vec<AnyElement> = Vec::new();
-        // These need no open tab. The side panels open over the notice.
-        popups.extend(self.render_update_notice(cx));
+        // These need no open tab. The side panels open over the notices.
+        popups.extend(self.render_notices(cx));
         popups.extend(self.render_follows_overlay(cx));
         let Some(tab_entity) = self.tabs.get(self.active).cloned() else {
             return popups;
@@ -645,6 +658,28 @@ impl App {
             popups.push(popup);
         }
         popups
+    }
+
+    /// The notices about an update and started streams, one below the other
+    /// where the side panels open.
+    fn render_notices(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let update = self.render_update_notice(cx);
+        let live = self.render_live_notice(cx);
+        if update.is_none() && live.is_none() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .absolute()
+                .top(px(main_header_height()))
+                .right(popup_right())
+                .w(px(376.0))
+                .max_h(relative(0.7))
+                .gap(px(8.0))
+                .children(update)
+                .children(live)
+                .into_any_element(),
+        )
     }
 
     /// Esc: closes the topmost overlay, or cancels an active reply.

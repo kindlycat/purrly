@@ -37,6 +37,7 @@ fn main() {
         loop {
             images::cache::prune_previews();
             images::cache::prune_images();
+            images::avatar::prune();
             std::thread::sleep(std::time::Duration::from_secs(60 * 60));
         }
     });
@@ -48,6 +49,9 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx| {
             gpui_kit::init(cx);
+            // Windows and Linux show it with the system notifications. The
+            // identifier is the one in Packager.toml.
+            cx.set_app_identity("com.purrly.app", "Purrly");
             set_dock_icon();
             // Connections are checked and retried right after the computer
             // wakes or the network comes back.

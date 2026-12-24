@@ -5,11 +5,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::App;
 use super::contrast::readable_on;
-use super::tab_bar::popup_right;
+use super::{App, system_notice};
 use crate::config;
-use crate::platform::window::main_header_height;
 use crate::ui::style::{self, pill_button};
 use crate::updater::{Release, UpdateState};
 
@@ -43,7 +41,7 @@ impl UpdateNotice {
 impl App {
     /// Checks GitHub Releases once at startup and then every hour; when a
     /// newer build exists that the user has not ignored, shows a notice in
-    /// the top right corner. "Skip this version" on it is remembered; the
+    /// the top right corner, or a system notification. "Skip this version" on it is remembered; the
     /// About page still offers the update then.
     pub(super) fn check_updates_periodically(&mut self, cx: &mut Context<Self>) {
         if !cfg!(any(target_os = "macos", target_os = "windows")) {
@@ -52,7 +50,8 @@ impl App {
         cx.spawn(async move |weak, cx| {
             loop {
                 let last = config::Config::read_file().last_update_check;
-                let due = crate::updater::check_due(crate::time::now_secs(), last);
+                let due = config::settings().notify_updates
+                    && crate::updater::check_due(crate::time::now_secs(), last);
                 let result = if due {
                     let include_beta = config::settings().beta_updates;
                     let ignored = config::Config::read_file().ignored_update;
@@ -90,15 +89,48 @@ impl App {
     }
 
     fn offer_update(&mut self, release: Release, cx: &mut Context<Self>) {
-        if self
+        let installing = self
             .update_notice
             .as_ref()
-            .is_some_and(UpdateNotice::installing)
-        {
+            .is_some_and(UpdateNotice::installing);
+        if installing || !config::settings().notify_updates {
             return;
         }
-        self.update_notice = Some(UpdateNotice::new(release));
-        self.changed(cx);
+        cx.spawn(async move |weak, cx| {
+            let system = system_notice::usable().await;
+            let _ = weak.update(cx, |this, cx| {
+                if !system {
+                    this.show_update_notice(release, cx);
+                    return;
+                }
+                // Said once, not after every check.
+                let announced = this.announced_update.as_ref();
+                if announced.is_none_or(|r| r.version != release.version) {
+                    system_notice::show_update(&release, cx);
+                    this.announced_update = Some(release);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show_update_notice(&mut self, release: Release, cx: &mut Context<Self>) {
+        let installing = |notice: &UpdateNotice| notice.installing();
+        if !self.update_notice.as_ref().is_some_and(installing) {
+            self.update_notice = Some(UpdateNotice::new(release));
+            self.changed(cx);
+        }
+    }
+
+    /// Shows the notice for the update that a system notification was about,
+    /// after a click on that.
+    pub(super) fn show_announced_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_notice.is_none()
+            && let Some(release) = self.announced_update.clone()
+        {
+            self.update_notice = Some(UpdateNotice::new(release));
+            self.changed(cx);
+        }
     }
 
     fn close_update_notice(&mut self, cx: &mut Context<Self>) {
@@ -135,7 +167,7 @@ impl App {
         .detach();
     }
 
-    /// The notice, where the side panels open.
+    /// The notice; `render_notices` places it.
     pub(super) fn render_update_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let notice = self.update_notice.as_ref()?;
         let colors = cx.theme().colors;
@@ -221,10 +253,7 @@ impl App {
             (!buttons.is_empty()).then(|| h_flex().mt(px(10.0)).gap(px(6.0)).children(buttons));
         Some(
             style::popup(&colors)
-                .absolute()
-                .top(px(main_header_height()))
-                .right(popup_right())
-                .w(px(376.0))
+                .flex_none()
                 .child(
                     h_flex()
                         .items_start()

@@ -168,6 +168,15 @@ pub struct Settings {
     /// Include prerelease builds when checking for updates.
     #[serde(default = "default_true")]
     pub beta_updates: bool,
+    /// Show notifications through the system instead of in the chat window.
+    #[serde(default)]
+    pub system_notifications: bool,
+    /// Notify when a stream starts in an open channel.
+    #[serde(default = "default_true")]
+    pub notify_live: bool,
+    /// Look for updates and notify when there is one.
+    #[serde(default = "default_true")]
+    pub notify_updates: bool,
     /// Which emoji image set is used: "native", "twitter", "google",
     /// "openmoji" or "blob".
     #[serde(default = "default_emoji_style")]
@@ -440,6 +449,9 @@ impl Default for Settings {
             proxy_enabled: false,
             proxy_url: default_proxy_url(),
             beta_updates: true,
+            system_notifications: false,
+            notify_live: true,
+            notify_updates: true,
             emoji_style: default_emoji_style(),
             emoji_tone: 0,
             animate_emotes: true,
@@ -554,7 +566,7 @@ impl Settings {
     }
 
     /// These settings with the app-wide fields, which presets do not switch
-    /// (shortcuts, proxy, update channel), taken from `current`.
+    /// (shortcuts, proxy, update channel, notifications), taken from `current`.
     fn with_globals_from(mut self, current: &Settings) -> Self {
         self.shortcut_reply = current.shortcut_reply.clone();
         self.shortcut_mentions = current.shortcut_mentions.clone();
@@ -569,6 +581,9 @@ impl Settings {
         self.proxy_enabled = current.proxy_enabled;
         self.proxy_url = current.proxy_url.clone();
         self.beta_updates = current.beta_updates;
+        self.system_notifications = current.system_notifications;
+        self.notify_live = current.notify_live;
+        self.notify_updates = current.notify_updates;
         self
     }
 }
@@ -1364,10 +1379,12 @@ mod tests {
         config.settings.shortcut_next_preset = "f6".into();
         config.settings.proxy_enabled = true;
         config.settings.beta_updates = false;
+        config.settings.notify_live = false;
         config.switch_preset(0);
         assert_eq!(config.settings.shortcut_next_preset, "f6");
         assert!(config.settings.proxy_enabled);
         assert!(!config.settings.beta_updates);
+        assert!(!config.settings.notify_live);
     }
 
     #[test]

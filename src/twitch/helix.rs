@@ -132,6 +132,9 @@ pub struct User {
     pub id: String,
     pub login: String,
     pub display_name: String,
+    /// The address of the avatar.
+    #[serde(default)]
+    pub profile_image_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +152,17 @@ struct PagedData<T> {
 #[derive(Debug, Default, Deserialize)]
 struct Pagination {
     cursor: Option<String>,
+}
+
+/// A running stream (Helix `/streams`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LiveStream {
+    pub user_login: String,
+    pub user_name: String,
+    /// Empty when the streamer has not set one.
+    pub game_name: String,
+    pub title: String,
 }
 
 /// A followed channel, live or offline (Helix `/streams/followed`).
@@ -445,13 +459,9 @@ impl Helix {
         .await
     }
 
-    /// The logins of the channels currently streaming (Helix `/streams`,
+    /// The streams of the channels currently streaming (Helix `/streams`,
     /// which returns only live channels).
-    pub async fn live_streams(&self, logins: &[String]) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Stream {
-            user_login: String,
-        }
+    pub async fn live_streams(&self, logins: &[String]) -> Result<Vec<LiveStream>> {
         let mut live = Vec::new();
         for chunk in logins.chunks(100) {
             let q = chunk
@@ -459,9 +469,10 @@ impl Helix {
                 .map(|l| format!("user_login={}", crate::twitch::oauth::urlencode(l)))
                 .collect::<Vec<_>>()
                 .join("&");
-            let url = format!("{API}/streams?{q}");
-            let data: Data<Vec<Stream>> = self.get_json(&url).await?;
-            live.extend(data.data.into_iter().map(|s| s.user_login));
+            // Only 20 streams are returned by default.
+            let url = format!("{API}/streams?first=100&{q}");
+            let data: Data<Vec<LiveStream>> = self.get_json(&url).await?;
+            live.extend(data.data);
         }
         Ok(live)
     }

@@ -1,18 +1,18 @@
-//! The popover listing followed channels that are live.
+//! The panel listing followed channels that are live.
 
-use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::Disableable as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::App;
+use super::contrast::readable_on;
+use super::side_panel::{SidePanel, panel_note, panel_row, render_side_panel};
 use crate::ui::style;
 
-/// How long an opened follows popover reuses its list before refetching.
+/// How long an opened follows panel reuses its list before refetching.
 const FOLLOWS_FRESH: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// The followed live channels popover's list state.
+/// The followed live channels panel's list state.
 #[derive(Default)]
 pub(super) struct FollowsState {
     pub(super) streams: Vec<crate::twitch::FollowedStream>,
@@ -20,84 +20,39 @@ pub(super) struct FollowsState {
     pub(super) loading: bool,
     pub(super) loading_more: bool,
     pub(super) error: Option<String>,
-    /// When the list was last fetched (debounces reopening the popover).
+    /// When the list was last fetched (debounces reopening the panel).
     pub(super) fetched_at: Option<std::time::Instant>,
     /// Bumped on sign-out so in-flight requests are dropped.
     pub(super) generation: u64,
-    pub(super) scroll: Option<gpui_kit::ScrollHandle>,
+    pub(super) scroll: gpui_kit::ScrollHandle,
 }
 
 impl App {
-    /// The followed-live-channels popover (heart icon in the tab bar). Needs a
-    /// signed-in user; the list is only refetched when it is older than
-    /// [`FOLLOWS_FRESH`], not on every open.
-    pub(super) fn render_follows_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_kit::component::popover::Popover;
-        let colors = cx.theme().colors;
-        let logged_in = self.config.tokens.is_some();
+    /// Opens or closes the panel. The list is only refetched when it is older
+    /// than [`FOLLOWS_FRESH`], not on every open.
+    pub(super) fn toggle_follows(&mut self, cx: &mut Context<Self>) {
+        let open = !self.popups.follows_open;
+        self.close_side_panels(cx);
+        if open {
+            self.popups.follows_open = true;
+            self.refresh_follows_if_stale(cx);
+        }
+    }
 
-        let weak_open = cx.weak_entity();
-        let weak_more = cx.weak_entity();
-        let scroll = self
-            .follows
-            .scroll
-            .get_or_insert_with(gpui_kit::ScrollHandle::new)
-            .clone();
-        let has_more = self.follows.cursor.is_some();
-        self.load_more_follows_near_bottom(&scroll, cx);
-
-        let body = self.render_follows_list(&scroll, cx);
-
-        Popover::new("follows-popover")
-            .anchor(Anchor::TopRight)
-            .open(self.popups.follows_open)
-            .on_open_change(move |open: &bool, _, cx| {
-                if let Some(app) = weak_open.upgrade() {
-                    app.update(cx, |this, cx| {
-                        this.popups.follows_open = *open;
-                        if *open {
-                            this.refresh_follows_if_stale(cx);
-                        }
-                        this.changed(cx);
-                    });
-                }
-            })
-            .trigger(
-                style::toolbar_button("follows", gpui_kit::assets::IconName::Heart, cx)
-                    .disabled(!logged_in)
-                    .tooltip(if logged_in {
-                        "Followed channels"
-                    } else {
-                        "Sign in to see followed channels"
-                    }),
-            )
-            .p_0()
-            .rounded(px(12.0))
-            .bg(colors.background)
-            .offset(style::POPOVER_OFFSET)
-            .child(
-                v_flex()
-                    .w(px(440.0))
-                    .max_h(px(460.0))
-                    .child(style::popup_heading("Live channels you follow", None))
-                    .when(logged_in, |el| {
-                        el.child(style::popup_card(&colors).flex_1().min_h_0().child(body))
-                            .when(has_more && !self.follows.loading, |el| {
-                                el.child(h_flex().justify_center().pb(px(10.0)).child(
-                                    style::pill_button("follows-load-more", "Load more").on_click(
-                                        move |_, _, cx| {
-                                            if let Some(app) = weak_more.upgrade() {
-                                                app.update(cx, |this, cx| {
-                                                    this.load_follows_page(cx)
-                                                });
-                                            }
-                                        },
-                                    ),
-                                ))
-                            })
-                    }),
-            )
-            .into_any_element()
+    /// The panel with the followed channels that are live, when open.
+    pub(super) fn render_follows_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.popups.follows_open {
+            return None;
+        }
+        self.load_more_follows_near_bottom(&self.follows.scroll, cx);
+        let rows = self.render_follows_rows(cx);
+        Some(render_side_panel(
+            SidePanel::Follows,
+            "Live channels you follow",
+            &self.follows.scroll,
+            rows,
+            cx,
+        ))
     }
 
     /// Fetches the next page once the list is scrolled close to the bottom
@@ -115,8 +70,9 @@ impl App {
                 let Some(app) = weak_app.upgrade() else {
                     return;
                 };
+                // The offset is negative.
                 let max_y = scroll_obs.max_offset().y;
-                let near_bottom = max_y > px(0.0) && max_y - scroll_obs.offset().y < px(160.0);
+                let near_bottom = max_y > px(0.0) && max_y + scroll_obs.offset().y < px(160.0);
                 if near_bottom {
                     app.update(cx, |this, cx| {
                         if !this.follows.loading_more {
@@ -128,54 +84,41 @@ impl App {
         }
     }
 
-    fn render_follows_list(
-        &self,
-        scroll: &gpui_kit::ScrollHandle,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_follows_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = cx.theme().colors;
-        let mut list = v_flex().id("follows-list").flex_1().min_h_0();
+        let muted = colors.muted_foreground;
         if self.follows.loading && self.follows.streams.is_empty() {
-            follows_note("Loading…", colors.muted_foreground)
-        } else if let Some(err) = &self.follows.error {
-            follows_note(
-                err.clone(),
-                super::contrast::readable_on(colors.danger, style::raised_bg(&colors)),
-            )
-        } else if self.follows.streams.is_empty() {
-            follows_note("No followed channels are live.", colors.muted_foreground)
-        } else {
-            let rows = self.follows.streams.iter().enumerate();
-            let rows = rows
-                .map(|(ix, stream)| {
-                    render_followed_stream(ix, stream, colors, cx).into_any_element()
-                })
-                .collect();
-            list = list.children(style::separated(rows, &colors));
-            if self.follows.loading_more {
-                list = list.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child("Loading more…"),
-                );
-            }
-            div()
-                .id("follows-scroll")
-                .flex_1()
-                .min_h_0()
-                .max_h(px(400.0))
-                .p(px(4.0))
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .child(list)
-                .into_any_element()
+            return vec![panel_note("Loading…", muted)];
         }
+        if let Some(err) = &self.follows.error {
+            let color = readable_on(colors.danger, style::raised_bg(&colors));
+            return vec![panel_note(err.clone(), color)];
+        }
+        if self.follows.streams.is_empty() {
+            return vec![panel_note("No followed channels are live.", muted)];
+        }
+        let streams = self.follows.streams.iter().enumerate();
+        let rows = streams
+            .map(|(ix, stream)| render_followed_stream(ix, stream, colors, cx).into_any_element())
+            .collect();
+        let mut rows = style::separated(rows, &colors);
+        if self.follows.loading_more {
+            rows.push(panel_note("Loading more…", muted));
+        } else if self.follows.cursor.is_some() {
+            let more = style::pill_button("follows-load-more", "Load more")
+                .on_click(cx.listener(|this, _, _, cx| this.load_follows_page(cx)));
+            rows.push(
+                h_flex()
+                    .justify_center()
+                    .py(px(6.0))
+                    .child(more)
+                    .into_any_element(),
+            );
+        }
+        rows
     }
 
-    /// Fetches the followed-live list on popover open unless it was fetched
+    /// Fetches the followed-live list when the panel opens unless it was fetched
     /// within [`FOLLOWS_FRESH`] (so reopening does not hit the API).
     fn refresh_follows_if_stale(&mut self, cx: &mut Context<Self>) {
         if self.config.tokens.is_none() || self.follows.loading {
@@ -254,17 +197,6 @@ impl App {
     }
 }
 
-/// A note shown in place of the followed-channels list.
-fn follows_note(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
-    div()
-        .px_3()
-        .py_3()
-        .text_sm()
-        .text_color(color)
-        .child(text.into())
-        .into_any_element()
-}
-
 /// One live channel: its thumbnail, name, title and game.
 fn render_followed_stream(
     ix: usize,
@@ -280,13 +212,9 @@ fn render_followed_stream(
     let login = stream.user_login.clone();
     let tip = stream.title.clone();
     let weak_app = cx.weak_entity();
-    h_flex()
-        .id(("followed-stream", ix))
-        .cursor_pointer()
-        .rounded(px(8.0))
-        .hover(|s| s.bg(style::popup_row_hover(&colors)))
+    panel_row(("followed-stream", ix), &colors)
+        .flex_row()
         .gap(px(10.0))
-        .p(px(6.0))
         .items_center()
         .tooltip(move |window, cx| {
             let max = f32::from(window.viewport_size().width) - 48.0;

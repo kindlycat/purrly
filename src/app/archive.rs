@@ -2,15 +2,14 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::v_flex;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
+use super::App;
 use super::chat_view::{ChatRowStyles, LineRow, OnOpenThreadFn};
 use super::message_row::line_items;
-use super::tab_bar::popup_right;
-use super::{App, OnCloseFn};
+use super::side_panel::{SidePanel, panel_note, panel_row, render_side_panel};
 use crate::chat::{self, ReplyTarget};
-use crate::platform::window::main_header_height;
 use crate::ui::style;
 
 /// The mentions archive panel: a scrollable list of recent mentions of the
@@ -49,21 +48,13 @@ impl App {
 
     /// Opens or closes the mentions archive panel.
     pub(super) fn toggle_archive(&mut self, cx: &mut Context<Self>) {
-        if self.popups.archive.is_some() {
-            self.popups.archive = None;
-        } else {
-            // The archive and the thread panel share the right-side slot.
-            self.popups.thread = None;
+        let open = self.popups.archive.is_none();
+        self.close_side_panels(cx);
+        if open {
             self.popups.archive = Some(ArchivePopup {
                 scroll: gpui_kit::ScrollHandle::new(),
             });
         }
-        self.changed(cx);
-    }
-
-    pub(super) fn close_archive(&mut self, cx: &mut Context<Self>) {
-        self.popups.archive = None;
-        self.changed(cx);
     }
 
     /// A mention in the archive was clicked: switch to its tab and start
@@ -90,21 +81,19 @@ impl App {
     }
 }
 
-/// The mentions archive panel: a scrollable list of recent messages that
-/// mentioned the signed-in user, newest first.
-#[allow(clippy::too_many_arguments)]
-fn render_archive_panel(
-    archive: ArchiveView,
+/// The recent messages that mentioned the signed-in user, newest first.
+fn render_archive_rows(
+    archive: &ArchiveView,
     link_color: Hsla,
     on_open: &OnOpenThreadFn,
-    on_close: &OnCloseFn,
-    colors: &gpui_kit::component::theme::ThemeColor,
     cx: &mut gpui_kit::App,
-) -> AnyElement {
+) -> Vec<AnyElement> {
     use crate::ui::chatline::ChatLine;
-    let on_close_btn = on_close.clone();
-    let scroll = archive.scroll.clone();
-    let base_bg = style::raised_bg(colors);
+    let colors = cx.theme().colors;
+    if archive.rows.is_empty() {
+        return vec![panel_note("No recent mentions.", colors.muted_foreground)];
+    }
+    let base_bg = style::raised_bg(&colors);
     let user_colors = archive.user_colors.clone();
     // Row element ids are offset so they do not collide with the chat list's
     // or the thread panel's.
@@ -122,14 +111,7 @@ fn render_archive_panel(
             };
             let channel_click = channel.clone();
             let on_open = on_open.clone();
-            v_flex()
-                .id(("archive-row", ix))
-                .cursor_pointer()
-                .hover(|s| s.bg(style::popup_row_hover(colors)))
-                .mx(px(4.0))
-                .px(px(6.0))
-                .py(px(5.0))
-                .rounded(px(8.0))
+            panel_row(("archive-row", ix), &colors)
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_open(channel_click.clone(), target.clone(), window, cx)
                 })
@@ -146,48 +128,16 @@ fn render_archive_panel(
                 .into_any_element()
         })
         .collect();
-    let rows = style::separated(rows, colors);
-    let close = style::close_button("archive-close", cx)
-        .tooltip("Close")
-        .on_click(move |_: &ClickEvent, window, cx| on_close_btn(window, cx));
-    style::popup(colors)
-        .id("archive-panel")
-        .absolute()
-        .top(px(main_header_height()))
-        .right(popup_right())
-        .w(px(420.0))
-        .max_h(relative(0.7))
-        .child(style::popup_heading("Mentions", Some(close)))
-        .child(
-            style::popup_card(colors).min_h_0().child(
-                div()
-                    .id("archive-scroll")
-                    .min_h_0()
-                    .py(px(4.0))
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll)
-                    .children(rows),
-            ),
-        )
-        .into_any_element()
+    style::separated(rows, &colors)
 }
 
 /// The mentions archive panel and its click-outside backdrop.
 pub(super) fn render_archive_overlay(
     archive: Option<ArchiveView>,
     styles: ChatRowStyles,
-    colors: gpui_kit::component::theme::ThemeColor,
     cx: &mut Context<App>,
 ) -> Option<AnyElement> {
     let archive = archive?;
-    let on_close: OnCloseFn = {
-        let weak = cx.weak_entity();
-        Rc::new(move |_window, cx| {
-            if let Some(app) = weak.upgrade() {
-                app.update(cx, |this, cx| this.close_archive(cx));
-            }
-        })
-    };
     let on_open: OnOpenThreadFn = {
         let weak = cx.weak_entity();
         Rc::new(move |channel, target, window, cx| {
@@ -198,17 +148,12 @@ pub(super) fn render_archive_overlay(
             }
         })
     };
-    let panel = render_archive_panel(archive, styles.link, &on_open, &on_close, &colors, cx);
-    let on_close_bg = on_close.clone();
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .id("archive-backdrop")
-            .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
-                on_close_bg(window, cx);
-            })
-            .child(panel)
-            .into_any_element(),
-    )
+    let rows = render_archive_rows(&archive, styles.link, &on_open, cx);
+    Some(render_side_panel(
+        SidePanel::Mentions,
+        "Mentions",
+        &archive.scroll,
+        rows,
+        cx,
+    ))
 }

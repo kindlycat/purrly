@@ -5,13 +5,14 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::ElementExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::theme::ThemeColor;
+use gpui_kit::component::{Disableable as _, ElementExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::App;
+use super::side_panel::SidePanel;
 use crate::chat::ChatTab;
 use crate::config;
 use crate::platform::window::{
@@ -632,21 +633,28 @@ impl App {
         use gpui_kit::assets::IconName;
         let colors = cx.theme().colors;
         let pinned = self.window.always_on_top;
+        let signed_in = self.config.tokens.is_some();
         // The same background as the strip of tabs beside it.
         style::capsule(&colors)
             .bg(style::card_bg(&colors))
             .child(self.render_account_menu(cx))
-            .child(self.render_follows_menu(cx))
+            .child(
+                toolbar_button("follows", IconName::Heart, cx)
+                    .disabled(!signed_in)
+                    .tooltip(if signed_in {
+                        "Followed channels"
+                    } else {
+                        "Sign in to see followed channels"
+                    })
+                    .on_click(cx.listener(|this, event, window, cx| {
+                        this.click_side_panel_button(SidePanel::Follows, event, window, cx);
+                    })),
+            )
             .child(
                 toolbar_button("mentions-archive", IconName::Archive, cx)
                     .tooltip("Recent mentions")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_archive(cx);
-                        // Focus the chat area so Esc closes the panel (and
-                        // typing still goes to chat).
-                        if this.popups.archive.is_some() {
-                            this.focus_message_input(window, cx);
-                        }
+                    .on_click(cx.listener(|this, event, window, cx| {
+                        this.click_side_panel_button(SidePanel::Mentions, event, window, cx);
                     })),
             )
             .child(

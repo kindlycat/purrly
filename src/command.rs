@@ -39,8 +39,8 @@ pub enum ChatCommand {
 pub fn parse_command(text: &str) -> Option<ChatCommand> {
     let trimmed = text.trim();
     let rest = trimmed.strip_prefix('/')?;
-    let name = rest.split_whitespace().next()?;
-    if !name.chars().all(|c| c.is_ascii_alphanumeric()) {
+    let name = rest.split(char::is_whitespace).next()?;
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
     let name_lower = name.to_ascii_lowercase();
@@ -206,5 +206,21 @@ mod tests {
         );
         assert_eq!(parse_command("hello"), None);
         assert_eq!(parse_command("//not a command"), None);
+    }
+
+    #[test]
+    fn a_space_after_the_slash_is_not_a_command() {
+        assert_eq!(parse_command("/"), None);
+        assert_eq!(parse_command("/ ban bob"), None);
+        assert_eq!(parse_command("/\u{a0}ban bob"), None);
+        assert_eq!(parse_command("/\u{3000}a"), None);
+        // A multi-byte space after the name separates it like any other.
+        assert_eq!(
+            parse_command("/ban\u{3000}bob"),
+            Some(ChatCommand::Ban {
+                user: "bob".into(),
+                reason: None,
+            })
+        );
     }
 }

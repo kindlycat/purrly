@@ -292,12 +292,14 @@ pub(super) fn strip_reply_mention<'a>(text: &'a str, reply: Option<&ReplyInfo>) 
     let Some(rest) = text.strip_prefix('@') else {
         return text;
     };
-    if rest.len() <= reply.parent_display_name.len()
-        || !rest[..reply.parent_display_name.len()].eq_ignore_ascii_case(&reply.parent_display_name)
-    {
+    // The text may mention someone else, so the parent's name can end in the
+    // middle of one of its characters.
+    let Some((mention, after)) = rest.split_at_checked(reply.parent_display_name.len()) else {
+        return text;
+    };
+    if !mention.eq_ignore_ascii_case(&reply.parent_display_name) {
         return text;
     }
-    let after = &rest[reply.parent_display_name.len()..];
     let Some(after) = after.strip_prefix(' ') else {
         return text;
     };
@@ -388,8 +390,28 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
 
 #[cfg(test)]
 mod tests {
-    use super::{Fragment, split_text_emotes};
+    use super::{Fragment, split_text_emotes, strip_reply_mention};
     use crate::twitch::EmoteRegistry;
+    use crate::twitch::irc::ReplyInfo;
+
+    #[test]
+    fn strips_only_the_mention_of_the_parent() {
+        let strip = |text: &'static str, parent: &str| {
+            let reply = ReplyInfo {
+                parent_display_name: parent.into(),
+                ..Default::default()
+            };
+            strip_reply_mention(text, Some(&reply))
+        };
+        assert_eq!(strip("@bob hi", "Bob"), "hi");
+        assert_eq!(strip("@日本語 hi", "日本語"), "hi");
+        assert_eq!(strip("@bobby hi", "Bob"), "@bobby hi");
+        assert_eq!(strip("@Bob", "Bob"), "@Bob");
+        assert_eq!(strip("@Bob ", "Bob"), "@Bob ");
+        assert_eq!(strip("@B", "Bob"), "@B");
+        // The parent's name ends in the middle of a character of the text.
+        assert_eq!(strip("@日本語 hi", "Bob1"), "@日本語 hi");
+    }
 
     fn text_of(text: &str) -> String {
         crate::emotes::emoji::ensure_test_catalogue();

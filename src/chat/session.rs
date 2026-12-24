@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::http_client::HttpClient;
+use gpui_kit::http_client::{HttpClient, http::StatusCode};
 use gpui_kit::*;
 
 use super::emote_sets::{
@@ -10,10 +10,10 @@ use super::emote_sets::{
 };
 use super::line::or_now;
 use super::{ChatTab, ChatTabEvent, ConnectionState};
-use crate::net::retry::{Retryable as _, or_nothing, retry};
+use crate::net::retry::{Retryable as _, StatusError, or_nothing, retry};
 use crate::twitch::Helix;
 use crate::twitch::irc::{IrcClient, IrcEvent};
-use crate::twitch::oauth::Tokens;
+use crate::twitch::oauth::{self, Tokens};
 
 /// Spawn the IRC connection and API loading for a tab. Returns a task that
 /// feeds events into the entity.
@@ -51,7 +51,12 @@ pub fn start(
         if let Some(token) = token
             && !client_id.is_empty()
         {
-            let helix = Helix::new(client_id, token, http.clone());
+            // Loading may go on for longer than the token lasts.
+            let refresher: crate::twitch::TokenRefresher = Arc::new(|| {
+                let fresh = oauth::refresh_expired(oauth::CLIENT_ID).ok()?;
+                Some(fresh.access_token)
+            });
+            let helix = Helix::new(client_id, token, http.clone()).with_refresher(refresher);
             tab.load_channel(helix, http, cx);
         }
 
@@ -420,11 +425,19 @@ impl ChannelData {
             may_come(&channel_id),
         ];
         let missing = missing.into_iter().filter(|missing| *missing).count();
-        let twitch_emotes = or_nothing(channel_emotes)
-            .ok()
-            .map(|emotes| TwitchEmoteSets {
-                channel: share(emotes),
-            });
+        // A refused token says nothing about the emotes: the loaded ones stay.
+        let twitch_emotes = match channel_emotes {
+            Err(e)
+                if e.downcast_ref::<StatusError>()
+                    .is_some_and(|e| e.status == StatusCode::UNAUTHORIZED) =>
+            {
+                None
+            }
+            emotes => or_nothing(emotes).ok(),
+        }
+        .map(|emotes| TwitchEmoteSets {
+            channel: share(emotes),
+        });
         let mut seven_sets: Vec<(String, String)> = Vec::new();
         if let Ok(id) = global_id {
             seven_sets.push((id, "7tv_global.json".to_string()));

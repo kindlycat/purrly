@@ -20,6 +20,34 @@ pub fn is_valid_login(login: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// What comes before the login in links to a part of a channel, such as
+/// `twitch.tv/popout/<login>/chat`.
+const CHANNEL_PAGES: &[&str] = &["popout", "moderator", "embed", "u"];
+
+/// The pages of Twitch that look like a channel in a link.
+const OTHER_PAGES: &[&str] = &[
+    "bits",
+    "collections",
+    "directory",
+    "downloads",
+    "drops",
+    "friends",
+    "inventory",
+    "jobs",
+    "login",
+    "p",
+    "prime",
+    "search",
+    "settings",
+    "signup",
+    "store",
+    "subscriptions",
+    "team",
+    "turbo",
+    "videos",
+    "wallet",
+];
+
 /// The login in what a user may enter as a channel: its name, with or without
 /// `#` or `@`, or a link to its page. `None` when that is no valid name.
 pub fn channel_login(input: &str) -> Option<String> {
@@ -32,7 +60,19 @@ pub fn channel_login(input: &str) -> Option<String> {
         .find_map(|prefix| page.strip_prefix(prefix))
         .unwrap_or(page);
     let login = match page.strip_prefix("twitch.tv/") {
-        Some(path) => path.split(['/', '?', '#']).next().unwrap_or(""),
+        Some(path) => {
+            let login = path
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .split('/')
+                .find(|part| !CHANNEL_PAGES.contains(part))
+                .unwrap_or("");
+            if OTHER_PAGES.contains(&login) {
+                return None;
+            }
+            login
+        }
         None => input.trim_start_matches(['#', '@']),
     };
     is_valid_login(login).then(|| login.to_string())
@@ -50,6 +90,11 @@ fn channel_names_and_links() {
         "https://www.twitch.tv/KindlyCat",
         "http://m.twitch.tv/kindlycat/about?x=1",
         "https://twitch.tv/kindlycat#chat",
+        "https://www.twitch.tv/popout/kindlycat/chat?popout=",
+        "https://www.twitch.tv/popout/moderator/kindlycat/chat",
+        "https://www.twitch.tv/moderator/kindlycat",
+        "https://www.twitch.tv/embed/kindlycat/chat?parent=x",
+        "https://www.twitch.tv/kindlycat/video/123",
     ] {
         assert_eq!(
             channel_login(input).as_deref(),
@@ -61,6 +106,9 @@ fn channel_names_and_links() {
         "",
         "two words",
         "https://twitch.tv/",
+        "https://www.twitch.tv/popout",
+        "https://www.twitch.tv/videos/123",
+        "https://www.twitch.tv/directory/following",
         "https://example.com/a",
         "m.x",
     ] {

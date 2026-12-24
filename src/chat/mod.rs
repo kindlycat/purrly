@@ -42,6 +42,17 @@ fn estimated_row_height() -> gpui_kit::Pixels {
     gpui_kit::px(settings.line_height() + 2.0 * settings.message_padding() + settings.message_gap())
 }
 
+/// Puts `name` first in `names`, which holds each name once and `max` at most.
+fn move_to_front(names: &mut Vec<String>, name: &str, max: usize) {
+    match names.iter().position(|n| n == name) {
+        Some(ix) => names[..=ix].rotate_right(1),
+        None => {
+            names.insert(0, name.to_string());
+            names.truncate(max);
+        }
+    }
+}
+
 /// How many of the oldest lines to drop from `len` lines with a scrollback
 /// limit of `max`. While the reader is scrolled up, lines are kept until there
 /// are twice the limit, then a quarter of the limit is dropped at once: every
@@ -399,10 +410,8 @@ impl ChatTab {
         true
     }
 
-    /// Remembers the chat colour a message's sender chose, so mentions of
-    /// the user can be coloured with it.
-    /// Remembers a user's chat colour (from an announcement) for mentions.
-    /// Remembers a sender: their colour, and their name for autocomplete.
+    /// Remembers a sender: their colour for mentions of them, and their name
+    /// for autocomplete, which offers who wrote last first.
     fn record_sender(&mut self, login: &str, display_name: &str, color: Option<&str>) {
         if let Some(color) = color.filter(|c| !c.is_empty()) {
             for name in [login, display_name] {
@@ -411,9 +420,8 @@ impl ChatTab {
                 }
             }
         }
-        if !display_name.is_empty() && !self.nicknames.iter().any(|n| n == display_name) {
-            self.nicknames.insert(0, display_name.to_string());
-            self.nicknames.truncate(500);
+        if !display_name.is_empty() {
+            move_to_front(&mut self.nicknames, display_name, 500);
         }
     }
 
@@ -1212,7 +1220,16 @@ const RECENT_RETRY_DELAYS_SECS: [u64; 4] = [1, 2, 4, 8];
 
 #[cfg(test)]
 mod tests {
-    use super::excess_lines;
+    use super::{excess_lines, move_to_front};
+
+    #[test]
+    fn who_wrote_last_is_first() {
+        let mut names = Vec::new();
+        for name in ["ann", "bob", "cid", "ann", "ann", "bob", "dan"] {
+            move_to_front(&mut names, name, 3);
+        }
+        assert_eq!(names, ["dan", "bob", "ann"]);
+    }
 
     #[test]
     fn trims_to_the_limit_at_the_tail() {

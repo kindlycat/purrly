@@ -790,8 +790,8 @@ impl Config {
         let on_disk = Self::read_from(path);
         let mut config = self.clone();
         config.settings = (*settings()).clone();
-        config.last_update_check = self.last_update_check.or(on_disk.last_update_check);
-        config.ignored_update = self.ignored_update.clone().or(on_disk.ignored_update);
+        config.last_update_check = on_disk.last_update_check.or(self.last_update_check);
+        config.ignored_update = on_disk.ignored_update.or(config.ignored_update);
         for (login, id) in on_disk.channel_ids {
             config.channel_ids.entry(login).or_insert(id);
         }
@@ -899,10 +899,12 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("purrly-stale-save-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        // Long-lived app config loaded at startup (nothing recorded yet,
-        // but signed in with the old token pair).
+        // Long-lived app config loaded at startup (an earlier check and
+        // ignored version, signed in with the old token pair).
         let mut stale = Config {
             login: Some("kindlycat".into()),
+            last_update_check: Some(1_600_000_000),
+            ignored_update: Some("0.1.0".into()),
             tokens: Some(tokens("new-access", 1_000)),
             ..Default::default()
         };

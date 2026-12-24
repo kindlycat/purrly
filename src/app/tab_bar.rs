@@ -2,6 +2,7 @@
 //! below it, or in a sidebar).
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
@@ -41,10 +42,13 @@ pub(super) struct TitlebarState {
     pub(super) tab_scroll: gpui_kit::ScrollHandle,
     /// Scroll position of the vertical tab strip (when the tabs are on a side).
     pub(super) side_tab_scroll: gpui_kit::ScrollHandle,
+    /// Set while a dragged tab near an end of the strip scrolls it: the time of
+    /// the last step.
+    edge_scroll: Option<Instant>,
     /// Open time and channel of the last second-click on a tab; a click
     /// within 400 ms of it counts as a double click (opens the streamer in
     /// the browser).
-    pub(super) last_tab_click: Option<(std::time::Instant, String)>,
+    pub(super) last_tab_click: Option<(Instant, String)>,
 }
 
 impl TitlebarState {
@@ -58,6 +62,7 @@ impl TitlebarState {
             pointer_outside: false,
             tab_scroll: gpui_kit::ScrollHandle::new(),
             side_tab_scroll: gpui_kit::ScrollHandle::new(),
+            edge_scroll: None,
             last_tab_click: None,
         }
     }
@@ -297,6 +302,100 @@ impl App {
         }))
     }
 
+    /// Makes a scrolling tab strip scroll while a tab is dragged near one of
+    /// its ends.
+    fn scroll_at_edges(el: Stateful<Div>, axis: Axis, cx: &mut Context<Self>) -> Stateful<Div> {
+        el.on_drag_move(
+            cx.listener(move |this, _: &DragMoveEvent<DraggedTab>, window, cx| {
+                // Already scrolling: the steps follow the pointer themselves.
+                if this.titlebar.edge_scroll.is_none()
+                    && this
+                        .edge_scroll_target(axis, Duration::ZERO, window)
+                        .is_some()
+                {
+                    this.titlebar.edge_scroll = Some(Instant::now());
+                    cx.on_next_frame(window, move |this, window, cx| {
+                        this.step_edge_scroll(axis, window, cx)
+                    });
+                }
+            }),
+        )
+    }
+
+    /// Scrolls the tab strip by one frame, and goes on until the drag ends, the
+    /// pointer leaves the strip's end or there is nothing more to scroll. The
+    /// pointer may stay still meanwhile, so mouse moves can't drive this.
+    fn step_edge_scroll(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        // Frames stop while the window is hidden; don't jump after that.
+        const LONGEST_STEP: Duration = Duration::from_millis(50);
+        let Some(last) = self.titlebar.edge_scroll.take() else {
+            return;
+        };
+        if !cx.has_active_drag() {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(last).min(LONGEST_STEP);
+        let Some(offset) = self.edge_scroll_target(axis, elapsed, window) else {
+            return;
+        };
+        self.tab_scroll_handle(axis).set_offset(offset);
+        self.titlebar.edge_scroll = Some(now);
+        self.changed(cx);
+        cx.on_next_frame(window, move |this, window, cx| {
+            this.step_edge_scroll(axis, window, cx)
+        });
+    }
+
+    /// The offset of the tab strip after scrolling for `elapsed` towards the
+    /// end the pointer is near. `None` if it is near neither, or the strip is
+    /// already scrolled all the way there.
+    fn edge_scroll_target(
+        &self,
+        axis: Axis,
+        elapsed: Duration,
+        window: &Window,
+    ) -> Option<Point<Pixels>> {
+        /// How far beside the strip the pointer may be.
+        const BESIDE: Pixels = px(40.0);
+        let scroll = self.tab_scroll_handle(axis);
+        let strip = scroll.bounds();
+        let pointer = window.mouse_position();
+        let across = axis.invert();
+        let beside = pointer.along(across);
+        if beside < strip.origin.along(across) - BESIDE
+            || beside > strip.bottom_right().along(across) + BESIDE
+        {
+            return None;
+        }
+        let speed = edge_scroll_speed(
+            f32::from(pointer.along(axis) - strip.origin.along(axis)),
+            f32::from(strip.size.along(axis)),
+        );
+        let offset = scroll.offset();
+        let from = offset.along(axis);
+        let end = if speed < 0.0 {
+            px(0.0)
+        } else {
+            -scroll.max_offset().along(axis)
+        };
+        // `keep_in_view` may hold the strip a rounding error away from the end.
+        if speed == 0.0 || (from - end).abs() < px(0.1) {
+            return None;
+        }
+        let to = (from - px(speed * elapsed.as_secs_f32()))
+            .clamp(-scroll.max_offset().along(axis), px(0.0));
+        Some(offset.apply_along(axis, |_| to))
+    }
+
+    /// The scroll position of the tab strip that runs along `axis`.
+    fn tab_scroll_handle(&self, axis: Axis) -> &ScrollHandle {
+        match axis {
+            Axis::Horizontal => &self.titlebar.tab_scroll,
+            Axis::Vertical => &self.titlebar.side_tab_scroll,
+        }
+    }
+
     /// A tab at the top of the window. The close button lies over its right
     /// end, so that the tabs don't shift when it shows.
     fn render_top_tab(&self, i: usize, wrapped: bool, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -423,14 +522,18 @@ impl App {
                         .child(
                             // The tabs come first: `select_tab` scrolls to the
                             // child at the tab's index.
-                            h_flex()
-                                .id("channel-tabs")
-                                .w_full()
-                                .h(px(24.0))
-                                .overflow_x_scroll()
-                                .track_scroll(&self.titlebar.tab_scroll)
-                                .children(tabs)
-                                .child(Self::drop_at_end(tail, cx)),
+                            Self::scroll_at_edges(
+                                h_flex()
+                                    .id("channel-tabs")
+                                    .w_full()
+                                    .h(px(24.0))
+                                    .overflow_x_scroll()
+                                    .track_scroll(&self.titlebar.tab_scroll),
+                                Axis::Horizontal,
+                                cx,
+                            )
+                            .children(tabs)
+                            .child(Self::drop_at_end(tail, cx)),
                         ),
                 )
                 .child(self.render_toolbar(cx)),
@@ -575,6 +678,7 @@ impl App {
             .pb(px(10.0))
             .children(rows)
             .child(Self::drop_at_end(tail, cx));
+        let scroll_area = Self::scroll_at_edges(scroll_area, Axis::Vertical, cx);
         // The traffic lights or the caption buttons are above the tabs, if
         // they are on the sidebar's side of the window.
         let caption = if left { 0.0 } else { caption_width(window) };
@@ -716,6 +820,32 @@ fn keep_in_view(scroll: &ScrollHandle, idx: usize) {
     }
 }
 
+/// How fast a tab strip `length` long scrolls, in pixels per second, with a
+/// dragged tab at `position` along it: negative towards its start, positive
+/// towards its end, zero away from both. The closer to the end, the faster;
+/// past it, it scrolls at full speed.
+fn edge_scroll_speed(position: f32, length: f32) -> f32 {
+    const ZONE: f32 = 48.0;
+    const SLOWEST: f32 = 120.0;
+    const FASTEST: f32 = 900.0;
+    // A short strip keeps a part in the middle that doesn't scroll.
+    let zone = ZONE.min(length / 3.0);
+    if zone <= 0.0 {
+        return 0.0;
+    }
+    let speed = |distance: f32| {
+        let depth = (1.0 - distance / zone).clamp(0.0, 1.0);
+        SLOWEST + (FASTEST - SLOWEST) * depth
+    };
+    if position < zone {
+        -speed(position)
+    } else if position > length - zone {
+        speed(length - position)
+    } else {
+        0.0
+    }
+}
+
 /// A tab's name. It has the mention colour while the tab has unread mentions.
 fn tab_name(login: String, mentioned: bool, colors: ThemeColor) -> Div {
     div()
@@ -732,4 +862,34 @@ pub(super) fn live_dot(colors: ThemeColor) -> Div {
         .flex_shrink_0()
         .rounded_full()
         .bg(colors.red)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::edge_scroll_speed;
+
+    #[test]
+    fn strip_scrolls_only_near_its_ends() {
+        assert_eq!(edge_scroll_speed(200.0, 400.0), 0.0);
+        assert!(edge_scroll_speed(20.0, 400.0) < 0.0);
+        assert!(edge_scroll_speed(380.0, 400.0) > 0.0);
+        // Not drawn yet.
+        assert_eq!(edge_scroll_speed(0.0, 0.0), 0.0);
+        // The zones of a short strip don't meet.
+        assert_eq!(edge_scroll_speed(30.0, 60.0), 0.0);
+    }
+
+    #[test]
+    fn strip_scrolls_faster_closer_to_its_end() {
+        assert!(edge_scroll_speed(390.0, 400.0) > edge_scroll_speed(370.0, 400.0));
+        // Past the end it doesn't get any faster.
+        assert_eq!(
+            edge_scroll_speed(500.0, 400.0),
+            edge_scroll_speed(400.0, 400.0)
+        );
+        assert_eq!(
+            edge_scroll_speed(-100.0, 400.0),
+            -edge_scroll_speed(400.0, 400.0)
+        );
+    }
 }

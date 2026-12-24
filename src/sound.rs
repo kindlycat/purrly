@@ -36,16 +36,10 @@ pub fn play_mention_sound(volume: f32) {
     let Ok(mut mixer) = mixer.lock() else { return };
     if mixer.is_none() {
         // Not `open_default_sink`: it presets a fixed 2048-sample buffer, which
-        // CoreAudio rejects (its max is 1024), so it fails on macOS. Xruns are
-        // harmless for a short notification sound, so don't spam stderr.
+        // CoreAudio rejects (its max is 1024), so it fails on macOS. The empty
+        // callback keeps rodio from printing stream errors to the console.
         *mixer = rodio::DeviceSinkBuilder::from_default_device()
-            .map(|b| {
-                b.with_error_callback(|err| {
-                    if err.kind() != rodio::CpalErrorKind::Xrun {
-                        eprintln!("audio stream error: {err}");
-                    }
-                })
-            })
+            .map(|b| b.with_error_callback(|_| {}))
             .and_then(|b| b.open_sink_or_fallback())
             .ok();
     }

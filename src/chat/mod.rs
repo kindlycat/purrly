@@ -1088,8 +1088,7 @@ impl ChatTab {
             let lines = loop {
                 match crate::twitch::recent::fetch(&http, &channel, newest).await {
                     Ok(lines) => break Some(lines),
-                    Err(err) => {
-                        eprintln!("recent messages #{channel}: {err:#}");
+                    Err(_) => {
                         let Some(&secs) = delays.next() else {
                             break None;
                         };

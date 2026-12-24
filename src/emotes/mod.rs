@@ -60,7 +60,7 @@ impl EmoteSource {
 }
 
 /// A third-party (7TV / BTTV / FFZ) emote as used by the chat renderer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Emote {
     pub id: String,
     pub name: String,
@@ -193,16 +193,13 @@ pub fn cached_set(file_name: &str) -> Vec<Emote> {
         .unwrap_or_default()
 }
 
-fn write_cache(path: &PathBuf, emotes: &[Emote]) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
+fn write_cache(path: &std::path::Path, emotes: &[Emote]) {
     let file = CacheFile {
         fetched_at: crate::time::now_secs(),
         emotes: emotes.to_vec(),
     };
     if let Ok(bytes) = serde_json::to_vec(&file) {
-        let _ = std::fs::write(path, bytes);
+        let _ = crate::images::cache::write_whole(path, &bytes);
     }
 }
 
@@ -215,11 +212,18 @@ pub fn update_cached_set(file_name: &str, f: impl FnOnce(&mut Vec<Emote>)) {
         return;
     };
     f(&mut cache.emotes);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if let Ok(bytes) = serde_json::to_vec(&cache) {
-        let _ = std::fs::write(&path, bytes);
+        let _ = crate::images::cache::write_whole(&path, &bytes);
+    }
+}
+
+/// Saves a newly loaded emote set, telling the tabs if it changed.
+pub fn replace_cached_set(file_name: &str, emotes: Vec<Emote>) {
+    let path = cache_dir().join(file_name);
+    let changed = read_cache(&path).is_none_or(|old| old.emotes != emotes);
+    write_cache(&path, &emotes);
+    if changed {
+        notify_cache_refreshed(file_name);
     }
 }
 
@@ -228,7 +232,7 @@ fn is_fresh(cache: &CacheFile) -> bool {
 }
 
 /// Subscribers notified (by cache file name) when a background refresh has
-/// updated an emote or badge set on disk, so open tabs can re-install their
+/// changed an emote or badge set on disk, so open tabs can re-install their
 /// registry without a restart.
 fn refresh_listeners() -> &'static std::sync::Mutex<Vec<async_channel::Sender<String>>> {
     static LISTENERS: std::sync::OnceLock<std::sync::Mutex<Vec<async_channel::Sender<String>>>> =
@@ -293,15 +297,12 @@ pub fn cached_badges(file_name: &str) -> Vec<crate::twitch::BadgeSet> {
 
 pub fn write_badges(file_name: &str, sets: &[crate::twitch::BadgeSet]) {
     let path = badge_cache_path(file_name);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let file = BadgeCacheFile {
         fetched_at: crate::time::now_secs(),
         sets: sets.to_vec(),
     };
     if let Ok(bytes) = serde_json::to_vec(&file) {
-        let _ = std::fs::write(path, bytes);
+        let _ = crate::images::cache::write_whole(&path, &bytes);
     }
 }
 
@@ -322,10 +323,13 @@ where
         // time a set is read this run (startup check for new emotes).
         if !fresh || first_read_this_run(file_name) {
             let name = file_name.to_string();
+            let old = cache.sets.clone();
             smol::spawn(async move {
                 if let Ok(sets) = fetch().await {
                     write_badges(&name, &sets);
-                    notify_cache_refreshed(&badge_cache_file(&name));
+                    if sets != old {
+                        notify_cache_refreshed(&badge_cache_file(&name));
+                    }
                 }
             })
             .detach();
@@ -354,12 +358,10 @@ where
         // (startup check for new emotes) — so new emotes appear without
         // waiting on the network.
         if !is_fresh(cache) || first_read_this_run(file_name) {
-            let path = cache_path.clone();
             let name = file_name.to_string();
             smol::spawn(async move {
                 if let Ok(emotes) = fetch().await {
-                    write_cache(&path, &emotes);
-                    notify_cache_refreshed(&name);
+                    replace_cached_set(&name, emotes);
                 }
             })
             .detach();

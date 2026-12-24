@@ -237,18 +237,12 @@ impl ChatTab {
     /// Applies live updates of the 7TV `seven_sets`, unless already following.
     fn watch_seventv(&mut self, seven_sets: Vec<(String, String)>, cx: &mut Context<Self>) {
         if !seven_sets.is_empty() && self.seventv_task.is_none() {
-            let set_ids: Vec<String> = seven_sets.iter().map(|(id, _)| id.clone()).collect();
-            let updates = crate::emotes::seventv::connect_events(set_ids);
+            let watch = crate::emotes::seventv::watch_sets(&cx.http_client(), seven_sets);
             self.seventv_task = Some(cx.spawn(async move |weak, cx| {
-                while let Ok(update) = updates.recv().await {
-                    let cache_file =
-                        crate::emotes::seventv::cache_file_for_set(&seven_sets, &update.set_id)
-                            .map(str::to_string);
+                while let Ok(update) = watch.updates.recv().await {
                     cx.update(|cx| {
                         if let Some(tab) = weak.upgrade() {
-                            tab.update(cx, |tab, cx| {
-                                tab.apply_seventv_update(&update, cache_file.as_deref(), cx)
-                            });
+                            tab.update(cx, |tab, cx| tab.apply_seventv_update(&update, cx));
                         }
                     });
                 }

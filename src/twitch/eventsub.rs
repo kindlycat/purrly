@@ -44,10 +44,6 @@ pub fn condition(topic: &str, broadcaster_id: &str, user_id: &str) -> serde_json
     condition
 }
 
-/// A session that lasted this long was a working one: the next reconnect
-/// starts again with the shortest delay.
-pub const STABLE_SESSION: Duration = Duration::from_secs(60);
-
 /// A message held by AutoMod for review.
 #[derive(Debug, Clone)]
 pub struct AutoModHold {
@@ -107,43 +103,30 @@ pub enum Event {
     StreamOffline { broadcaster_login: String },
 }
 
-/// Connects to EventSub in a background thread and returns the receiver of
-/// its events. Reconnects (with backoff) until the receiver is dropped.
+/// Connects to EventSub in the background and returns the receiver of its
+/// events. Reconnects (with backoff) until the receiver is dropped.
 pub fn connect_events() -> async_channel::Receiver<Event> {
     let (tx, rx) = async_channel::unbounded();
-    std::thread::spawn(move || {
-        let mut backoff_ms = 1000u64;
+    smol::spawn(async move {
+        let mut backoff = ws::Backoff::new();
         let mut url = EVENTS_URL.to_string();
-        loop {
+        while !tx.is_closed() {
             let started = std::time::Instant::now();
-            match session(&url, &tx) {
+            match session(&url, &tx).await {
                 SessionOutcome::Closed => return,
                 SessionOutcome::Reconnect(next) => {
                     url = next;
-                    backoff_ms = 1000;
-                    if tx.is_closed() {
-                        return;
-                    }
-                    continue;
+                    backoff.reset();
                 }
                 SessionOutcome::Lost => {
-                    if tx.is_closed() {
-                        return;
-                    }
                     // A reconnect URL is only good for one move.
                     url = EVENTS_URL.to_string();
-                    if started.elapsed() >= STABLE_SESSION {
-                        backoff_ms = 1000;
-                    }
-                    std::thread::sleep(Duration::from_millis(backoff_ms));
-                    backoff_ms = (backoff_ms * 2).min(30_000);
+                    backoff.wait(started).await;
                 }
             }
-            if tx.is_closed() {
-                return;
-            }
         }
-    });
+    })
+    .detach();
     rx
 }
 
@@ -245,15 +228,15 @@ fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     time.as_millisecond().try_into().ok()
 }
 
-fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
-    let Some(mut ws) = ws::connect(url) else {
+async fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
+    let Some(mut ws) = ws::connect(url).await else {
         return SessionOutcome::Lost;
     };
     // The first message must be session_welcome; it gives the session id and
     // the keepalive interval.
     let mut keepalive = 10u64;
     loop {
-        let Some(v) = ws::read_json(&mut ws) else {
+        let Some(v) = ws.read_json().await else {
             return SessionOutcome::Lost;
         };
         match v["metadata"]["message_type"].as_str() {
@@ -265,7 +248,7 @@ fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                if !sid.is_empty() && tx.send_blocking(Event::Session(sid)).is_err() {
+                if !sid.is_empty() && tx.send(Event::Session(sid)).await.is_err() {
                     return SessionOutcome::Closed;
                 }
                 break;
@@ -276,10 +259,10 @@ fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
     }
     // The server sends a keepalive at least every `keepalive` seconds; a
     // connection silent for longer is dead.
-    ws::set_read_timeout(&mut ws, Duration::from_secs(keepalive * 2));
+    ws.set_silence_limit(Duration::from_secs(keepalive * 2));
 
     loop {
-        let Some(v) = ws::read_json(&mut ws) else {
+        let Some(v) = ws.read_json().await else {
             return SessionOutcome::Lost;
         };
         match v["metadata"]["message_type"].as_str() {
@@ -310,7 +293,7 @@ fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
                             blocked_terms: blocked_terms(event),
                         };
                         if !hold.message_id.is_empty()
-                            && tx.send_blocking(Event::AutoModHold(hold)).is_err()
+                            && tx.send(Event::AutoModHold(hold)).await.is_err()
                         {
                             return SessionOutcome::Closed;
                         }
@@ -325,7 +308,7 @@ fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
                             status: event["status"].as_str().unwrap_or("").to_string(),
                         };
                         if !update.message_id.is_empty()
-                            && tx.send_blocking(Event::AutoModUpdate(update)).is_err()
+                            && tx.send(Event::AutoModUpdate(update)).await.is_err()
                         {
                             return SessionOutcome::Closed;
                         }
@@ -343,7 +326,7 @@ fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
                         } else {
                             Event::StreamOffline { broadcaster_login }
                         };
-                        if tx.send_blocking(ev).is_err() {
+                        if tx.send(ev).await.is_err() {
                             return SessionOutcome::Closed;
                         }
                     }
@@ -377,7 +360,7 @@ fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
                             color: color.to_string(),
                         };
                         if !ann.message_id.is_empty()
-                            && tx.send_blocking(Event::Announcement(ann)).is_err()
+                            && tx.send(Event::Announcement(ann)).await.is_err()
                         {
                             return SessionOutcome::Closed;
                         }

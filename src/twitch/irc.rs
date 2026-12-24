@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::oauth::Tokens;
+use crate::net::online;
 
 /// Twitch reply information attached to a message that is a reply.
 #[derive(Debug, Clone, Default)]
@@ -384,6 +385,12 @@ const RECONNECT_DELAYS_MS: [u64; 5] = [1000, 2000, 4000, 8000, 16000];
 /// How often the connections are checked for liveness (`PING` when idle).
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 
+const PING: &str = concat!("PING purrly/", env!("CARGO_PKG_VERSION"));
+
+/// How long Twitch may take to answer when the connections are checked after
+/// the network changed.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How long opening a connection may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -412,16 +419,27 @@ async fn connection_loop(
     let account = tokens.as_ref().zip(login.as_deref());
     let mut channels = Channels::default();
     let mut attempt = 0usize;
+    let changes = online::changes();
     loop {
         channels.reset();
         let end = if account.is_some_and(|(tokens, _)| tokens.expired()) {
             Ok(SessionEnd::TokenRejected)
         } else {
-            match connect(account).await {
-                Ok((read, write)) => {
-                    run_session(read, write, &mut channels, &commands, PING_INTERVAL).await
+            let connected = smol::future::or(async { Some(connect(account).await) }, async {
+                let _ = changes.recv().await;
+                None
+            });
+            match connected.await {
+                Some(Ok((read, write))) => {
+                    let interval = PING_INTERVAL;
+                    run_session(read, write, &mut channels, &commands, &changes, interval).await
                 }
-                Err(e) => Err(e),
+                Some(Err(e)) => Err(e),
+                // Started on the old network: start again.
+                None => {
+                    attempt = 0;
+                    continue;
+                }
             }
         };
         let (reason, had_data, rejected) = match end {
@@ -450,11 +468,13 @@ async fn connection_loop(
         }
         let delay_ms = RECONNECT_DELAYS_MS[attempt.min(RECONNECT_DELAYS_MS.len() - 1)];
         attempt = attempt.saturating_add(1);
-        // Wait out the backoff, unless a tab is opened or asks to retry
-        // (messages typed meanwhile are dropped).
+        // Wait out the backoff, unless the network comes back, a tab is opened
+        // or asks to retry (messages typed meanwhile are dropped).
         let closed = smol::future::or(
             async {
-                smol::Timer::after(Duration::from_millis(delay_ms)).await;
+                if online::sleep(Duration::from_millis(delay_ms), &changes).await {
+                    attempt = 0;
+                }
                 false
             },
             async {
@@ -604,12 +624,13 @@ impl Heartbeat {
 }
 
 /// Runs a session on two authenticated connections (see [`connect`]), checking
-/// both for liveness every `ping_interval`.
+/// both for liveness every `ping_interval` and when the network `changes`.
 async fn run_session<S>(
     read_stream: S,
     write_stream: S,
     channels: &mut Channels,
     commands: &async_channel::Receiver<IrcCommand>,
+    changes: &async_channel::Receiver<()>,
     ping_interval: Duration,
 ) -> anyhow::Result<SessionEnd>
 where
@@ -649,6 +670,7 @@ where
             WriteRead(std::io::Result<usize>),
             Cmd(Result<IrcCommand, async_channel::RecvError>),
             ChannelsDue,
+            NetworkChanged,
             Tick,
         }
 
@@ -672,10 +694,18 @@ where
                             };
                             Race::ChannelsDue
                         },
-                        async {
-                            smol::Timer::at(next_tick).await;
-                            Race::Tick
-                        },
+                        smol::future::or(
+                            async {
+                                match changes.recv().await {
+                                    Ok(()) => Race::NetworkChanged,
+                                    Err(_) => smol::future::pending().await,
+                                }
+                            },
+                            async {
+                                smol::Timer::at(next_tick).await;
+                                Race::Tick
+                            },
+                        ),
                     ),
                 ),
             ),
@@ -746,12 +776,24 @@ where
             }
             // Joined or left at the top of the loop.
             Race::ChannelsDue => {}
+            // The connections may be dead without the system knowing: the next
+            // check comes soon and expects an answer.
+            Race::NetworkChanged => {
+                write_line(&mut read_write_half, PING).await?;
+                write_line(&mut write_half, PING).await?;
+                for heartbeat in [&mut read_heartbeat, &mut write_heartbeat] {
+                    *heartbeat = Heartbeat {
+                        received: false,
+                        waiting_for_pong: true,
+                    };
+                }
+                next_tick = Instant::now() + CHECK_TIMEOUT;
+            }
             Race::Tick => {
                 next_tick = Instant::now() + ping_interval;
-                let ping = concat!("PING purrly/", env!("CARGO_PKG_VERSION"));
                 match read_heartbeat.check() {
                     Pulse::Alive => {}
-                    Pulse::Silent => write_line(&mut read_write_half, ping).await?,
+                    Pulse::Silent => write_line(&mut read_write_half, PING).await?,
                     Pulse::Dead => {
                         return Ok(SessionEnd::Lost {
                             reason: "connection timed out".into(),
@@ -761,7 +803,7 @@ where
                 }
                 match write_heartbeat.check() {
                     Pulse::Alive => {}
-                    Pulse::Silent => write_line(&mut write_half, ping).await?,
+                    Pulse::Silent => write_line(&mut write_half, PING).await?,
                     Pulse::Dead => {
                         return Ok(SessionEnd::Lost {
                             reason: "write connection timed out".into(),
@@ -1414,6 +1456,7 @@ mod connection_tests {
                     write,
                     &mut Channels::default(),
                     &commands,
+                    &online::changes(),
                     PING_INTERVAL,
                 )
                 .await
@@ -1489,8 +1532,19 @@ mod connection_tests {
         const INTERVAL: Duration = Duration::from_millis(200);
         let (tx, commands) = async_channel::unbounded();
         let mut channels = Channels::default();
-        let session =
-            async { Some(run_session(read, write, &mut channels, &commands, INTERVAL).await) };
+        let session = async {
+            Some(
+                run_session(
+                    read,
+                    write,
+                    &mut channels,
+                    &commands,
+                    &online::changes(),
+                    INTERVAL,
+                )
+                .await,
+            )
+        };
         let typing = async {
             let end = Instant::now() + INTERVAL * 10;
             while Instant::now() < end {
@@ -1541,6 +1595,40 @@ mod connection_tests {
     }
 
     #[test]
+    fn a_network_change_uncovers_a_dead_connection() {
+        smol::block_on(async {
+            for answers in [true, false] {
+                let (read, server_read) = socket_pair().await;
+                let (write, server_write) = socket_pair().await;
+                let servers = async {
+                    if answers {
+                        futures::join!(answer_pings(server_read), answer_pings(server_write));
+                    }
+                    smol::future::pending().await
+                };
+                let (_tx, commands) = async_channel::unbounded();
+                let (change, changes) = async_channel::unbounded();
+                change.try_send(()).unwrap();
+                let mut channels = Channels::default();
+                // Without the change nothing would be checked for an hour.
+                let interval = Duration::from_secs(3600);
+                let session = async {
+                    Some(
+                        run_session(read, write, &mut channels, &commands, &changes, interval)
+                            .await,
+                    )
+                };
+                let time_is_up = async {
+                    smol::Timer::after(CHECK_TIMEOUT + Duration::from_secs(1)).await;
+                    None
+                };
+                let end = smol::future::or(smol::future::or(session, servers), time_is_up).await;
+                assert_eq!(end.is_none(), answers, "{end:?}");
+            }
+        });
+    }
+
+    #[test]
     fn a_refused_login_ends_the_session_without_a_chat_line() {
         smol::block_on(async {
             // Twitch answers on both connections; either may come first.
@@ -1559,7 +1647,15 @@ mod connection_tests {
                 let notice = ":tmi.twitch.tv NOTICE * :Login authentication failed";
                 write_line(server, notice).await.unwrap();
 
-                let end = run_session(read, write, &mut channels, &commands, PING_INTERVAL).await;
+                let end = run_session(
+                    read,
+                    write,
+                    &mut channels,
+                    &commands,
+                    &online::changes(),
+                    PING_INTERVAL,
+                )
+                .await;
                 assert!(matches!(end, Ok(SessionEnd::TokenRejected)), "{end:?}");
                 while let Ok(event) = events.try_recv() {
                     assert!(!matches!(event, IrcEvent::Notice(_)), "{event:?}");

@@ -43,7 +43,7 @@ impl Retryable for anyhow::Error {
 }
 
 /// Runs `attempt` until it succeeds, waiting longer after each failure (up to
-/// a minute). `None` when it failed for good, or when `wanted` says after a
+/// a minute, or until the network comes back). `None` when it failed for good, or when `wanted` says after a
 /// wait that the result is no longer needed.
 pub async fn retry<T, E, Fut>(
     attempt: impl FnMut() -> Fut,
@@ -72,6 +72,7 @@ where
     Fut: Future<Output = Result<T, E>>,
 {
     let mut failures = 0;
+    let changes = super::online::changes();
     loop {
         match attempt().await {
             Ok(value) => return Some(value),
@@ -79,7 +80,9 @@ where
             Err(_) => {}
         }
         failures += 1;
-        smol::Timer::after(delay(failures)).await;
+        if super::online::sleep(delay(failures), &changes).await {
+            failures = 0;
+        }
         if !wanted() {
             return None;
         }

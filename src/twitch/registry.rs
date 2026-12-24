@@ -23,13 +23,13 @@ pub struct EmoteImages {
     pub url_2x: String,
 }
 
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 pub struct BadgeSet {
     pub set_id: String,
     pub versions: Vec<BadgeVersion>,
 }
 
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 pub struct BadgeVersion {
     pub id: String,
     pub image_url_4x: String,

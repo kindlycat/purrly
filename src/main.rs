@@ -22,7 +22,7 @@ use gpui_kit::*;
 
 use actions::{Copy, Cut, IgnoreTab, Paste, Quit, SelectAll};
 use assets::AppAssets;
-use net::{http, proxy};
+use net::{http, online, proxy};
 use platform::{dock_icon::set_dock_icon, window_place};
 use ui::theme;
 
@@ -48,6 +48,10 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             set_dock_icon();
+            // Connections are checked and retried right after the computer
+            // wakes or the network comes back.
+            cx.on_system_wake(|_| online::announce()).detach();
+            online::watch();
 
             // Tab / Shift-Tab must not move focus between elements: the
             // Root-context binding shadows the base layer's focus traversal

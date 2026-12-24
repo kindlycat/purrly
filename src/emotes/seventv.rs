@@ -1,7 +1,9 @@
 //! 7TV emotes: fetch global and per-channel emote sets (cached on disk by
 //! `emotes::load_set`).
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use gpui_kit::http_client::HttpClient;
@@ -11,6 +13,7 @@ use crate::emotes::{self, Emote};
 use crate::net::ws;
 
 const API_GLOBAL: &str = "https://7tv.io/v3/emote-sets/global";
+const API_SET: &str = "https://7tv.io/v3/emote-sets/";
 const API_USER: &str = "https://7tv.io/v3/users/twitch/";
 
 #[derive(Debug, Deserialize)]
@@ -128,10 +131,16 @@ pub async fn channel_emotes(
 
 /// The 7TV emote set id of the global emote set (for live updates).
 pub async fn global_set_id(http: &Arc<dyn HttpClient>) -> Result<String> {
+    // The same for every tab.
+    static ID: OnceLock<String> = OnceLock::new();
+    if let Some(id) = ID.get() {
+        return Ok(id.clone());
+    }
     let set: SevenTvEmoteSet = emotes::get_json(http, API_GLOBAL).await?;
-    (!set.id.is_empty())
-        .then_some(set.id)
-        .ok_or_else(|| anyhow!("global 7TV emote set has no id"))
+    if set.id.is_empty() {
+        return Err(anyhow!("global 7TV emote set has no id"));
+    }
+    Ok(ID.get_or_init(|| set.id).clone())
 }
 
 /// The 7TV emote set id of a Twitch channel (for live updates).
@@ -168,148 +177,255 @@ pub struct SetUpdate {
     pub changes: Vec<SetChange>,
 }
 
-/// The 7TV EventAPI opcodes.
+impl SetUpdate {
+    /// Makes the changes in the set's list of emotes.
+    fn apply_to(&self, emotes: &mut Vec<Emote>) {
+        for change in &self.changes {
+            match change {
+                SetChange::Added(emote) | SetChange::Updated { emote, .. } => {
+                    match emotes.iter_mut().find(|e| e.id == emote.id) {
+                        Some(slot) => *slot = emote.clone(),
+                        None => emotes.push(emote.clone()),
+                    }
+                }
+                SetChange::Removed { id, .. } => emotes.retain(|e| e.id != *id),
+            }
+        }
+    }
+}
+
+/// The 7TV EventAPI opcodes (<https://7tv.app/api/docs>). Resuming a session is
+/// documented too, but the server refuses it.
 const OP_DISPATCH: u64 = 0;
 const OP_HELLO: u64 = 1;
-const OP_HEARTBEAT: u64 = 2;
 const OP_RECONNECT: u64 = 4;
-const OP_ACK: u64 = 5;
 const OP_END_OF_STREAM: u64 = 7;
-const OP_RESUME: u64 = 34;
 const OP_SUBSCRIBE: u64 = 35;
+const OP_UNSUBSCRIBE: u64 = 36;
 
 const EVENTS_URL: &str = "wss://events.7tv.io/v3";
 
-/// Subscribes to live `emote_set.update` events for `set_ids` in a background
-/// thread and returns the receiver of the parsed updates. Reconnects (with
-/// the previous session resumed when possible) until the receiver is dropped.
-pub fn connect_events(set_ids: Vec<String>) -> async_channel::Receiver<SetUpdate> {
-    let (tx, rx) = async_channel::unbounded();
-    std::thread::spawn(move || {
-        let mut backoff_ms = 1000u64;
-        let mut resume_session: Option<String> = None;
-        loop {
-            let started = std::time::Instant::now();
-            match events_session(&set_ids, &mut resume_session, &tx) {
-                SessionOutcome::Closed => return,
-                SessionOutcome::Lost => {
-                    if tx.is_closed() {
-                        return;
-                    }
-                    if started.elapsed() >= crate::twitch::eventsub::STABLE_SESSION {
-                        backoff_ms = 1000;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
-                    backoff_ms = (backoff_ms * 2).min(30_000);
-                }
-            }
-            if tx.is_closed() {
-                return;
-            }
-        }
+/// Changes made while there was no connection for longer than this are looked
+/// up. The server ends every connection after about an hour, which leaves only
+/// a short gap.
+const MAX_GAP: Duration = Duration::from_secs(30);
+
+/// How long looking them up may take.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A tab's interest in emote sets; dropping it ends it.
+pub struct SetWatch {
+    id: u64,
+    commands: async_channel::Sender<Command>,
+    pub updates: async_channel::Receiver<Arc<SetUpdate>>,
+}
+
+impl Drop for SetWatch {
+    fn drop(&mut self) {
+        let _ = self.commands.try_send(Command::Leave(self.id));
+    }
+}
+
+enum Command {
+    Watch(Watcher),
+    /// Ends the interest with this id.
+    Leave(u64),
+}
+
+struct Watcher {
+    id: u64,
+    /// 7TV emote set ids, each with the file the set is saved in.
+    sets: Vec<(String, String)>,
+    updates: async_channel::Sender<Arc<SetUpdate>>,
+}
+
+/// Follows live changes of `sets` (7TV emote set ids, each with the file the
+/// set is saved in) over one connection shared by all tabs. The changes are
+/// saved to the files too.
+pub fn watch_sets(http: &Arc<dyn HttpClient>, sets: Vec<(String, String)>) -> SetWatch {
+    static COMMANDS: OnceLock<async_channel::Sender<Command>> = OnceLock::new();
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let commands = COMMANDS.get_or_init(|| {
+        let (tx, rx) = async_channel::unbounded();
+        smol::spawn(events_loop(http.clone(), rx)).detach();
+        tx
     });
-    rx
-}
-
-enum SessionOutcome {
-    Closed,
-    Lost,
-}
-
-fn events_session(
-    set_ids: &[String],
-    resume_session: &mut Option<String>,
-    tx: &async_channel::Sender<SetUpdate>,
-) -> SessionOutcome {
-    use tungstenite::Message;
-    let url = crate::net::proxy::ws_rewrite(EVENTS_URL).unwrap_or_else(|| EVENTS_URL.to_string());
-    let Some(mut ws) = ws::connect(&url) else {
-        return SessionOutcome::Lost;
-    };
-    // The first message must be HELLO: `{op: 1, d: {heartbeat_interval, session_id}}`.
-    let (session_id, heartbeat_ms) = match ws::read_json(&mut ws) {
-        Some(v) if v["op"].as_u64() == Some(OP_HELLO) => {
-            let hb = v["d"]["heartbeat_interval"]
-                .as_u64()
-                .unwrap_or(45_000)
-                .max(1000);
-            let sid = v["d"]["session_id"].as_str().unwrap_or("").to_string();
-            (sid, hb)
-        }
-        _ => return SessionOutcome::Lost,
-    };
-    // The server sends HEARTBEAT frames; a connection silent for three
-    // heartbeat intervals is dead.
-    let timeout = std::time::Duration::from_millis(heartbeat_ms * 3);
-    ws::set_read_timeout(&mut ws, timeout);
-
-    // Resume the previous session if possible (re-subscribes otherwise).
-    let mut resumed = false;
-    if let Some(prev) = resume_session.clone()
-        && prev != session_id
-    {
-        let resume = serde_json::json!({ "op": OP_RESUME, "d": { "session_id": prev } });
-        if ws.send(Message::text(resume.to_string())).is_err() {
-            return SessionOutcome::Lost;
-        }
-        resumed = wait_resume_ack(&mut ws);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (tx, updates) = async_channel::unbounded();
+    let _ = commands.try_send(Command::Watch(Watcher {
+        id,
+        sets,
+        updates: tx,
+    }));
+    SetWatch {
+        id,
+        commands: commands.clone(),
+        updates,
     }
-    *resume_session = Some(session_id);
-    if !resumed {
-        for set_id in set_ids {
-            let subscribe = serde_json::json!({
-                "op": OP_SUBSCRIBE,
-                "d": { "type": "emote_set.update", "condition": { "object_id": set_id } },
-            });
-            if ws.send(Message::text(subscribe.to_string())).is_err() {
-                return SessionOutcome::Lost;
+}
+
+/// Everyone following emote sets.
+#[derive(Default)]
+struct Watchers(Vec<Watcher>);
+
+impl Watchers {
+    fn apply(&mut self, command: Command) {
+        match command {
+            Command::Watch(watcher) => self.0.push(watcher),
+            Command::Leave(id) => self.0.retain(|w| w.id != id),
+        }
+    }
+
+    /// The followed sets with their files, each once.
+    fn sets(&self) -> BTreeSet<(String, String)> {
+        self.0.iter().flat_map(|w| w.sets.clone()).collect()
+    }
+
+    /// Passes an update on to those following its set.
+    fn dispatch(&self, update: SetUpdate) {
+        let update = Arc::new(update);
+        for watcher in &self.0 {
+            if watcher.sets.iter().any(|(id, _)| *id == update.set_id) {
+                // Fails only for a tab that is just closing.
+                let _ = watcher.updates.try_send(update.clone());
             }
         }
     }
-    // Consume the (re)subscribe acks / resume result before the loop.
-    // (ACKs are ignored in the loop too; this just keeps ordering simple.)
+}
+
+/// Keeps a connection open while there is someone to follow sets for.
+async fn events_loop(http: Arc<dyn HttpClient>, commands: async_channel::Receiver<Command>) {
+    let mut watchers = Watchers::default();
+    let mut backoff = ws::Backoff::new();
+    // When the last connection was lost.
+    let mut lost = None;
     loop {
-        let Some(v) = ws::read_json(&mut ws) else {
-            return SessionOutcome::Lost;
-        };
-        match v["op"].as_u64() {
-            Some(OP_HEARTBEAT) => {}
-            Some(OP_ACK) | Some(OP_RESUME) => {}
-            Some(OP_DISPATCH) => {
-                if let Some(update) = parse_emote_set_update(&v)
-                    && tx.send_blocking(update).is_err()
-                {
-                    return SessionOutcome::Closed;
+        while watchers.0.is_empty() {
+            let Ok(command) = commands.recv().await else {
+                return;
+            };
+            watchers.apply(command);
+            lost = None;
+        }
+        let started = Instant::now();
+        if events_session(&http, &mut watchers, &commands, lost).await {
+            lost = Some(std::time::SystemTime::now());
+        }
+        if !watchers.0.is_empty() {
+            backoff.wait(started).await;
+        }
+    }
+}
+
+/// Follows the sets of `watchers` until the connection is lost or nobody is
+/// left. Returns whether there was a connection.
+async fn events_session(
+    http: &Arc<dyn HttpClient>,
+    watchers: &mut Watchers,
+    commands: &async_channel::Receiver<Command>,
+    lost: Option<std::time::SystemTime>,
+) -> bool {
+    let url = crate::net::proxy::ws_rewrite(EVENTS_URL).unwrap_or_else(|| EVENTS_URL.to_string());
+    let Some(mut ws) = ws::connect(&url).await else {
+        return false;
+    };
+    // The first message must be HELLO: `{op: 1, d: {heartbeat_interval, ..}}`.
+    let heartbeat_ms = match ws.read_json().await {
+        Some(v) if v["op"].as_u64() == Some(OP_HELLO) => v["d"]["heartbeat_interval"]
+            .as_u64()
+            .unwrap_or(45_000)
+            .max(1000),
+        _ => return false,
+    };
+    // The server sends heartbeats; a connection silent for three intervals is
+    // dead.
+    ws.set_silence_limit(Duration::from_millis(heartbeat_ms * 3));
+
+    // Measured with the clock, which goes on while the computer sleeps.
+    let mut refresh = lost.is_some_and(|at| at.elapsed().is_ok_and(|gap| gap > MAX_GAP));
+    let mut subscribed = BTreeSet::new();
+    loop {
+        while let Ok(command) = commands.try_recv() {
+            watchers.apply(command);
+        }
+        if watchers.0.is_empty() {
+            return true;
+        }
+        let wanted = watchers.sets();
+        // The server closes the connection on a repeated subscription, and on
+        // the end of one it does not have.
+        for (op, sets) in [
+            (OP_SUBSCRIBE, wanted.difference(&subscribed)),
+            (OP_UNSUBSCRIBE, subscribed.difference(&wanted)),
+        ] {
+            for (set_id, _) in sets {
+                let message = serde_json::json!({
+                    "op": op,
+                    "d": { "type": "emote_set.update", "condition": { "object_id": set_id } },
+                });
+                if !ws.send_json(&message).await {
+                    return true;
                 }
             }
-            Some(OP_RECONNECT) | Some(OP_END_OF_STREAM) => {
-                *resume_session = None;
-                return SessionOutcome::Lost;
-            }
-            _ => {}
         }
-        if tx.is_closed() {
-            return SessionOutcome::Closed;
+        subscribed = wanted;
+        // Once subscribed, so that no change falls in between.
+        if std::mem::take(&mut refresh) {
+            smol::future::or(refresh_sets(http, &subscribed), async {
+                smol::Timer::after(REFRESH_TIMEOUT).await;
+            })
+            .await;
+        }
+
+        let message = smol::future::or(async { Ok(ws.read_json().await) }, async {
+            Err(commands.recv().await)
+        })
+        .await;
+        match message {
+            Ok(None) => return true,
+            Ok(Some(v)) => match v["op"].as_u64() {
+                Some(OP_DISPATCH) => {
+                    if let Some(update) = parse_emote_set_update(&v) {
+                        save_update(&update, &subscribed).await;
+                        watchers.dispatch(update);
+                    }
+                }
+                Some(OP_RECONNECT) | Some(OP_END_OF_STREAM) => return true,
+                _ => {}
+            },
+            Err(Ok(command)) => watchers.apply(command),
+            Err(Err(_)) => return true,
         }
     }
 }
 
-/// Waits for the RESUME ack (`op 5`, command `RESUME`, `data.success`),
-/// ignoring anything else that arrives meanwhile. Returns whether it
-/// succeeded.
-fn wait_resume_ack(ws: &mut ws::Socket) -> bool {
-    for _ in 0..4 {
-        let Some(v) = ws::read_json(ws) else {
-            return false;
-        };
-        if v["op"].as_u64() == Some(OP_ACK) && v["d"]["command"].as_str() == Some("RESUME") {
-            return v["d"]["data"]["success"].as_bool().unwrap_or(false);
+/// Saves an update to its set's file. Done before the tabs hear about it, so
+/// that a tab reading the file afterwards has the change too.
+async fn save_update(update: &SetUpdate, sets: &BTreeSet<(String, String)>) {
+    let files: Vec<String> = sets
+        .iter()
+        .filter(|(id, _)| *id == update.set_id)
+        .map(|(_, file)| file.clone())
+        .collect();
+    let update = update.clone();
+    smol::unblock(move || {
+        for file in files {
+            emotes::update_cached_set(&file, |emotes| update.apply_to(emotes));
         }
-        if v["op"].as_u64() == Some(OP_RECONNECT) {
-            return false;
+    })
+    .await;
+}
+
+/// Loads the sets again; the tabs hear about those that changed.
+async fn refresh_sets(http: &Arc<dyn HttpClient>, sets: &BTreeSet<(String, String)>) {
+    futures::future::join_all(sets.iter().map(|(id, file)| async move {
+        let url = format!("{API_SET}{id}");
+        if let Ok(set) = emotes::get_json::<SevenTvEmoteSet>(http, &url).await {
+            let file = file.clone();
+            smol::unblock(move || emotes::replace_cached_set(&file, parse_emotes(set))).await;
         }
-    }
-    false
+    }))
+    .await;
 }
 
 /// Parses an `emote_set.update` dispatch into the set's changes.
@@ -381,15 +497,6 @@ fn parse_emote_value(v: &serde_json::Value) -> Option<Emote> {
     raw_to_emote(raw)
 }
 
-/// The cache file name for a 7TV emote set (`7tv_global.json` or
-/// `7tv_user_<twitch id>.json`, matching the names `emotes::load_set` uses),
-/// given the set-id → file map built when subscribing.
-pub fn cache_file_for_set<'a>(sets: &'a [(String, String)], set_id: &str) -> Option<&'a str> {
-    sets.iter()
-        .find(|(id, _)| id == set_id)
-        .map(|(_, f)| f.as_str())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,5 +550,62 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+    fn emote(id: &str, name: &str) -> Emote {
+        Emote {
+            id: id.into(),
+            name: name.into(),
+            url: String::new(),
+            width: 0,
+            height: 0,
+            zero_width: false,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn updates_are_made_in_the_saved_set() {
+        let mut emotes = vec![emote("1", "a"), emote("2", "b")];
+        let update = SetUpdate {
+            set_id: "set".into(),
+            changes: vec![
+                SetChange::Added(emote("3", "c")),
+                SetChange::Added(emote("3", "c")),
+                SetChange::Removed {
+                    id: "1".into(),
+                    name: "a".into(),
+                },
+                SetChange::Updated {
+                    id: "2".into(),
+                    old_name: "b".into(),
+                    emote: emote("2", "renamed"),
+                },
+            ],
+        };
+        update.apply_to(&mut emotes);
+        assert_eq!(emotes, [emote("2", "renamed"), emote("3", "c")]);
+    }
+
+    #[test]
+    fn tabs_share_sets_and_get_only_their_updates() {
+        let mut watchers = Watchers::default();
+        let set = |id: &str| (id.to_string(), format!("{id}.json"));
+        let mut watch = |id, sets| {
+            let (updates, rx) = async_channel::unbounded();
+            watchers.apply(Command::Watch(Watcher { id, sets, updates }));
+            rx
+        };
+        let one = watch(1, vec![set("global"), set("a")]);
+        let two = watch(2, vec![set("global"), set("b")]);
+        assert_eq!(watchers.sets(), [set("a"), set("b"), set("global")].into());
+        let update = |id: &str| SetUpdate {
+            set_id: id.into(),
+            changes: Vec::new(),
+        };
+        watchers.dispatch(update("global"));
+        watchers.dispatch(update("b"));
+        assert_eq!((one.len(), two.len()), (1, 2));
+        watchers.apply(Command::Leave(2));
+        assert_eq!(watchers.sets(), [set("a"), set("global")].into());
     }
 }

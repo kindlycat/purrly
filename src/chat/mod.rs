@@ -453,12 +453,10 @@ impl ChatTab {
     }
 
     /// Applies a live 7TV emote-set update: adds, removes or renames the
-    /// emotes in the registry and in the set's on-disk cache (`cache_file`,
-    /// when known), and re-renders the transcript.
+    /// emotes in the registry, and re-renders the transcript.
     pub fn apply_seventv_update(
         &mut self,
         update: &crate::emotes::seventv::SetUpdate,
-        cache_file: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         use crate::emotes::seventv::SetChange;
@@ -467,22 +465,10 @@ impl ChatTab {
             match change {
                 SetChange::Added(emote) => {
                     self.registry.upsert_third_party(emote.clone());
-                    if let Some(file) = cache_file {
-                        crate::emotes::update_cached_set(file, |emotes| {
-                            if !emotes.iter().any(|e| e.id == emote.id) {
-                                emotes.push(emote.clone());
-                            }
-                        });
-                    }
                     notices.push(format!("Emote \"{}\" added", emote.name));
                 }
                 SetChange::Removed { id, name } => {
                     self.registry.remove_third_party_emote(id, name);
-                    if let Some(file) = cache_file {
-                        crate::emotes::update_cached_set(file, |emotes| {
-                            emotes.retain(|e| e.id != *id);
-                        });
-                    }
                     notices.push(format!("Emote \"{name}\" removed"));
                 }
                 SetChange::Updated {
@@ -492,15 +478,6 @@ impl ChatTab {
                 } => {
                     self.registry.remove_third_party_emote(id, old_name);
                     self.registry.upsert_third_party(emote.clone());
-                    if let Some(file) = cache_file {
-                        crate::emotes::update_cached_set(file, |emotes| {
-                            if let Some(slot) = emotes.iter_mut().find(|e| e.id == *id) {
-                                *slot = emote.clone();
-                            } else {
-                                emotes.push(emote.clone());
-                            }
-                        });
-                    }
                     notices.push(format!(
                         "Emote \"{old_name}\" renamed to \"{}\"",
                         emote.name

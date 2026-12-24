@@ -5,12 +5,12 @@ use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
-use super::layout::{Card, Row, cards, setting_switch, toggle_row};
+use super::layout::{Card, Row, setting_switch, toggle_row};
 use super::{Field, SettingsWindow, reset_button, undo_button};
 use crate::config;
 
 impl SettingsWindow {
-    pub(super) fn render_theme(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_theme(&self, cx: &mut Context<Self>) -> Vec<Card> {
         let settings = config::settings();
         let highlight_row = |id: &'static str,
                              label: &'static str,
@@ -30,11 +30,9 @@ impl SettingsWindow {
                         .children(reset_button(id, enabled, cx)),
                 )
                 .child(setting_switch(id, label, enabled, cx));
-            toggle_row(label, control, enabled, cx).reset(reset_button(
-                &format!("{id}-color"),
-                color,
-                cx,
-            ))
+            toggle_row(label, control, enabled, cx)
+                .keywords("color")
+                .reset(reset_button(&format!("{id}-color"), color, cx))
         };
         let palette_row =
             |(slot, label, picker): &(&'static str, &'static str, Entity<ColorPickerState>)| {
@@ -61,7 +59,9 @@ impl SettingsWindow {
                         },
                     ))
                 });
-                Row::new(*label, ColorPicker::new(picker).xsmall()).reset(reset)
+                Row::new(*label, ColorPicker::new(picker).xsmall())
+                    .keywords("color palette")
+                    .reset(reset)
             };
         let highlights = Card::titled("Highlights")
             .row(highlight_row(
@@ -88,7 +88,7 @@ impl SettingsWindow {
         });
         let controls =
             controls.note("Colour overrides on top of the bundled Catppuccin Frappé palette");
-        cards([highlights, text, tabs, controls]).into_any_element()
+        vec![highlights, text, tabs, controls]
     }
 }
 

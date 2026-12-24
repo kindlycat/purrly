@@ -562,6 +562,7 @@ impl Render for ImageViewer {
         div()
             .id("image-viewer")
             .track_focus(&self.focus)
+            .key_context(crate::settings::VIEWER_KEY_CONTEXT)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let center = Point::default();
                 match event.keystroke.key.as_str() {

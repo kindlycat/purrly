@@ -8,10 +8,11 @@ mod chat;
 mod emotes;
 mod layout;
 mod presets;
+mod search;
 mod shortcuts;
 mod theme;
 
-pub use shortcuts::{APP_KEY_CONTEXT, bind_shortcuts};
+pub use shortcuts::{APP_KEY_CONTEXT, VIEWER_KEY_CONTEXT, bind_shortcuts};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName;
@@ -27,6 +28,8 @@ use gpui_kit::*;
 
 use crate::config::{self, Settings};
 use crate::platform::window::{HEADER_HEIGHT, WindowCaptionButtons, traffic_light_position};
+use layout::Card;
+use search::Query;
 use shortcuts::Shortcut;
 use theme::theme_slot_color;
 
@@ -80,6 +83,8 @@ impl Section {
 pub struct SettingsWindow {
     focus: FocusHandle,
     section: Section,
+    search: Entity<InputState>,
+    search_scroll: ScrollHandle,
     controls: Controls,
     /// Error shown under the custom mention-sound picker (unreadable or
     /// undecodable file).
@@ -345,9 +350,26 @@ impl SettingsWindow {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         crate::ui::theme::register_view(cx);
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search")
+                .clean_on_escape()
+        });
+        cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => this.search_scroll.set_offset(Point::default()),
+                // What is typed now is not a shortcut to record.
+                InputEvent::Focus => this.capturing = None,
+                _ => return,
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             focus,
             section: Section::Appearance,
+            search,
+            search_scroll: ScrollHandle::new(),
             controls,
             sound_error: None,
             capturing: None,
@@ -375,6 +397,7 @@ impl SettingsWindow {
                 s.shortcut_open_stream.clone(),
                 s.shortcut_resync.clone(),
                 s.shortcut_pin.clone(),
+                s.shortcut_settings.clone(),
                 s.shortcut_next_preset.clone(),
                 s.shortcut_previous_preset.clone(),
                 s.shortcut_tab.clone(),
@@ -401,10 +424,47 @@ impl SettingsWindow {
         cx.refresh_windows();
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The cards of a page.
+    fn page(&self, section: Section, cx: &mut Context<Self>) -> Vec<Card> {
+        match section {
+            Section::Appearance => self.render_appearance(cx),
+            Section::Chat => self.render_chat(cx),
+            Section::Theme => self.render_theme(cx),
+            Section::Emotes => self.render_emotes(cx),
+            Section::Shortcuts => self.render_shortcuts(cx),
+            Section::Presets => self.render_presets(),
+            Section::About => self.render_about(cx),
+        }
+    }
+
+    /// The settings of all pages that `query` finds. They work like on their
+    /// own page.
+    fn render_search(&self, query: &Query, cx: &mut Context<Self>) -> AnyElement {
+        let sections = Section::GROUPS.into_iter().flatten();
+        let found: Vec<Card> = sections
+            .flat_map(|section| {
+                let cards = self.page(*section, cx).into_iter();
+                cards.filter_map(|card| card.search(section.label(), query))
+            })
+            .collect();
+        if found.is_empty() {
+            return div()
+                .px(layout::ROW_INSET)
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!(
+                    "No settings match \"{}\"",
+                    self.search.read(cx).value().trim()
+                ))
+                .into_any_element();
+        }
+        layout::cards(found).into_any_element()
+    }
+
+    fn render_sidebar(&self, searching: bool, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let item = |section: Section| {
-            let active = self.section == section;
+            let active = !searching && self.section == section;
             let label = section.label();
             let (icon, top, bottom) = section.icon();
             h_flex()
@@ -439,8 +499,10 @@ impl SettingsWindow {
                         .child(Icon::new(icon).size(px(13.0))),
                 )
                 .child(label)
-                .on_click(cx.listener(move |this, _, _window, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.section = section;
+                    this.search
+                        .update(cx, |input, cx| input.set_value("", window, cx));
                     cx.notify();
                 }))
         };
@@ -461,6 +523,10 @@ impl SettingsWindow {
                 v_flex()
                     .px(px(10.0))
                     .gap_4()
+                    .child(
+                        crate::ui::style::search_field(&self.search, &colors)
+                            .aria_label("Search settings"),
+                    )
                     .children(Section::GROUPS.map(|group| {
                         v_flex()
                             .gap(px(2.0))
@@ -518,14 +584,21 @@ fn hex_string(color: Hsla) -> String {
 impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
-        let content: AnyElement = match self.section {
-            Section::Appearance => self.render_appearance(cx),
-            Section::Chat => self.render_chat(cx),
-            Section::Theme => self.render_theme(cx),
-            Section::Emotes => self.render_emotes(cx),
-            Section::Shortcuts => self.render_shortcuts(cx),
-            Section::Presets => self.render_presets(),
-            Section::About => self.render_about(cx),
+        let query = Query::new(&self.search.read(cx).value());
+        let title = match query {
+            Some(_) => "Search results",
+            None => self.section.label(),
+        };
+        let page = div().flex_1().min_h_0().w_full().px_5().pt_3().pb_5();
+        let page = match &query {
+            Some(query) => page
+                .id("settings-search-results")
+                .track_scroll(&self.search_scroll)
+                .child(page_width().child(self.render_search(query, cx))),
+            None => page
+                // Each page keeps its own scroll position.
+                .id(("settings-content", self.section as usize))
+                .child(page_width().child(layout::cards(self.page(self.section, cx)))),
         };
         // The drag area stops short of the caption buttons: a control area
         // under them would win Windows's caption hit-test over the buttons.
@@ -543,11 +616,9 @@ impl Render for SettingsWindow {
                     .items_center()
                     .px_5()
                     .child(
-                        page_width().px(layout::ROW_INSET).child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.section.label()),
-                        ),
+                        page_width()
+                            .px(layout::ROW_INSET)
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title)),
                     ),
             )
             .child(
@@ -560,7 +631,11 @@ impl Render for SettingsWindow {
             .id("settings-root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let find = event.keystroke.key == "f" && event.keystroke.modifiers.secondary(cx);
                 if this.on_capture_key(event, window, cx) {
+                    cx.stop_propagation();
+                } else if find {
+                    this.search.update(cx, |input, cx| input.focus(window, cx));
                     cx.stop_propagation();
                 }
             }))
@@ -606,21 +681,14 @@ impl Render for SettingsWindow {
             // Slightly darker than the sidebar.
             .bg(crate::ui::style::content_bg(&colors))
             .text_color(colors.foreground)
-            .child(self.render_sidebar(cx))
+            .child(self.render_sidebar(query.is_some(), cx))
             .child(
-                v_flex().flex_1().min_w_0().h_full().child(header).child(
-                    div()
-                        // Each page keeps its own scroll position.
-                        .id(("settings-content", self.section as usize))
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_y_scroll()
-                        .px_5()
-                        .pt_3()
-                        .pb_5()
-                        .child(page_width().child(content)),
-                ),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(header)
+                    .child(page.overflow_y_scroll()),
             )
     }
 }

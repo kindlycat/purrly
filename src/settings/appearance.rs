@@ -5,12 +5,12 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::*;
 
-use super::layout::{Card, Row, button_frame, cards, dropdown_button, segmented};
+use super::layout::{Card, Row, button_frame, dropdown_button, segmented};
 use super::{SettingsWindow, reset_button};
 use crate::config;
 
 impl SettingsWindow {
-    pub(super) fn render_appearance(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_appearance(&self, cx: &mut Context<Self>) -> Vec<Card> {
         let settings = config::settings();
 
         // Font family dropdown: "Default" plus the installed font families.
@@ -97,24 +97,23 @@ impl SettingsWindow {
             cx,
         );
 
-        cards([
+        vec![
             Card::titled("Text")
-                .row(Row::new("Font family", font_family).reset(reset_button(
-                    "font-family",
-                    |s| &mut s.font_family,
-                    cx,
-                )))
-                .row(Row::new("Font size", font_size).reset(reset_button(
-                    "font-size",
-                    |s| &mut s.font_size,
-                    cx,
-                ))),
-            Card::titled("Layout").row(Row::new("Tab bar", tab_bar).reset(reset_button(
-                "tab-bar",
-                |s| &mut s.tab_bar_position,
-                cx,
-            ))),
-        ])
-        .into_any_element()
+                .row(
+                    Row::new("Font family", font_family)
+                        .keywords("typeface")
+                        .reset(reset_button("font-family", |s| &mut s.font_family, cx)),
+                )
+                .row(
+                    Row::new("Font size", font_size)
+                        .keywords("text zoom bigger smaller")
+                        .reset(reset_button("font-size", |s| &mut s.font_size, cx)),
+                ),
+            Card::titled("Layout").row(
+                Row::new("Tab bar", tab_bar)
+                    .keywords("tabs position top compact left right sidebar")
+                    .reset(reset_button("tab-bar", |s| &mut s.tab_bar_position, cx)),
+            ),
+        ]
     }
 }

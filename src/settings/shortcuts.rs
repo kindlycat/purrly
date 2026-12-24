@@ -10,7 +10,7 @@ use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
-use super::layout::{Card, Row, cards, pill_button, segmented};
+use super::layout::{Card, Row, pill_button, segmented};
 use super::{SettingsWindow, reset_button, undo_button};
 use crate::config::{self, Settings};
 
@@ -22,6 +22,7 @@ pub(super) enum Shortcut {
     OpenStream,
     Resync,
     Pin,
+    Settings,
     NextPreset,
     PreviousPreset,
     /// Modifier prefix for switching to tab N (`<prefix>-1` .. `<prefix>-9`).
@@ -29,12 +30,13 @@ pub(super) enum Shortcut {
 }
 
 impl Shortcut {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Reply,
         Self::Mentions,
         Self::OpenStream,
         Self::Resync,
         Self::Pin,
+        Self::Settings,
         Self::NextPreset,
         Self::PreviousPreset,
         Self::TabPrefix,
@@ -47,6 +49,7 @@ impl Shortcut {
             Self::OpenStream => "Open stream in browser",
             Self::Resync => "Reload emotes/badges",
             Self::Pin => "Pin window on top",
+            Self::Settings => "Open settings",
             Self::NextPreset => "Next preset",
             Self::PreviousPreset => "Previous preset",
             Self::TabPrefix => "Switch to tab",
@@ -60,6 +63,7 @@ impl Shortcut {
             Self::OpenStream => &settings.shortcut_open_stream,
             Self::Resync => &settings.shortcut_resync,
             Self::Pin => &settings.shortcut_pin,
+            Self::Settings => &settings.shortcut_settings,
             Self::NextPreset => &settings.shortcut_next_preset,
             Self::PreviousPreset => &settings.shortcut_previous_preset,
             Self::TabPrefix => &settings.shortcut_tab,
@@ -74,6 +78,7 @@ impl Shortcut {
             Self::OpenStream => &mut settings.shortcut_open_stream,
             Self::Resync => &mut settings.shortcut_resync,
             Self::Pin => &mut settings.shortcut_pin,
+            Self::Settings => &mut settings.shortcut_settings,
             Self::NextPreset => &mut settings.shortcut_next_preset,
             Self::PreviousPreset => &mut settings.shortcut_previous_preset,
             Self::TabPrefix => &mut settings.shortcut_tab,
@@ -246,6 +251,10 @@ fn conflict_question(
 /// shortcuts are matched).
 pub const APP_KEY_CONTEXT: &str = "PurrlyApp";
 
+/// The key context of the image viewer. Only the shortcut that opens the
+/// settings works there; the others are about the chat.
+pub const VIEWER_KEY_CONTEXT: &str = "PurrlyViewer";
+
 /// (Re)binds the configurable shortcuts from the current settings, replacing
 /// any previous shortcut bindings.
 pub fn bind_shortcuts(cx: &mut App) {
@@ -268,6 +277,7 @@ pub fn bind_shortcuts(cx: &mut App) {
                     | "OpenTabStream"
                     | "ResyncEmotes"
                     | "TogglePin"
+                    | "OpenSettings"
                     | "NextPreset"
                     | "PreviousPreset"
                     | "SelectTab"
@@ -293,12 +303,12 @@ pub fn bind_shortcuts(cx: &mut App) {
 
 fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
-    let mut push = |keys: &str, action: Box<dyn Action>| {
+    let mut push_in = |contexts: &[&str], keys: &str, action: Box<dyn Action>| {
         let keys = keys.trim();
         if keys.is_empty() {
             return;
         }
-        for context in key_contexts(keys) {
+        for context in contexts {
             let context = gpui_kit::KeyBindingContextPredicate::parse(context)
                 .ok()
                 .map(std::rc::Rc::new);
@@ -309,7 +319,16 @@ fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
             }
         }
     };
+    push_in(
+        &[VIEWER_KEY_CONTEXT],
+        &settings.shortcut_settings,
+        Box::new(crate::actions::OpenSettings),
+    );
+    let mut push = |keys: &str, action| push_in(key_contexts(keys), keys, action);
     for (keys, action_name) in [
+        // First, so that a shortcut set to the same keys before this one
+        // existed still wins.
+        (settings.shortcut_settings.as_str(), "settings"),
         (settings.shortcut_reply.as_str(), "reply"),
         (settings.shortcut_mentions.as_str(), "mentions"),
         (settings.shortcut_open_stream.as_str(), "open-stream"),
@@ -317,6 +336,7 @@ fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
         (settings.shortcut_pin.as_str(), "pin"),
     ] {
         let action: Box<dyn Action> = match action_name {
+            "settings" => Box::new(crate::actions::OpenSettings),
             "reply" => Box::new(crate::actions::ReplyMentions),
             "mentions" => Box::new(crate::actions::ToggleMentions),
             "open-stream" => Box::new(crate::actions::OpenTabStream),
@@ -417,6 +437,7 @@ impl SettingsWindow {
         );
         Row::new("Pause scrolling", modifiers)
             .description("Modifier that pauses auto-scrolling while held")
+            .keywords("hotkey keyboard keys")
             .reset(reset_button(
                 "pause-modifier",
                 |s| &mut s.pause_scroll_modifier,
@@ -424,7 +445,7 @@ impl SettingsWindow {
             ))
     }
 
-    pub(super) fn render_shortcuts(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_shortcuts(&self, cx: &mut Context<Self>) -> Vec<Card> {
         let settings = config::settings();
 
         let shortcut_row = |shortcut: Shortcut, description: &'static str| {
@@ -473,7 +494,9 @@ impl SettingsWindow {
                             (false, false) => b,
                         })
                         .label(label)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            // The keys must not go into the search field.
+                            window.focus(&this.focus, cx);
                             this.capturing = Some(shortcut);
                             cx.notify();
                         })),
@@ -484,6 +507,8 @@ impl SettingsWindow {
                 } else {
                     description
                 })
+                // The description too: it is replaced while recording.
+                .keywords(format!("{description} hotkey keyboard keys"))
                 .reset(reset)
         };
 
@@ -507,6 +532,10 @@ impl SettingsWindow {
                 "Toggle whether the window floats above all other windows",
             ))
             .row(shortcut_row(
+                Shortcut::Settings,
+                "Open this window, or bring it to the front",
+            ))
+            .row(shortcut_row(
                 Shortcut::TabPrefix,
                 "Modifier for switching to tab 1–9: press a modifier to record it",
             ));
@@ -524,7 +553,7 @@ impl SettingsWindow {
             "Drop the emote caches and reload emotes and badges",
         ));
 
-        cards([chat, window, presets, emotes]).into_any_element()
+        vec![chat, window, presets, emotes]
     }
 
     /// Ends the capture with `binding` chosen for `shortcut`: binds it, or

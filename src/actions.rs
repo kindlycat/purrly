@@ -15,6 +15,8 @@ actions!(
         ReplyMentions,
         ToggleMentions,
         TogglePin,
+        /// Open the settings window, or bring it to the front.
+        OpenSettings,
         NextPreset,
         PreviousPreset
     ]

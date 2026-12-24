@@ -17,8 +17,8 @@ impl App {
     /// Opens and connects the saved channels, selecting the last-used one.
     pub(super) fn restore_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let channels = self.config.channels.clone();
-        // Restoring each tab selects it while adding (and updates the saved
-        // last channel), so remember the last-used one and re-select it after.
+        // Restoring each tab selects it while adding (and updates the last
+        // channel), so remember the last-used one and re-select it after.
         let last_channel = self.config.last_channel.clone();
         for ch in channels {
             self.create_tab(ch, window, cx);
@@ -29,7 +29,7 @@ impl App {
                 self.select_tab(idx, cx);
             } else {
                 self.config.last_channel = Some(last.clone());
-                self.config.save();
+                config::remember_last_channel(None);
             }
         }
     }
@@ -77,7 +77,8 @@ impl App {
     }
 
     /// Makes the tab at `idx` the active one and clears its unread-mention
-    /// dot; remembers it as the last used channel. The tab bar scrolls to it.
+    /// dot; remembers it as the last used channel, which is saved when the app
+    /// quits. The tab bar scrolls to it.
     pub(super) fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() {
             return;
@@ -94,8 +95,8 @@ impl App {
             }
         });
         let login = tab.read(cx).login.clone();
-        self.config.last_channel = Some(login);
-        self.config.save();
+        self.config.last_channel = Some(login.clone());
+        config::remember_last_channel(Some(login));
         self.changed(cx);
     }
 
@@ -116,6 +117,7 @@ impl App {
         if self.tabs.is_empty() {
             self.active = 0;
             self.config.last_channel = None;
+            config::remember_last_channel(None);
             self.config.save();
             self.changed(cx);
             return;
@@ -125,7 +127,8 @@ impl App {
             .unwrap_or_else(|| idx.min(self.tabs.len() - 1));
         if let Some(tab) = self.tabs.get(self.active) {
             let login = tab.read(cx).login.clone();
-            self.config.last_channel = Some(login);
+            self.config.last_channel = Some(login.clone());
+            config::remember_last_channel(Some(login));
         }
         self.popups.moderation = None;
         self.config.save();
@@ -163,6 +166,7 @@ impl App {
         let idx = self.create_tab(login, window, cx);
         // An already open channel is only selected.
         if self.tabs.len() > count {
+            self.config.save();
             self.connect_tabs(vec![self.tabs[idx].clone()], cx);
         }
         idx

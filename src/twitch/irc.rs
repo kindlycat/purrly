@@ -825,21 +825,8 @@ fn take_line(buf: &mut Vec<u8>) -> String {
 
 fn rand_justinfan() -> u32 {
     let mut b = [0u8; 4];
-    let from_urandom = std::fs::File::open("/dev/urandom").is_ok_and(|mut f| {
-        use std::io::Read;
-        f.read_exact(&mut b).is_ok()
-    });
-    if !from_urandom {
-        // No /dev/urandom (Windows): use the process's random-hash seed.
-        use sha2::Digest as _;
-        let seed = format!(
-            "{:?}{:?}",
-            std::collections::hash_map::RandomState::new(),
-            std::collections::hash_map::RandomState::new()
-        );
-        let digest = sha2::Sha256::digest(seed.as_bytes());
-        b.copy_from_slice(&digest[..4]);
-    }
+    // Only picks a guest name, so zeros would do too.
+    let _ = getrandom::fill(&mut b);
     u32::from_le_bytes(b) % 100_000_000
 }
 
@@ -1683,6 +1670,7 @@ mod connection_tests {
                 refresh_token: None,
                 expires_at: 0,
                 scopes: Vec::new(),
+                sign_in: 0,
             };
             let (tx, commands) = async_channel::unbounded();
             let (one, events) = subscription(1, "one");

@@ -9,6 +9,7 @@ use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::*;
 
+use super::account::account_id;
 use super::{App, OnCloseFn};
 use crate::chat::ChatTab;
 use crate::ui::style::{self, PILL};
@@ -83,16 +84,14 @@ impl App {
         request: impl AsyncFnOnce(&crate::twitch::Helix, &str, &str) -> anyhow::Result<()> + 'static,
     ) {
         let broadcaster_id = tab.read(cx).broadcaster_id.clone();
+        let saved_id = self.config.user_id.clone();
         let tab = tab.clone();
         cx.spawn(async move |weak, cx| {
             let result: anyhow::Result<()> = async {
                 let broadcaster_id =
                     broadcaster_id.ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
-                let me = helix
-                    .current_user()
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
-                request(&helix, &broadcaster_id, &me.id).await
+                let me = account_id(&helix, saved_id).await?;
+                request(&helix, &broadcaster_id, &me).await
             }
             .await;
             cx.update(|cx| {

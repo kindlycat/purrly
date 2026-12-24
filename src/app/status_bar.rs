@@ -43,6 +43,7 @@ enum StatusAction {
     DismissRecent(Entity<ChatTab>),
     SignIn,
     ReopenBrowser,
+    CancelSignIn,
     DismissAuth,
     CancelUploads,
     DismissUploadError,
@@ -65,12 +66,12 @@ impl StatusRow {
 }
 
 pub(super) fn auth_status_row(notice: &AuthNotice) -> StatusRow {
-    use StatusAction::{DismissAuth, ReopenBrowser, SignIn};
+    use StatusAction::{CancelSignIn, DismissAuth, ReopenBrowser, SignIn};
     match notice {
         AuthNotice::Waiting => StatusRow::new(
             Severity::Progress,
             "Waiting for browser authorization…",
-            vec![ReopenBrowser],
+            vec![ReopenBrowser, CancelSignIn],
         ),
         AuthNotice::SessionExpired => StatusRow::new(
             Severity::Warning,
@@ -207,6 +208,7 @@ fn render_status_button(action: StatusAction, cx: &mut Context<App>) -> AnyEleme
         StatusAction::RetryRecent(..) => pill_button("status-retry-recent", "Retry"),
         StatusAction::SignIn => pill_button("status-sign-in", "Sign in"),
         StatusAction::ReopenBrowser => pill_button("status-reopen-browser", "Reopen browser"),
+        StatusAction::CancelSignIn => pill_button("status-cancel-sign-in", "Cancel"),
         StatusAction::CancelUploads => pill_button("status-cancel-upload", "Cancel"),
         StatusAction::DismissUnsent(_) => dismiss("status-dismiss-unsent"),
         StatusAction::DismissRecent(_) => dismiss("status-dismiss-recent"),
@@ -236,6 +238,7 @@ fn render_status_button(action: StatusAction, cx: &mut Context<App>) -> AnyEleme
                         cx.open_url(&pending.authorize_url());
                     }
                 }
+                StatusAction::CancelSignIn => this.cancel_sign_in(),
                 StatusAction::DismissAuth => this.auth.notice = None,
                 StatusAction::CancelUploads => this.uploads.in_flight.clear(),
                 StatusAction::DismissUploadError => this.uploads.error = None,

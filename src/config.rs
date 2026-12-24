@@ -711,6 +711,9 @@ pub struct Config {
     /// The account's Twitch display name (for showing our own messages).
     #[serde(default)]
     pub display_name: Option<String>,
+    /// The account's Twitch user id.
+    #[serde(default)]
+    pub user_id: Option<String>,
     /// Window position and size from the last run.
     #[serde(default)]
     pub window: Option<WindowGeometry>,
@@ -810,6 +813,29 @@ pub fn config_path() -> PathBuf {
     data_dir().join("Purrly").join("config.json")
 }
 
+/// The selected channel, when it has not been saved yet.
+static LAST_CHANNEL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Remembers the selected channel for [`save_last_channel`]; `None` when there
+/// is nothing to save.
+pub fn remember_last_channel(login: Option<String>) {
+    *LAST_CHANNEL.lock().unwrap_or_else(|e| e.into_inner()) = login;
+}
+
+/// Saves the channel to select at the next start. Called when the app quits,
+/// so that switching tabs does not write the file.
+pub fn save_last_channel() {
+    let last = LAST_CHANNEL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(login) = last {
+        let _ = Config::update_file(&config_path(), |config| {
+            config.last_channel = Some(login);
+        });
+    }
+}
+
 impl Config {
     pub fn load() -> Self {
         let config = Self::read_file();
@@ -820,11 +846,7 @@ impl Config {
 
     /// Reads the config file without touching the shared settings.
     pub fn read_file() -> Self {
-        let path = config_path();
-        let mut config: Self = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => Self::default(),
-        };
+        let mut config = Self::read_from(&config_path());
         // Older configs stored the macOS-only `cmd-*` defaults: treat them as
         // the portable `secondary-*` binding (Cmd on macOS, Ctrl elsewhere).
         if cfg!(not(target_os = "macos")) {
@@ -948,11 +970,15 @@ impl Config {
     /// resulting settings. Presets are only ever written through here.
     pub fn update_presets(f: impl FnOnce(&mut Config)) -> Self {
         let _guard = write_lock();
+        let path = config_path();
+        let readable = Self::read_to_replace(&path).is_ok();
         let mut config = Self::read_file();
         config.settings = (*settings()).clone();
         f(&mut config);
         set_settings(config.settings.clone());
-        let _ = config.write_to(&config_path());
+        if readable {
+            let _ = config.write_to(&path);
+        }
         config
     }
 
@@ -972,7 +998,10 @@ impl Config {
         // Re-read the file and keep the newer value of each so a stale save
         // does not undo those changes.
         let _guard = write_lock();
-        let on_disk = Self::read_from(path);
+        // Not replaced when it is there but cannot be read.
+        let Ok(on_disk) = Self::read_to_replace(path) else {
+            return;
+        };
         let mut config = self.clone();
         config.settings = (*settings()).clone();
         config.last_update_check = on_disk.last_update_check.or(self.last_update_check);
@@ -981,6 +1010,13 @@ impl Config {
             config.channel_ids.entry(login).or_insert(id);
         }
         config.tokens = Self::newer_tokens(self.tokens.as_ref(), on_disk.tokens.as_ref());
+        let sign_in = |tokens: &Option<Tokens>| tokens.as_ref().map(|t| t.sign_in);
+        if sign_in(&config.tokens) != sign_in(&self.tokens) {
+            // The saved tokens are from a later sign-in: so is the account.
+            config.login = on_disk.login;
+            config.display_name = on_disk.display_name;
+            config.user_id = on_disk.user_id;
+        }
         if !on_disk.presets.is_empty() {
             config.presets = on_disk.presets;
             config.active_preset = on_disk.active_preset;
@@ -993,7 +1029,7 @@ impl Config {
     /// field, which must not save an older copy of everything else.
     pub fn update_file(path: &std::path::Path, f: impl FnOnce(&mut Config)) -> std::io::Result<()> {
         let _guard = write_lock();
-        let mut config = Self::read_from(path);
+        let mut config = Self::read_to_replace(path)?;
         f(&mut config);
         config.write_to(path)
     }
@@ -1033,15 +1069,20 @@ impl Config {
         written
     }
 
-    /// The fresher of two token pairs: the one with the later expiry. A
-    /// `None` in `current` is a sign-out and wins over anything on disk.
+    /// The fresher of two token pairs: the one from the later sign-in, or, of
+    /// the same sign-in, the one with the later expiry. A `None` in `current`
+    /// is a sign-out and wins over anything on disk.
     pub fn newer_tokens(
         current: Option<&crate::twitch::oauth::Tokens>,
         on_disk: Option<&crate::twitch::oauth::Tokens>,
     ) -> Option<crate::twitch::oauth::Tokens> {
         match (current, on_disk) {
             (None, _) => None,
-            (Some(cur), Some(disk)) if disk.expires_at > cur.expires_at => Some(disk.clone()),
+            (Some(cur), Some(disk))
+                if (disk.sign_in, disk.expires_at) > (cur.sign_in, cur.expires_at) =>
+            {
+                Some(disk.clone())
+            }
             (Some(cur), _) => Some(cur.clone()),
         }
     }
@@ -1051,6 +1092,25 @@ impl Config {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
+    }
+
+    /// Reads the config in order to write it back. A damaged file is copied to
+    /// `config.json.bak` first, since the defaults are about to replace it.
+    fn read_to_replace(path: &std::path::Path) -> std::io::Result<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        if let Ok(config) = serde_json::from_slice(&bytes) {
+            return Ok(config);
+        }
+        if !bytes.is_empty() {
+            let target = link_target(path)?;
+            // A copy has the permissions of the original.
+            std::fs::copy(&target, target.with_extension("json.bak"))?;
+        }
+        Ok(Self::default())
     }
 
     pub fn add_channel(&mut self, login: &str) {
@@ -1370,6 +1430,7 @@ mod tests {
             refresh_token: Some(format!("refresh-{access}")),
             expires_at,
             scopes: Vec::new(),
+            sign_in: 0,
         }
     }
 
@@ -1414,6 +1475,15 @@ mod tests {
             Config::newer_tokens(Some(&disk), Some(&cur)).map(|t| t.access_token),
             Some("disk".into())
         );
+        // A later sign-in wins over any expiry of an earlier one.
+        let switched = crate::twitch::oauth::Tokens {
+            sign_in: 5,
+            ..cur.clone()
+        };
+        for (a, b) in [(&switched, &disk), (&disk, &switched)] {
+            let newer = Config::newer_tokens(Some(a), Some(b));
+            assert_eq!(newer.map(|t| t.access_token), Some("cur".into()));
+        }
         // No in-memory tokens (signed out) stays signed out.
         assert!(Config::newer_tokens(None, Some(&disk)).is_none());
         // Nothing on disk keeps the in-memory pair.
@@ -1421,6 +1491,65 @@ mod tests {
             Config::newer_tokens(Some(&cur), None).map(|t| t.access_token),
             Some("cur".into())
         );
+    }
+
+    #[test]
+    fn an_account_switch_is_not_undone_by_older_copies() {
+        let dir = std::env::temp_dir().join(format!("purrly-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let account = |name: &str, sign_in, expires_at| Config {
+            tokens: Some(crate::twitch::oauth::Tokens {
+                sign_in,
+                ..tokens(name, expires_at)
+            }),
+            login: Some(name.into()),
+            user_id: Some(format!("id-{name}")),
+            ..Default::default()
+        };
+        // The old account's token would live longer.
+        let old = account("old", 1, 9_000);
+        old.save_to(&path);
+        account("new", 2, 1_000).save_to(&path);
+        for _ in 0..2 {
+            let saved = Config::read_from(&path);
+            assert_eq!(saved.tokens.unwrap().access_token, "new");
+            assert_eq!(saved.login.as_deref(), Some("new"));
+            assert_eq!(saved.user_id.as_deref(), Some("id-new"));
+            // Another copy of the app still has the old account.
+            old.save_to(&path);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_config_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("purrly-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let damaged = br#"{ "channels": ["a", "b"], oops"#;
+        std::fs::write(&path, damaged).unwrap();
+        Config::default().save_to(&path);
+        assert!(serde_json::from_slice::<Config>(&std::fs::read(&path).unwrap()).is_ok());
+        let backup = dir.join("config.json.bak");
+        assert_eq!(std::fs::read(&backup).unwrap(), damaged);
+        // Later saves leave the copy alone.
+        Config::default().save_to(&path);
+        assert_eq!(std::fs::read(&backup).unwrap(), damaged);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_is_not_replaced() {
+        // Stands for a file without the permission to read it.
+        let path = std::env::temp_dir().join(format!("purrly-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Config::default().save_to(&path);
+        assert!(Config::update_file(&path, |_| ()).is_err());
+        assert!(path.is_dir());
+        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]

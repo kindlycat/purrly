@@ -1,5 +1,7 @@
 //! Opening, closing, selecting, reordering and connecting channel tabs.
 
+use gpui::prelude::FluentBuilder as _;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogFooter};
@@ -7,11 +9,17 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::*;
 
 use super::App;
+use super::contrast::readable_on;
 use super::status_bar::AuthNotice;
 use crate::chat::{self, ChatTab, ChatTabEvent};
 use crate::config;
 use crate::sound::{mention_sound_applies, play_mention_sound};
 use crate::twitch::oauth;
+
+/// Whether something was entered that does not name a channel.
+fn not_a_channel(value: &str) -> bool {
+    !value.trim().is_empty() && crate::twitch::channel_login(value).is_none()
+}
 
 impl App {
     /// Opens and connects the saved channels, selecting the last-used one.
@@ -178,10 +186,9 @@ impl App {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
-        let login = login.trim().trim_start_matches('#').to_lowercase();
-        if login.is_empty() {
+        let Some(login) = crate::twitch::channel_login(&login) else {
             return self.active;
-        }
+        };
         if let Some(idx) = self.tabs.iter().position(|t| t.read(cx).login == login) {
             self.select_tab(idx, cx);
             return idx;
@@ -314,16 +321,30 @@ impl App {
     }
 
     pub(super) fn open_new_channel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Channel nickname"));
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Channel nickname or link"));
+        // The entered text is not a channel; shown until it is changed.
+        let invalid = std::rc::Rc::new(std::cell::Cell::new(false));
         self.channel_input = Some(input.clone());
 
         let enter_input = input.clone();
+        let enter_invalid = invalid.clone();
         cx.subscribe_in(
             &input,
             window,
             move |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::Change = ev
+                    && enter_invalid.replace(false)
+                {
+                    window.refresh();
+                }
                 if let InputEvent::PressEnter { .. } = ev {
                     let value = enter_input.read(cx).value().to_string();
+                    if not_a_channel(&value) {
+                        enter_invalid.set(true);
+                        window.refresh();
+                        return;
+                    }
                     if !value.trim().is_empty() {
                         this.add_tab(value, window, cx);
                     }
@@ -342,14 +363,33 @@ impl App {
             let input = ok_input.clone();
             let ok_input = ok_input.clone();
             let weak = weak_ok.clone();
+            let shown_invalid = invalid.clone();
+            let ok_invalid = invalid.clone();
             dialog
                 .title("Add channel")
-                .content(move |content, _window, _cx| content.child(Input::new(&input).w_full()))
+                .content(move |content, _window, cx| {
+                    let colors = cx.theme().colors;
+                    content
+                        .child(Input::new(&input).w_full())
+                        .when(shown_invalid.get(), |el| {
+                            el.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(readable_on(colors.danger, colors.background))
+                                    .child("Not a Twitch channel name or link"),
+                            )
+                        })
+                })
                 .footer(DialogFooter::new().child(
                     DialogAction::new().child(Button::new("add-channel-ok").primary().label("Add")),
                 ))
                 .on_ok(move |_, window, cx| {
                     let value = ok_input.read(cx).value().to_string();
+                    if not_a_channel(&value) {
+                        ok_invalid.set(true);
+                        window.refresh();
+                        return false;
+                    }
                     if let Some(app) = weak.upgrade() {
                         app.update(cx, |this, cx| {
                             if !value.trim().is_empty() {

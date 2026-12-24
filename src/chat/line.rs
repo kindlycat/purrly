@@ -206,6 +206,11 @@ pub(super) fn dim_message(lines: &mut [Rc<Line>], msg_id: &str) -> Option<String
     deleted_notice(lines, msg_id)
 }
 
+/// Whether the message `msg_id` is among `lines` and was deleted.
+pub(super) fn is_deleted(lines: &[Rc<Line>], msg_id: &str) -> bool {
+    lines.iter().any(|line| line.id == msg_id && line.deleted)
+}
+
 /// Dims the messages a user (by id, or login when the id is unknown) sent up to
 /// `ts`, the time of their ban or timeout: the recent messages repeat old ones,
 /// after which the user may have written again. Returns the name to show.
@@ -328,6 +333,15 @@ mod tests {
         assert_eq!(super::dim_user(&mut lines, "bob", "1", 20), "Bob");
         let dimmed: Vec<bool> = lines.iter().map(|l| l.deleted).collect();
         assert_eq!(dimmed, [true, false, false]);
+    }
+
+    #[test]
+    fn only_dimmed_messages_count_as_deleted() {
+        let mut lines = vec![line("a", "1", 10), line("b", "2", 11), line("c", "3", 12)];
+        super::dim_message(&mut lines, "a");
+        super::dim_user(&mut lines, "bob", "2", 20);
+        let deleted = ["a", "b", "c", "unknown"].map(|id| super::is_deleted(&lines, id));
+        assert_eq!(deleted, [true, true, false, false]);
     }
 
     #[test]

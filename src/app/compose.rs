@@ -146,7 +146,8 @@ impl App {
     /// Sends `text` in the active tab as the signed-in user (as a reply when
     /// a reply target is set). Twitch echoes the message back over IRC (with
     /// its real id and tags), which is what adds it to the transcript.
-    /// Returns `false` when the connection is down and nothing was sent.
+    /// Returns `false` when nothing was sent: the connection is down, or the
+    /// message being replied to was deleted (the reply banner says so).
     fn send_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         // A `:shortcode:` still in the text (e.g. typed just before Enter,
         // before the deferred tokenizer ran) goes out as the unicode symbol.
@@ -173,6 +174,9 @@ impl App {
                 });
             }
             return sent;
+        }
+        if tab.read(cx).reply_target_deleted() {
+            return false;
         }
         let target = tab.read(cx).reply_target.clone();
         match target {

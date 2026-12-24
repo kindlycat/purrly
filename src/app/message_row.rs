@@ -721,6 +721,7 @@ fn message_body(
         })
         .and_then(|url| preview_element(ix, url, external_emotes, cx));
     let on_name_click = ctx.on_name_click.clone();
+    let deleted = row.deleted;
     div()
         .flex_1()
         .min_w_0()
@@ -730,7 +731,7 @@ fn message_body(
                 .on_tag_click(
                     // Clicking the sender's name inserts a mention of them into
                     // the message box at the cursor; Shift+click starts a reply
-                    // to their message instead.
+                    // to their message instead, unless it was deleted.
                     move |tag, _pos, modifiers, window, cx| {
                         if let Some(rest) = tag.strip_prefix("name:") {
                             let mut parts = rest.splitn(3, '\u{1f}');
@@ -738,6 +739,9 @@ fn message_body(
                             let id = parts.next().unwrap_or_default().to_string();
                             let body = parts.next().unwrap_or_default().to_string();
                             cx.stop_propagation();
+                            if modifiers.shift && deleted {
+                                return;
+                            }
                             let target = ReplyTarget {
                                 id,
                                 display_name: name.clone(),
@@ -892,13 +896,16 @@ fn hover_buttons(
             // Without occlusion a press also reaches the text underneath,
             // where links and names act on it. The buttons handle it first.
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-            .child(
-                button(("reply-btn", ix), gpui_kit::assets::IconName::CornerUpLeft)
-                    .tooltip("Reply")
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        on_reply(target.clone(), window, cx)
-                    }),
-            )
+            // Twitch drops replies to a deleted message.
+            .when(!row.deleted, |el| {
+                el.child(
+                    button(("reply-btn", ix), gpui_kit::assets::IconName::CornerUpLeft)
+                        .tooltip("Reply")
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            on_reply(target.clone(), window, cx)
+                        }),
+                )
+            })
             .child({
                 let text = row.text.clone();
                 button(("copy-btn", ix), gpui_kit::assets::IconName::Copy)

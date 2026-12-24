@@ -28,6 +28,7 @@ pub(super) fn render_composer(
     window: &mut Window,
     cx: &mut Context<App>,
 ) -> impl IntoElement {
+    let reply_deleted = args.tab.read(cx).reply_target_deleted();
     v_flex()
         // Dropping image files onto the composer uploads them and
         // pastes the resulting link into the message box.
@@ -56,7 +57,7 @@ pub(super) fn render_composer(
             }
         })
         .when_some(reply_target, |el, target| {
-            el.child(render_reply_banner(target, colors, cx))
+            el.child(render_reply_banner(target, reply_deleted, colors, cx))
         })
         .child(
             h_flex()
@@ -66,11 +67,25 @@ pub(super) fn render_composer(
         )
 }
 
+/// What the next message replies to, or why it cannot: `deleted` is whether
+/// that message was deleted.
 fn render_reply_banner(
     target: ReplyTarget,
+    deleted: bool,
     colors: gpui_kit::component::theme::ThemeColor,
     cx: &mut Context<App>,
 ) -> AnyElement {
+    let (text, color) = if deleted {
+        (
+            "Can't reply, the message was deleted. Close this to send without replying.".into(),
+            colors.danger,
+        )
+    } else {
+        (
+            format!("Replying to {}: {}", target.display_name, target.body),
+            colors.muted_foreground,
+        )
+    };
     h_flex()
         .px_3()
         .pt_2()
@@ -82,11 +97,8 @@ fn render_reply_banner(
                 .min_w_0()
                 .truncate()
                 .text_xs()
-                .text_color(colors.muted_foreground)
-                .child(format!(
-                    "Replying to {}: {}",
-                    target.display_name, target.body
-                )),
+                .text_color(color)
+                .child(text),
         )
         .child(
             div()

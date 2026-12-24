@@ -25,7 +25,8 @@ use emote_sets::{
     ThirdPartySets, TwitchEmoteSets, cached_third_party, insert_cached_badges, insert_sets,
 };
 use line::{
-    dim_message, dim_user, hidden_gift, mentions, moderation_notice, notice_shown, to_line,
+    dim_message, dim_user, hidden_gift, is_deleted, mentions, moderation_notice, notice_shown,
+    to_line,
 };
 
 /// Maximum number of chat lines kept per tab (older lines are dropped):
@@ -329,6 +330,14 @@ impl ChatTab {
             self.live = live;
             cx.notify();
         }
+    }
+
+    /// Whether the message being replied to was deleted. Twitch drops such a
+    /// reply without reporting an error, so it must not be sent.
+    pub fn reply_target_deleted(&self) -> bool {
+        self.reply_target
+            .as_ref()
+            .is_some_and(|target| is_deleted(&self.lines, &target.id))
     }
 
     /// Sends `text` as a reply to the message with id `reply_to`.

@@ -68,7 +68,19 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-/// A GET with a limit on the whole transfer.
+/// How long the download of an update may stand still. The whole of it may take
+/// as long as the connection needs.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits for the next part of a download.
+async fn next_part<T>(part: impl Future<Output = reqwest::Result<T>>) -> Result<T, String> {
+    match tokio::time::timeout(STALL_TIMEOUT, part).await {
+        Ok(result) => result.map_err(|e| format!("download failed: {e}")),
+        Err(_) => Err("download failed: the server stopped answering".into()),
+    }
+}
+
+/// A GET with a limit on the whole transfer, for small files.
 fn get(url: &str) -> reqwest::RequestBuilder {
     client().get(url).timeout(Duration::from_secs(120))
 }
@@ -142,12 +154,28 @@ fn normalize_version(v: &str) -> &str {
     v.strip_prefix(['v', 'V']).unwrap_or(v)
 }
 
-/// Sort key: `(numeric parts, is_stable, prerelease)`, so 0.1.0-beta.3 <
-/// 0.1.0 < 0.2.0.
-fn version_key(v: &str) -> (Vec<u64>, bool, String) {
+/// One dot-separated part of a prerelease suffix. Numbers are compared as
+/// numbers and come before words, as in semver.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum PrereleasePart {
+    Number(u64),
+    Word(String),
+}
+
+/// Sort key: `(numeric parts, is_stable, prerelease)`, so 0.1.0-beta.9 <
+/// 0.1.0-beta.10 < 0.1.0 < 0.2.0.
+fn version_key(v: &str) -> (Vec<u64>, bool, Vec<PrereleasePart>) {
     let (nums, pre) = split_version(v);
     let stable = pre.is_none();
-    (nums, stable, pre.unwrap_or_default())
+    let pre = pre.map_or_else(Vec::new, |pre| {
+        pre.split('.')
+            .map(|part| match part.parse() {
+                Ok(n) => PrereleasePart::Number(n),
+                Err(_) => PrereleasePart::Word(part.to_string()),
+            })
+            .collect()
+    });
+    (nums, stable, pre)
 }
 
 /// Compares two dotted numeric versions (`0.1.0-beta.3` etc.). Prerelease
@@ -285,17 +313,14 @@ fn install(release: &Release, progress: impl Fn(f32) + Send + 'static) -> Result
     let installer = tmp.join(format!("Purrly-v{}-{label}.{ext}", release.version));
     let mut file = std::fs::File::create(&installer).map_err(|e| format!("create: {e}"))?;
     runtime().block_on(async {
-        let mut resp = get(&release.asset_url)
-            .send()
-            .await
-            .map_err(|e| format!("download failed: {e}"))?;
+        let mut resp = next_part(client().get(&release.asset_url).send()).await?;
         if !resp.status().is_success() {
             return Err(format!("download HTTP {}", resp.status()));
         }
         let total = resp.content_length();
         let mut written: u64 = 0;
         let mut reported = 0;
-        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read: {e}"))? {
+        while let Some(chunk) = next_part(resp.chunk()).await? {
             std::io::Write::write_all(&mut file, &chunk).map_err(|e| format!("write: {e}"))?;
             written += chunk.len() as u64;
             let percent = percent_done(written, total);
@@ -488,5 +513,9 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.0.9", "0.1.0"));
         assert!(is_newer("1.0.0", "0.9.9"));
+        assert!(is_newer("0.1.0-beta.10", "0.1.0-beta.9"));
+        assert!(!is_newer("0.1.0-beta.9", "0.1.0-beta.10"));
+        assert!(is_newer("0.1.0-rc.1", "0.1.0-beta.10"));
+        assert!(is_newer("0.1.0", "0.1.0-beta.10"));
     }
 }

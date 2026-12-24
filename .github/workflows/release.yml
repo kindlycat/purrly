@@ -79,9 +79,16 @@ jobs:
           fi
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          # Without it nobody could sign in to the released app.
+          if [ -z "$PURRLY_CLIENT_ID" ]; then
+            echo "::error::the PURRLY_CLIENT_ID secret is not set"
+            exit 1
+          fi
+          cargo build --release --locked --target ${{ matrix.target }}
         env:
-          PURRLY_CLIENT_ID: ${{ secrets.PURRLY_CLIENT_ID || 'ci-placeholder' }}
+          PURRLY_CLIENT_ID: ${{ secrets.PURRLY_CLIENT_ID }}
 
       - name: Install cargo-packager
         uses: taiki-e/install-action@v2

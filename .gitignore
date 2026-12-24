@@ -11,3 +11,4 @@
 
 Packager.ci.toml
 /dist/
+/.tmp

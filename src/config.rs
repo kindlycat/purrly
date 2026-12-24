@@ -802,8 +802,6 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 /// The mention notification sound to play: the bundled sound bytes, or a
 /// custom sound file's bytes when one is configured and readable.
 pub fn mention_sound_bytes() -> std::borrow::Cow<'static, [u8]> {
-    // Pop-up Sound by BeezleFM -- https://freesound.org/s/512135/ --
-    // License: Attribution 4.0
     const BUNDLED: &[u8] = include_bytes!("../assets/pop-up-sound.wav");
     if let Some(path) = settings().mention_sound_file.clone()
         && let Ok(bytes) = std::fs::read(expand_tilde(path.trim()))

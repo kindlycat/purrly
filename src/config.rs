@@ -186,7 +186,7 @@ impl ThemeOverrides {
     pub fn slots_mut(&mut self) -> Vec<(&'static str, &'static str, &mut Option<String>)> {
         vec![
             ("background", "Background", &mut self.background),
-            ("foreground", "Text (chat text)", &mut self.foreground),
+            ("foreground", "Text", &mut self.foreground),
             ("muted_foreground", "Muted text", &mut self.muted_foreground),
             ("border", "Border", &mut self.border),
             ("link", "Link", &mut self.link),

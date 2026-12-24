@@ -1,75 +1,107 @@
 //! The Theme page.
 
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::color_picker::ColorPicker;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
+use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
-use super::SettingsWindow;
+use super::layout::{Card, Row, cards, setting_switch, toggle_row};
+use super::{Field, SettingsWindow, reset_button, undo_button};
 use crate::config;
 
 impl SettingsWindow {
     pub(super) fn render_theme(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
         let settings = config::settings();
-        let rows: Vec<AnyElement> = self
-            .controls
-            .theme_pickers
-            .iter()
-            .map(|(slot, label, picker)| {
+        let highlight_row = |id: &'static str,
+                             label: &'static str,
+                             enabled: Field<bool>,
+                             color: Field<String>,
+                             picker: &Entity<ColorPickerState>| {
+            let control = h_flex()
+                .gap_2()
+                .items_center()
+                .child(ColorPicker::new(picker).xsmall())
+                // As wide as the undo button, so that the colour stays in
+                // place when it appears.
+                .child(
+                    div()
+                        .w(px(20.0))
+                        .flex_shrink_0()
+                        .children(reset_button(id, enabled, cx)),
+                )
+                .child(setting_switch(id, label, enabled, cx));
+            toggle_row(label, control, enabled, cx).reset(reset_button(
+                &format!("{id}-color"),
+                color,
+                cx,
+            ))
+        };
+        let palette_row =
+            |(slot, label, picker): &(&'static str, &'static str, Entity<ColorPickerState>)| {
                 let slot: &'static str = slot;
-                let mut picker_row = h_flex().gap_2().items_center();
-                if settings.theme.get(slot).is_some() {
-                    picker_row = picker_row.child(
-                        Button::new(ElementId::Name(format!("theme-reset-{slot}").into()))
-                            .ghost()
-                            .xsmall()
-                            .label("Reset")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                // Bring the picker back to the bundled
-                                // palette's colour (`cx.theme()` still holds
-                                // the override until `theme::apply` runs).
-                                if let Some(color) = crate::ui::theme::default_slot_color(cx, slot)
-                                    && let Some((_, _, picker)) = this
-                                        .controls
-                                        .theme_pickers
-                                        .iter()
-                                        .find(|(s, _, _)| *s == slot)
-                                {
-                                    picker.update(cx, |state, cx| {
-                                        state.set_value(color, window, cx);
-                                    });
-                                }
-                                this.update_settings(cx, |s| s.theme.set(slot, None));
-                                cx.notify();
-                            })),
-                    );
-                }
-                picker_row = picker_row.child(ColorPicker::new(picker).xsmall());
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_sm().child(*label))
-                    .child(picker_row)
-                    .into_any_element()
-            })
-            .collect();
-        v_flex()
-            .w_full()
-            .gap_3()
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child("Colour overrides on top of the bundled Catppuccin Frappé palette"),
+                let reset = settings.theme.get(slot).is_some().then(|| {
+                    undo_button(&format!("theme-{slot}")).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            // Bring the picker back to the bundled
+                            // palette's colour (`cx.theme()` still holds
+                            // the override until `theme::apply` runs).
+                            if let Some(color) = crate::ui::theme::default_slot_color(cx, slot)
+                                && let Some((_, _, picker)) = this
+                                    .controls
+                                    .theme_pickers
+                                    .iter()
+                                    .find(|(s, _, _)| *s == slot)
+                            {
+                                picker.update(cx, |state, cx| {
+                                    state.set_value(color, window, cx);
+                                });
+                            }
+                            this.update_settings(cx, |s| s.theme.set(slot, None));
+                            cx.notify();
+                        },
+                    ))
+                });
+                Row::new(*label, ColorPicker::new(picker).xsmall()).reset(reset)
+            };
+        let highlights = Card::titled("Highlights")
+            .row(highlight_row(
+                "highlight-mentions",
+                "Highlight mentions",
+                |s| &mut s.highlight_mentions,
+                |s| &mut s.mention_color,
+                &self.controls.mention_picker,
+            ))
+            .row(highlight_row(
+                "highlight-own",
+                "Highlight my messages",
+                |s| &mut s.highlight_own,
+                |s| &mut s.own_color,
+                &self.controls.own_picker,
+            ));
+        let [text, tabs, controls] = PALETTE_CARDS.map(|heading| {
+            let pickers = self.controls.theme_pickers.iter();
+            Card::titled(heading).rows(
+                pickers
+                    .filter(|(slot, _, _)| palette_card(slot) == heading)
+                    .map(palette_row),
             )
-            .children(rows)
-            .into_any_element()
+        });
+        let controls =
+            controls.note("Colour overrides on top of the bundled Catppuccin Frappé palette");
+        cards([highlights, text, tabs, controls]).into_any_element()
+    }
+}
+
+/// The cards the palette's colours are split into.
+const PALETTE_CARDS: [&str; 3] = ["Text and background", "Tabs", "Controls"];
+
+/// The card of a palette colour; one without a card of its own is shown with
+/// the controls.
+fn palette_card(slot: &str) -> &'static str {
+    match slot {
+        "background" | "foreground" | "muted_foreground" | "link" | "selection" => PALETTE_CARDS[0],
+        "tab_bar" | "tab_active" | "tab_active_foreground" | "tab_mention" => PALETTE_CARDS[1],
+        _ => PALETTE_CARDS[2],
     }
 }
 
@@ -77,4 +109,23 @@ impl SettingsWindow {
 /// initial value when no override is set).
 pub(super) fn theme_slot_color(c: gpui_kit::component::theme::ThemeColor, slot: &str) -> Hsla {
     crate::ui::theme::slot_color(c, slot).unwrap_or(c.background)
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui's glob brings its own `#[test]` along.
+    use super::{PALETTE_CARDS, palette_card};
+    use crate::config::ThemeOverrides;
+
+    #[test]
+    fn every_palette_colour_is_in_one_card() {
+        let mut overrides = ThemeOverrides::default();
+        let slots: Vec<&str> = overrides.slots_mut().iter().map(|slot| slot.0).collect();
+        let per_card = PALETTE_CARDS.map(|heading| {
+            let in_card = slots.iter().filter(|slot| palette_card(slot) == heading);
+            in_card.count()
+        });
+        assert_eq!(per_card.iter().sum::<usize>(), slots.len());
+        assert!(per_card.iter().all(|count| *count > 0), "{per_card:?}");
+    }
 }

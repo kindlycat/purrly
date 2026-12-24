@@ -1,175 +1,118 @@
 //! The About page: version and updates.
 
 use gpui::prelude::FluentBuilder as _;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::h_flex;
 use gpui_kit::component::link::Link;
-use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::{SettingsWindow, setting_checkbox};
+use super::SettingsWindow;
+use super::layout::{Card, Row, cards, pill_button, switch_row};
 use crate::config;
 
 impl SettingsWindow {
-    /// The updater's state, and the buttons it offers.
-    fn render_update_state(&self, cx: &mut Context<Self>) -> (Option<AnyElement>, Vec<AnyElement>) {
+    /// The updater's state: what is going on, more about it, and whether that
+    /// is an error.
+    fn update_status(&self) -> (String, String, bool) {
         use crate::updater::UpdateState;
-        let colors = cx.theme().colors;
-        let mut actions: Vec<AnyElement> = Vec::new();
-        let mut status: Option<AnyElement> = None;
-        match &self.update {
-            UpdateState::Idle => {}
-            UpdateState::Checking => {
-                status = Some(
-                    div()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child("Checking for updates…")
-                        .into_any_element(),
-                );
-            }
-            UpdateState::UpToDate => {
-                status = Some(
-                    div()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child("You're up to date.")
-                        .into_any_element(),
-                );
-            }
-            UpdateState::Available(release) => {
-                let release = release.clone();
-                status = Some(
-                    v_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("Purrly {} is available", release.version)),
-                        )
-                        .into_any_element(),
-                );
-                let release_page = release.html_url.clone();
-                actions.push(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("update-install")
-                                .primary()
-                                .small()
-                                .label("Download & Install")
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.start_install(release.clone(), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("update-release-notes")
-                                .small()
-                                .label("Release Notes")
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.open_url(&release_page);
-                                })),
-                        )
-                        .into_any_element(),
-                );
-            }
-            UpdateState::Downloading(release, progress) => {
-                status = Some(
-                    v_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(div().text_sm().child(format!(
-                            "Downloading {}… {:.0}%",
-                            release.version,
-                            progress * 100.0
-                        )))
-                        .into_any_element(),
-                );
-            }
-            UpdateState::Installed { version, restart } => {
-                status = Some(
-                    div()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child(if *restart {
-                            format!("Installing {version}. Purrly will relaunch automatically.")
-                        } else {
-                            format!("Installing {version}. Purrly will close to finish the update.")
-                        })
-                        .into_any_element(),
-                );
-            }
-            UpdateState::Error(message) => {
-                status = Some(
-                    div()
-                        .text_sm()
-                        .text_color(colors.danger)
-                        .child(format!("Update failed: {message}"))
-                        .into_any_element(),
-                );
-            }
-        }
-        (status, actions)
+        let version = concat!("Version ", env!("CARGO_PKG_VERSION")).to_string();
+        let (title, detail, failed) = match &self.update {
+            UpdateState::Idle => ("Purrly".to_string(), version, false),
+            UpdateState::Checking => ("Checking for updates…".to_string(), version, false),
+            UpdateState::UpToDate => ("Purrly is up to date".to_string(), version, false),
+            UpdateState::Available(release) => (
+                format!("Purrly {} is available", release.version),
+                format!("You have {}", env!("CARGO_PKG_VERSION")),
+                false,
+            ),
+            UpdateState::Downloading(release, progress) => (
+                format!("Downloading {}… {:.0}%", release.version, progress * 100.0),
+                version,
+                false,
+            ),
+            UpdateState::Installed { version, restart } => (
+                format!("Installing {version}"),
+                if *restart {
+                    "Purrly will relaunch automatically".to_string()
+                } else {
+                    "Purrly will close to finish the update".to_string()
+                },
+                false,
+            ),
+            UpdateState::Error(message) => (
+                "Purrly".to_string(),
+                format!("Update failed: {message}"),
+                true,
+            ),
+        };
+        (title, detail, failed)
     }
 
     pub(super) fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
         use crate::updater::UpdateState;
-        let (status, actions) = self.render_update_state(cx);
         let checking = matches!(
             self.update,
             UpdateState::Checking | UpdateState::Downloading(..)
         );
         let can_update = cfg!(any(target_os = "macos", target_os = "windows"));
-        let check_button = Button::new("update-check")
-            .small()
-            .label("Check for Updates")
-            .when(checking || !can_update, |b| b.disabled(true))
-            .on_click(cx.listener(|this, _, _window, cx| this.start_check(cx)));
-        v_flex()
-            .w_full()
-            .gap_4()
-            .items_center()
+        let release = match &self.update {
+            UpdateState::Available(release) => Some(release.clone()),
+            _ => None,
+        };
+        let buttons = h_flex()
+            .gap_2()
             .child(
-                // Embedded in the binary (see `AppAssets`), not read from the
-                // checkout: an installed build has no `assets/` directory.
-                gpui::img(gpui::ImageSource::from("icon.png"))
-                    .w(px(128.0))
-                    .h(px(128.0)),
+                pill_button("update-check")
+                    .label("Check now")
+                    .when(checking || !can_update, |b| b.disabled(true))
+                    .on_click(cx.listener(|this, _, _window, cx| this.start_check(cx))),
             )
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(concat!("Purrly ", env!("CARGO_PKG_VERSION"))),
-            )
-            .child(
-                Link::new("about-github")
-                    .href("https://github.com/kindlycat/purrly")
-                    .child("GitHub"),
-            )
-            .child(setting_checkbox(
+            .when_some(release.clone(), |el, release| {
+                el.child(
+                    pill_button("update-install")
+                        .primary()
+                        .label("Download & Install")
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.start_install(release.clone(), cx);
+                        })),
+                )
+            });
+        let (title, detail, failed) = self.update_status();
+        // The icon is embedded in the binary (see `AppAssets`), not read from
+        // the checkout: an installed build has no `assets/` directory.
+        let status = Row::new(title, buttons)
+            .icon(gpui::img(gpui::ImageSource::from("icon.png")).size(px(40.0)))
+            .map(|row| {
+                if failed {
+                    row.error(Some(detail))
+                } else {
+                    row.description(detail)
+                }
+            });
+        let mut card = Card::new().row(status);
+        if let Some(release) = release {
+            let notes = pill_button("update-release-notes").label("Release notes");
+            card = card.row(Row::new(
+                format!("What's new in {}", release.version),
+                notes.on_click(move |_, _, cx| cx.open_url(&release.html_url)),
+            ));
+        }
+        let card = card
+            .row(switch_row(
                 "beta-updates",
                 "Receive beta updates",
-                config::settings().beta_updates,
-                |s, v| s.beta_updates = v,
+                |s| &mut s.beta_updates,
                 cx,
             ))
-            .child(check_button)
-            .child(if status.is_some() {
-                v_flex()
-                    .gap_2()
-                    .items_center()
-                    .children(status)
-                    .children(actions)
-                    .into_any_element()
-            } else {
-                div().into_any_element()
-            })
-            .into_any_element()
+            .row(Row::new(
+                "Source code",
+                Link::new("about-github")
+                    .text_sm()
+                    .href("https://github.com/kindlycat/purrly")
+                    .child("GitHub"),
+            ));
+        cards([card]).into_any_element()
     }
 
     /// Checks GitHub Releases for a newer build in the background.

@@ -2,16 +2,16 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::h_flex;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::SettingsWindow;
+use super::layout::{Card, cards, pill_button};
 use super::shortcuts::format_key_binding;
 use crate::app::presets::PresetOp;
 use crate::config::{self, Settings};
@@ -36,8 +36,7 @@ fn switch_hint(settings: &Settings) -> String {
 }
 
 impl SettingsWindow {
-    pub(super) fn render_presets(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
+    pub(super) fn render_presets(&self) -> AnyElement {
         let config = config::Config::read_file();
         let only_one = config.presets.len() <= 1;
         let rows = self
@@ -52,8 +51,7 @@ impl SettingsWindow {
                     .gap_2()
                     .items_center()
                     .child(
-                        Button::new(("preset-use", index))
-                            .xsmall()
+                        pill_button(("preset-use", index))
                             .w(px(64.0))
                             .when(active, |b| b.primary())
                             .label(if active { "Active" } else { "Use" })
@@ -75,28 +73,19 @@ impl SettingsWindow {
                     )
             });
 
-        v_flex()
-            .gap_3()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(format!(
-                        "A preset keeps the look and behaviour settings and the window's \
-                         position and size; changes are saved into the active one. \
-                         Shortcuts, proxy and updates are shared.{}",
-                        switch_hint(&config::settings())
-                    )),
-            )
-            .children(rows)
-            .child(
-                h_flex().child(
-                    Button::new("preset-add")
-                        .small()
-                        .label("Add preset")
-                        .on_click(|_, _, cx| crate::app::presets::run_preset_op(cx, PresetOp::Add)),
-                ),
-            )
-            .into_any_element()
+        let add = h_flex().child(
+            pill_button("preset-add")
+                .icon(Icon::new(IconName::Plus))
+                .label("Add preset")
+                .on_click(|_, _, cx| crate::app::presets::run_preset_op(cx, PresetOp::Add)),
+        );
+        let note = format!(
+            "A preset keeps the look and behaviour settings and the window's \
+             position and size; changes are saved into the active one. \
+             Shortcuts, proxy and updates are shared.{}",
+            switch_hint(&config::settings())
+        );
+
+        cards([Card::new().rows(rows).row(add).note(note)]).into_any_element()
     }
 }

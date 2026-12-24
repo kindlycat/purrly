@@ -1,15 +1,12 @@
 //! The Emotes page, with the emote proxy settings.
 
-use gpui::prelude::FluentBuilder as _;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::{SettingsWindow, setting_checkbox};
+use super::layout::{Card, Row, cards, dropdown_button, segmented, switch_row};
+use super::{SettingsWindow, reset_button};
 use crate::config;
 
 impl SettingsWindow {
@@ -23,16 +20,12 @@ impl SettingsWindow {
     }
 
     pub(super) fn render_emotes(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
         let settings = config::settings();
 
         let current_style = crate::emotes::emoji::Style::from_key(&settings.emoji_style);
         let weak = cx.weak_entity();
-        let style = Button::new("emoji-style")
-            .ghost()
-            .xsmall()
-            .label(current_style.label())
-            .dropdown_menu(move |menu, _window, _cx| {
+        let style = dropdown_button("emoji-style", current_style.label(), cx).dropdown_menu(
+            move |menu, _window, _cx| {
                 let mut menu = menu;
                 for style in crate::emotes::emoji::Style::ALL {
                     let weak = weak.clone();
@@ -48,127 +41,75 @@ impl SettingsWindow {
                         }));
                 }
                 menu
-            });
+            },
+        );
 
         let current_tone = settings.emoji_tone;
-        let tone = h_flex().gap_2().items_center().children((0u8..=5).map(|t| {
-            let active = t == current_tone;
-            let weak = cx.weak_entity();
-            // The neutral option (0) shows the base hand (yellow), the
-            // others the same hand in each skin tone.
-            let glyph = crate::emotes::emoji::shortcode("wave")
-                .map(|e| crate::emotes::emoji::resolve_glyph(e, t))
-                .unwrap_or_default();
-            Button::new(ElementId::Name(format!("emoji-tone-{t}").into()))
-                .xsmall()
-                .when(active, |b| b.primary())
-                .label(glyph)
-                .on_click(move |_, _, cx| {
-                    if let Some(app) = weak.upgrade() {
-                        app.update(cx, |this, cx| {
-                            this.update_settings(cx, |s| s.emoji_tone = t);
-                        });
-                    }
-                })
-        }));
+        let tone = segmented(
+            "emoji-tone",
+            (0u8..=5).map(|tone| {
+                // The neutral option (0) shows the base hand (yellow), the
+                // others the same hand in each skin tone.
+                let glyph = crate::emotes::emoji::shortcode("wave")
+                    .map(|e| crate::emotes::emoji::resolve_glyph(e, tone))
+                    .unwrap_or_default();
+                (tone, glyph.into(), tone == current_tone)
+            }),
+            |s, tone| s.emoji_tone = tone,
+            cx,
+        );
 
-        v_flex()
-            .gap_4()
-            .child(setting_checkbox(
+        let emotes = Card::titled("Emotes")
+            .row(switch_row(
                 "animate-emotes",
                 "Animate emotes",
-                settings.animate_emotes,
-                |s, v| s.animate_emotes = v,
+                |s| &mut s.animate_emotes,
                 cx,
             ))
-            .child(setting_checkbox(
+            .row(switch_row(
                 "animate-when-focused",
                 "Animate only when Purrly is focused",
-                settings.animate_when_focused,
-                |s, v| s.animate_when_focused = v,
+                |s| &mut s.animate_when_focused,
                 cx,
-            ))
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child("Emoji set"),
-                    )
-                    .child(style),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child("Skin tone"),
-                    )
-                    .child(tone),
-            )
-            .child(self.render_proxy(cx))
-            .into_any_element()
+            ));
+        let emoji = Card::titled("Emoji")
+            .row(Row::new("Emoji set", style).reset(reset_button(
+                "emoji-set",
+                |s| &mut s.emoji_style,
+                cx,
+            )))
+            .row(Row::new("Skin tone", tone).reset(reset_button(
+                "skin-tone",
+                |s| &mut s.emoji_tone,
+                cx,
+            )));
+
+        cards([emotes, emoji, self.render_proxy(cx)]).into_any_element()
     }
 
-    fn render_proxy(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
-        let settings = config::settings();
-        let valid = crate::net::proxy::is_valid_base(&settings.proxy_url);
-        let is_default = settings.proxy_url.trim() == crate::net::proxy::DEFAULT_URL;
-        v_flex()
-            .gap_4()
-            .child(setting_checkbox(
-                "proxy-enabled",
-                "Enable proxy",
-                settings.proxy_enabled,
-                |s, v| s.proxy_enabled = v,
-                cx,
-            ))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child("Route 7TV, BetterTTV and FrankerFaceZ requests through the proxy."),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(div().text_sm().child("Proxy address"))
-                    .child(
-                        div()
-                            .w(px(320.0))
-                            .child(Input::new(&self.controls.proxy_input).xsmall()),
-                    )
-                    .when(!is_default, |el| {
-                        el.child(
-                            Button::new(ElementId::Name("proxy-reset".into()))
-                                .ghost()
-                                .xsmall()
-                                .label("Reset")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let value = crate::net::proxy::DEFAULT_URL.to_string();
-                                    this.controls.proxy_input.update(cx, |state, cx| {
-                                        state.set_value(value.clone(), window, cx);
-                                    });
-                                    this.update_settings(cx, |s| s.proxy_url = value);
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .when(!valid, |el| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.danger)
-                        .child("Must be an http:// or https:// URL with a host and no path."),
+    fn render_proxy(&self, cx: &mut Context<Self>) -> Card {
+        let valid = crate::net::proxy::is_valid_base(&config::settings().proxy_url);
+        let address = div()
+            .w(px(280.0))
+            .child(Input::new(&self.controls.proxy_input).small());
+        Card::titled("Proxy")
+            .row(
+                switch_row(
+                    "proxy-enabled",
+                    "Enable proxy",
+                    |s| &mut s.proxy_enabled,
+                    cx,
                 )
-            })
-            .into_any_element()
+                .description("Route 7TV, BetterTTV and FrankerFaceZ requests through it"),
+            )
+            .row(
+                Row::new("Address", address)
+                    .error(
+                        (!valid).then_some(
+                            "Must be an http:// or https:// URL with a host and no path.",
+                        ),
+                    )
+                    .reset(reset_button("proxy-url", |s| &mut s.proxy_url, cx)),
+            )
     }
 }

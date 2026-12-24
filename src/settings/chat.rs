@@ -1,18 +1,16 @@
 //! The Chat page.
 
-use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
+use gpui_kit::component::h_flex;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
-use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::{SettingsWindow, setting_checkbox};
-use crate::config::{self, Settings};
+use super::layout::{Card, Row, cards, dropdown_button, pill_button, switch_row};
+use super::{SettingsWindow, reset_button};
+use crate::config;
 
 impl SettingsWindow {
     pub(super) fn set_scrollback(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -22,10 +20,9 @@ impl SettingsWindow {
         }
     }
 
-    /// The custom mention-sound row: a native file picker button, the chosen
-    /// file's name, and a reset to the bundled sound.
-    fn render_mention_sound_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
+    /// The custom mention-sound row: the chosen file's name, a native file
+    /// picker button, and a reset to the bundled sound.
+    fn render_mention_sound_picker(&self, cx: &mut Context<Self>) -> Row {
         let settings = config::settings();
         let custom = settings
             .mention_sound_file
@@ -41,41 +38,31 @@ impl SettingsWindow {
                     .to_string()
             })
             .unwrap_or_else(|| "Default".to_string());
-        h_flex()
+        let control = h_flex()
             .gap_3()
             .items_center()
-            .child(div().text_sm().child("Mention sound"))
             .child(
-                Button::new("mention-sound-choose")
-                    .ghost()
-                    .xsmall()
+                div()
+                    .max_w(px(180.0))
+                    .truncate()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(display),
+            )
+            .child(
+                pill_button("mention-sound-choose")
                     .label("Choose file…")
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.pick_mention_sound_file(cx);
                     })),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(display),
-            )
-            .when(custom.is_some(), |el| {
-                el.child(
-                    Button::new("mention-sound-reset")
-                        .ghost()
-                        .xsmall()
-                        .label("Reset")
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.sound_error = None;
-                            this.update_settings(cx, |s| s.mention_sound_file = None);
-                        })),
-                )
-            })
-            .when_some(self.sound_error.clone(), |el, error| {
-                el.child(div().text_xs().text_color(colors.danger).child(error))
-            })
-            .into_any_element()
+            );
+        Row::new("Sound file", control)
+            .error(self.sound_error.clone())
+            .reset(reset_button(
+                "mention-sound-file",
+                |s| &mut s.mention_sound_file,
+                cx,
+            ))
     }
 
     /// Opens the platform file chooser for a custom mention sound, validates
@@ -115,169 +102,130 @@ impl SettingsWindow {
         .detach();
     }
 
-    fn render_timestamp_format(&self, cx: &mut Context<Self>) -> Div {
+    fn render_timestamp_format(&self, cx: &mut Context<Self>) -> Row {
         let settings = config::settings();
         let current = crate::chat::TimestampFormat::from_key(&settings.timestamp_format);
         let weak = cx.weak_entity();
-        h_flex()
-            .gap_2()
-            .items_center()
-            .child(div().text_sm().child("Message timestamp format"))
-            .child(
-                Button::new("timestamp-format")
-                    .ghost()
-                    .xsmall()
-                    .label(current.label())
-                    .dropdown_menu(move |menu, _window, _cx| {
-                        let mut menu = menu;
-                        for format in crate::chat::TimestampFormat::ALL {
-                            let weak = weak.clone();
-                            menu = menu.item(PopupMenuItem::new(format.label()).on_click(
-                                move |_, _, cx| {
-                                    if let Some(app) = weak.upgrade() {
-                                        app.update(cx, |this, cx| {
-                                            this.update_settings(cx, |s| {
-                                                s.timestamp_format = format.key().to_string()
-                                            });
-                                        });
-                                    }
-                                },
-                            ));
-                        }
-                        menu
-                    }),
-            )
+        let format = dropdown_button("timestamp-format", current.label(), cx).dropdown_menu(
+            move |menu, _window, _cx| {
+                let mut menu = menu;
+                for format in crate::chat::TimestampFormat::ALL {
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(format.label()).on_click(
+                        move |_, _, cx| {
+                            if let Some(app) = weak.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    this.update_settings(cx, |s| {
+                                        s.timestamp_format = format.key().to_string()
+                                    });
+                                });
+                            }
+                        },
+                    ));
+                }
+                menu
+            },
+        );
+        Row::new("Timestamp format", format).reset(reset_button(
+            "timestamp-format",
+            |s| &mut s.timestamp_format,
+            cx,
+        ))
     }
 
     pub(super) fn render_chat(&self, cx: &mut Context<Self>) -> AnyElement {
         let settings = config::settings();
-        let mention_sound_picker = self.render_mention_sound_picker(cx);
-
-        let highlight_row = |id: &'static str,
-                             label: &'static str,
-                             checked: bool,
-                             set: fn(&mut Settings, bool),
-                             picker: &Entity<ColorPickerState>| {
-            h_flex()
-                .gap_3()
-                .items_center()
-                .child(setting_checkbox(id, label, checked, set, cx))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(div().size(px(8.0)))
-                        .child(ColorPicker::new(picker).xsmall()),
-                )
-                .into_any_element()
-        };
-
-        v_flex()
-            .gap_4()
-            .child(setting_checkbox(
-                "message-separators",
-                "Display messages with separator",
-                settings.message_separators,
-                |s, v| s.message_separators = v,
-                cx,
-            ))
-            .child(setting_checkbox(
-                "alternating-rows",
-                "Display messages with alternating background colors",
-                settings.alternating_rows,
-                |s, v| s.alternating_rows = v,
-                cx,
-            ))
-            .child(setting_checkbox(
-                "mention-username-colors",
-                "Display mentions in chat with username colors",
-                settings.mention_username_colors,
-                |s, v| s.mention_username_colors = v,
-                cx,
-            ))
-            .child(setting_checkbox(
-                "mention-sound",
-                "Play sound on mention",
-                settings.mention_sound,
-                |s, v| s.mention_sound = v,
-                cx,
-            ))
+        let number = |input| div().w(px(80.0)).child(Input::new(input).small());
+        let volume = h_flex()
+            .gap_3()
+            .items_center()
             .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(div().text_sm().child("Mention sound volume"))
-                    .child(
-                        div()
-                            .w(px(160.0))
-                            .child(Slider::new(&self.controls.mention_volume).horizontal()),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{:.0}%", settings.mention_sound_volume * 100.0)),
-                    ),
+                div()
+                    .w(px(160.0))
+                    .child(Slider::new(&self.controls.mention_volume).horizontal()),
             )
-            .child(mention_sound_picker)
-            .child(highlight_row(
-                "highlight-mentions",
-                "Highlight mentions",
-                settings.highlight_mentions,
-                |s, v| s.highlight_mentions = v,
-                &self.controls.mention_picker,
+            .child(
+                div()
+                    .w(px(40.0))
+                    .text_sm()
+                    .text_right()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{:.0}%", settings.mention_sound_volume * 100.0)),
+            );
+
+        let messages = Card::titled("Messages")
+            .row(switch_row(
+                "message-separators",
+                "Lines between messages",
+                |s| &mut s.message_separators,
+                cx,
             ))
-            .child(highlight_row(
-                "highlight-own",
-                "Highlight my messages",
-                settings.highlight_own,
-                |s, v| s.highlight_own = v,
-                &self.controls.own_picker,
+            .row(switch_row(
+                "alternating-rows",
+                "Alternating background colors",
+                |s| &mut s.alternating_rows,
+                cx,
             ))
-            .child(setting_checkbox(
+            .row(
+                switch_row(
+                    "mention-username-colors",
+                    "Username colors in mentions",
+                    |s| &mut s.mention_username_colors,
+                    cx,
+                )
+                .description("Show @mentions in the mentioned user's chat color"),
+            )
+            .row(self.render_timestamp_format(cx))
+            .row(
+                Row::new("Scrollback", number(&self.controls.scrollback_input))
+                    .description("Lines kept in each tab, at least 50")
+                    .reset(reset_button("scrollback", |s| &mut s.scrollback_lines, cx)),
+            );
+        let sound = Card::titled("Mention sound")
+            .row(switch_row(
+                "mention-sound",
+                "Play a sound when mentioned",
+                |s| &mut s.mention_sound,
+                cx,
+            ))
+            .row(Row::new("Volume", volume).reset(reset_button(
+                "mention-volume",
+                |s| &mut s.mention_sound_volume,
+                cx,
+            )))
+            .row(self.render_mention_sound_picker(cx));
+        let previews = Card::titled("Previews")
+            .row(switch_row(
                 "preview-images",
                 "Preview images",
-                settings.preview_images,
-                |s, v| s.preview_images = v,
+                |s| &mut s.preview_images,
                 cx,
             ))
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(div().text_sm().child("Max preview image size (MB)"))
-                    .child(
-                        div()
-                            .w(px(120.0))
-                            .child(Input::new(&self.controls.preview_max_input).xsmall()),
-                    ),
+            .row(
+                Row::new("Max image size", number(&self.controls.preview_max_input))
+                    .description(format!(
+                        "In MB, from {} to {}",
+                        config::PREVIEW_MB_RANGE.start(),
+                        config::PREVIEW_MB_RANGE.end()
+                    ))
+                    .reset(reset_button("preview-max", |s| &mut s.preview_max_mb, cx)),
             )
-            .child(setting_checkbox(
+            .row(switch_row(
                 "preview-clips",
                 "Preview clips",
-                settings.preview_clips,
-                |s, v| s.preview_clips = v,
+                |s| &mut s.preview_clips,
                 cx,
-            ))
-            .child(setting_checkbox(
+            ));
+        let sending = Card::titled("Sending").row(
+            switch_row(
                 "allow-duplicate-messages",
-                "Allow duplicate messages (bypass unique-chat)",
-                settings.allow_duplicate_messages,
-                |s, v| s.allow_duplicate_messages = v,
+                "Allow duplicate messages",
+                |s| &mut s.allow_duplicate_messages,
                 cx,
-            ))
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(div().text_sm().child("Scrollback lines"))
-                    .child(
-                        div()
-                            .w(px(120.0))
-                            .child(Input::new(&self.controls.scrollback_input).xsmall()),
-                    ),
             )
-            .child(self.render_timestamp_format(cx))
-            .into_any_element()
+            .description("Get repeated messages past Twitch's unique-chat check"),
+        );
+
+        cards([messages, sound, previews, sending]).into_any_element()
     }
 }

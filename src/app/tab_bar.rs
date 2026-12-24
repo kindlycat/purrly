@@ -30,6 +30,9 @@ pub(super) struct TitlebarState {
     /// Top-strip mode: the tab whose close button is showing on hover, and
     /// the horizontal spans of the TabBar tabs (window coordinates).
     pub(super) hovered_tab: Option<usize>,
+    /// The pointer is outside the window. GPUI keeps its last position, so a
+    /// tab it left the window from still counts as hovered.
+    pointer_outside: bool,
     pub(super) tab_spans: Rc<std::cell::RefCell<Vec<(f32, f32)>>>,
     /// Scroll position of the compact tab bar.
     pub(super) tab_scroll: gpui_kit::ScrollHandle,
@@ -48,11 +51,17 @@ impl TitlebarState {
             side_tab_drag: None,
             height: Rc::new(std::cell::Cell::new(TITLEBAR_HEIGHT)),
             hovered_tab: None,
+            pointer_outside: false,
             tab_spans: Rc::new(std::cell::RefCell::new(Vec::new())),
             tab_scroll: gpui_kit::ScrollHandle::new(),
             side_tab_scroll: gpui_kit::ScrollHandle::new(),
             last_tab_click: None,
         }
+    }
+
+    /// The tab that shows its close button.
+    fn shown_hovered_tab(&self) -> Option<usize> {
+        self.hovered_tab.filter(|_| !self.pointer_outside)
     }
 }
 
@@ -246,6 +255,14 @@ impl App {
         }
     }
 
+    /// The pointer left the window or came back to it.
+    pub(super) fn set_pointer_outside(&mut self, outside: bool, cx: &mut Context<Self>) {
+        if self.titlebar.pointer_outside != outside {
+            self.titlebar.pointer_outside = outside;
+            self.changed(cx);
+        }
+    }
+
     /// Tracks which tab the pointer is over (only that one shows its close
     /// button).
     fn hover_tab(&mut self, i: usize, hovered: bool, cx: &mut Context<Self>) {
@@ -265,7 +282,7 @@ impl App {
         }
         let colors = cx.theme().colors;
         let active = self.active;
-        let hovered = self.titlebar.hovered_tab;
+        let hovered = self.titlebar.shown_hovered_tab();
         if self.titlebar.tab_spans.borrow().len() != self.tabs.len() {
             self.titlebar
                 .tab_spans
@@ -448,7 +465,7 @@ impl App {
     fn render_wrapped_titlebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
         let active = self.active;
-        let hovered = self.titlebar.hovered_tab;
+        let hovered = self.titlebar.shown_hovered_tab();
         let mut row = h_flex()
             .id("tabs-wrap")
             .flex_wrap()
@@ -678,7 +695,7 @@ impl App {
                         // on the row's outer edge, not inside the padding.
                         el.child(corner_live_dot())
                     })
-                    .when(self.titlebar.hovered_tab == Some(i), |el| {
+                    .when(self.titlebar.shown_hovered_tab() == Some(i), |el| {
                         el.child(close_tab_button("close-tab-side", i, cx))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {

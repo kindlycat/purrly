@@ -463,11 +463,31 @@ impl Render for App {
             this.drag_titlebar(event, window, cx)
         }))
         // Before the body, and in the capture phase: the message scroller
-        // handles scroll events too and may stop them.
+        // handles scroll events too and may stop them. The same goes for
+        // the pointer leaving the window and coming back.
         .child(
             canvas(
                 |_, _, _| {},
                 move |_, (), window, _| {
+                    let weak = weak_app.clone();
+                    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture
+                            && let Some(app) = weak.upgrade()
+                        {
+                            app.update(cx, |this, cx| this.set_pointer_outside(true, cx));
+                        }
+                    });
+                    let weak = weak_app.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture
+                            && let Some(app) = weak.upgrade()
+                        {
+                            // A drag keeps reporting moves outside the window.
+                            let inside = Bounds::new(Point::default(), window.viewport_size())
+                                .contains(&event.position);
+                            app.update(cx, |this, cx| this.set_pointer_outside(!inside, cx));
+                        }
+                    });
                     window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                         let delta = event.delta.pixel_delta(window.line_height());
                         if phase == DispatchPhase::Capture

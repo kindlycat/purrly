@@ -20,6 +20,54 @@ pub fn is_valid_login(login: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// The login in what a user may enter as a channel: its name, with or without
+/// `#` or `@`, or a link to its page. `None` when that is no valid name.
+pub fn channel_login(input: &str) -> Option<String> {
+    let input = input.trim().to_lowercase();
+    let page = input
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let page = ["www.", "m."]
+        .iter()
+        .find_map(|prefix| page.strip_prefix(prefix))
+        .unwrap_or(page);
+    let login = match page.strip_prefix("twitch.tv/") {
+        Some(path) => path.split(['/', '?', '#']).next().unwrap_or(""),
+        None => input.trim_start_matches(['#', '@']),
+    };
+    is_valid_login(login).then(|| login.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn channel_names_and_links() {
+    for input in [
+        "kindlycat",
+        " KindlyCat ",
+        "#kindlycat",
+        "@kindlycat",
+        "twitch.tv/kindlycat",
+        "https://www.twitch.tv/KindlyCat",
+        "http://m.twitch.tv/kindlycat/about?x=1",
+        "https://twitch.tv/kindlycat#chat",
+    ] {
+        assert_eq!(
+            channel_login(input).as_deref(),
+            Some("kindlycat"),
+            "{input}"
+        );
+    }
+    for input in [
+        "",
+        "two words",
+        "https://twitch.tv/",
+        "https://example.com/a",
+        "m.x",
+    ] {
+        assert_eq!(channel_login(input), None, "{input}");
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn login_names() {

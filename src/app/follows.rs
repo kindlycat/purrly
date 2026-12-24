@@ -5,6 +5,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::App;
+use super::account::account_id;
 use super::contrast::readable_on;
 use super::side_panel::{SidePanel, panel_note, panel_row, render_side_panel};
 use crate::ui::style;
@@ -63,7 +64,12 @@ impl App {
         scroll: &gpui_kit::ScrollHandle,
         cx: &mut Context<Self>,
     ) {
-        if self.follows.cursor.is_some() && !self.follows.loading_more && !self.follows.loading {
+        // After a failure the next attempt is up to the user.
+        if self.follows.cursor.is_some()
+            && self.follows.error.is_none()
+            && !self.follows.loading_more
+            && !self.follows.loading
+        {
             let scroll_obs = scroll.clone();
             let weak_app = cx.weak_entity();
             cx.defer(move |cx| {
@@ -90,9 +96,14 @@ impl App {
         if self.follows.loading && self.follows.streams.is_empty() {
             return vec![panel_note("Loading…", muted)];
         }
-        if let Some(err) = &self.follows.error {
+        let error = self.follows.error.as_ref().map(|err| {
             let color = readable_on(colors.danger, style::raised_bg(&colors));
-            return vec![panel_note(err.clone(), color)];
+            panel_note(err.clone(), color)
+        });
+        if self.follows.streams.is_empty()
+            && let Some(error) = error
+        {
+            return vec![error];
         }
         if self.follows.streams.is_empty() {
             return vec![panel_note("No followed channels are live.", muted)];
@@ -105,7 +116,14 @@ impl App {
         if self.follows.loading_more {
             rows.push(panel_note("Loading more…", muted));
         } else if self.follows.cursor.is_some() {
-            let more = style::pill_button("follows-load-more", "Load more")
+            let label = if error.is_some() {
+                "Try again"
+            } else {
+                "Load more"
+            };
+            // Below the channels loaded before it.
+            rows.extend(error);
+            let more = style::pill_button("follows-load-more", label)
                 .on_click(cx.listener(|this, _, _, cx| this.load_follows_page(cx)));
             rows.push(
                 h_flex()
@@ -148,15 +166,14 @@ impl App {
         }
         self.follows.loading = true;
         self.follows.loading_more = true;
+        self.follows.error = None;
+        let saved_id = self.config.user_id.clone();
         let after = self.follows.cursor.clone();
         let generation = self.follows.generation;
         cx.spawn(async move |weak, cx| {
             let result = async {
-                let me = helix
-                    .current_user()
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("not signed in"))?;
-                helix.followed_streams(&me.id, after.as_deref()).await
+                let id = account_id(&helix, saved_id).await?;
+                helix.followed_streams(&id, after.as_deref()).await
             }
             .await;
             if let Some(app) = weak.upgrade() {

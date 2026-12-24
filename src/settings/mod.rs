@@ -481,18 +481,18 @@ impl Render for SettingsWindow {
         v_flex()
             .id("settings-root")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                if this.on_capture_key(event, cx) {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.on_capture_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))
-            .on_modifiers_changed(cx.listener(
-                |this, event: &ModifiersChangedEvent, _window, cx| {
-                    if this.on_capture_modifiers(event, cx) {
+            .on_modifiers_changed(
+                cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    if this.on_capture_modifiers(event, window, cx) {
                         cx.stop_propagation();
                     }
-                },
-            ))
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, _cx| {

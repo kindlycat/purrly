@@ -6,15 +6,14 @@ use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
 use super::emote_sets::{
-    AccountEmotesHandle, ThirdPartySets, TwitchEmoteSets, cached_third_party, insert_cached_badges,
-    insert_sets, registry_from_third_party,
+    AccountEmotesHandle, TwitchEmoteSets, cached_badges, cached_third_party, share,
 };
 use super::line::or_now;
 use super::{ChatTab, ChatTabEvent, ConnectionState};
 use crate::net::retry::retry;
+use crate::twitch::Helix;
 use crate::twitch::irc::{IrcClient, IrcEvent};
 use crate::twitch::oauth::Tokens;
-use crate::twitch::{BadgeSet, EmoteRegistry, Helix};
 
 /// Spawn the IRC connection and API loading for a tab. Returns a task that
 /// feeds events into the entity.
@@ -39,7 +38,13 @@ pub fn start(
         // Unless already under way. What is sent from now until the connection
         // is up is fetched then.
         tab.load_history(login.as_deref(), recent_http.clone(), cx);
-        tab.install_cached_sets(&account_emotes, cx);
+        tab.account_emotes = account_emotes;
+        if tab.sets_loaded {
+            let account = tab.account_emotes.borrow().clone();
+            tab.apply_account_emotes(account.as_deref(), cx);
+        } else {
+            tab.reload_sets(cx);
+        }
         tab.watch_cache_refreshes(cx);
 
         // Load channel id, emotes and badges in the background once connected.
@@ -47,7 +52,7 @@ pub fn start(
             && !client_id.is_empty()
         {
             let helix = Helix::new(client_id, token, http.clone());
-            tab.load_channel(helix, http, account_emotes, cx);
+            tab.load_channel(helix, http, cx);
         }
 
         tab.events_task = Some(cx.spawn(async move |weak, cx| {
@@ -83,98 +88,72 @@ async fn next_batch<T>(events: &async_channel::Receiver<T>) -> Option<Vec<T>> {
 }
 
 impl ChatTab {
-    /// Installs the disk-cached third-party emote sets and badges right
-    /// away, so recent messages render with emotes and emote autocomplete
-    /// works before any network call finishes. Reading the cached JSON
-    /// sets is done on a background thread so it does not block the first
-    /// frame (the sets can total several megabytes). The channel-scoped
-    /// sets need the broadcaster id; it is remembered from the previous
-    /// run so they load from cache before the user-by-login call returns.
-    fn install_cached_sets(
-        &mut self,
-        account_emotes: &AccountEmotesHandle,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.cached_third_party.2.is_empty() {
-            let mut cached = registry_from_third_party(&self.cached_third_party);
-            insert_cached_badges(&mut cached, self.broadcaster_id.as_deref());
-            if let Some(account) = account_emotes.borrow().as_deref() {
-                account.apply_to(&mut cached);
-            }
-            self.set_registry(cached, cx);
-        } else {
-            let broadcaster_id = self
-                .broadcaster_id
-                .clone()
-                .or_else(|| crate::config::channel_id(&self.login));
-            let account_emotes = account_emotes.clone();
-            cx.spawn(async move |weak, cx| {
-                let sets = smol::unblock(move || {
-                    let sets = cached_third_party(broadcaster_id.as_deref());
-                    let mut registry = registry_from_third_party(&sets);
-                    insert_cached_badges(&mut registry, broadcaster_id.as_deref());
-                    (sets, registry)
-                })
-                .await;
-                cx.update(|cx| {
-                    if let Some(tab) = weak.upgrade() {
-                        tab.update(cx, |tab, cx| {
-                            if tab.cached_third_party.2.is_empty() {
-                                tab.cached_third_party = sets.0;
-                                tab.set_registry(sets.1, cx);
-                                let account = account_emotes.borrow().clone();
-                                tab.apply_account_emotes(account.as_deref(), cx);
-                            }
-                        });
-                    }
-                });
+    /// Installs the third-party emote sets and badges saved on disk, so that
+    /// messages render with emotes before any network call finishes. The
+    /// channel's own sets need its id, which is remembered from the previous
+    /// run. Read in the background: the sets can total several megabytes.
+    pub(super) fn reload_sets(&mut self, cx: &mut Context<Self>) {
+        let id = self.known_broadcaster_id();
+        self.sets_task = Some(cx.spawn(async move |weak, cx| {
+            let (sets, badges) = smol::unblock(move || {
+                let id = id.as_deref();
+                (cached_third_party(id), cached_badges(id))
             })
-            .detach();
-        }
-    }
-
-    /// Re-installs cached emote/badge sets when a background refresh lands
-    /// (the startup check for new emotes), so they appear without a restart.
-    fn watch_cache_refreshes(&mut self, cx: &mut Context<Self>) {
-        if self.refresh_task.is_none() {
-            let refreshed = crate::emotes::on_cache_refreshed();
-            let task = cx.spawn(async move |weak, cx| {
-                while let Ok(file) = refreshed.recv().await {
-                    let Some(tab) = weak.upgrade() else { break };
-                    let broadcaster_id = tab.read_with(cx, |t, _| {
-                        t.broadcaster_id
-                            .clone()
-                            .or_else(|| crate::config::channel_id(&t.login))
-                    });
-                    // Only the sets relevant to this tab need re-applying.
-                    if !shown_in_channel(&file, broadcaster_id.as_deref()) {
-                        continue;
-                    }
+            .await;
+            cx.update(|cx| {
+                if let Some(tab) = weak.upgrade() {
                     tab.update(cx, |tab, cx| {
-                        tab.refresh_cached_sets(broadcaster_id.as_deref(), cx)
+                        tab.sets_task = None;
+                        tab.install_sets(sets, badges, cx);
                     });
                 }
             });
-            self.refresh_task = Some(task);
+        }));
+    }
+
+    /// The channel's id: loaded, or remembered from the previous run.
+    fn known_broadcaster_id(&self) -> Option<String> {
+        self.broadcaster_id
+            .clone()
+            .or_else(|| crate::config::channel_id(&self.login))
+    }
+
+    /// Installs the saved emote/badge sets again when a background refresh
+    /// changed them (the startup check), so that new emotes appear and removed
+    /// ones go without a restart.
+    fn watch_cache_refreshes(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_task.is_some() {
+            return;
         }
+        let refreshed = crate::emotes::on_cache_refreshed();
+        self.refresh_task = Some(cx.spawn(async move |weak, cx| {
+            while let Some(files) = next_batch(&refreshed).await {
+                let Some(tab) = weak.upgrade() else { break };
+                tab.update(cx, |tab, cx| {
+                    let id = tab.known_broadcaster_id();
+                    // Only the sets relevant to this tab need re-applying.
+                    if files.iter().any(|f| shown_in_channel(f, id.as_deref())) {
+                        tab.reload_sets(cx);
+                    }
+                });
+            }
+        }));
     }
 
     /// Looks up the channel's id, then loads its emotes and badges.
-    fn load_channel(
-        &mut self,
-        helix: Helix,
-        http: Arc<dyn HttpClient>,
-        account_emotes: AccountEmotesHandle,
-        cx: &mut Context<Self>,
-    ) {
+    fn load_channel(&mut self, helix: Helix, http: Arc<dyn HttpClient>, cx: &mut Context<Self>) {
         let channel = self.login.clone();
         self.load_task = Some(cx.spawn(async move |weak, cx| {
             let user = retry(|| helix.user_by_login(&channel), || true).await;
             let Some(user) = user.flatten() else { return };
-            let data = ChannelData::fetch(&helix, &http, user.id).await;
+            // In the background: the sets are read from large files.
+            let data = cx
+                .background_executor()
+                .spawn(async move { ChannelData::fetch(&helix, &http, user.id).await })
+                .await;
             cx.update(|cx| {
                 if let Some(tab) = weak.upgrade() {
-                    tab.update(cx, |tab, cx| tab.install_channel(data, &account_emotes, cx));
+                    tab.update(cx, |tab, cx| tab.install_channel(data, cx));
                 }
             });
         }));
@@ -182,41 +161,13 @@ impl ChatTab {
 
     /// Installs freshly loaded emotes and badges, and starts following the
     /// channel's live 7TV updates.
-    fn install_channel(
-        &mut self,
-        data: ChannelData,
-        account_emotes: &AccountEmotesHandle,
-        cx: &mut Context<Self>,
-    ) {
+    fn install_channel(&mut self, data: ChannelData, cx: &mut Context<Self>) {
         let ChannelData {
             broadcaster_id,
             twitch_emotes,
-            badges,
-            sets,
             seven_sets,
         } = data;
-        let mut registry = EmoteRegistry::default();
-        insert_sets(&mut registry, &sets);
-        use crate::twitch::TwitchEmoteScope;
-        registry.insert_emotes_scoped(
-            twitch_emotes.channel.clone(),
-            TwitchEmoteScope::Channel(self.login.clone()),
-        );
-        // The account-wide Twitch emotes (globals and every
-        // emote the account can use across all channels) come
-        // from the shared store, not from a per-tab fetch.
-        // Read the latest store (it may have loaded while
-        // this channel's request was in flight).
-        let account = account_emotes.borrow().clone();
-        if let Some(account) = account.as_deref() {
-            account.apply_to(&mut registry);
-        }
         self.twitch_emotes = twitch_emotes;
-        for chunk in badges {
-            registry.insert_badges(chunk);
-        }
-        self.set_registry(registry, cx);
-        self.cached_third_party = sets;
         self.broadcaster_id = Some(broadcaster_id.clone());
         let changed =
             crate::config::channel_id(&self.login).as_deref() != Some(broadcaster_id.as_str());
@@ -230,6 +181,7 @@ impl ChatTab {
                 .insert(self.login.clone(), broadcaster_id.clone());
             config.save();
         }
+        self.reload_sets(cx);
         cx.emit(ChatTabEvent::ChannelLoaded);
         self.watch_seventv(seven_sets, cx);
     }
@@ -363,13 +315,11 @@ fn shown_in_channel(file: &str, broadcaster_id: Option<&str>) -> bool {
         })
 }
 
-/// A channel's emotes and badges, freshly loaded.
+/// What was freshly loaded for a channel, besides the third-party emote sets
+/// and badges, which are saved on disk (see [`ChatTab::reload_sets`]).
 struct ChannelData {
     broadcaster_id: String,
     twitch_emotes: TwitchEmoteSets,
-    /// Global badges, then the channel's.
-    badges: [Vec<BadgeSet>; 2],
-    sets: ThirdPartySets,
     /// 7TV emote set ids to subscribe to for live updates, each with its
     /// emote-set cache file (for persisting live updates).
     seven_sets: Vec<(String, String)>,
@@ -377,38 +327,21 @@ struct ChannelData {
 
 impl ChannelData {
     async fn fetch(helix: &Helix, http: &Arc<dyn HttpClient>, broadcaster_id: String) -> Self {
-        // Twitch native emotes for this channel and its badges. The
-        // account-wide Twitch emotes come from the shared
+        // The channel's own Twitch emotes; the account's come from the shared
         // `account_emotes` store instead of being fetched per tab.
-        let (twitch_emotes, badges) = futures::join!(
-            async {
-                TwitchEmoteSets {
-                    channel: helix
-                        .channel_emotes(&broadcaster_id)
-                        .await
-                        .unwrap_or_default(),
-                }
-            },
-            async {
-                let channel_id = broadcaster_id.clone();
-                let helix_g = helix.clone();
-                let helix_c = helix.clone();
-                let bc = broadcaster_id.clone();
-                let (global, channel_b) = futures::join!(
-                    crate::emotes::load_badges("global", move || async move {
-                        helix_g.global_badges().await
-                    }),
-                    crate::emotes::load_badges(&channel_id, move || async move {
-                        helix_c.channel_badges(&bc).await
-                    }),
-                );
-                [global.unwrap_or_default(), channel_b.unwrap_or_default()]
-            },
-        );
-
-        // Global and channel-scoped third-party fetches all run
-        // concurrently; fresh cache hits return at once.
-        let (ch_ffz, ch_bttv, ch_seven, g_ffz, g_bttv, g_seven) = futures::join!(
+        let channel_emotes = helix.channel_emotes(&broadcaster_id);
+        let (global_helix, channel_helix) = (helix.clone(), helix.clone());
+        let id = broadcaster_id.clone();
+        // All at the same time. Sets that are fresh on disk return at once;
+        // one that fails to load is missing until the next start.
+        let (channel_emotes, ..) = futures::join!(
+            channel_emotes,
+            crate::emotes::load_badges("global", move || async move {
+                global_helix.global_badges().await
+            }),
+            crate::emotes::load_badges(&broadcaster_id, move || async move {
+                channel_helix.channel_badges(&id).await
+            }),
             crate::emotes::ffz::channel_emotes(http, &broadcaster_id),
             crate::emotes::bttv::channel_emotes(http, &broadcaster_id),
             crate::emotes::seventv::channel_emotes(http, &broadcaster_id),
@@ -416,14 +349,9 @@ impl ChannelData {
             crate::emotes::bttv::global_emotes(http),
             crate::emotes::seventv::global_emotes(http),
         );
-        let mut sets = (
-            g_ffz.unwrap_or_default(),
-            g_bttv.unwrap_or_default(),
-            g_seven.unwrap_or_default(),
-        );
-        sets.0.extend(ch_ffz.unwrap_or_default());
-        sets.1.extend(ch_bttv.unwrap_or_default());
-        sets.2.extend(ch_seven.unwrap_or_default());
+        let twitch_emotes = TwitchEmoteSets {
+            channel: share(channel_emotes.unwrap_or_default()),
+        };
 
         // The global 7TV set and this channel's set.
         let (global_id, channel_id) = futures::join!(
@@ -441,8 +369,6 @@ impl ChannelData {
         Self {
             broadcaster_id,
             twitch_emotes,
-            badges,
-            sets,
             seven_sets,
         }
     }

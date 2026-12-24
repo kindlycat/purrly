@@ -885,6 +885,9 @@ fn hover_buttons(
             .bg(row_bg)
             .rounded_md()
             .gap_1()
+            // Without occlusion a press also reaches the text underneath,
+            // where links and names act on it. The buttons handle it first.
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .child(
                 button(("reply-btn", ix), gpui_kit::assets::IconName::CornerUpLeft)
                     .tooltip("Reply")

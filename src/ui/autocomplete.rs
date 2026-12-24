@@ -29,16 +29,21 @@ pub enum TokenKind {
     BareEmote,
 }
 
+/// The byte offset just after the last whitespace in `text`, which may be
+/// longer than one byte (a no-break or an ideographic space).
+fn last_word_start(text: &str) -> usize {
+    text.char_indices()
+        .rfind(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8())
+}
+
 /// The word being typed at the end of `text`, if it is a plain word (no
 /// `@`/`:` prefix and no trailing whitespace).
 pub fn bare_word(text: &str) -> Option<&str> {
     if text.is_empty() || text.ends_with(char::is_whitespace) {
         return None;
     }
-    let word_start = text
-        .rfind(|c: char| c.is_whitespace())
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let word_start = last_word_start(text);
     let word = &text[word_start..];
     if word.is_empty() || word.starts_with('@') || word.starts_with(':') {
         None
@@ -55,10 +60,7 @@ pub fn word_before_trailing_space(text: &str) -> Option<(Range<usize>, &str)> {
     if trimmed_len == text.len() {
         return None;
     }
-    let word_start = text[..trimmed_len]
-        .rfind(|c: char| c.is_whitespace())
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let word_start = last_word_start(&text[..trimmed_len]);
     let word = &text[word_start..trimmed_len];
     (!word.is_empty()).then_some((word_start..trimmed_len, word))
 }
@@ -129,11 +131,7 @@ pub fn mention_words(text: &str) -> Vec<(Range<usize>, &str)> {
 /// the prefix — possibly empty for a lone `@` / `:`.
 pub fn token_prefix(text: &str) -> Option<(TokenKind, &str)> {
     let trimmed = text.trim_end();
-    let word_start = trimmed
-        .rfind(|c: char| c.is_whitespace())
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let word = &trimmed[word_start..];
+    let word = &trimmed[last_word_start(trimmed)..];
     if let Some(rest) = word.strip_prefix('@') {
         if rest.contains('@') || rest.contains(char::is_whitespace) {
             return None;
@@ -155,10 +153,7 @@ pub fn token_prefix(text: &str) -> Option<(TokenKind, &str)> {
 /// kind.
 pub fn token_range(text: &str, kind: TokenKind) -> Option<Range<usize>> {
     let trimmed_len = text.trim_end().len();
-    let word_start = text[..trimmed_len]
-        .rfind(|c: char| c.is_whitespace())
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let word_start = last_word_start(&text[..trimmed_len]);
     let word = &text[word_start..trimmed_len];
     let ok = match kind {
         TokenKind::Emote => word.starts_with(':'),
@@ -750,7 +745,36 @@ fn emoji_matches(prefix: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{emote_words, mention_words, word_before_trailing_space};
+    use super::{
+        TokenKind, bare_word, emote_words, mention_words, token_prefix, token_range,
+        word_before_trailing_space,
+    };
+
+    #[test]
+    fn words_after_a_multi_byte_space() {
+        for space in ['\u{a0}', '\u{3000}', '\u{2009}'] {
+            let start = 1 + space.len_utf8();
+            let text = format!("a{space}bc");
+            assert_eq!(bare_word(&text), Some("bc"));
+            assert_eq!(
+                token_range(&text, TokenKind::BareEmote),
+                Some(start..start + 2)
+            );
+            assert_eq!(token_prefix(&text), None);
+            assert_eq!(
+                token_prefix(&format!("a{space}@bc")),
+                Some((TokenKind::Mention, "bc"))
+            );
+            assert_eq!(
+                token_prefix(&format!("a{space}:bc")),
+                Some((TokenKind::Emote, "bc"))
+            );
+            assert_eq!(
+                word_before_trailing_space(&format!("a{space}bc{space}")),
+                Some((start..start + 2, "bc"))
+            );
+        }
+    }
 
     #[test]
     fn mention_words_finds_mentions_at_word_boundaries() {

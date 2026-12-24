@@ -614,7 +614,46 @@ pub fn warm_image_cache() {
         if let Ok(mut slot) = cached_image_names().lock() {
             *slot = Some(names);
         }
+        prune_images();
     });
+}
+
+/// How old an emote image gets before it is deleted. An image in use is
+/// downloaded again every [`IMAGE_CACHE_TTL_SECS`], so one this old has not
+/// been shown for weeks.
+const IMAGE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Deletes the emote images not shown for weeks. Does nothing until the
+/// directory was scanned by [`warm_image_cache`].
+pub fn prune_images() {
+    for path in expired_files(&image_cache_dir(), IMAGE_MAX_AGE) {
+        // Locked until the file is gone, so that nobody is told it is there.
+        let Ok(mut names) = cached_image_names().lock() else {
+            return;
+        };
+        let Some(names) = names.as_mut() else {
+            return;
+        };
+        let Ok(shown) = resolved_images().lock() else {
+            return;
+        };
+        delete_unless_shown(&path, names, &shown);
+    }
+}
+
+/// Deletes an image and its entry in `names`, unless it was shown since the
+/// start: its path was handed out then.
+fn delete_unless_shown(
+    path: &std::path::Path,
+    names: &mut std::collections::HashSet<String>,
+    shown: &std::collections::HashMap<String, PathBuf>,
+) {
+    if !shown.values().any(|p| p == path)
+        && std::fs::remove_file(path).is_ok()
+        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+    {
+        names.remove(name);
+    }
 }
 
 /// Returns an image source for `url`: the cached file when present, else the
@@ -827,7 +866,7 @@ fn release_download(url: &str) {
 async fn download_to(
     http: &Arc<dyn HttpClient>,
     url: &str,
-    path: &PathBuf,
+    path: &std::path::Path,
 ) -> std::result::Result<(), FetchError> {
     let req = Request::builder()
         .method(http::Method::GET)
@@ -844,12 +883,26 @@ async fn download_to(
     body.read_to_end(&mut bytes)
         .await
         .map_err(|_| FetchError::Transient)?;
+    let (url, path) = (url.to_string(), path.to_path_buf());
+    smol::unblock(move || {
+        remember_image_dims(&url, &bytes);
+        // A full or read-only disk: downloading again would not help.
+        write_whole(&path, &bytes).map_err(|_| FetchError::Permanent)
+    })
+    .await
+}
+
+/// Writes a file by renaming it into place, so a reader never sees half of it.
+fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
-    remember_image_dims(url, &bytes);
-    // A full or read-only disk: downloading again would not help.
-    std::fs::write(path, bytes).map_err(|_| FetchError::Permanent)
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(format!(".part{n}"));
+    std::fs::write(&partial, bytes)?;
+    std::fs::rename(&partial, path)
 }
 
 /// Pixel size of an emote image, keyed by its URL. Filled when an image is
@@ -969,13 +1022,7 @@ pub async fn download_image(
 /// Writes the preview file for `url`.
 pub fn store_preview(url: &str, bytes: &[u8]) -> Result<PathBuf> {
     let path = preview_path(url);
-    std::fs::create_dir_all(preview_cache_dir())?;
-    // Renamed into place, so a reader never sees half a file.
-    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let partial = path.with_extension(format!("part{n}"));
-    std::fs::write(&partial, bytes)?;
-    std::fs::rename(&partial, &path)?;
+    write_whole(&path, bytes)?;
     Ok(path)
 }
 
@@ -993,17 +1040,33 @@ pub fn prune_previews() {
 /// Deletes the preview files in `dir` older than `max_age`. Returns the
 /// deleted paths.
 fn prune_dir(dir: &std::path::Path, max_age: std::time::Duration) -> Vec<PathBuf> {
+    let is_preview = |path: &PathBuf| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(PREVIEW_PREFIX))
+    };
+    expired_files(dir, max_age)
+        .into_iter()
+        .filter(is_preview)
+        .filter(|path| std::fs::remove_file(path).is_ok())
+        .collect()
+}
+
+/// The files in `dir` last written at least `max_age` ago.
+fn expired_files(dir: &std::path::Path, max_age: std::time::Duration) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     entries
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(PREVIEW_PREFIX))
-        .filter_map(|e| {
-            let modified = e.metadata().ok()?.modified().ok()?;
-            let expired = modified.elapsed().is_ok_and(|age| age >= max_age);
-            (expired && std::fs::remove_file(e.path()).is_ok()).then(|| e.path())
+        .filter(|e| {
+            e.metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.modified()
+                        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= max_age))
+            })
         })
+        .map(|e| e.path())
         .collect()
 }
 
@@ -1198,6 +1261,26 @@ mod preview_tests {
         );
         assert!(dir.join("preview_new").exists() && dir.join("preview_mid").exists());
         assert!(dir.join("emote").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deletes_old_images_unless_shown() {
+        let dir = temp_dir("old_images");
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        for (name, days) in [("new", 29), ("old", 31), ("shown", 31)] {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - day * days)
+                .unwrap();
+        }
+        let mut names = ["new", "old", "shown"].map(String::from).into();
+        let shown = [("url".to_string(), dir.join("shown"))].into();
+        for path in super::expired_files(&dir, super::IMAGE_MAX_AGE) {
+            super::delete_unless_shown(&path, &mut names, &shown);
+        }
+        assert_eq!(names, ["new", "shown"].map(String::from).into());
+        assert!(!dir.join("old").exists());
+        assert!(dir.join("new").exists() && dir.join("shown").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

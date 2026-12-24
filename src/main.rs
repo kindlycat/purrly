@@ -31,10 +31,11 @@ fn main() {
     // Scan the emote image cache in the background so the first chat frame
     // does not stat the filesystem per emote (and decode them synchronously).
     images::cache::warm_image_cache();
-    // Preview files expire while the app runs too.
+    // Image files expire while the app runs too.
     std::thread::spawn(|| {
         loop {
             images::cache::prune_previews();
+            images::cache::prune_images();
             std::thread::sleep(std::time::Duration::from_secs(60 * 60));
         }
     });

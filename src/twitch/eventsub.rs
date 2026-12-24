@@ -10,6 +10,8 @@
 
 use std::time::Duration;
 
+use crate::net::ws;
+
 const EVENTS_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
 
 /// An event type to subscribe to, with its version.
@@ -244,15 +246,14 @@ fn parse_rfc3339_ms(s: &str) -> Option<u64> {
 }
 
 fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
-    let (mut ws, _resp) = match tungstenite::connect(url) {
-        Ok(c) => c,
-        Err(_) => return SessionOutcome::Lost,
+    let Some(mut ws) = ws::connect(url) else {
+        return SessionOutcome::Lost;
     };
     // The first message must be session_welcome; it gives the session id and
     // the keepalive interval.
     let mut keepalive = 10u64;
     loop {
-        let Some(v) = read_json(&mut ws) else {
+        let Some(v) = ws::read_json(&mut ws) else {
             return SessionOutcome::Lost;
         };
         match v["metadata"]["message_type"].as_str() {
@@ -275,10 +276,10 @@ fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
     }
     // The server sends a keepalive at least every `keepalive` seconds; a
     // connection silent for longer is dead.
-    set_read_timeout(&mut ws, Duration::from_secs(keepalive * 2));
+    ws::set_read_timeout(&mut ws, Duration::from_secs(keepalive * 2));
 
     loop {
-        let Some(v) = read_json(&mut ws) else {
+        let Some(v) = ws::read_json(&mut ws) else {
             return SessionOutcome::Lost;
         };
         match v["metadata"]["message_type"].as_str() {
@@ -388,38 +389,6 @@ fn session(url: &str, tx: &async_channel::Sender<Event>) -> SessionOutcome {
         if tx.is_closed() {
             return SessionOutcome::Closed;
         }
-    }
-}
-
-/// Reads one text message and parses it as JSON; `None` on error/timeout.
-fn read_json(
-    ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-) -> Option<serde_json::Value> {
-    use tungstenite::Message;
-    loop {
-        match ws.read() {
-            Ok(Message::Text(text)) => return serde_json::from_str(&text).ok(),
-            Ok(Message::Binary(bytes)) => return serde_json::from_slice(&bytes).ok(),
-            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
-            Ok(Message::Close(_)) => return None,
-            Err(_) => return None,
-        }
-    }
-}
-
-/// Sets the read timeout on the WebSocket's underlying TCP stream.
-fn set_read_timeout(
-    ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-    timeout: Duration,
-) {
-    match ws.get_mut() {
-        tungstenite::stream::MaybeTlsStream::Plain(stream) => {
-            let _ = stream.set_read_timeout(Some(timeout));
-        }
-        tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
-            let _ = stream.sock.set_read_timeout(Some(timeout));
-        }
-        _ => {}
     }
 }
 

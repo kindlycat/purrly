@@ -8,6 +8,7 @@ use gpui_kit::http_client::HttpClient;
 use serde::Deserialize;
 
 use crate::emotes::{self, Emote};
+use crate::net::ws;
 
 const API_GLOBAL: &str = "https://7tv.io/v3/emote-sets/global";
 const API_USER: &str = "https://7tv.io/v3/users/twitch/";
@@ -222,12 +223,11 @@ fn events_session(
 ) -> SessionOutcome {
     use tungstenite::Message;
     let url = crate::net::proxy::ws_rewrite(EVENTS_URL).unwrap_or_else(|| EVENTS_URL.to_string());
-    let (mut ws, _resp) = match tungstenite::connect(&url) {
-        Ok(c) => c,
-        Err(_) => return SessionOutcome::Lost,
+    let Some(mut ws) = ws::connect(&url) else {
+        return SessionOutcome::Lost;
     };
     // The first message must be HELLO: `{op: 1, d: {heartbeat_interval, session_id}}`.
-    let (session_id, heartbeat_ms) = match read_json(&mut ws) {
+    let (session_id, heartbeat_ms) = match ws::read_json(&mut ws) {
         Some(v) if v["op"].as_u64() == Some(OP_HELLO) => {
             let hb = v["d"]["heartbeat_interval"]
                 .as_u64()
@@ -241,7 +241,7 @@ fn events_session(
     // The server sends HEARTBEAT frames; a connection silent for three
     // heartbeat intervals is dead.
     let timeout = std::time::Duration::from_millis(heartbeat_ms * 3);
-    set_read_timeout(&mut ws, timeout);
+    ws::set_read_timeout(&mut ws, timeout);
 
     // Resume the previous session if possible (re-subscribes otherwise).
     let mut resumed = false;
@@ -269,7 +269,7 @@ fn events_session(
     // Consume the (re)subscribe acks / resume result before the loop.
     // (ACKs are ignored in the loop too; this just keeps ordering simple.)
     loop {
-        let Some(v) = read_json(&mut ws) else {
+        let Some(v) = ws::read_json(&mut ws) else {
             return SessionOutcome::Lost;
         };
         match v["op"].as_u64() {
@@ -294,30 +294,12 @@ fn events_session(
     }
 }
 
-/// Reads one text message and parses it as JSON; `None` on error/timeout.
-fn read_json(
-    ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-) -> Option<serde_json::Value> {
-    use tungstenite::Message;
-    loop {
-        match ws.read() {
-            Ok(Message::Text(text)) => return serde_json::from_str(&text).ok(),
-            Ok(Message::Binary(bytes)) => return serde_json::from_slice(&bytes).ok(),
-            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
-            Ok(Message::Close(_)) => return None,
-            Err(_) => return None,
-        }
-    }
-}
-
 /// Waits for the RESUME ack (`op 5`, command `RESUME`, `data.success`),
 /// ignoring anything else that arrives meanwhile. Returns whether it
 /// succeeded.
-fn wait_resume_ack(
-    ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-) -> bool {
+fn wait_resume_ack(ws: &mut ws::Socket) -> bool {
     for _ in 0..4 {
-        let Some(v) = read_json(ws) else {
+        let Some(v) = ws::read_json(ws) else {
             return false;
         };
         if v["op"].as_u64() == Some(OP_ACK) && v["d"]["command"].as_str() == Some("RESUME") {
@@ -328,22 +310,6 @@ fn wait_resume_ack(
         }
     }
     false
-}
-
-/// Sets the read timeout on the WebSocket's underlying TCP stream.
-fn set_read_timeout(
-    ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-    timeout: std::time::Duration,
-) {
-    match ws.get_mut() {
-        tungstenite::stream::MaybeTlsStream::Plain(stream) => {
-            let _ = stream.set_read_timeout(Some(timeout));
-        }
-        tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
-            let _ = stream.sock.set_read_timeout(Some(timeout));
-        }
-        _ => {}
-    }
 }
 
 /// Parses an `emote_set.update` dispatch into the set's changes.

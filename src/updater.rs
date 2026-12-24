@@ -7,11 +7,12 @@
 //!   verifies its `.sha256`, runs it silently (`/S`) and quits so it can
 //!   replace the executable.
 //!
-//! The download and replace run on a plain thread (no GPUI executor): the
-//! install step spawns a detached helper script that waits for this process
-//! to exit before swapping files.
+//! The download runs on a plain thread (no GPUI executor). On macOS the new
+//! bundle is copied beside the installed one while the app still runs, so that
+//! a failure can be shown; a detached helper then waits for this process to
+//! exit and swaps the two.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -268,29 +269,76 @@ fn percent_done(written: u64, total: Option<u64>) -> u64 {
     }
 }
 
+/// The install going on now, if any: its latest state and who follows it.
+struct Install {
+    last: UpdateState,
+    followers: Vec<async_channel::Sender<UpdateState>>,
+}
+
+impl Install {
+    /// Reports the latest state and every later one.
+    fn follow(&mut self) -> async_channel::Receiver<UpdateState> {
+        let (tx, rx) = async_channel::unbounded();
+        let _ = tx.try_send(self.last.clone());
+        self.followers.push(tx);
+        rx
+    }
+
+    fn report(&mut self, state: UpdateState) {
+        for follower in &self.followers {
+            let _ = follower.try_send(state.clone());
+        }
+        self.last = state;
+    }
+}
+
+fn running_install() -> std::sync::MutexGuard<'static, Option<Install>> {
+    static RUNNING: std::sync::Mutex<Option<Install>> = std::sync::Mutex::new(None);
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Installs `release` in the background and reports each step, the last one
 /// being [`UpdateState::Installed`] (the app must quit then) or
-/// [`UpdateState::Error`].
+/// [`UpdateState::Error`]. While an install is going on, another one is not
+/// started: the caller gets the steps of the first.
 pub fn start_install(release: Release) -> async_channel::Receiver<UpdateState> {
-    let (tx, rx) = async_channel::unbounded();
+    let mut running = running_install();
+    if let Some(install) = running.as_mut() {
+        return install.follow();
+    }
+    let steps = running
+        .insert(Install {
+            last: UpdateState::Downloading(release.clone(), 0.0),
+            followers: Vec::new(),
+        })
+        .follow();
+    drop(running);
     // On a plain thread, so that the UI stays responsive.
     std::thread::spawn(move || {
-        let progress_tx = tx.clone();
         let progress_release = release.clone();
         let result = install(&release, move |done| {
-            let state = UpdateState::Downloading(progress_release.clone(), done);
-            let _ = progress_tx.try_send(state);
+            if let Some(install) = running_install().as_mut() {
+                install.report(UpdateState::Downloading(progress_release.clone(), done));
+            }
         });
-        let last = match result {
-            Ok(restart) => UpdateState::Installed {
+        let mut running = running_install();
+        let Some(install) = running.as_mut() else {
+            return;
+        };
+        match result {
+            // Stays the running one: the app quits now.
+            Ok(restart) => install.report(UpdateState::Installed {
                 version: release.version,
                 restart,
-            },
-            Err(e) => UpdateState::Error(e),
-        };
-        let _ = tx.send_blocking(last);
+            }),
+            Err(e) => {
+                install.report(UpdateState::Error(e));
+                // It can be tried again.
+                *running = None;
+            }
+        }
     });
-    rx
+    steps
 }
 
 /// What happens to the app once an update is installed.
@@ -386,9 +434,9 @@ fn install_windows(installer: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// macOS: mount the DMG with `hdiutil`, copy the `.app` over the current
-/// bundle once we exit, and relaunch. A small shell helper is spawned so the
-/// swap happens after our process is gone.
+/// macOS: copies the new `.app` out of the DMG beside the installed one and
+/// starts a helper that swaps them once we exit, and relaunches. The installed
+/// app is not touched before the new one is complete.
 fn install_macos(dmg: &Path, version: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     // /Applications/Purrly.app/Contents/MacOS/purrly -> /Applications/Purrly.app
@@ -397,10 +445,11 @@ fn install_macos(dmg: &Path, version: &str) -> Result<(), String> {
         .and_then(|p| p.parent()) // Contents
         .and_then(|p| p.parent()) // Purrly.app
         .filter(|p| p.extension().is_some_and(|e| e == "app"))
-        .ok_or_else(|| "not running from a .app bundle".to_string())?
-        .to_path_buf();
+        .ok_or_else(|| "not running from a .app bundle".to_string())?;
     let mount = std::env::temp_dir().join(format!("purrly-mount-{version}"));
-    let _ = std::fs::remove_dir_all(&mount);
+    // Left over from an install that was cut short.
+    detach(&mount);
+    let _ = std::fs::remove_dir(&mount);
     let status = std::process::Command::new("hdiutil")
         .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
         .arg(&mount)
@@ -410,43 +459,84 @@ fn install_macos(dmg: &Path, version: &str) -> Result<(), String> {
     if !status.success() {
         return Err("could not mount the update DMG".into());
     }
-    // Find the .app inside the mount.
-    let new_app = std::fs::read_dir(&mount)
+    let staged = with_suffix(app, ".new");
+    let copied = copy_app_from(&mount, &staged);
+    detach(&mount);
+    if let Err(e) = copied {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(e);
+    }
+    swap_app_command(std::process::id(), app, &staged)
+        .spawn()
+        .map_err(|e| format!("spawn helper: {e}"))?;
+    Ok(())
+}
+
+/// `path` with `suffix` added to its name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn detach(mount: &Path) {
+    if mount.exists() {
+        let _ = std::process::Command::new("hdiutil")
+            .args(["detach", "-quiet"])
+            .arg(mount)
+            .status();
+    }
+}
+
+/// Copies the `.app` in the folder `from` to `staged`.
+fn copy_app_from(from: &Path, staged: &Path) -> Result<(), String> {
+    let new_app = std::fs::read_dir(from)
         .map_err(|e| format!("list dmg: {e}"))?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .find(|p| p.extension().is_some_and(|e| e == "app"))
         .ok_or_else(|| "no .app found in update DMG".to_string())?;
-    let pid = std::process::id();
-    let script = format!(
-        r#"#!/bin/sh
-# Wait for the old Purrly process to exit.
-while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
-rm -rf "{app}.old"
-mv "{app}" "{app}.old" || exit 1
-cp -R "{new_app}" "{app}" || {{ mv "{app}.old" "{app}"; exit 1; }}
-rm -rf "{app}.old"
-hdiutil detach "{mount}" -quiet || true
-open -n "{app}"
-"#,
-        pid = pid,
-        app = app.display(),
-        new_app = new_app.display(),
-        mount = mount.display(),
-    );
-    let script_path = std::env::temp_dir().join(format!("purrly-update-{version}.sh"));
-    std::fs::write(&script_path, script).map_err(|e| format!("write helper: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod helper: {e}"))?;
+    // `cp` would copy into a folder that is already there.
+    if staged.exists() {
+        std::fs::remove_dir_all(staged).map_err(|e| format!("remove old copy: {e}"))?;
     }
-    std::process::Command::new("/bin/sh")
-        .arg(&script_path)
-        .spawn()
-        .map_err(|e| format!("spawn helper: {e}"))?;
+    let output = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(&new_app)
+        .arg(staged)
+        .output()
+        .map_err(|e| format!("copy app: {e}"))?;
+    if !output.status.success() {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        let reason = reason.lines().next().unwrap_or("unknown error");
+        return Err(format!("could not copy the new version: {reason}"));
+    }
     Ok(())
+}
+
+/// Waits for the process `$1` to exit, puts the app `$3` in place of `$2` and
+/// opens it. Only renames, so that `$2` is always a complete app: the old one
+/// comes back if the new one cannot take its place.
+const SWAP_SCRIPT: &str = r#"
+while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+rm -rf "$2.old"
+if mv "$2" "$2.old"; then
+    mv "$3" "$2" || mv "$2.old" "$2"
+fi
+rm -rf "$3"
+[ -d "$2" ] && rm -rf "$2.old"
+open -n "$2"
+"#;
+
+fn swap_app_command(pid: u32, app: &Path, staged: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("/bin/sh");
+    // The paths are arguments: a quote or a `$` in them is not run as code.
+    command
+        .args(["-c", SWAP_SCRIPT, "purrly-update"])
+        .arg(pid.to_string())
+        .arg(app)
+        .arg(staged);
+    command
 }
 
 #[cfg(test)]
@@ -475,6 +565,147 @@ mod tests {
         assert_eq!(percent_done(300, Some(200)), 100);
         assert_eq!(percent_done(300, None), 0);
         assert_eq!(percent_done(300, Some(0)), 0);
+    }
+
+    #[test]
+    fn a_second_install_follows_the_first() {
+        let release = Release {
+            version: "9.9.9".into(),
+            asset_url: String::new(),
+            checksum_url: String::new(),
+            html_url: String::new(),
+        };
+        let mut install = Install {
+            last: UpdateState::Downloading(release.clone(), 0.0),
+            followers: Vec::new(),
+        };
+        let first = install.follow();
+        install.report(UpdateState::Downloading(release, 0.5));
+        let second = install.follow();
+        install.report(UpdateState::Error("offline".into()));
+        drop(install);
+
+        let steps = |rx: async_channel::Receiver<UpdateState>| {
+            let mut steps = Vec::new();
+            while let Ok(state) = rx.try_recv() {
+                steps.push(match state {
+                    UpdateState::Downloading(_, done) => format!("{done}"),
+                    UpdateState::Error(e) => e,
+                    other => format!("{other:?}"),
+                });
+            }
+            // Nobody waits forever for a failed install.
+            assert!(rx.is_closed());
+            steps
+        };
+        assert_eq!(steps(first), ["0", "0.5", "offline"]);
+        assert_eq!(steps(second), ["0.5", "offline"]);
+    }
+
+    /// A folder with an app in it and a stand-in for `open`, which writes the
+    /// version of the app it opens to `opened`.
+    #[cfg(unix)]
+    struct FakeApps(PathBuf);
+
+    #[cfg(unix)]
+    impl FakeApps {
+        fn new(name: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            // A name that is only safe when it is not read as shell code.
+            let dir = std::env::temp_dir().join(format!(
+                "purrly-swap-{name}-{}-\"$(touch pwned)'",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            let open = dir.join("bin/open");
+            std::fs::write(&open, "#!/bin/sh\ncat \"$2/version\" > \"$OPENED\"\n").unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self(dir)
+        }
+
+        fn add(&self, name: &str, version: &str) -> PathBuf {
+            let app = self.0.join(name);
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::write(app.join("version"), version).unwrap();
+            app
+        }
+
+        /// Runs the helper for an app that has already quit, and returns the
+        /// version it opened.
+        fn swap(&self, app: &Path, staged: &Path) -> String {
+            let mut gone = std::process::Command::new("true").spawn().unwrap();
+            gone.wait().unwrap();
+            let path = std::env::var("PATH").unwrap();
+            let opened = self.0.join("opened");
+            swap_app_command(gone.id(), app, staged)
+                .env("PATH", format!("{}:{path}", self.0.join("bin").display()))
+                .env("OPENED", &opened)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            std::fs::read_to_string(opened).unwrap()
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<_> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n != "bin" && n != "opened")
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeApps {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_new_app_takes_the_place_of_the_old_one() {
+        let apps = FakeApps::new("ok");
+        let app = apps.add("Purrly.app", "old");
+        // Left behind by an earlier update.
+        apps.add("Purrly.app.old", "older");
+        let staged = apps.add("Purrly.app.new", "new");
+        assert_eq!(apps.swap(&app, &staged), "new");
+        assert_eq!(apps.names(), ["Purrly.app"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_swap_brings_the_old_app_back() {
+        let apps = FakeApps::new("fail");
+        let app = apps.add("Purrly.app", "old");
+        assert_eq!(apps.swap(&app, &with_suffix(&app, ".new")), "old");
+        assert_eq!(apps.names(), ["Purrly.app"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_app_is_copied_over_a_partial_copy() {
+        let apps = FakeApps::new("copy");
+        apps.add("dmg/Purrly.app", "new");
+        let staged = apps.add("Purrly.app.new", "partial");
+        std::fs::write(staged.join("leftover"), "").unwrap();
+        copy_app_from(&apps.0.join("dmg"), &staged).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(staged.join("version")).unwrap(),
+            "new"
+        );
+        assert!(!staged.join("leftover").exists());
+
+        // Nowhere to copy to: an error that can be shown.
+        let error = copy_app_from(&apps.0.join("dmg"), Path::new("/dev/null/x")).unwrap_err();
+        assert!(
+            error.starts_with("could not copy the new version"),
+            "{error}"
+        );
     }
 
     #[test]

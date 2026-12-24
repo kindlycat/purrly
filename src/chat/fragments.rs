@@ -248,7 +248,8 @@ fn strip_space_before_emote(out: &mut Vec<Fragment>) -> bool {
 }
 
 /// Finds a URL (`http://` or `https://`) inside a whitespace-delimited token,
-/// returning its byte range: trailing punctuation is not part of the URL.
+/// returning its byte range: trailing punctuation is not part of the URL, nor
+/// is a closing bracket whose opening one is not in the URL.
 fn find_url(token: &str) -> Option<(usize, usize)> {
     for scheme in ["https://", "http://"] {
         let mut from = 0;
@@ -260,16 +261,22 @@ fn find_url(token: &str) -> Option<(usize, usize)> {
                 .is_some_and(|c| c.is_alphanumeric());
             if !after_word_char {
                 let mut end = token.len();
-                while end > start {
-                    let c = token[..end].chars().last().unwrap();
-                    if matches!(
-                        c,
-                        ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '\'' | '"' | '>'
-                    ) {
-                        end -= c.len_utf8();
-                    } else {
+                while let Some(c) = token[start..end].chars().last() {
+                    let unopened = |open: char| {
+                        let count = |of: char| token[start..end].matches(of).count();
+                        count(c) > count(open)
+                    };
+                    let trailing = match c {
+                        ',' | '.' | '!' | '?' | ';' | ':' | '\'' | '"' | '>' => true,
+                        ')' => unopened('('),
+                        ']' => unopened('['),
+                        '}' => unopened('{'),
+                        _ => false,
+                    };
+                    if !trailing {
                         break;
                     }
+                    end -= c.len_utf8();
                 }
                 if end > start + scheme.len() {
                     return Some((start, end));
@@ -390,7 +397,7 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
 
 #[cfg(test)]
 mod tests {
-    use super::{Fragment, split_text_emotes, strip_reply_mention};
+    use super::{Fragment, find_url, split_text_emotes, strip_reply_mention};
     use crate::twitch::EmoteRegistry;
     use crate::twitch::irc::ReplyInfo;
 
@@ -411,6 +418,23 @@ mod tests {
         assert_eq!(strip("@B", "Bob"), "@B");
         // The parent's name ends in the middle of a character of the text.
         assert_eq!(strip("@日本語 hi", "Bob1"), "@日本語 hi");
+    }
+
+    #[test]
+    fn a_link_keeps_the_brackets_it_opened() {
+        let url = |token: &'static str| find_url(token).map(|(start, end)| &token[start..end]);
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        assert_eq!(url(wiki), Some(wiki));
+        assert_eq!(
+            url("(https://en.wikipedia.org/wiki/Rust_(programming_language)),"),
+            Some(wiki)
+        );
+        assert_eq!(url("(https://x.y/a)"), Some("https://x.y/a"));
+        assert_eq!(url("(https://x.y/a)."), Some("https://x.y/a"));
+        assert_eq!(url("[https://x.y/a?b[]=1]"), Some("https://x.y/a?b[]=1"));
+        assert_eq!(url("https://x.y/a?!"), Some("https://x.y/a"));
+        assert_eq!(url("https://)"), None);
+        assert_eq!(url("https://"), None);
     }
 
     fn text_of(text: &str) -> String {

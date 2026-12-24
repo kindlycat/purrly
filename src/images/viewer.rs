@@ -91,6 +91,10 @@ pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
                     hide_controls: None,
                 };
                 viewer.show_controls(window, cx);
+                // GPUI keeps the decoded image otherwise, for as long as the
+                // app runs.
+                cx.on_release(|viewer: &mut ImageViewer, cx| viewer.image.remove_asset(cx))
+                    .detach();
                 viewer
             })
         });

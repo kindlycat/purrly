@@ -8,6 +8,7 @@ use gpui_kit::*;
 use super::App;
 use super::account::refresh_saved_tokens;
 use crate::chat::ChatTab;
+use crate::net::retry::retry;
 use crate::twitch::oauth;
 
 /// EventSub subsystem state (one WebSocket session for all topics: AutoMod
@@ -98,7 +99,17 @@ impl App {
         let helix = self.helix_authed().unwrap();
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
-            let Ok(Some(me)) = helix.current_user().await else {
+            let me = retry(
+                || helix.current_user(),
+                || {
+                    cx.update(|cx| {
+                        weak.upgrade()
+                            .is_some_and(|app| app.read(cx).live_events.generation == generation)
+                    })
+                },
+            )
+            .await;
+            let Some(me) = me.flatten() else {
                 return;
             };
             let installed = cx.update(|cx| {

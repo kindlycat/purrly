@@ -8,6 +8,7 @@ use gpui_kit::http_client::{AsyncBody, HttpClient, Request, http};
 use serde::Deserialize;
 
 use super::registry::{BadgeSet, Emote, EmoteImages};
+use crate::net::retry::StatusError;
 
 const API: &str = "https://api.twitch.tv/helix";
 
@@ -129,10 +130,8 @@ impl Helix {
         let mut bytes = Vec::new();
         body.read_to_end(&mut bytes).await?;
         if !status.is_success() {
-            return Err(anyhow!(
-                "HTTP {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            ));
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            return Err(StatusError { status, body }.into());
         }
         serde_json::from_slice(&bytes).with_context(|| {
             format!(

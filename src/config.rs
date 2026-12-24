@@ -722,8 +722,8 @@ pub struct Config {
     /// user-by-login API call returns).
     #[serde(default)]
     pub channel_ids: std::collections::HashMap<String, String>,
-    /// Update version the user chose to ignore ("Ignore" on the startup
-    /// update notification), so it is not shown again; installing from the
+    /// Update version the user chose to ignore ("Skip this version" on the
+    /// update notice), so it is not shown again; installing from the
     /// About page still works.
     #[serde(default)]
     pub ignored_update: Option<String>,
@@ -966,7 +966,7 @@ impl Config {
         // startup, but several fields are written straight to the file by
         // other owners: the settings window (and the side-tab drag) own
         // `settings`, the background updater owns `last_update_check`, the
-        // update notification owns `ignored_update`, the chat tabs own
+        // update notice owns `ignored_update`, the chat tabs own
         // `channel_ids`, preset operations own `presets` and `active_preset`,
         // and the background token refresh owns `tokens`.
         // Re-read the file and keep the newer value of each so a stale save
@@ -1095,7 +1095,7 @@ mod tests {
         };
         std::fs::write(&path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
         // Other owners write straight to the file: the updater records a
-        // check, the update notification ignores a version, a chat tab
+        // check, the update notice ignores a version, a chat tab
         // remembers a broadcaster id and the token refresh rotates the
         // tokens.
         let mut on_disk: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

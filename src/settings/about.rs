@@ -33,11 +33,7 @@ impl SettingsWindow {
             ),
             UpdateState::Installed { version, restart } => (
                 format!("Installing {version}"),
-                if *restart {
-                    "Purrly will relaunch automatically".to_string()
-                } else {
-                    "Purrly will close to finish the update".to_string()
-                },
+                crate::updater::after_install_note(*restart).to_string(),
                 false,
             ),
             UpdateState::Error(message) => (
@@ -146,24 +142,7 @@ impl SettingsWindow {
         self.update = crate::updater::UpdateState::Downloading(release.clone(), 0.0);
         cx.notify();
         let weak = cx.weak_entity();
-        let (tx, rx) = async_channel::unbounded::<crate::updater::UpdateState>();
-        let progress_tx = tx.clone();
-        // Download + verify on a plain thread so the UI stays responsive.
-        std::thread::spawn(move || {
-            let version = release.version.clone();
-            let progress_release = release.clone();
-            let result = crate::updater::install(&release, move |p| {
-                let _ = progress_tx.try_send(crate::updater::UpdateState::Downloading(
-                    progress_release.clone(),
-                    p,
-                ));
-            });
-            let final_state = match result {
-                Ok(restart) => crate::updater::UpdateState::Installed { version, restart },
-                Err(e) => crate::updater::UpdateState::Error(e),
-            };
-            let _ = tx.send_blocking(final_state);
-        });
+        let rx = crate::updater::start_install(release);
         cx.spawn(async move |_, cx| {
             while let Ok(state) = rx.recv().await {
                 let quit = matches!(state, crate::updater::UpdateState::Installed { .. });

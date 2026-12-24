@@ -232,19 +232,60 @@ pub fn check_excluding(
     })
 }
 
+/// Whole percents of a download that are done; 0 while its size is unknown.
+fn percent_done(written: u64, total: Option<u64>) -> u64 {
+    match total {
+        Some(total) if total > 0 => (written * 100 / total).min(100),
+        _ => 0,
+    }
+}
+
+/// Installs `release` in the background and reports each step, the last one
+/// being [`UpdateState::Installed`] (the app must quit then) or
+/// [`UpdateState::Error`].
+pub fn start_install(release: Release) -> async_channel::Receiver<UpdateState> {
+    let (tx, rx) = async_channel::unbounded();
+    // On a plain thread, so that the UI stays responsive.
+    std::thread::spawn(move || {
+        let progress_tx = tx.clone();
+        let progress_release = release.clone();
+        let result = install(&release, move |done| {
+            let state = UpdateState::Downloading(progress_release.clone(), done);
+            let _ = progress_tx.try_send(state);
+        });
+        let last = match result {
+            Ok(restart) => UpdateState::Installed {
+                version: release.version,
+                restart,
+            },
+            Err(e) => UpdateState::Error(e),
+        };
+        let _ = tx.send_blocking(last);
+    });
+    rx
+}
+
+/// What happens to the app once an update is installed.
+pub fn after_install_note(restart: bool) -> &'static str {
+    if restart {
+        "Purrly will relaunch automatically"
+    } else {
+        "Purrly will close to finish the update"
+    }
+}
+
 /// Downloads the installer, verifies and installs. `progress` is called with
 /// 0..=1 while downloading. Returns `Ok(restart)` where `restart` tells the
 /// caller whether the helper relaunches the app (macOS).
-pub fn install(release: &Release, progress: impl Fn(f32) + Send + 'static) -> Result<bool, String> {
+fn install(release: &Release, progress: impl Fn(f32) + Send + 'static) -> Result<bool, String> {
     let label = platform_label();
     let ext = asset_ext();
     let tmp = std::env::temp_dir().join(format!("purrly-update-{}", release.version));
     let _ = std::fs::create_dir_all(&tmp);
     let installer = tmp.join(format!("Purrly-v{}-{label}.{ext}", release.version));
-    // Download the whole installer, then report progress in steps while the
-    // bytes are written to disk.
-    let (total, bytes) = runtime().block_on(async {
-        let resp = get(&release.asset_url)
+    let mut file = std::fs::File::create(&installer).map_err(|e| format!("create: {e}"))?;
+    runtime().block_on(async {
+        let mut resp = get(&release.asset_url)
             .send()
             .await
             .map_err(|e| format!("download failed: {e}"))?;
@@ -252,23 +293,19 @@ pub fn install(release: &Release, progress: impl Fn(f32) + Send + 'static) -> Re
             return Err(format!("download HTTP {}", resp.status()));
         }
         let total = resp.content_length();
-        let bytes = resp.bytes().await.map_err(|e| format!("read: {e}"))?;
-        Ok::<_, String>((total, bytes))
+        let mut written: u64 = 0;
+        let mut reported = 0;
+        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read: {e}"))? {
+            std::io::Write::write_all(&mut file, &chunk).map_err(|e| format!("write: {e}"))?;
+            written += chunk.len() as u64;
+            let percent = percent_done(written, total);
+            if percent > reported {
+                reported = percent;
+                progress(percent as f32 / 100.0);
+            }
+        }
+        Ok::<_, String>(())
     })?;
-    let mut file = std::fs::File::create(&installer).map_err(|e| format!("create: {e}"))?;
-    let mut written: usize = 0;
-    let step = (bytes.len() / 50).max(1);
-    while written < bytes.len() {
-        let end = (written + step).min(bytes.len());
-        std::io::Write::write_all(&mut file, &bytes[written..end])
-            .map_err(|e| format!("write: {e}"))?;
-        written = end;
-        let fraction = match total {
-            Some(t) if t > 0 => (written as f32 / t as f32).clamp(0.0, 1.0),
-            _ => written as f32 / bytes.len().max(1) as f32,
-        };
-        progress(fraction);
-    }
     drop(file);
     runtime().block_on(verify_checksum(&installer, &release.checksum_url))?;
 
@@ -402,6 +439,17 @@ mod tests {
         assert!(is_ignored("0.2.0"));
         assert!(!is_ignored("0.2.1"));
         assert!(!is_ignored("0.3.0"));
+    }
+
+    #[test]
+    fn download_progress_is_in_whole_percents() {
+        assert_eq!(percent_done(0, Some(200)), 0);
+        assert_eq!(percent_done(99, Some(200)), 49);
+        assert_eq!(percent_done(200, Some(200)), 100);
+        // More than announced, and an unknown or empty size.
+        assert_eq!(percent_done(300, Some(200)), 100);
+        assert_eq!(percent_done(300, None), 0);
+        assert_eq!(percent_done(300, Some(0)), 0);
     }
 
     #[test]

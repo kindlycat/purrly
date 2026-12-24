@@ -53,6 +53,7 @@ use moderation::{ModPopup, render_mod_overlay};
 use pasta_popup::{PastaPopup, PastaView, render_pasta_overlay};
 use tab_bar::TitlebarState;
 use thread::{THREAD_ROW_OFFSET, ThreadPopup, ThreadView, render_thread_overlay};
+use update_notice::UpdateNotice;
 
 type OnCloseFn = Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>;
 
@@ -91,6 +92,8 @@ pub struct App {
     uploads: Uploads,
     /// The EventSub session.
     live_events: LiveEvents,
+    /// The notice about a new version, while it is shown.
+    update_notice: Option<UpdateNotice>,
     /// Signing in, token refreshes and the account's emotes.
     auth: AuthState,
     /// The cached view holding the whole window content (title bar, chat list,
@@ -257,6 +260,7 @@ impl App {
             emote_picker: EmotePicker::default(),
             uploads: Uploads::default(),
             live_events: LiveEvents::default(),
+            update_notice: None,
             auth: AuthState::default(),
             body: None,
             emote_overlay: None,
@@ -548,14 +552,15 @@ impl App {
             && self.nick_list.read(cx).delegate().visible_count(cx) > 0
     }
 
-    /// The popups drawn over the chat body and the emote overlay: the
-    /// followed channels, the autocomplete list, the reply thread, the mentions archive, the
+    /// The popups drawn over the chat body and the emote overlay: the update
+    /// notice, the followed channels, the autocomplete list, the reply thread, the mentions archive, the
     /// copypasta search and the moderation popup.
     fn render_popups(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = cx.theme().colors;
         let styles = ChatRowStyles::new(colors);
         let mut popups: Vec<AnyElement> = Vec::new();
-        // It needs no open tab.
+        // These need no open tab. The side panels open over the notice.
+        popups.extend(self.render_update_notice(cx));
         popups.extend(self.render_follows_overlay(cx));
         let Some(tab_entity) = self.tabs.get(self.active).cloned() else {
             return popups;

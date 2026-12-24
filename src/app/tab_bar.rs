@@ -397,11 +397,15 @@ impl App {
                 })
                 .into_any_element();
         }
+        keep_in_view(&self.titlebar.tab_scroll, self.active);
         let tail = window_drag_area()
             .id("tab-strip-tail")
             .self_stretch()
             .flex_grow_1()
-            .min_w_16();
+            // Windows can only move the window by a drag area, so one has to
+            // stay when the tabs overflow. Elsewhere the strip's edges do it,
+            // and the tabs end where the strip does.
+            .when(cfg!(target_os = "windows"), |el| el.min_w_16());
         bar.child(
             header
                 .pl(px(if cfg!(target_os = "macos") {
@@ -692,6 +696,23 @@ impl App {
                     })),
             )
             .into_any_element()
+    }
+}
+
+/// Keeps the tab at `idx` whole when the strip's layout is about to change:
+/// a live dot appearing on another tab, for one, pushes it out of the strip.
+/// A tab the user has scrolled away from stays where it is.
+fn keep_in_view(scroll: &ScrollHandle, idx: usize) {
+    // GPUI rounds the scroll range to hundredths of a pixel.
+    const TOLERANCE: Pixels = px(0.02);
+    // Both are from the last frame; the offset includes scrolling since then.
+    let strip = scroll.bounds();
+    let Some(tab) = scroll.bounds_for_item(idx) else {
+        return;
+    };
+    let x = scroll.offset().x;
+    if tab.left() + x >= strip.left() - TOLERANCE && tab.right() + x <= strip.right() + TOLERANCE {
+        scroll.scroll_to_item(idx);
     }
 }
 

@@ -3,12 +3,11 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::App;
+use crate::ui::style;
 
 /// How long an opened follows popover reuses its list before refetching.
 const FOLLOWS_FRESH: std::time::Duration = std::time::Duration::from_secs(120);
@@ -34,6 +33,7 @@ impl App {
     /// [`FOLLOWS_FRESH`], not on every open.
     pub(super) fn render_follows_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use gpui_kit::component::popover::Popover;
+        let colors = cx.theme().colors;
         let logged_in = self.config.tokens.is_some();
 
         let weak_open = cx.weak_entity();
@@ -63,39 +63,37 @@ impl App {
                 }
             })
             .trigger(
-                Button::new("follows")
-                    .ghost()
-                    .xsmall()
+                style::toolbar_button("follows", gpui_kit::assets::IconName::Heart, cx)
                     .disabled(!logged_in)
-                    .icon(gpui_kit::component::Icon::new(
-                        gpui_kit::assets::IconName::Heart,
-                    ))
                     .tooltip(if logged_in {
                         "Followed channels"
                     } else {
                         "Sign in to see followed channels"
                     }),
             )
+            .p_0()
+            .rounded(px(12.0))
+            .bg(colors.background)
+            .offset(style::POPOVER_OFFSET)
             .child(
                 v_flex()
-                    .gap_2()
-                    .w(px(520.0))
-                    .max_h(px(420.0))
+                    .w(px(440.0))
+                    .max_h(px(460.0))
+                    .child(style::popup_heading("Live channels you follow", None))
                     .when(logged_in, |el| {
-                        el.child(body)
+                        el.child(style::popup_card(&colors).flex_1().min_h_0().child(body))
                             .when(has_more && !self.follows.loading, |el| {
-                                el.child(
-                                    Button::new("follows-load-more")
-                                        .xsmall()
-                                        .label("Load more")
-                                        .on_click(move |_, _, cx| {
+                                el.child(h_flex().justify_center().pb(px(10.0)).child(
+                                    style::pill_button("follows-load-more", "Load more").on_click(
+                                        move |_, _, cx| {
                                             if let Some(app) = weak_more.upgrade() {
                                                 app.update(cx, |this, cx| {
                                                     this.load_follows_page(cx)
                                                 });
                                             }
-                                        }),
-                                )
+                                        },
+                                    ),
+                                ))
                             })
                     }),
             )
@@ -144,9 +142,13 @@ impl App {
         } else if self.follows.streams.is_empty() {
             follows_note("No followed channels are live.", colors.muted_foreground)
         } else {
-            for (ix, stream) in self.follows.streams.iter().enumerate() {
-                list = list.child(render_followed_stream(ix, stream, colors, cx));
-            }
+            let rows = self.follows.streams.iter().enumerate();
+            let rows = rows
+                .map(|(ix, stream)| {
+                    render_followed_stream(ix, stream, colors, cx).into_any_element()
+                })
+                .collect();
+            list = list.children(style::separated(rows, &colors));
             if self.follows.loading_more {
                 list = list.child(
                     div()
@@ -161,7 +163,8 @@ impl App {
                 .id("follows-scroll")
                 .flex_1()
                 .min_h_0()
-                .max_h(px(420.0))
+                .max_h(px(400.0))
+                .p(px(4.0))
                 .overflow_y_scroll()
                 .track_scroll(scroll)
                 .child(list)
@@ -277,13 +280,11 @@ fn render_followed_stream(
     h_flex()
         .id(("followed-stream", ix))
         .cursor_pointer()
-        .hover(|s| s.bg(colors.border))
-        .gap_2()
-        .px_3()
-        .py_2()
-        .items_start()
-        .border_b_1()
-        .border_color(colors.border)
+        .rounded(px(8.0))
+        .hover(|s| s.bg(style::popup_row_hover(&colors)))
+        .gap(px(10.0))
+        .p(px(6.0))
+        .items_center()
         .tooltip(move |window, cx| {
             let max = f32::from(window.viewport_size().width) - 48.0;
             let tip = tip.clone();
@@ -313,8 +314,9 @@ fn render_followed_stream(
         })
         .child(
             gpui::img(crate::images::cache::image_source(&thumb, cx))
-                .w(px(128.0))
-                .h(px(72.0))
+                .w(px(96.0))
+                .h(px(54.0))
+                .rounded(px(6.0))
                 .flex_none()
                 .object_fit(gpui_kit::ObjectFit::Cover),
         )
@@ -326,7 +328,7 @@ fn render_followed_stream(
                 .child(
                     div()
                         .text_sm()
-                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(colors.foreground)
                         .child(stream.user_name.clone()),
                 )

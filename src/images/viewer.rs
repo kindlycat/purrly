@@ -5,30 +5,39 @@
 //! Cmd/Ctrl+scroll zooms at the pointer, double-click toggles 2x, `+`/`-`/`0`
 //! zoom from the keyboard, and dragging or a trackpad scroll pans. `R` rotates
 //! clockwise, Shift+`R` counterclockwise.
-//! The title bar has buttons for zooming and rotating.
+//! The image has the whole window. The buttons for zooming and rotating and the
+//! window's own buttons float over it, and fade out while the mouse rests.
+
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex};
 use gpui_kit::*;
 
-use crate::platform::window::TITLEBAR_HEIGHT;
+use crate::platform::window::{
+    HEADER_HEIGHT, WindowCaptionButtons, set_traffic_lights_visible, traffic_light_position,
+    window_drag_area,
+};
+use crate::ui::style;
 
 /// The share of the display's visible area the viewer may use at most.
 const MAX_DISPLAY_FRACTION: f32 = 0.9;
-/// The smallest content area (below the title bar) the window opens at.
-const MIN_CONTENT_SIZE: (f32, f32) = (320.0, 150.0);
+/// The smallest size the window opens at: the floating buttons need this much.
+const MIN_WINDOW_SIZE: (f32, f32) = (360.0, 190.0);
 /// The largest zoom, relative to fit, unless [`max_zoom`] needs more.
 const MAX_ZOOM: f32 = 8.0;
 /// The zoom factor of one `+`/`-` key press or mouse wheel line.
 const ZOOM_STEP: f32 = 1.25;
 /// The zoom a double-click on a fit image goes to.
 const DOUBLE_CLICK_ZOOM: f32 = 2.0;
+/// How long the mouse rests before the floating buttons fade out.
+const CONTROLS_DELAY: Duration = Duration::from_millis(2500);
+const CONTROLS_FADE: Duration = Duration::from_millis(200);
 
 /// Opens the full-size viewer window for the image at `url`, centered on the
 /// display `origin` is on. The window opens at the image's pixel size, shrunk
-/// to fit the display and never smaller than [`MIN_CONTENT_SIZE`].
+/// to fit the display and never smaller than [`MIN_WINDOW_SIZE`].
 pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
     crate::images::cache::fetch_image_bytes(url, cx, move |bytes, cx| {
         // Only decodable images open; the format is detected from the bytes.
@@ -55,29 +64,34 @@ pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
         );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(window_bounds)),
-            // A transparent title bar: the viewer draws its own header bar
-            // (in the tab bar colour, like the main and settings windows),
-            // with the traffic lights floating over it.
+            // No title bar: the traffic lights float over the image.
             titlebar: Some(TitlebarOptions {
                 title: Some("Image".into()),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(12.), px(10.0))),
+                traffic_light_position: Some(traffic_light_position(HEADER_HEIGHT)),
             }),
             app_owns_titlebar_drag: true,
+            window_decorations: Some(WindowDecorations::Client),
             focus: true,
             show: true,
             ..Default::default()
         };
         let image: ImageSource = std::sync::Arc::new(Image::from_bytes(gpui_format, bytes)).into();
-        let result = gpui_kit::open_window(options, cx, move |_window, cx| {
-            cx.new(|cx| ImageViewer {
-                focus: cx.focus_handle(),
-                image,
-                titlebar_should_move: false,
-                image_size,
-                zoom: 1.0,
-                pan: Point::default(),
-                drag_from: None,
+        let result = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| {
+                let mut viewer = ImageViewer {
+                    focus: cx.focus_handle(),
+                    image,
+                    titlebar_should_move: false,
+                    image_size,
+                    zoom: 1.0,
+                    pan: Point::default(),
+                    drag_from: None,
+                    controls_shown: true,
+                    hide_controls: None,
+                };
+                viewer.show_controls(window, cx);
+                viewer
             })
         });
         cx.spawn(async move |cx| {
@@ -97,9 +111,8 @@ pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
     });
 }
 
-/// The window size for an image: `min(image size, max available space)`, the
-/// image size in pixels, fit within [`MAX_DISPLAY_FRACTION`] of the display's
-/// visible area, with the title bar added on top.
+/// The window size for an image: its size in pixels, fit within
+/// [`MAX_DISPLAY_FRACTION`] of the display's visible area.
 fn viewer_window_size(
     image_size: Option<(f32, f32)>,
     display: Option<&dyn PlatformDisplay>,
@@ -113,12 +126,13 @@ fn viewer_window_size(
     };
     let avail = display.visible_bounds().size;
     let max_w = f32::from(avail.width) * MAX_DISPLAY_FRACTION;
-    let max_h = (f32::from(avail.height) * MAX_DISPLAY_FRACTION - TITLEBAR_HEIGHT).max(1.0);
+    let max_h = f32::from(avail.height) * MAX_DISPLAY_FRACTION;
     let fit = (max_w / img_w).min(max_h / img_h).min(1.0);
-    let (min_w, min_h) = MIN_CONTENT_SIZE;
-    let content_w = (img_w * fit).max(min_w.min(max_w));
-    let content_h = (img_h * fit).max(min_h.min(max_h));
-    size(px(content_w), px(content_h + TITLEBAR_HEIGHT))
+    let (min_w, min_h) = MIN_WINDOW_SIZE;
+    size(
+        px((img_w * fit).max(min_w.min(max_w))),
+        px((img_h * fit).max(min_h.min(max_h))),
+    )
 }
 
 /// A copy of `image` turned by 90 degrees, all its animation frames included.
@@ -204,20 +218,11 @@ fn clamp_pan(
     )
 }
 
-/// The size of the image area: the window below the title bar.
-fn image_area_size(window: &Window) -> Size<Pixels> {
-    let window_size = window.viewport_size();
-    size(
-        window_size.width,
-        (window_size.height - px(TITLEBAR_HEIGHT)).max(px(1.0)),
-    )
-}
-
 /// A window position as an offset from the image area's center.
 fn from_center(position: Point<Pixels>, viewport: Size<Pixels>) -> Point<Pixels> {
     point(
         position.x - viewport.width / 2.0,
-        position.y - px(TITLEBAR_HEIGHT) - viewport.height / 2.0,
+        position.y - viewport.height / 2.0,
     )
 }
 
@@ -232,9 +237,51 @@ struct ImageViewer {
     pan: Point<Pixels>,
     /// The last pointer position of a drag that is panning the image.
     drag_from: Option<Point<Pixels>>,
+    /// Whether the floating buttons are there, or have faded out.
+    controls_shown: bool,
+    /// Fades the buttons out. Replaced by every mouse move.
+    hide_controls: Option<Task<()>>,
 }
 
 impl ImageViewer {
+    /// Shows the floating buttons until the mouse rests again.
+    fn show_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_controls_shown(true, window, cx);
+        self.hide_controls = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CONTROLS_DELAY).await;
+                let hidden = this.update_in(cx, |this, window, cx| {
+                    // They stay while the pointer rests at the top, where it may
+                    // be on one of them.
+                    let in_use = window.is_window_hovered()
+                        && window.mouse_position().y <= px(HEADER_HEIGHT);
+                    if !in_use {
+                        this.set_controls_shown(false, window, cx);
+                    }
+                    !in_use
+                });
+                if hidden.unwrap_or(true) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn set_controls_shown(&mut self, shown: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.controls_shown != shown {
+            self.controls_shown = shown;
+            set_traffic_lights_visible(window, shown);
+            cx.notify();
+        }
+    }
+
+    /// Whether a press here is for moving the window: at the top, unless the
+    /// image is zoomed in and can be dragged itself. Windows moves the window
+    /// natively from [`window_drag_area`].
+    fn moves_window(&self, position: Point<Pixels>) -> bool {
+        !cfg!(target_os = "windows") && self.zoom <= 1.0 && position.y <= px(HEADER_HEIGHT)
+    }
+
     /// Zooms by `factor`, keeping the point at `cursor` (an offset from the
     /// image area's center) in place.
     fn zoom_by(
@@ -244,7 +291,7 @@ impl ImageViewer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let viewport = image_area_size(window);
+        let viewport = window.viewport_size();
         let max = max_zoom(self.image_size, viewport);
         let (zoom, pan) = zoom_at(self.zoom, self.pan, factor, cursor, max);
         self.zoom = zoom;
@@ -253,7 +300,7 @@ impl ImageViewer {
     }
 
     fn pan_by(&mut self, delta: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        let viewport = image_area_size(window);
+        let viewport = window.viewport_size();
         self.pan = clamp_pan(self.pan + delta, self.zoom, self.image_size, viewport);
         cx.notify();
     }
@@ -287,7 +334,7 @@ impl ImageViewer {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let cursor = from_center(event.position, image_area_size(window));
+        let cursor = from_center(event.position, window.viewport_size());
         let zoom_modifier = event.modifiers.secondary(cx);
         match event.delta {
             // A mouse wheel.
@@ -300,29 +347,15 @@ impl ImageViewer {
         }
     }
 
-    /// The title bar's zoom and rotate buttons.
+    /// The floating zoom and rotate buttons.
     fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.theme().colors;
         let fit = self.zoom <= 1.0;
-        let at_max = self.zoom >= max_zoom(self.image_size, image_area_size(window));
-        let button = |id: &'static str, icon: IconName, tooltip: &'static str| {
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(icon))
-                .tooltip(tooltip)
-        };
-        h_flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .px_2()
-            // Take the press, so that it does not start moving the window.
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
+        let at_max = self.zoom >= max_zoom(self.image_size, window.viewport_size());
+        let zoom_buttons = style::floating_capsule(&colors)
             .child(
-                button("image-zoom-out", IconName::ZoomOut, "Zoom out (-)")
+                style::floating_button("image-zoom-out", IconName::ZoomOut, cx)
+                    .tooltip("Zoom out (-)")
                     .disabled(fit)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.zoom_by(1.0 / ZOOM_STEP, Point::default(), window, cx);
@@ -331,45 +364,99 @@ impl ImageViewer {
             .child(
                 // A fixed width keeps the buttons still as the number changes.
                 div()
-                    .w(px(40.0))
+                    .w(px(46.0))
                     .text_xs()
                     .text_center()
-                    .text_color(cx.theme().colors.foreground)
+                    .text_color(colors.foreground)
                     .child(format!("{:.0}%", self.zoom * 100.0)),
             )
             .child(
-                button("image-zoom-in", IconName::ZoomIn, "Zoom in (+)")
+                style::floating_button("image-zoom-in", IconName::ZoomIn, cx)
+                    .tooltip("Zoom in (+)")
                     .disabled(at_max)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.zoom_by(ZOOM_STEP, Point::default(), window, cx);
                     })),
-            )
+            );
+        let other_buttons = style::floating_capsule(&colors)
             .child(
-                button("image-fit", IconName::Scan, "Fit (0)")
+                style::floating_button("image-fit", IconName::Scan, cx)
+                    .tooltip("Fit (0)")
                     .disabled(fit)
                     .on_click(cx.listener(|this, _, _, cx| this.reset_zoom(cx))),
             )
+            .child(div().w(px(1.0)).h(px(14.0)).bg(style::line(&colors)))
             .child(
-                button(
-                    "image-rotate-left",
-                    IconName::RotateCcw,
-                    "Rotate left (Shift+R)",
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.rotate(false, window, cx))),
+                style::floating_button("image-rotate-left", IconName::RotateCcw, cx)
+                    .tooltip("Rotate left (Shift+R)")
+                    .on_click(cx.listener(|this, _, window, cx| this.rotate(false, window, cx))),
             )
             .child(
-                button("image-rotate-right", IconName::RotateCw, "Rotate right (R)")
+                style::floating_button("image-rotate-right", IconName::RotateCw, cx)
+                    .tooltip("Rotate right (R)")
                     .on_click(cx.listener(|this, _, window, cx| this.rotate(true, window, cx))),
+            );
+        h_flex()
+            .flex_none()
+            .gap_2()
+            // Take the press, so that it does not start moving the window or
+            // the image.
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .child(zoom_buttons)
+            .child(other_buttons)
+    }
+
+    /// Everything that floats over the image, along the top of the window.
+    fn controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let shown = self.controls_shown;
+        let windows = cfg!(target_os = "windows");
+        h_flex()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(HEADER_HEIGHT))
+            .items_start()
+            .gap(px(12.0))
+            // The empty space beside the buttons moves the window on Windows (a
+            // control area under the buttons would win the hit-test over them).
+            .child(if self.zoom <= 1.0 {
+                window_drag_area().flex_1().h_full()
+            } else {
+                div().flex_1()
+            })
+            .child(
+                div()
+                    .pt(px(if windows { 6.0 } else { 10.0 }))
+                    .child(self.toolbar(window, cx)),
+            )
+            .child(if windows {
+                div().h(px(42.0)).child(WindowCaptionButtons::floating())
+            } else if cfg!(target_os = "linux") {
+                div()
+                    .pt(px(10.0))
+                    .pr(px(12.0))
+                    .child(WindowCaptionButtons::floating())
+            } else {
+                div()
+            })
+            .with_animation(
+                ("image-viewer-controls", usize::from(shown)),
+                Animation::new(CONTROLS_FADE),
+                move |el, delta| el.opacity(if shown { delta } else { 1.0 - delta }),
             )
     }
 
-    /// The area below the title bar, with the zoomed and panned image.
+    /// The whole window, with the zoomed and panned image.
     fn image_area(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let viewport = image_area_size(window);
+        let viewport = window.viewport_size();
         // Resizing the window moves the limits.
         self.zoom = self.zoom.min(max_zoom(self.image_size, viewport));
         self.pan = clamp_pan(self.pan, self.zoom, self.image_size, viewport);
@@ -377,10 +464,8 @@ impl ImageViewer {
         let height = viewport.height * self.zoom;
         div()
             .id("image-viewer-area")
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .absolute()
+            .inset_0()
             .overflow_hidden()
             .when(self.zoom > 1.0, |el| {
                 if self.drag_from.is_some() {
@@ -391,24 +476,40 @@ impl ImageViewer {
             })
             .on_scroll(cx.listener(Self::on_scroll))
             .on_pinch(cx.listener(|this, event: &PinchEvent, window, cx| {
-                let cursor = from_center(event.position, image_area_size(window));
+                let cursor = from_center(event.position, window.viewport_size());
                 this.zoom_by((1.0 + event.delta).max(0.1), cursor, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    if event.click_count != 2 {
+                    if this.moves_window(event.position) {
+                        // Double-clicking the top zooms (maximizes/restores)
+                        // the window, like a title bar.
+                        if event.click_count == 2 {
+                            window.titlebar_double_click();
+                        } else {
+                            this.titlebar_should_move = true;
+                        }
+                    } else if event.click_count != 2 {
                         this.drag_from = Some(event.position);
                         cx.notify();
                     } else if this.zoom > 1.0 {
                         this.reset_zoom(cx);
                     } else {
-                        let cursor = from_center(event.position, image_area_size(window));
+                        let cursor = from_center(event.position, window.viewport_size());
                         this.zoom_by(DOUBLE_CLICK_ZOOM, cursor, window, cx);
                     }
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.titlebar_should_move {
+                    this.titlebar_should_move = false;
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        cx.stop_active_drag(window);
+                        window.start_window_move();
+                    }
+                    return;
+                }
                 let Some(from) = this.drag_from else {
                     return;
                 };
@@ -423,6 +524,7 @@ impl ImageViewer {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.titlebar_should_move = false;
                     this.drag_from = None;
                     cx.notify();
                 }),
@@ -456,40 +558,8 @@ impl Render for ImageViewer {
         // without a click first.
         window.defer(cx, move |window, cx| window.focus(&focus, cx));
         let image_area = self.image_area(window, cx);
-        let colors = cx.theme().colors;
-        let titlebar = h_flex()
-            .id("image-viewer-titlebar")
-            .on_click(cx.listener(|this, event: &ClickEvent, window, _cx| {
-                // Double-clicking the title bar zooms (maximizes/restores) the
-                // window, like the main window's title bar.
-                if event.click_count() >= 2
-                    && this.titlebar_should_move
-                    && !window.default_prevented()
-                {
-                    this.titlebar_should_move = false;
-                    window.titlebar_double_click();
-                }
-            }))
-            .items_center()
-            .w_full()
-            .h(px(TITLEBAR_HEIGHT))
-            .flex_none()
-            .bg(colors.tab_bar)
-            .border_b_1()
-            .border_color(colors.border)
-            // Room for the macOS traffic lights, which float over the bar.
-            .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
-            // The empty space beside the buttons moves the window on
-            // Windows (a control area under the caption buttons would win the
-            // hit-test over them).
-            .child(
-                crate::platform::window::window_drag_area()
-                    .flex_1()
-                    .h_full(),
-            )
-            .child(self.toolbar(window, cx))
-            .child(crate::platform::window::WindowCaptionButtons);
-        v_flex()
+        let controls = self.controls(window, cx);
+        div()
             .id("image-viewer")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -504,40 +574,12 @@ impl Render for ImageViewer {
                 }
                 cx.stop_propagation();
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, _cx| {
-                    // Windows moves the window natively from the caption
-                    // hit-test (`WindowControlArea::Drag`).
-                    if cfg!(target_os = "windows") {
-                        return;
-                    }
-                    this.titlebar_should_move =
-                        event.position.y <= px(TITLEBAR_HEIGHT) && !window.default_prevented();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.titlebar_should_move = false),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                if event.pressed_button != Some(MouseButton::Left) {
-                    this.titlebar_should_move = false;
-                    return;
-                }
-                if cfg!(target_os = "windows") {
-                    return;
-                }
-                if this.titlebar_should_move {
-                    this.titlebar_should_move = false;
-                    cx.stop_active_drag(window);
-                    window.start_window_move();
-                }
-            }))
+            .on_mouse_move(cx.listener(|this, _, window, cx| this.show_controls(window, cx)))
+            .relative()
             .size_full()
-            .bg(gpui_kit::rgb(0x000000u32))
-            .child(titlebar)
+            .bg(gpui_kit::rgb(style::CRUST))
             .child(image_area)
+            .child(controls)
     }
 }
 

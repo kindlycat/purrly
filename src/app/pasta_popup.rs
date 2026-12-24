@@ -3,10 +3,11 @@
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
 use super::{App, OnCloseFn, OnPickFn};
+use crate::ui::style;
 
 /// The copypasta search popup opened by `/pasta <query>`.
 pub(super) struct PastaPopup {
@@ -110,11 +111,10 @@ fn render_pasta_popup(
     on_pick: &OnPickFn,
     on_close: &OnCloseFn,
     colors: &gpui_kit::component::theme::ThemeColor,
-    _cx: &mut gpui_kit::App,
+    cx: &mut gpui_kit::App,
 ) -> AnyElement {
     let on_close_btn = on_close.clone();
     let scroll = pasta.scroll.clone();
-    let mut list = v_flex().id("pasta-list").flex_1().min_h_0();
     let body: AnyElement = if pasta.loading {
         div()
             .px_3()
@@ -140,87 +140,58 @@ fn render_pasta_popup(
             .child("No copypastas found.")
             .into_any_element()
     } else {
-        for (ix, item) in pasta.items.iter().enumerate() {
+        let rows = pasta.items.iter().enumerate().map(|(ix, item)| {
             let on_pick = on_pick.clone();
             let text = item.text.clone();
-            list = list.child(
-                v_flex()
-                    .id(("pasta-item", ix))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(colors.border))
-                    .px_3()
-                    .py_2()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(colors.foreground)
-                            .child(item.text.clone()),
-                    )
-                    .when_some(item.author.clone(), |el, author| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(format!("by {author}")),
-                        )
-                    })
-                    .on_click(move |_: &ClickEvent, window, cx| on_pick(&text, window, cx)),
-            );
-        }
-        div()
-            .id("pasta-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&scroll)
-            .child(list)
-            .into_any_element()
-    };
-    v_flex()
-        .id("pasta-panel")
-        .occlude()
-        .w(px(560.0))
-        .max_h(relative(0.7))
-        .overflow_hidden()
-        .bg(colors.background)
-        .border_1()
-        .border_color(colors.border)
-        .rounded_lg()
-        .shadow_lg()
-        .child(
-            h_flex()
-                .px_3()
-                .py_2()
-                .gap_2()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(colors.border)
+            v_flex()
+                .id(("pasta-item", ix))
+                .cursor_pointer()
+                .hover(|s| s.bg(style::popup_row_hover(colors)))
+                .mx(px(4.0))
+                .px(px(6.0))
+                .py(px(7.0))
+                .gap_1()
+                .rounded(px(8.0))
                 .child(
                     div()
+                        .w_full()
                         .min_w_0()
                         .text_sm()
                         .text_color(colors.foreground)
-                        .child(format!("Pasta search: \"{}\"", pasta.query)),
+                        .child(item.text.clone()),
                 )
-                .child(
-                    div()
-                        .id("pasta-close")
-                        .px_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_color(colors.muted_foreground)
-                        .hover(|s| s.bg(colors.border))
-                        .child("×")
-                        .on_click(move |_: &ClickEvent, window, cx| on_close_btn(window, cx)),
-                ),
-        )
-        .child(body)
+                .when_some(item.author.clone(), |el, author| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(format!("by {author}")),
+                    )
+                })
+                .on_click(move |_: &ClickEvent, window, cx| on_pick(&text, window, cx))
+                .into_any_element()
+        });
+        div()
+            .id("pasta-scroll")
+            .min_h_0()
+            .py(px(4.0))
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .children(style::separated(rows.collect(), colors))
+            .into_any_element()
+    };
+    let close = style::close_button("pasta-close", cx)
+        .tooltip("Close")
+        .on_click(move |_: &ClickEvent, window, cx| on_close_btn(window, cx));
+    style::popup(colors)
+        .id("pasta-panel")
+        .w(px(560.0))
+        .max_h(relative(0.7))
+        .child(style::popup_heading(
+            format!("Pasta search: \"{}\"", pasta.query),
+            Some(close),
+        ))
+        .child(style::popup_card(colors).min_h_0().child(body))
         .into_any_element()
 }
 

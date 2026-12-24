@@ -175,13 +175,10 @@ impl App {
             self.active = self.tabs.len().saturating_sub(1);
         }
 
-        // The top strip (the tab bar when it is at the top, or the window's
-        // title bar when the tabs live on a side) is the window's drag area:
-        // dragging its background moves the window; double-clicking it does
-        // the title bar's zoom/restore. Controls (tabs, buttons) consume
-        // their press first (`default_prevented`). The strip's height is
-        // measured each frame: 34 for the compact bar, more when the tabs
-        // wrap onto several rows.
+        // The strip at the top is the window's drag area: dragging its
+        // background moves the window; double-clicking it does the title
+        // bar's zoom/restore. Controls (tabs, buttons) consume their press
+        // first (`default_prevented`).
         let position = config::settings().tab_bar_position.clone();
         let side = match position.as_str() {
             "left" => Some(true),
@@ -244,48 +241,31 @@ impl App {
             _ => body,
         };
 
-        let content: AnyElement = match side {
-            // Tabs on a side: a slim title bar on top (traffic lights, drag
-            // area, app controls), then the vertical tab strip beside the
-            // chat body.
+        // The chat's own root is `size_full()`: without `min_h_0` it would
+        // overlap the strip above it.
+        let body = div().flex_1().min_h_0().w_full().child(body);
+        match side {
             Some(left) => {
-                let topbar = self.render_topbar(cx);
-                let strip = self.render_side_tabs(cx);
-                let main = if left {
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(strip)
-                        .child(div().flex_1().min_w_0().h_full().child(body))
+                let tabs = self.render_side_tabs(window, cx);
+                let main = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.render_header(window, cx))
+                    .child(body);
+                let row = h_flex().size_full();
+                if left {
+                    row.child(tabs).child(main)
                 } else {
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(div().flex_1().min_w_0().h_full().child(body))
-                        .child(strip)
-                };
-                v_flex()
-                    .size_full()
-                    .child(topbar)
-                    .child(main)
-                    .into_any_element()
+                    row.child(main).child(tabs)
+                }
+                .into_any_element()
             }
-            // Top: the tab strip doubles as the title bar.
-            None => {
-                // The title bar grows when the tabs wrap onto several rows;
-                // the chat body takes the remaining height (its own root is
-                // `size_full()`, so constrain it with `flex_1` + `min_h_0` or
-                // it would overlap the taller bar).
-                let titlebar = self.render_titlebar(cx);
-                v_flex()
-                    .size_full()
-                    .child(titlebar)
-                    .child(div().flex_1().min_h_0().w_full().child(body))
-                    .into_any_element()
-            }
-        };
-        content
+            None => v_flex()
+                .size_full()
+                .child(self.render_titlebar(window, cx))
+                .child(body)
+                .into_any_element(),
+        }
     }
 }

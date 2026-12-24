@@ -11,6 +11,7 @@ use gpui_kit::*;
 
 use super::{App, OnCloseFn};
 use crate::chat::ChatTab;
+use crate::ui::style::{self, PILL};
 
 /// The Twitch user id of `login`.
 pub(super) async fn user_id_of(
@@ -243,6 +244,7 @@ fn render_mod_popup(
         Button::new(id)
             .ghost()
             .xsmall()
+            .rounded(PILL)
             .label(label)
             .on_click(move |_: &ClickEvent, window, cx| on_action(action, window, cx))
             .into_any_element()
@@ -263,6 +265,7 @@ fn render_mod_popup(
             Button::new(ElementId::Name(format!("mod-timeout-{label}").into()))
                 .ghost()
                 .xsmall()
+                .rounded(PILL)
                 .label(label)
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_action(ModAction::Timeout(secs), window, cx)
@@ -271,7 +274,48 @@ fn render_mod_popup(
         }),
     );
     let on_close_esc = on_close.clone();
-    let mut panel = div()
+    let mut card = style::popup_card(colors)
+        .p(px(8.0))
+        .gap_1()
+        .child(h_flex().child(button(
+            "mod-delete",
+            "Delete message",
+            ModAction::DeleteMessage,
+        )));
+    if popup.can_moderate && !popup.own {
+        card = card
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .pl(px(4.0))
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child("Timeout"),
+                    )
+                    // The custom timeout field: Enter applies the typed duration.
+                    .when_some(timeout_input, |el, input| {
+                        el.child(div().flex_1().min_w_0().child(Input::new(input).xsmall()))
+                    }),
+            )
+            .child(timeouts)
+            .child(div().mt_1().child({
+                let on_action = on_action.clone();
+                Button::new("mod-ban")
+                    .danger()
+                    .xsmall()
+                    .px(px(11.0))
+                    .rounded(PILL)
+                    .label("Permanently ban")
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        on_action(ModAction::Ban, window, cx)
+                    })
+            }));
+    }
+    style::popup(colors)
         .id("mod-popup")
         .track_focus(focus)
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
@@ -280,56 +324,13 @@ fn render_mod_popup(
                 cx.stop_propagation();
             }
         })
-        .occlude()
-        .w(px(232.0))
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .bg(colors.background)
-        .border_1()
-        .border_color(colors.border)
-        .rounded_lg()
-        .shadow_lg()
-        .child(
-            div()
-                .text_xs()
-                .text_color(colors.muted_foreground)
-                .child(format!("Moderate {}", popup.display_name)),
-        )
-        .child(button(
-            "mod-delete",
-            "Delete message",
-            ModAction::DeleteMessage,
-        ));
-    if popup.can_moderate && !popup.own {
-        panel = panel.child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child("Timeout"),
-                )
-                // The custom timeout field: Enter applies the typed duration.
-                .when_some(timeout_input, |el, input| {
-                    el.child(div().flex_1().min_w_0().child(Input::new(input).xsmall()))
-                }),
-        );
-        panel = panel.child(timeouts).child(div().mt_1().child({
-            let on_action = on_action.clone();
-            Button::new("mod-ban")
-                .danger()
-                .xsmall()
-                .label("Permanently ban")
-                .on_click(move |_: &ClickEvent, window, cx| on_action(ModAction::Ban, window, cx))
-                .into_any_element()
-        }));
-    }
-    panel.into_any_element()
+        .w(px(252.0))
+        .child(style::popup_heading(
+            format!("Moderate {}", popup.display_name),
+            None,
+        ))
+        .child(card)
+        .into_any_element()
 }
 
 /// The moderation popup anchored at the click point, and its backdrop.

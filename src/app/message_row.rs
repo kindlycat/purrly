@@ -8,13 +8,14 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::chat_view::{
-    AutoModActionFn, LineRow, NameClickFn, OnReplyFn, OnRowHoverFn, OnThreadFn,
+    AutoModActionFn, ChatRowStyles, LineRow, NameClickFn, OnReplyFn, OnRowHoverFn, OnThreadFn,
 };
 use super::contrast::readable_on;
 use super::live_events::AutoModAction;
 use super::moderation::{ModClickFn, ModTarget};
 use crate::chat::{self, Fragment, ReplyTarget};
 use crate::config;
+use crate::ui::style::{self, BLOCK_RADIUS, PILL};
 
 /// A Twitch clip preview card: the thumbnail with the clip's title,
 /// "<streamer> playing <game>" and "Clipped <date> by <user> – <num> views"
@@ -26,11 +27,10 @@ fn render_clip_card(
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
     let colors = cx.theme().colors;
-    // Same slightly lighter panel as the alternating chat rows.
-    let mut card_bg = colors.background;
-    card_bg.l = (card_bg.l + 0.04).min(1.0);
-    let text_color = readable_on(colors.foreground, card_bg);
-    let muted_color = readable_on(colors.muted_foreground, card_bg);
+    let card_bg = style::card_bg(&colors);
+    let solid_bg = style::content_bg(&colors).blend(card_bg);
+    let text_color = readable_on(colors.foreground, solid_bg);
+    let muted_color = readable_on(colors.muted_foreground, solid_bg);
     let (w, h) = crate::images::preview::CLIP_THUMBNAIL_SIZE;
     let thumbnail = crate::ui::chatline::LineItem::Atom {
         source: crate::images::cache::image_source(&clip.thumbnail_url, cx),
@@ -61,17 +61,22 @@ fn render_clip_card(
             )
         });
     h_flex()
-        .items_start()
+        .mt(px(5.0))
+        .max_w(px(480.0))
+        .items_center()
+        .gap_3()
         .p_2()
         .bg(card_bg)
-        .rounded(cx.theme().radius_lg)
+        .rounded(BLOCK_RADIUS)
         .child(
             crate::ui::chatline::ChatLine::new(("chat-clip-thumb", ix), vec![thumbnail])
-                .external_emotes(external_emotes),
+                .external_emotes(external_emotes)
+                .rounded_atoms(px(6.0)),
         )
         .child(
             v_flex()
-                .gap(px(0.))
+                .flex_1()
+                .min_w_0()
                 .text_sm()
                 .text_color(text_color)
                 .child(
@@ -419,18 +424,11 @@ struct RowStyle {
     /// The background painted behind the message text (base background with
     /// any highlight blended in); used to keep text colours readable.
     row_bg: Hsla,
-    /// The highlight tint painted over the row, if any (blended by the
-    /// element, not part of `row_bg`).
-    tint: Option<Hsla>,
-    /// The plain alternating background (when `alternating_rows` is on).
-    alt_bg: Hsla,
-    /// Whether this row is on an odd stripe and gets the alternating
-    /// background.
-    alternate: bool,
+    /// What is painted over the chat's background: a highlight tint, or the
+    /// background of an alternating or hovered row (not part of `row_bg`).
+    fill: Option<Hsla>,
     announcement_color: Option<Hsla>,
     link_color: Hsla,
-    border_color: Hsla,
-    separators: bool,
 }
 
 /// All callbacks and settings a chat row needs to build its buttons and
@@ -449,9 +447,8 @@ struct LineCtx<'a> {
 /// raids, …), AutoMod, our own message, first-time chatter, mentions and finally the alternating row.
 fn row_style(
     row: &LineRow,
-    alt_bg: Hsla,
-    border_color: Hsla,
-    link_color: Hsla,
+    hovered: bool,
+    styles: ChatRowStyles,
     cx: &mut gpui_kit::App,
 ) -> RowStyle {
     let settings = config::settings();
@@ -476,7 +473,7 @@ fn row_style(
         }
         .into()
     });
-    let base_bg = cx.theme().colors.background;
+    let base_bg = style::content_bg(&cx.theme().colors);
     // The tint painted over the row, highest priority first.
     let tint = if let Some(color) = announcement_color {
         Some(color.opacity(0.22))
@@ -496,15 +493,18 @@ fn row_style(
         None
     };
     let row_bg = tint.map_or(base_bg, |t| base_bg.blend(t));
+    let alternate = alternating && row.stream_ix % 2 == 1;
+    let fill = tint.or(match (alternate, hovered) {
+        (true, false) => Some(styles.alt_bg),
+        (true, true) => Some(styles.alt_hover_bg),
+        (false, true) => Some(styles.hover_bg),
+        (false, false) => None,
+    });
     RowStyle {
         row_bg,
-        tint,
-        alt_bg,
-        alternate: alternating && row.stream_ix % 2 == 1 && tint.is_none(),
+        fill,
         announcement_color,
-        link_color,
-        border_color,
-        separators: settings.message_separators,
+        link_color: styles.link,
     }
 }
 
@@ -567,7 +567,7 @@ fn automod_header(
     let header = h_flex()
         .w_full()
         .min_w_0()
-        .gap_2()
+        .gap_1()
         .items_center()
         .pb(px(2.0))
         .text_xs()
@@ -602,6 +602,8 @@ fn automod_header(
             .active(color.opacity(0.5));
         Button::new(id)
             .xsmall()
+            .px(px(9.0))
+            .rounded(PILL)
             .label(label)
             .custom(variant)
             .on_click(move |_: &ClickEvent, window, cx| on_action(&msg_id, action, window, cx))
@@ -756,7 +758,7 @@ fn message_body(
         )
         .when_some(clip_preview, |el, card| el.child(card))
         .when_some(preview, |el, preview| {
-            el.child(div().pt(px(2.0)).child(preview))
+            el.child(div().pt(px(5.0)).child(preview))
         })
         .into_any_element()
 }
@@ -801,6 +803,7 @@ fn preview_element(
     Some(
         crate::ui::chatline::ChatLine::new(("chat-preview", ix), vec![atom])
             .external_emotes(external_emotes)
+            .rounded_atoms(BLOCK_RADIUS)
             .on_tag_click(move |tag, _pos, _modifiers, window, cx| {
                 if tag == url {
                     crate::images::viewer::open(tag, Some(window.window_handle()), cx);
@@ -817,7 +820,10 @@ fn oversized_note(size: Option<u64>, max_bytes: usize, cx: &mut gpui_kit::App) -
         .gap_1()
         .items_center()
         .text_sm()
-        .text_color(readable_on(colors.muted_foreground, colors.background))
+        .text_color(readable_on(
+            colors.muted_foreground,
+            style::content_bg(&colors),
+        ))
         .child(gpui_kit::component::Icon::new(
             gpui_kit::assets::IconName::ImageOff,
         ))
@@ -839,7 +845,7 @@ fn oversized_text(size: Option<u64>, max_bytes: usize) -> String {
 }
 
 /// Background of the hover action buttons: Catppuccin Frappé crust.
-const BUTTONS_BG: u32 = 0x232634;
+const BUTTONS_BG: u32 = style::CRUST;
 
 /// The hover action buttons (Reply / Copy / Copy & send). They float over the
 /// top-right of the message without taking any layout space, so the message
@@ -848,6 +854,7 @@ fn hover_buttons(
     ix: usize,
     hovered: bool,
     row: &LineRow,
+    styles: ChatRowStyles,
     ctx: &LineCtx<'_>,
     cx: &mut gpui_kit::App,
 ) -> Option<AnyElement> {
@@ -861,6 +868,15 @@ fn hover_buttons(
         body: row.text.clone(),
     };
     let on_reply = ctx.on_reply.clone();
+    // Not taller than a message of one line: the next message would cover the
+    // rest. Without padding there is no space for a strip around the buttons.
+    let strip = if styles.padding > 0.0 { 2.0 } else { 0.0 };
+    let button_height = styles.line_height.min(20.0);
+    let top = if styles.padding > 0.0 {
+        3.0
+    } else {
+        ((styles.line_height - button_height) / 2.0).floor()
+    };
     let bg = Hsla::from(gpui::rgb(BUTTONS_BG));
     let icon_color = readable_on(cx.theme().colors.foreground, bg);
     // The buttons sit on a solid strip, so they never let the message text
@@ -871,7 +887,11 @@ fn hover_buttons(
     let button = |id, icon| {
         use gpui_kit::component::button::ButtonCustomVariant;
         Button::new(id)
-            .xsmall()
+            // The icon takes three quarters of this.
+            .with_size(px(17.0))
+            .w(px(24.0))
+            .h(px(button_height))
+            .rounded(PILL)
             .icon(gpui_kit::component::Icon::new(icon))
             .custom(
                 ButtonCustomVariant::new(cx)
@@ -885,16 +905,18 @@ fn hover_buttons(
     Some(
         h_flex()
             .absolute()
-            .top_1()
-            .right_3()
+            .top(px(styles.gap + top))
+            .right(px(styles.side + 8.0))
+            .px(px(2.0))
+            .py(px(strip))
             // Solid, opaque strip so the buttons stay readable over text. No
             // `.occlude()`: the buttons themselves register their own
             // hitboxes, and an occluding strip made the row's hover listener
             // see the pointer leave the row when it entered the buttons (the
             // row then unmounted them -> flicker).
             .bg(bg)
-            .rounded_md()
-            .gap_1()
+            .rounded_full()
+            .gap(px(1.0))
             // Without occlusion a press also reaches the text underneath,
             // where links and names act on it. The buttons handle it first.
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
@@ -933,11 +955,10 @@ fn hover_buttons(
 pub(super) fn render_line(
     ix: usize,
     hovered: bool,
+    first: bool,
     row: &LineRow,
     user_colors: &std::collections::HashMap<String, String>,
-    alt_bg: Hsla,
-    border_color: Hsla,
-    link_color: Hsla,
+    styles: ChatRowStyles,
     on_reply: &OnReplyFn,
     on_thread: &OnThreadFn,
     on_copy_send: &OnThreadFn,
@@ -949,7 +970,7 @@ pub(super) fn render_line(
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
     let muted_color = cx.theme().colors.muted_foreground;
-    let style = row_style(row, alt_bg, border_color, link_color, cx);
+    let row_style = row_style(row, hovered, styles, cx);
     let ctx = LineCtx {
         user_colors,
         on_reply,
@@ -961,7 +982,7 @@ pub(super) fn render_line(
     let is_system = row.system;
     let on_row_hover = on_row_hover.clone();
 
-    let buttons = hover_buttons(ix, hovered, row, &ctx, cx);
+    let buttons = hover_buttons(ix, hovered, row, styles, &ctx, cx);
     let mod_target = ModTarget {
         login: row.login.clone(),
         display_name: row.display_name.clone(),
@@ -989,25 +1010,18 @@ pub(super) fn render_line(
     let content = div()
         .w_full()
         .min_w_0()
-        .pl_1()
-        .pr_3()
-        .py_1()
-        // Alternating row background: only when no highlight tint is set.
-        .when(style.alternate, |el| el.bg(style.alt_bg))
-        // Highlight tint painted over everything else.
-        .when_some(style.tint, |el, tint| el.bg(tint))
+        .px(px(styles.side_padding))
+        .py(px(styles.padding))
+        .when(!styles.edge_to_edge, |el| el.rounded(BLOCK_RADIUS))
+        .when_some(row_style.fill, |el, fill| el.bg(fill))
         .when(row.deleted, |el| el.opacity(0.45))
-        // A thin separator between messages.
-        .when(style.separators, |el| {
-            el.border_b_1().border_color(style.border_color)
-        })
         .flex()
         .flex_col()
         .when_some(row.automod.as_ref(), |el, automod| {
             el.child(automod_header(ix, automod, muted_color, ctx.on_automod, cx))
         })
-        .when_some(style.announcement_color, |el, color| {
-            el.child(announcement_header(color, style.row_bg, muted_color))
+        .when_some(row_style.announcement_color, |el, color| {
+            el.child(announcement_header(color, row_style.row_bg, muted_color))
         })
         // Without a message the description is the row itself.
         .when_some(
@@ -1022,7 +1036,7 @@ pub(super) fn render_line(
                 ix,
                 reply,
                 muted_color,
-                link_color,
+                styles.link,
                 ctx.on_thread,
             ))
         })
@@ -1032,8 +1046,25 @@ pub(super) fn render_line(
                 .min_w_0()
                 .items_start()
                 .gap_1()
-                .child(message_body(ix, row, &style, &ctx, external_emotes, cx)),
+                .child(message_body(ix, row, &row_style, &ctx, external_emotes, cx)),
         );
+    // The gap above the block belongs to the row, so that the pointer is
+    // always on a row while it moves over the chat. The first row keeps its
+    // gap too: rows must not change height when older ones are trimmed.
+    let line = (styles.lines && !first).then(|| {
+        let inset = if styles.edge_to_edge {
+            0.0
+        } else {
+            styles.side + styles.side_padding
+        };
+        div()
+            .absolute()
+            .top(px(((styles.gap - 1.0) / 2.0).floor()))
+            .left(px(inset))
+            .right(px(inset))
+            .h(px(1.0))
+            .bg(styles.line)
+    });
     div()
         .id(("chat-row", ix))
         .on_hover(move |hovered: &bool, window, cx| {
@@ -1072,6 +1103,9 @@ pub(super) fn render_line(
         .relative()
         .w_full()
         .min_w_0()
+        .pt(px(styles.gap))
+        .px(px(styles.side))
+        .children(line)
         .child(content)
         .children(buttons)
         .into_any_element()

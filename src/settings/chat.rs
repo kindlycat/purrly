@@ -168,6 +168,21 @@ impl SettingsWindow {
             ))
             .row(
                 switch_row(
+                    "compact-messages",
+                    "Compact messages",
+                    |s| &mut s.compact_messages,
+                    cx,
+                )
+                .description("Less space around the text of a message"),
+            )
+            .row(switch_row(
+                "edge-to-edge",
+                "Edge-to-edge messages",
+                |s| &mut s.edge_to_edge,
+                cx,
+            ))
+            .row(
+                switch_row(
                     "mention-username-colors",
                     "Username colors in mentions",
                     |s| &mut s.mention_username_colors,

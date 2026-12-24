@@ -2,12 +2,14 @@
 //! listing the channel's emotes, the user's own/global emotes, and emoji,
 //! with a name search that filters the selected tab.
 
-use gpui_kit::component::Sizable as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::theme::ThemeColor;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+use super::style;
 
 /// Called with the tab clicked in the panel.
 pub type OnTabFn = std::rc::Rc<dyn Fn(EmoteTab, &mut Window, &mut App)>;
@@ -208,14 +210,14 @@ pub type OnToneFn = std::rc::Rc<dyn Fn(u8, &mut Window, &mut App)>;
 const SCROLL_HEIGHT: f32 = 280.0;
 /// Height of the emoji tab's scroll viewport: it has the skin-tone row above
 /// the grid (under the search field), so the viewport is shortened by the row
-/// height plus the panel's `gap_1` (4px) and the row's `pt_1` (4px) to keep
-/// the panel the same total height as the other tabs.
+/// height plus the panel's `gap_2` (8px) to keep the panel the same total
+/// height as the other tabs.
 const EMOJI_SCROLL_HEIGHT: f32 = SCROLL_HEIGHT - 26.0 - 8.0;
-/// Panel width (the popover is `w(px(340.0))`).
+/// Panel width.
 const PANEL_WIDTH: f32 = 340.0;
-/// Space between the panel edge and the scroll viewport (`p_2` = 8px), and
+/// Space between the panel edge and the scroll viewport, and
 /// the scroll viewport's own padding (`p_1` = 4px).
-const PANEL_PAD: f32 = 8.0;
+const PANEL_PAD: f32 = 10.0;
 const GRID_PAD: f32 = 4.0;
 /// One cell (`w/h(px(40.0))`) and the gap between cells (`gap_1` = 4px).
 const CELL: f32 = 40.0;
@@ -539,18 +541,11 @@ pub fn render_panel(
     let scroll_extent = scroll.max_offset().y;
     let on_laid_out = on_scroll.clone();
     let laid_out_extent = scroll.clone();
-    v_flex()
+    style::popup(colors)
         .id("emote-panel")
-        .occlude()
-        .w(px(340.0))
-        .gap_1()
-        .p_2()
-        .bg(colors.popover)
-        .text_color(colors.popover_foreground)
-        .border_1()
-        .border_color(colors.border)
-        .rounded(px(8.0))
-        .shadow_lg()
+        .w(px(PANEL_WIDTH))
+        .gap_2()
+        .p(px(PANEL_PAD))
         .capture_any_mouse_down(|_, window, _| window.prevent_default())
         .on_mouse_down_out(move |event: &MouseDownEvent, window, cx| {
             // Clicks in the message box itself leave the panel up.
@@ -559,8 +554,20 @@ pub fn render_panel(
             }
             on_close(window, cx);
         })
+        .child(
+            Input::new(search_input)
+                .small()
+                .cleanable(true)
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .small()
+                        .text_color(colors.muted_foreground),
+                )
+                .bordered(false)
+                .rounded(style::PILL)
+                .bg(style::raised_bg(colors)),
+        )
         .child(render_tabs(tab, colors, on_tab))
-        .child(Input::new(search_input).small().cleanable(true))
         .children(tone_row)
         .child(
             div()
@@ -593,27 +600,26 @@ pub fn render_panel(
         .into_any_element()
 }
 
-/// The row of tabs at the top of the panel.
+/// The panel's tabs: joined buttons, with the open one filled.
 fn render_tabs(tab: EmoteTab, colors: &ThemeColor, on_tab: &OnTabFn) -> Div {
-    h_flex()
-        .gap_1()
-        .pb_2()
+    style::capsule(colors)
+        .w_full()
+        .p(px(2.0))
         .children(EmoteTab::ALL.into_iter().map(|t| {
-            let selected = t == tab;
             let on_tab = on_tab.clone();
-            div()
+            h_flex()
                 .id(("emote-tab", t as usize))
-                .px_2()
-                .py_1()
-                .rounded(px(6.0))
-                .cursor_pointer()
+                .flex_1()
+                .h(px(22.0))
+                .justify_center()
+                .rounded_full()
                 .text_xs()
-                .when(selected, |el| {
-                    el.bg(colors.secondary).text_color(colors.foreground)
-                })
-                .when(!selected, |el| {
-                    el.text_color(colors.muted_foreground)
-                        .hover(|s| s.bg(colors.border))
+                .map(|el| {
+                    if t == tab {
+                        el.bg(colors.primary).text_color(colors.primary_foreground)
+                    } else {
+                        el.hover(|s| s.bg(colors.secondary_hover))
+                    }
                 })
                 .child(t.label())
                 .on_click(move |_, window, cx| on_tab(t, window, cx))
@@ -626,7 +632,6 @@ fn render_tone_row(colors: &ThemeColor, on_tone: Option<&OnToneFn>) -> AnyElemen
     h_flex()
         .gap_1()
         .items_center()
-        .pt_1()
         .children((0u8..=5).map(|tone| {
             let on_tone = on_tone.cloned();
             // The neutral option (0) shows the base hand (yellow),
@@ -642,11 +647,11 @@ fn render_tone_row(colors: &ThemeColor, on_tone: Option<&OnToneFn>) -> AnyElemen
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.0))
+                .rounded(px(8.0))
                 .cursor_pointer()
                 .text_lg()
-                .when(selected, |el| el.bg(colors.secondary))
-                .hover(|s| s.bg(colors.border))
+                .when(selected, |el| el.bg(colors.secondary_hover))
+                .hover(|s| s.bg(colors.secondary))
                 .child(glyph)
                 .on_click(move |_, window, cx| {
                     if let Some(on_tone) = &on_tone {
@@ -704,9 +709,9 @@ fn render_cell(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(8.0))
         .cursor_pointer()
-        .hover(|s| s.bg(colors.border))
+        .hover(|s| s.bg(colors.secondary))
         .child(content)
         .on_click(move |_, window, cx| on_pick(&text, window, cx));
     // The tooltip hover area sits over the cell. (The panel is drawn in

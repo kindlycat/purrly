@@ -1,39 +1,40 @@
-//! The title bar and the channel tab strips (top, wrapped and side).
+//! The top strip of the window and the channel tabs (in the strip, wrapped
+//! below it, or in a sidebar).
 
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::ElementExt as _;
-use gpui_kit::component::Selectable as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::App;
 use crate::chat::ChatTab;
 use crate::config;
-use crate::platform::window::{TITLEBAR_HEIGHT, WINDOW_CAPTION_INSET, window_drag_area};
+use crate::platform::window::{
+    HEADER_HEIGHT, TRAFFIC_LIGHTS_WIDTH, caption_width, main_header_height, window_drag_area,
+};
+use crate::ui::style::{self, EDGE, toolbar_button};
 
-/// The title bar and tab strips: pointer state and measurements.
+/// The top strip and the tabs: pointer state and measurements.
 pub(super) struct TitlebarState {
     /// Set on a title-bar press until the pointer moves: dragging the tab bar
     /// background moves the window.
     pub(super) should_move: bool,
     /// Left/right tab bar resize drag: (pointer x at press, width at press).
     pub(super) side_tab_drag: Option<(f32, f32)>,
-    /// Height of the title bar area in window pixels, measured each frame
-    /// (34 for the compact/side bars; the wrapped tab strip grows taller).
+    /// Height of the area at the top of the window that moves it. Wrapped
+    /// tabs belong to it, so it is measured then.
     pub(super) height: Rc<std::cell::Cell<f32>>,
-    /// Top-strip mode: the tab whose close button is showing on hover, and
-    /// the horizontal spans of the TabBar tabs (window coordinates).
+    /// The strip height the macOS traffic lights are placed for.
+    pub(super) lights_height: f32,
+    /// The tab whose close button is showing on hover.
     pub(super) hovered_tab: Option<usize>,
     /// The pointer is outside the window. GPUI keeps its last position, so a
     /// tab it left the window from still counts as hovered.
     pointer_outside: bool,
-    pub(super) tab_spans: Rc<std::cell::RefCell<Vec<(f32, f32)>>>,
     /// Scroll position of the compact tab bar.
     pub(super) tab_scroll: gpui_kit::ScrollHandle,
     /// Scroll position of the vertical tab strip (when the tabs are on a side).
@@ -49,10 +50,10 @@ impl TitlebarState {
         Self {
             should_move: false,
             side_tab_drag: None,
-            height: Rc::new(std::cell::Cell::new(TITLEBAR_HEIGHT)),
+            height: Rc::new(std::cell::Cell::new(main_header_height())),
+            lights_height: main_header_height(),
             hovered_tab: None,
             pointer_outside: false,
-            tab_spans: Rc::new(std::cell::RefCell::new(Vec::new())),
             tab_scroll: gpui_kit::ScrollHandle::new(),
             side_tab_scroll: gpui_kit::ScrollHandle::new(),
             last_tab_click: None,
@@ -63,6 +64,18 @@ impl TitlebarState {
     fn shown_hovered_tab(&self) -> Option<usize> {
         self.hovered_tab.filter(|_| !self.pointer_outside)
     }
+}
+
+/// Distance of the popups in the chat's top right corner from the right edge of
+/// the window: the sidebar may be there.
+pub(super) fn popup_right() -> Pixels {
+    let settings = config::settings();
+    let sidebar = if settings.tab_bar_position == "right" {
+        settings.side_tab_width
+    } else {
+        0.0
+    };
+    px(sidebar + EDGE)
 }
 
 /// The payload carried while a tab is dragged along the strip: the dragged
@@ -92,9 +105,7 @@ fn drop_target_style(
     _window: &mut Window,
     cx: &mut gpui_kit::App,
 ) -> StyleRefinement {
-    style
-        .bg(cx.theme().tokens.tab_active)
-        .border_color(cx.theme().drag_border)
+    style.bg(cx.theme().secondary_hover)
 }
 
 /// What every tab strip shows for a channel tab.
@@ -122,13 +133,8 @@ impl TabInfo {
 }
 
 /// The button closing tab `i`.
-fn close_tab_button(id: &'static str, i: usize, cx: &mut Context<App>) -> Button {
-    Button::new((id, i))
-        .ghost()
-        .xsmall()
-        .icon(gpui_kit::component::Icon::new(
-            gpui_kit::assets::IconName::Close,
-        ))
+fn close_tab_button(i: usize, cx: &mut Context<App>) -> Button {
+    style::close_button(("close-tab", i), cx)
         .tooltip("Close tab")
         .on_click(cx.listener(move |this, _, window, cx| {
             // Don't select the tab as well.
@@ -136,28 +142,6 @@ fn close_tab_button(id: &'static str, i: usize, cx: &mut Context<App>) -> Button
             this.close_tab(i, cx);
             this.focus_message_input(window, cx);
         }))
-}
-
-/// Lays the close button over the tab's right edge, so that the tabs don't
-/// shift when it shows.
-fn close_tab_overlay(button: Button) -> Div {
-    div()
-        .absolute()
-        .top_0()
-        .right_0()
-        .bottom_0()
-        .flex()
-        .items_center()
-        .child(button)
-}
-
-/// The live dot on a pill's outer top-right corner.
-fn corner_live_dot() -> Div {
-    div()
-        .absolute()
-        .top(px(-2.0))
-        .right(px(-2.0))
-        .child(live_dot())
 }
 
 /// The preview that follows the cursor while a tab is dragged.
@@ -169,12 +153,11 @@ impl Render for TabDragPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .items_center()
-            .h(px(30.0))
+            .h(px(26.0))
             .px_3()
-            .rounded_t(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().tokens.tab_active)
+            .rounded_full()
+            .text_sm()
+            .bg(cx.theme().secondary_hover)
             .text_color(cx.theme().tab_active_foreground)
             .opacity(0.8)
             .child(self.label.clone())
@@ -187,6 +170,24 @@ impl App {
         if let Some(from) = self.tabs.iter().position(|t| t.entity_id() == drag.id) {
             self.move_tab(from, to, cx);
         }
+    }
+
+    /// Keeps the macOS traffic lights centred in the top strip, whose height
+    /// depends on where the tabs are.
+    pub(super) fn place_traffic_lights(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let height = main_header_height();
+        if self.titlebar.lights_height == height {
+            return;
+        }
+        self.titlebar.lights_height = height;
+        #[cfg(target_os = "macos")]
+        window.defer(cx, move |window, _| {
+            window.set_traffic_light_position(crate::platform::window::traffic_light_position(
+                height,
+            ));
+        });
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, cx);
     }
 
     /// The mouse was released: ends moving the window and resizing the side bar.
@@ -207,19 +208,6 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The tab bar's own mouse-move only fires while the pointer is
-        // over it; once the pointer leaves, clear the hovered tab so
-        // its close button disappears.
-        if self.titlebar.hovered_tab.is_some()
-            && matches!(
-                config::settings().tab_bar_position.as_str(),
-                "top" | "top_wrapped"
-            )
-            && event.position.y > px(self.titlebar.height.get())
-        {
-            self.titlebar.hovered_tab = None;
-            self.changed(cx);
-        }
         if let Some((start_x, start_width)) = self.titlebar.side_tab_drag {
             // Drag the side tab bar's inner edge: the bar grows
             // when the pointer moves away from it (left bar:
@@ -273,473 +261,316 @@ impl App {
         self.changed(cx);
     }
 
-    /// The title bar / tab strip: a leading space for the macOS traffic
-    /// lights, the channel tabs (a `TabBar`), and the trailing app controls
-    /// (account, archive, add channel).
-    pub(super) fn render_titlebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if config::settings().tab_bar_position == "top_wrapped" {
-            return self.render_wrapped_titlebar(cx);
-        }
-        let colors = cx.theme().colors;
-        let active = self.active;
-        let hovered = self.titlebar.shown_hovered_tab();
-        if self.titlebar.tab_spans.borrow().len() != self.tabs.len() {
-            self.titlebar
-                .tab_spans
-                .borrow_mut()
-                .resize(self.tabs.len(), (0.0, 0.0));
-        }
-        let spans = self.titlebar.tab_spans.clone();
-        let mut tabs: Vec<Tab> = Vec::new();
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let TabInfo {
-                login,
-                mentioned,
-                live,
-                drag,
-            } = TabInfo::new(tab, i == active, cx);
-            let live_dot = live.then(live_dot);
-            // TabBar tabs can't carry their own hover handler, and the bar's
-            // shared `tab-bar` group would light up every tab at once. Each
-            // tab plants two zero-size canvases — one in its prefix, one in
-            // its suffix — that record its horizontal span; a mouse-move
-            // handler on the bar picks the tab under the pointer. The close
-            // button is an absolute overlay on the tab's right edge (the tab
-            // renders `relative()`), so it takes no layout space and the
-            // tabs don't shift on hover.
-            let left = spans.clone();
-            let right = spans.clone();
-            let mention_color = crate::ui::theme::tab_mention_color(colors);
-            tabs.push(
-                Tab::new()
-                    .prefix(div().flex().items_center().gap_1().child(canvas(
-                        move |bounds, _, _| {
-                            left.borrow_mut()[i].0 = f32::from(bounds.origin.x);
-                        },
-                        |_, _, _, _| {},
-                    )))
-                    .when(mentioned, |this| {
-                        // Unread mention: the label is drawn in the mention
-                        // colour instead of a badge dot.
-                        this.child(div().text_color(mention_color).child(login.clone()))
-                    })
-                    .when(!mentioned, |this| this.label(login))
-                    .suffix(
-                        div()
-                            .relative()
-                            // Fill the tab's height (`Segmented` default size is
-                            // 2rem) so the live dot's `top_0`/`right_0` anchor
-                            // to the tab's outer top-right corner (the library
-                            // wraps the suffix in a plain, unsized div).
-                            .h(rems(2.0))
-                            .child(canvas(
-                                move |bounds, _, _| {
-                                    right.borrow_mut()[i].1 =
-                                        f32::from(bounds.origin.x) + f32::from(bounds.size.width);
-                                },
-                                |_, _, _, _| {},
-                            ))
-                            .when_some(live_dot, |el, dot| {
-                                // Live dot: top-right corner, overlaying (not
-                                // taking layout space in) the tab.
-                                el.child(div().absolute().top(px(8.)).right(px(5.)).child(dot))
-                            })
-                            .when(hovered == Some(i), |el| {
-                                el.child(close_tab_overlay(close_tab_button("close-tab", i, cx)))
-                            }),
-                    )
-                    // Drag a tab along the strip to reorder it.
-                    .on_drag(drag, DraggedTab::preview)
-                    // Dropping a dragged tab on this one moves it to this
-                    // tab's place in the strip.
-                    .drag_over::<DraggedTab>(drop_target_style)
-                    .on_drop(cx.listener(move |this, drag: &DraggedTab, _, cx| {
-                        this.drop_tab(drag, i, cx)
-                    })),
-            );
-        }
-
-        let height = self.titlebar.height.clone();
-        let move_spans = self.titlebar.tab_spans.clone();
-        h_flex()
-            .id("titlebar")
-            .w_full()
-            .h(px(TITLEBAR_HEIGHT))
-            .items_center()
-            .gap_2()
-            .bg(colors.tab_bar)
-            .on_prepaint(move |bounds, _, _| {
-                height.set(f32::from(bounds.size.height));
-            })
-            // Room for the macOS traffic lights, which float over the top of
-            // the content (transparent title bar).
-            .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
-            .child(
-                div().flex_1().min_w_0().h_full().child(
-                    h_flex()
-                        .id("tab-strip")
-                        .items_end()
-                        .h_full()
-                        .w_full()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                TabBar::new("channel-tabs")
-                                    //.folder()
-                                    //.pill()
-                                    .segmented()
-                                    .selected_index(active)
-                                    .track_scroll(&self.titlebar.tab_scroll)
-                                    .children(tabs)
-                                    // The (empty) suffix makes the bar lay
-                                    // out its `last_empty_space` after the
-                                    // tabs — the drop zone that takes a
-                                    // dragged tab to the end of the strip.
-                                    .suffix(div())
-                                    .last_empty_space(
-                                        window_drag_area()
-                                            .id("tab-strip-tail")
-                                            .self_stretch()
-                                            .flex_grow_1()
-                                            .min_w_16()
-                                            .on_drop(cx.listener(
-                                                |this, drag: &DraggedTab, _, cx| {
-                                                    let last = this.tabs.len().saturating_sub(1);
-                                                    this.drop_tab(drag, last, cx)
-                                                },
-                                            )),
-                                    )
-                                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                                        // Double clicking a tab selects it and
-                                        // opens its Twitch page; it does not
-                                        // zoom the window.
-                                        window.prevent_default();
-                                        // The tab bar also reports clicks on a
-                                        // tab's close button; the tab may
-                                        // already be gone by now.
-                                        this.click_tab(*ix, window, cx);
-                                    })),
-                            ),
-                        ),
-                ),
-            )
-            .child(
-                h_flex()
-                    .h_full()
-                    .items_center()
-                    .gap_1()
-                    .pl(px(8.0))
-                    .pr(px(4.0))
-                    // Leave room for the caption buttons, which the window
-                    // draws over the title bar (see `App::render`).
-                    .when(self.caption_buttons_inset() > 0., |el| {
-                        el.pr(px(4.0 + self.caption_buttons_inset()))
-                    })
-                    .child(self.render_title_suffix(cx)),
-            )
-            // Picks the tab whose recorded span contains the pointer. Leaving
-            // the bar is handled on the root (see `on_mouse_move` below): a
-            // mouse-move only reaches this handler while the pointer is over
-            // the bar.
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if config::settings().tab_bar_position != "top" {
-                    return;
-                }
-                let x = f32::from(event.position.x);
-                let next = move_spans
-                    .borrow()
-                    .iter()
-                    .position(|(l, r)| *r > *l && x >= *l && x <= *r);
-                if next != this.titlebar.hovered_tab {
-                    this.titlebar.hovered_tab = next;
-                    this.changed(cx);
-                }
+    /// What the tabs in the strip, the wrapped ones and the ones in the
+    /// sidebar have in common: selecting, closing and reordering.
+    fn tab_behaviour(
+        &self,
+        el: Stateful<Div>,
+        i: usize,
+        drag: DraggedTab,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        // The press must not reach the strip, which would move the window.
+        el.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                // Double clicking a tab selects it and opens its Twitch page;
+                // it does not zoom the window.
+                window.prevent_default();
+                this.click_tab(i, window, cx);
             }))
-            .into_any_element()
+            .on_hover(cx.listener(move |this, hovered, _, cx| this.hover_tab(i, *hovered, cx)))
+            // Drag a tab along the others to reorder them: dropping it on this
+            // one moves it to this one's place.
+            .on_drag(drag, DraggedTab::preview)
+            .drag_over::<DraggedTab>(drop_target_style)
+            .on_drop(cx.listener(move |this, drag: &DraggedTab, _, cx| this.drop_tab(drag, i, cx)))
     }
 
-    /// The "Top" (wrapped) title bar: the app controls on the first row, the
-    /// channel tabs as wrapping pills below them. Only the pill under the
-    /// pointer shows its close button (an absolute overlay, so nothing
-    /// shifts). Selection rides on each `Tab`'s own `on_click`; drag/drop
-    /// reorders like the compact bar.
-    fn render_wrapped_titlebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
-        let active = self.active;
-        let hovered = self.titlebar.shown_hovered_tab();
-        let mut row = h_flex()
-            .id("tabs-wrap")
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .w_full()
-            .min_w_0();
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let TabInfo {
-                login,
-                mentioned,
-                live,
-                drag,
-            } = TabInfo::new(tab, i == active, cx);
-            let selected = i == active;
-            let mention_color = crate::ui::theme::tab_mention_color(colors);
-            // Each pill is its own id'd wrapper so GPUI element ids don't
-            // collide across tabs (same trick as the side tab strip). The
-            // active look is the same inset rounded fill the TabBar's
-            // segmented indicator paints.
-            row = row.child(
-                h_flex()
-                    .id(("wrap-tab", i))
-                    .relative()
-                    .items_center()
-                    .gap_1()
-                    .px_1()
-                    .rounded_lg()
-                    .when(selected, |el| {
-                        el.bg(cx.theme().tokens.background).shadow_xs()
-                    })
-                    .text_color(if selected {
-                        colors.tab_active_foreground
-                    } else {
-                        colors.muted_foreground
-                    })
-                    .hover(|el| el.text_color(colors.tab_active_foreground))
-                    .child(
-                        Tab::new()
-                            .segmented()
-                            .selected(selected)
-                            .when(mentioned, |this| {
-                                // Unread mention: the label is drawn in the
-                                // mention colour instead of a badge dot.
-                                this.child(div().text_color(mention_color).child(login.clone()))
-                            })
-                            .when(!mentioned, |this| this.label(login))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                // Double clicking a tab selects it and opens
-                                // its Twitch page; it does not zoom the
-                                // window.
-                                window.prevent_default();
-                                this.click_tab(i, window, cx);
-                            }))
-                            .on_drag(drag, DraggedTab::preview),
-                    )
-                    .when(live, |el| {
-                        // Live dot: top-right corner, overlaying the pill.
-                        // Offset by the pill's `px_1` padding so the dot sits
-                        // on the pill's outer edge, not inside the padding.
-                        el.child(corner_live_dot())
-                    })
-                    .when(hovered == Some(i), |el| {
-                        el.child(close_tab_overlay(close_tab_button("close-tab-wrap", i, cx)))
-                    })
-                    .drag_over::<DraggedTab>(drop_target_style)
-                    .on_drop(
-                        cx.listener(move |this, drag: &DraggedTab, _, cx| {
-                            this.drop_tab(drag, i, cx)
-                        }),
-                    )
-                    // Per-pill hover (not a whole-bar group): only the pill
-                    // under the pointer shows its close button.
-                    .on_hover(
-                        cx.listener(move |this, hovered, _, cx| this.hover_tab(i, *hovered, cx)),
-                    ),
-            );
-        }
+    /// Dropping a dragged tab on the empty space after the tabs moves it to
+    /// the end.
+    fn drop_at_end(el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        el.on_drop(cx.listener(|this, drag: &DraggedTab, _, cx| {
+            let last = this.tabs.len().saturating_sub(1);
+            this.drop_tab(drag, last, cx)
+        }))
+    }
 
+    /// A tab at the top of the window. The close button lies over its right
+    /// end, so that the tabs don't shift when it shows.
+    fn render_top_tab(&self, i: usize, wrapped: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let colors = cx.theme().colors;
+        let selected = i == self.active;
+        let TabInfo {
+            login,
+            mentioned,
+            live,
+            drag,
+        } = TabInfo::new(&self.tabs[i], selected, cx);
+        let height = if wrapped { 26.0 } else { 24.0 };
+        let el = h_flex()
+            .id(("tab", i))
+            .relative()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(height))
+            .px(px(12.0))
+            .rounded_full()
+            .text_sm()
+            .whitespace_nowrap()
+            .map(|el| {
+                if selected {
+                    el.bg(colors.tab_active)
+                        .text_color(colors.tab_active_foreground)
+                } else {
+                    el.when(wrapped, |el| el.bg(style::card_bg(&colors)))
+                        .text_color(colors.muted_foreground)
+                        .hover(|el| el.text_color(colors.tab_active_foreground))
+                }
+            })
+            .child(tab_name(login, mentioned, colors))
+            .when(live, |el| el.child(live_dot()))
+            .when(self.titlebar.shown_hovered_tab() == Some(i), |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(3.0))
+                        .top(px((height - 18.0) / 2.0))
+                        .child(close_tab_button(i, cx)),
+                )
+            });
+        self.tab_behaviour(el, i, drag, cx)
+    }
+
+    /// The top strip when the tabs are at the top: the tabs in one scrolling
+    /// row, or wrapped below the strip.
+    pub(super) fn render_titlebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let wrapped = config::settings().tab_bar_position == "top_wrapped";
+        let tabs: Vec<_> = (0..self.tabs.len())
+            .map(|i| self.render_top_tab(i, wrapped, cx))
+            .collect();
+        let header = h_flex()
+            .w_full()
+            .h(px(main_header_height()))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(10.0))
+            // Room for the caption buttons, which the window draws over the
+            // strip (see `App::render`).
+            .pr(px(EDGE + caption_width(window)));
         let height = self.titlebar.height.clone();
-        h_flex()
+        let bar = v_flex()
             .id("titlebar")
             .w_full()
-            .min_h(px(TITLEBAR_HEIGHT))
-            // The bar grows with the wrapped rows; the chat body below it
-            // takes the rest, so the bar must not be squeezed into the body.
+            // Wrapped tabs must not be squeezed by the chat below them.
             .flex_shrink_0()
-            .items_start()
-            .gap_2()
-            .bg(colors.tab_bar)
-            .on_prepaint(move |bounds, _, _| {
-                height.set(f32::from(bounds.size.height).max(TITLEBAR_HEIGHT));
+            // It blends into the chat unless it was given a colour.
+            .when(config::settings().theme.tab_bar.is_some(), |el| {
+                el.bg(colors.tab_bar)
             })
-            // No traffic-light inset in wrapped mode: the tab rows use the
-            // full width.
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    // First row: the app controls, aligned right (same row
-                    // height as the compact title bar).
-                    .child(
+            .on_prepaint(move |bounds, _, _| height.set(f32::from(bounds.size.height)));
+        if wrapped {
+            return bar
+                .child(
+                    header
+                        // The empty part of the strip moves the window.
+                        .child(window_drag_area().flex_1().h_full())
+                        .child(self.render_toolbar(cx)),
+                )
+                .when(!tabs.is_empty(), |el| {
+                    el.child(
                         h_flex()
                             .w_full()
-                            .h(px(TITLEBAR_HEIGHT))
-                            .items_center()
-                            .justify_end()
-                            .gap_1()
-                            .pl(px(8.0))
-                            .pr(px(4.0))
-                            // Leave room for the caption buttons, which the
-                            // window draws over the title bar (see
-                            // `App::render`).
-                            .when(self.caption_buttons_inset() > 0., |el| {
-                                el.pr(px(4.0 + self.caption_buttons_inset()))
-                            })
-                            // The empty part of the row moves the window.
-                            .when(cfg!(target_os = "windows"), |el| {
-                                el.child(window_drag_area().flex_1().h_full())
-                            })
-                            .child(self.render_title_suffix(cx)),
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .px(px(EDGE))
+                            .pb(px(6.0))
+                            .children(tabs),
                     )
-                    // The wrapping tab pills.
-                    .child(div().w_full().px_2().pb_1().child(row)),
-            )
-            .into_any_element()
+                })
+                .into_any_element();
+        }
+        let tail = window_drag_area()
+            .id("tab-strip-tail")
+            .self_stretch()
+            .flex_grow_1()
+            .min_w_16();
+        bar.child(
+            header
+                .pl(px(if cfg!(target_os = "macos") {
+                    TRAFFIC_LIGHTS_WIDTH
+                } else {
+                    EDGE
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(3.0))
+                        .rounded_full()
+                        .bg(style::card_bg(&colors))
+                        .child(
+                            // The tabs come first: `select_tab` scrolls to the
+                            // child at the tab's index.
+                            h_flex()
+                                .id("channel-tabs")
+                                .w_full()
+                                .h(px(24.0))
+                                .overflow_x_scroll()
+                                .track_scroll(&self.titlebar.tab_scroll)
+                                .children(tabs)
+                                .child(Self::drop_at_end(tail, cx)),
+                        ),
+                )
+                .child(self.render_toolbar(cx)),
+        )
+        .into_any_element()
     }
 
-    /// The slim top bar used when the tabs live on a side: room for the
-    /// traffic lights and the window drag area, with the app controls on the
-    /// right (the tabs are in the side strip).
-    pub(super) fn render_topbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
-        let height = self.titlebar.height.clone();
+    /// The top strip of the chat when the tabs are in a sidebar: the channel's
+    /// name and the toolbar.
+    pub(super) fn render_header(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let settings = config::settings();
+        let left = settings.tab_bar_position == "left";
+        // The caption buttons are above a sidebar on the right, but may be
+        // wider than it.
+        let caption = if left {
+            caption_width(window)
+        } else {
+            (caption_width(window) - settings.side_tab_width).max(0.0)
+        };
+        let lights = !left && cfg!(target_os = "macos");
+        let channel = self.tabs.get(self.active).map(|tab| {
+            let tab = tab.read(cx);
+            (tab.login.clone(), tab.live)
+        });
+        self.titlebar.height.set(HEADER_HEIGHT);
         h_flex()
             .id("titlebar")
             .w_full()
-            .h(px(TITLEBAR_HEIGHT))
+            .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
             .items_center()
-            .bg(colors.tab_bar)
-            .on_prepaint(move |bounds, _, _| {
-                height.set(f32::from(bounds.size.height));
-            })
-            .when(cfg!(target_os = "macos"), |el| el.pl(px(80.0)))
-            // The empty left side moves the window.
-            .child(window_drag_area().flex_1().h_full())
+            .gap(px(10.0))
+            .pl(px(if lights { TRAFFIC_LIGHTS_WIDTH } else { 20.0 }))
+            .pr(px(EDGE + caption))
             .child(
-                h_flex()
+                window_drag_area()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
                     .h_full()
                     .items_center()
-                    .gap_1()
-                    .pl(px(8.0))
-                    .pr(px(4.0))
-                    // Leave room for the caption buttons, which the window
-                    // draws over the top bar (see `App::render`).
-                    .when(self.caption_buttons_inset() > 0., |el| {
-                        el.pr(px(4.0 + self.caption_buttons_inset()))
-                    })
-                    .child(self.render_title_suffix(cx)),
+                    .gap_2()
+                    .when_some(channel, |el, (login, live)| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(login),
+                        )
+                        .when(live, |el| el.child(live_dot()))
+                    }),
             )
+            .child(self.render_toolbar(cx))
             .into_any_element()
     }
 
-    /// The vertical channel tab strip (same tab behaviour as the horizontal
-    /// one: click, close button, unread-mention dot, drag to reorder).
-    pub(super) fn render_side_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The sidebar with the channel tabs. It reaches the top of the window.
+    pub(super) fn render_side_tabs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.theme().colors;
-        let active = self.active;
-        let mut rows: Vec<AnyElement> = Vec::new();
+        let left = config::settings().tab_bar_position == "left";
+        let width = config::settings().side_tab_width;
+        let mut rows: Vec<Stateful<Div>> = Vec::new();
         for (i, tab) in self.tabs.iter().enumerate() {
+            let selected = i == self.active;
             let TabInfo {
                 login,
                 mentioned,
                 live,
                 drag,
-            } = TabInfo::new(tab, i == active, cx);
-            let selected = i == active;
-            let mention_color = crate::ui::theme::tab_mention_color(colors);
-            // The row is its own id'd wrapper so GPUI element ids don't
-            // collide across tabs (same trick as the wrapped top strip). It
-            // looks like the top tabs: the active row is an inset rounded fill
-            // (the segmented indicator's colour) with a subtle shadow, and the
-            // close button only shows for the hovered row; the label takes the
-            // hover fill and text colour the segmented `Tab` gives it.
-            rows.push(
-                h_flex()
-                    .id(("side-tab", i))
-                    .relative()
-                    .w_full()
-                    .items_center()
-                    .gap_1()
-                    .px_1()
-                    .rounded_lg()
-                    .when(selected, |el| {
-                        el.bg(cx.theme().tokens.background).shadow_xs()
-                    })
-                    .text_color(if selected {
-                        colors.tab_active_foreground
-                    } else {
-                        colors.muted_foreground
-                    })
-                    .hover(|el| el.text_color(colors.tab_active_foreground))
-                    .child(
-                        // The label keeps the same size as in the top bar and
-                        // ellipsizes when the close button slides in on hover.
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .map(|this| {
-                                if mentioned {
-                                    // Unread mention: the label is drawn in
-                                    // the mention colour instead of a badge dot.
-                                    this.text_color(mention_color).child(login.clone())
-                                } else {
-                                    this.child(login)
-                                }
-                            }),
-                    )
-                    .when(live, |el| {
-                        // Live dot: top-right corner, overlaying the row.
-                        // Offset by the row's `px_1` padding so the dot sits
-                        // on the row's outer edge, not inside the padding.
-                        el.child(corner_live_dot())
-                    })
-                    .when(self.titlebar.shown_hovered_tab() == Some(i), |el| {
-                        el.child(close_tab_button("close-tab-side", i, cx))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        // Double clicking a tab selects it and opens its
-                        // Twitch page; it does not zoom the window.
-                        window.prevent_default();
-                        this.click_tab(i, window, cx);
-                    }))
-                    .on_drag(drag, DraggedTab::preview)
-                    .on_hover(
-                        cx.listener(move |this, hovered, _, cx| this.hover_tab(i, *hovered, cx)),
-                    )
-                    .drag_over::<DraggedTab>(drop_target_style)
-                    .on_drop(
-                        cx.listener(move |this, drag: &DraggedTab, _, cx| {
-                            this.drop_tab(drag, i, cx)
-                        }),
-                    )
-                    .into_any_element(),
-            );
-        }
-        let scroll = self.titlebar.side_tab_scroll.clone();
-        let mut scroll_area = v_flex()
-            .id("side-tabs-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&scroll)
-            .gap_1()
-            .p_2()
-            .children(rows);
-        // Drop zone under the last tab: drag a tab there to move it to the end.
-        scroll_area = scroll_area.child(
-            div()
-                .id("side-tab-tail")
+            } = TabInfo::new(tab, selected, cx);
+            let row = h_flex()
+                .id(("tab", i))
                 .w_full()
-                .min_h(px(24.0))
-                .flex_grow_1()
-                .on_drop(cx.listener(|this, drag: &DraggedTab, _, cx| {
-                    let last = this.tabs.len().saturating_sub(1);
-                    this.drop_tab(drag, last, cx)
-                })),
-        );
-        let left = config::settings().tab_bar_position == "left";
-        let width = config::settings().side_tab_width;
+                .h(px(30.0))
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .px(px(10.0))
+                .rounded(px(8.0))
+                .text_sm()
+                .map(|el| {
+                    if selected {
+                        el.bg(colors.tab_active)
+                            .text_color(colors.tab_active_foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    } else {
+                        el.text_color(colors.muted_foreground).hover(|el| {
+                            el.bg(colors.secondary.opacity(0.3))
+                                .text_color(colors.tab_active_foreground)
+                        })
+                    }
+                })
+                .child(
+                    tab_name(login, mentioned, colors)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .map(|el| {
+                    // The close button takes the place of the live dot.
+                    if self.titlebar.shown_hovered_tab() == Some(i) {
+                        el.child(close_tab_button(i, cx))
+                    } else {
+                        el.when(live, |el| el.child(live_dot()))
+                    }
+                });
+            rows.push(self.tab_behaviour(row, i, drag, cx));
+        }
+        // Drop zone under the last tab: drag a tab there to move it to the end.
+        let tail = div()
+            .id("side-tab-tail")
+            .w_full()
+            .min_h(px(24.0))
+            .flex_grow_1();
+        // The tabs come first: `select_tab` scrolls to the child at the tab's
+        // index.
+        let scroll_area = v_flex()
+            .id("side-tabs-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.titlebar.side_tab_scroll)
+            .gap(px(2.0))
+            .px(px(10.0))
+            .pb(px(10.0))
+            .children(rows)
+            .child(Self::drop_at_end(tail, cx));
+        // The traffic lights or the caption buttons are above the tabs, if
+        // they are on the sidebar's side of the window.
+        let caption = if left { 0.0 } else { caption_width(window) };
+        let top = if caption > 0.0 || (left && cfg!(target_os = "macos")) {
+            HEADER_HEIGHT
+        } else {
+            EDGE
+        };
         // Drag handle on the bar's inner edge (right edge for a left bar, left
         // edge for a right bar) to resize it.
         let handle = div()
@@ -772,34 +603,33 @@ impl App {
             .bg(colors.tab_bar)
             .when(left, |el| el.border_r_1())
             .when(!left, |el| el.border_l_1())
-            .border_color(colors.border)
+            .border_color(style::line(&colors))
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(top))
+                    .flex_shrink_0()
+                    // It stops short of the caption buttons: a drag area under
+                    // them would win Windows's caption hit-test.
+                    .pr(px(caption))
+                    .child(window_drag_area().flex_1().h_full()),
+            )
             .child(scroll_area)
             .child(handle)
             .into_any_element()
     }
 
-    /// The width the caption buttons take out of the title bar's right edge.
-    /// The buttons are drawn by the window root as an overlay (see
-    /// `App::render`), so the title bars reserve room for them with this.
-    fn caption_buttons_inset(&self) -> f32 {
-        WINDOW_CAPTION_INSET.with(|inset| inset.get())
-    }
-
-    /// Renders the trailing controls of the title bar: the
-    /// account menu, the mentions archive toggle and the add-channel button.
-    pub fn render_title_suffix(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        h_flex()
-            .items_center()
-            .gap_1()
+    /// The window's buttons: the account menu, the followed channels, the
+    /// mentions, the pin, the settings and adding a channel.
+    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        let colors = cx.theme().colors;
+        let pinned = self.window.always_on_top;
+        style::capsule(&colors)
             .child(self.render_account_menu(cx))
             .child(self.render_follows_menu(cx))
             .child(
-                Button::new("mentions-archive")
-                    .ghost()
-                    .xsmall()
-                    .icon(gpui_kit::component::Icon::new(
-                        gpui_kit::assets::IconName::Archive,
-                    ))
+                toolbar_button("mentions-archive", IconName::Archive, cx)
                     .tooltip("Recent mentions")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_archive(cx);
@@ -811,48 +641,34 @@ impl App {
                     })),
             )
             .child(
-                Button::new("always-on-top")
-                    .ghost()
-                    .xsmall()
-                    .selected(self.window.always_on_top)
-                    .when(self.window.always_on_top, |this| {
-                        this.bg(transparent_black())
-                    })
-                    .icon(gpui_kit::component::Icon::new(
-                        if self.window.always_on_top {
-                            gpui_kit::assets::IconName::Pin
-                        } else {
-                            gpui_kit::assets::IconName::PinOff
-                        },
-                    ))
-                    .tooltip(if self.window.always_on_top {
-                        "Unpin window"
+                toolbar_button(
+                    "always-on-top",
+                    if pinned {
+                        IconName::Pin
                     } else {
-                        "Pin window on top"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_always_on_top(window, cx);
-                    })),
+                        IconName::PinOff
+                    },
+                    cx,
+                )
+                .when(pinned, |el| el.text_color(colors.primary))
+                .tooltip(if pinned {
+                    "Unpin window"
+                } else {
+                    "Pin window on top"
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_always_on_top(window, cx);
+                })),
             )
             .child(
-                Button::new("open-settings")
-                    .ghost()
-                    .xsmall()
-                    .icon(gpui_kit::component::Icon::new(
-                        gpui_kit::assets::IconName::Cog,
-                    ))
+                toolbar_button("open-settings", IconName::Cog, cx)
                     .tooltip("Settings")
                     .on_click(cx.listener(|_, _, _window, cx| {
                         crate::settings::open(cx);
                     })),
             )
             .child(
-                Button::new("new-channel")
-                    .ghost()
-                    .xsmall()
-                    .icon(gpui_kit::component::Icon::new(
-                        gpui_kit::assets::IconName::Plus,
-                    ))
+                toolbar_button("new-channel", IconName::Plus, cx)
                     .tooltip("Add channel")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_new_channel_dialog(window, cx);
@@ -862,8 +678,20 @@ impl App {
     }
 }
 
-/// The small live dot badge shown in a live tab's top-right corner. It is
-/// absolutely positioned by the tab, so it never takes layout space.
+/// A tab's name. It has the mention colour while the tab has unread mentions.
+fn tab_name(login: String, mentioned: bool, colors: gpui_kit::component::theme::ThemeColor) -> Div {
+    div()
+        .when(mentioned, |el| {
+            el.text_color(crate::ui::theme::tab_mention_color(colors))
+        })
+        .child(login)
+}
+
+/// The dot next to the name of a channel that is live.
 fn live_dot() -> Div {
-    div().size(px(7.0)).rounded_full().bg(gpui::rgb(0xff0000))
+    div()
+        .size(px(7.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(gpui::rgb(0xff3b3b))
 }

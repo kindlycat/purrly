@@ -178,7 +178,10 @@ fn render_mention_token(
         let tab = this.tabs.get(this.active)?.read(cx);
         let hex = tab.user_colors.get(&name)?;
         let color = crate::chat::parse_color(hex)?;
-        Some(readable_on(color, cx.theme().colors.background))
+        Some(readable_on(
+            color,
+            crate::ui::style::raised_bg(&cx.theme().colors),
+        ))
     });
     let selected = ctx.is_selected();
     div()

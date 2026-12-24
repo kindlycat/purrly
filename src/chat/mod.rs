@@ -37,10 +37,10 @@ fn max_lines() -> usize {
 
 /// Estimated height of a chat row not laid out yet, so the scrollbar is sized
 /// for the whole history instead of growing as rows are measured: one line of
-/// text (GPUI's default line height), the row's padding and its separator.
+/// text, the row's padding and the gap above it.
 fn estimated_row_height() -> gpui_kit::Pixels {
-    let font_size = crate::config::settings().font_size;
-    gpui_kit::px((font_size * 1.618).round() + 9.0)
+    let settings = crate::config::settings();
+    gpui_kit::px(settings.line_height() + 2.0 * settings.message_padding() + settings.message_gap())
 }
 
 /// How many of the oldest lines to drop from `len` lines with a scrollback
@@ -192,6 +192,8 @@ pub struct ChatTab {
     pub scroller: Entity<MessageScrollerState>,
     /// [`crate::images::preview::layout_state`] the rows were last measured at.
     pub previews_seen: crate::images::preview::LayoutState,
+    /// The settings the measured rows were laid out with.
+    pub layout_seen: crate::config::RowLayout,
     /// Bumped whenever `lines` or `user_colors` change, so views can cache
     /// their per-frame snapshots of them.
     pub version: u64,
@@ -258,6 +260,7 @@ impl ChatTab {
             my_emote_sets: Vec::new(),
             scroller,
             previews_seen: Default::default(),
+            layout_seen: crate::config::settings().row_layout(),
         }
     }
 

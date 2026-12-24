@@ -125,7 +125,9 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Purrly".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.), px(10.0))),
+                    traffic_light_position: Some(platform::window::traffic_light_position(
+                        platform::window::main_header_height(),
+                    )),
                 }),
                 window_decorations: Some(WindowDecorations::Client),
                 // The tab strip moves the window itself (via

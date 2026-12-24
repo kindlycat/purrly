@@ -6,7 +6,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::App;
@@ -15,6 +15,7 @@ use super::status_bar::AuthNotice;
 use crate::config::Config;
 use crate::net::retry::retry;
 use crate::twitch::oauth::{self, PendingAuth};
+use crate::ui::style;
 
 /// Signing in, token refreshes and the account's emotes.
 #[derive(Default)]
@@ -410,6 +411,65 @@ impl App {
         let weak_sign_in = cx.weak_entity();
         let weak_reauth = cx.weak_entity();
         let weak_sign_out = cx.weak_entity();
+        let card = style::popup_card(&colors).p(px(10.0)).gap_2().text_sm();
+        let card = if logged_in {
+            card.child(if login.is_empty() {
+                "Signed in".to_string()
+            } else {
+                format!("Signed in as {login}")
+            })
+            .when(needs_reauth, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child("Sign in again to grant moderation permissions"),
+                )
+            })
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_1()
+                    .when(needs_reauth, |el| {
+                        el.child(style::pill_button("reauth", "Re-authorize").on_click(
+                            move |_, _, cx| {
+                                if let Some(app) = weak_reauth.upgrade() {
+                                    app.update(cx, |this, cx| {
+                                        this.popups.account_open = false;
+                                        this.start_auth(cx);
+                                    });
+                                }
+                            },
+                        ))
+                    })
+                    .child(
+                        style::pill_button("sign-out", "Log out").on_click(move |_, _, cx| {
+                            if let Some(app) = weak_sign_out.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    this.popups.account_open = false;
+                                    this.sign_out(cx);
+                                });
+                            }
+                        }),
+                    ),
+            )
+        } else {
+            card.child(
+                Button::new("sign-in")
+                    .primary()
+                    .small()
+                    .rounded(style::PILL)
+                    .label("Sign in")
+                    .on_click(move |_, _, cx| {
+                        if let Some(app) = weak_sign_in.upgrade() {
+                            app.update(cx, |this, cx| {
+                                this.popups.account_open = false;
+                                this.start_auth(cx);
+                            });
+                        }
+                    }),
+            )
+        };
         Popover::new("account-popover")
             .anchor(Anchor::TopRight)
             .open(self.popups.account_open)
@@ -422,70 +482,18 @@ impl App {
                 }
             })
             .trigger(
-                Button::new("account")
-                    .ghost()
-                    .xsmall()
-                    .icon(gpui_kit::component::Icon::new(
-                        gpui_kit::assets::IconName::User,
-                    ))
+                style::toolbar_button("account", gpui_kit::assets::IconName::User, cx)
                     .tooltip("Account"),
             )
+            .p_0()
+            .rounded(px(12.0))
+            .bg(colors.background)
+            .offset(style::POPOVER_OFFSET)
             .child(
                 v_flex()
-                    .gap_2()
-                    .min_w(px(180.0))
-                    .when(!logged_in, |el| {
-                        el.child(Button::new("sign-in").primary().label("Sign in").on_click(
-                            move |_, _, cx| {
-                                if let Some(app) = weak_sign_in.upgrade() {
-                                    app.update(cx, |this, cx| {
-                                        this.popups.account_open = false;
-                                        this.start_auth(cx);
-                                    });
-                                }
-                            },
-                        ))
-                    })
-                    .when(logged_in, |el| {
-                        el.child(div().text_sm().child(if login.is_empty() {
-                            "Signed in".to_string()
-                        } else {
-                            format!("Signed in as {login}")
-                        }))
-                        .when(needs_reauth, |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.muted_foreground)
-                                    .child("Sign in again to grant moderation permissions"),
-                            )
-                            .child(
-                                Button::new("reauth")
-                                    .xsmall()
-                                    .label("Re-authorize")
-                                    .on_click(move |_, _, cx| {
-                                        if let Some(app) = weak_reauth.upgrade() {
-                                            app.update(cx, |this, cx| {
-                                                this.popups.account_open = false;
-                                                this.start_auth(cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                        })
-                        .child(
-                            Button::new("sign-out").xsmall().label("Log out").on_click(
-                                move |_, _, cx| {
-                                    if let Some(app) = weak_sign_out.upgrade() {
-                                        app.update(cx, |this, cx| {
-                                            this.popups.account_open = false;
-                                            this.sign_out(cx);
-                                        });
-                                    }
-                                },
-                            ),
-                        )
-                    }),
+                    .w(px(240.0))
+                    .child(style::popup_heading("Account", None))
+                    .child(card),
             )
             .into_any_element()
     }

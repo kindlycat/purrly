@@ -20,6 +20,28 @@ pub(super) struct Uploads {
     pub(super) error: Option<String>,
 }
 
+/// Sends `text` as a chat message in `tab`, as a reply when a reply target is
+/// set. Twitch echoes the message back over IRC (with its real id and tags),
+/// which is what adds it to the transcript. Returns `false` when nothing was
+/// sent: the connection is down, or the message being replied to was deleted
+/// (the reply banner says so).
+fn send_to_chat(text: &str, tab: &Entity<ChatTab>, cx: &mut gpui_kit::App) -> bool {
+    tab.update(cx, |tab, cx| {
+        if tab.reply_target_deleted() {
+            return false;
+        }
+        let Some(target) = tab.reply_target.clone() else {
+            return tab.send(text, cx);
+        };
+        let sent = tab.send_reply(text, &target.id, cx);
+        if sent {
+            tab.reply_target = None;
+            cx.notify();
+        }
+        sent
+    })
+}
+
 impl App {
     /// Returns keyboard focus to the message box after actions that take it
     /// away (clicking a tab, adding or closing one, …).
@@ -100,15 +122,7 @@ impl App {
                             return;
                         };
                         app.update(cx, |this, cx| {
-                            let value = this.message_input.read(cx).value().to_string();
-                            let sep = if value.is_empty() || value.ends_with(char::is_whitespace) {
-                                ""
-                            } else {
-                                " "
-                            };
-                            let new_value = format!("{value}{sep}{link}");
-                            this.message_input
-                                .update(cx, |input, cx| input.set_value(new_value, window, cx));
+                            this.append_to_message(&link, window, cx);
                             this.focus_message_input(window, cx);
                             this.changed(cx);
                         });
@@ -120,6 +134,27 @@ impl App {
                 self.changed(cx);
             }
         }
+    }
+
+    /// Adds `text` to the end of the message, after a space. The rest of the
+    /// message keeps its emotes, and the cursor stays in a word being typed.
+    pub(super) fn append_to_message(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.message_input.update(cx, |input, cx| {
+            let value = input.value();
+            let after_word = value.ends_with(|c: char| !c.is_whitespace());
+            let selection = input.selected_range();
+            input.set_selected_range(value.len()..value.len(), cx);
+            let sep = if after_word { " " } else { "" };
+            input.replace(format!("{sep}{text}"), window, cx);
+            if after_word || selection.end < value.len() {
+                input.set_selected_range(selection, cx);
+            }
+        });
     }
 
     pub(super) fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -134,11 +169,9 @@ impl App {
         }
     }
 
-    /// Sends `text` in the active tab as the signed-in user (as a reply when
-    /// a reply target is set). Twitch echoes the message back over IRC (with
-    /// its real id and tags), which is what adds it to the transcript.
-    /// Returns `false` when nothing was sent: the connection is down, or the
-    /// message being replied to was deleted (the reply banner says so).
+    /// Sends `text` in the active tab as the signed-in user, or runs the chat
+    /// command it is. Returns `false` when that was not possible: the text is
+    /// to stay in the box then.
     fn send_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         // A `:shortcode:` still in the text (e.g. typed just before Enter,
         // before the deferred tokenizer ran) goes out as the unicode symbol.
@@ -157,35 +190,14 @@ impl App {
         // command"). Moderation commands go through the Helix API; `/me` is
         // still sent as a chat message.
         if let Some(command) = crate::command::parse_command(trimmed) {
-            let sent = self.run_chat_command(command, tab.clone(), cx);
-            if sent {
-                tab.update(cx, |tab, cx| {
-                    tab.reply_target = None;
-                    cx.notify();
-                });
-            }
-            return sent;
+            return self.run_chat_command(command, tab, cx);
         }
-        if tab.read(cx).reply_target_deleted() {
-            return false;
-        }
-        let target = tab.read(cx).reply_target.clone();
-        match target {
-            Some(target) => tab.update(cx, |tab, cx| {
-                let sent = tab.send_reply(text, &target.id, cx);
-                if sent {
-                    tab.reply_target = None;
-                    cx.notify();
-                }
-                sent
-            }),
-            None => tab.update(cx, |tab, cx| tab.send(text, cx)),
-        }
+        send_to_chat(text, &tab, cx)
     }
 
     /// Runs a `/command` typed in the message box. Moderation commands go
-    /// through the Helix API; `/me` is sent as an ordinary message; unknown
-    /// commands get a notice in the tab.
+    /// through the Helix API; `/me` is sent as an ordinary message; a command
+    /// that cannot be run gets a notice in the tab. Returns whether it was run.
     fn run_chat_command(
         &mut self,
         command: crate::command::ChatCommand,
@@ -193,62 +205,66 @@ impl App {
         cx: &mut Context<Self>,
     ) -> bool {
         use crate::command::ChatCommand;
-        let notice = |tab: &Entity<ChatTab>, text: String, cx: &mut Context<Self>| {
-            tab.update(cx, |tab, cx| tab.add_notice(text, cx));
-        };
-        match command {
+        let run = match command {
             ChatCommand::Unknown(name) => {
-                notice(&tab, format!("Unrecognized command: {name}"), cx);
+                let text = format!("Unrecognized command: {name}");
+                tab.update(cx, |tab, cx| tab.add_notice(text, cx));
+                false
             }
-            ChatCommand::Me(text) => {
-                // Twitch turns `/me` into a CTCP ACTION and echoes it back.
-                return tab.update(cx, |tab, cx| tab.send(&format!("/me {text}"), cx));
+            ChatCommand::Usage(usage) => {
+                tab.update(cx, |tab, cx| tab.add_notice(format!("Usage: {usage}"), cx));
+                false
             }
+            // Twitch turns `/me` into a CTCP ACTION and echoes it back.
+            ChatCommand::Me(text) => return send_to_chat(&format!("/me {text}"), &tab, cx),
             ChatCommand::Pasta { query } => {
-                if query.trim().is_empty() {
-                    notice(&tab, "Usage: /pasta <query>".into(), cx);
-                } else {
-                    self.open_pasta_popup(query, cx);
-                }
+                self.open_pasta_popup(query, cx);
+                true
             }
             ChatCommand::PastaAdd => {
                 cx.open_url("https://ext.rte.net.ru/pasta/add");
+                true
             }
             ChatCommand::Delete { msg_id } => {
-                if let Some(helix) = self.helix_or_notice("delete messages", &tab, cx) {
+                let helix = self.helix_or_notice("delete messages", &tab, cx);
+                let signed_in = helix.is_some();
+                if let Some(helix) = helix {
                     let failure = "Failed to delete message".to_string();
                     self.moderate(helix, &tab, failure, cx, async move |helix, channel, me| {
                         helix.delete_chat_message(channel, me, &msg_id).await
                     });
                 }
+                signed_in
             }
-            ChatCommand::Ban { user, reason } => {
-                self.run_ban_command(&tab, user, None, reason, cx);
-            }
+            ChatCommand::Ban { user, reason } => self.run_ban_command(&tab, user, None, reason, cx),
             ChatCommand::Timeout {
                 user,
                 duration_secs,
                 reason,
             } => {
                 let secs = duration_secs.unwrap_or(600);
-                self.run_ban_command(&tab, user, Some(secs), reason, cx);
+                self.run_ban_command(&tab, user, Some(secs), reason, cx)
             }
             ChatCommand::Unban { user } => {
-                if let Some(helix) = self.helix_or_notice("unban users", &tab, cx) {
+                let helix = self.helix_or_notice("unban users", &tab, cx);
+                let signed_in = helix.is_some();
+                if let Some(helix) = helix {
                     let failure = format!("Failed to unban {user}");
                     self.moderate(helix, &tab, failure, cx, async move |helix, channel, me| {
                         let target = user_id_of(helix, &user).await?;
                         helix.unban_chat_user(channel, me, &target).await
                     });
                 }
+                signed_in
             }
-        }
+        };
         self.changed(cx);
-        true
+        run
     }
 
     /// Runs `/ban` (duration `None`) or `/timeout` (`Some(secs)`) for `user`
-    /// through the Helix bans API, reporting failures in the tab.
+    /// through the Helix bans API, reporting failures in the tab. Returns
+    /// `false` when nobody is signed in.
     fn run_ban_command(
         &mut self,
         tab: &Entity<ChatTab>,
@@ -256,9 +272,9 @@ impl App {
         duration_secs: Option<u64>,
         reason: Option<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(helix) = self.helix_or_notice("moderate", tab, cx) else {
-            return;
+            return false;
         };
         let failure = format!("Failed to moderate {user}");
         self.moderate(helix, tab, failure, cx, async move |helix, channel, me| {
@@ -267,6 +283,7 @@ impl App {
                 .ban_chat_user(channel, me, &target, duration_secs, reason.as_deref())
                 .await
         });
+        true
     }
 
     /// The Helix client, or `None` with a notice in the tab that signing in is

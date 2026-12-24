@@ -29,6 +29,8 @@ pub enum ChatCommand {
     Pasta { query: String },
     /// `/pastaadd` — open the copypasta submission page in the browser.
     PastaAdd,
+    /// A command that lacks what it needs; how it is to be written.
+    Usage(&'static str),
     /// Anything else starting with `/`; the name is the command as typed.
     Unknown(String),
 }
@@ -45,6 +47,20 @@ pub fn parse_command(text: &str) -> Option<ChatCommand> {
     }
     let name_lower = name.to_ascii_lowercase();
     let args_str = rest[name.len()..].trim();
+    let usage = match name_lower.as_str() {
+        "ban" => "/ban <user> [reason]",
+        "unban" => "/unban <user>",
+        "untimeout" => "/untimeout <user>",
+        "timeout" => "/timeout <user> [duration] [reason]",
+        "delete" => "/delete <message id>",
+        "me" => "/me <text>",
+        "pasta" => "/pasta <query>",
+        _ => "",
+    };
+    // Not sent as a message: everybody would see the attempt.
+    if args_str.is_empty() && !usage.is_empty() {
+        return Some(ChatCommand::Usage(usage));
+    }
     let mut args = args_str.split_whitespace();
     match name_lower.as_str() {
         "ban" => {
@@ -99,27 +115,31 @@ fn joined_rest<'a>(parts: impl Iterator<Item = &'a str>) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
-/// Parses a timeout duration: a bare number of seconds, or a number with a
-/// unit (`s`, `m`, `h`, `d`, `w`), like Twitch's timeout durations.
+/// Parses a timeout duration: a bare number of seconds, or numbers with a unit
+/// (`s`, `m`, `h`, `d`, `w`) that add up (`1h30m`), like Twitch's durations.
 pub fn parse_duration(s: &str) -> Option<u64> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
+    let mut rest = s.trim();
+    if let Ok(secs) = rest.parse() {
+        return Some(secs);
     }
-    let (num, unit) = match s.chars().last()? {
-        c if c.is_ascii_digit() => (s, "s"),
-        c => (&s[..s.len() - c.len_utf8()], &s[s.len() - c.len_utf8()..]),
-    };
-    let n: u64 = num.parse().ok()?;
-    let mult = match unit.to_ascii_lowercase().as_str() {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86400,
-        "w" => 604800,
-        _ => return None,
-    };
-    Some(n.saturating_mul(mult))
+    let mut total: u64 = 0;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+        let (number, tail) = rest.split_at(digits);
+        let unit = tail.chars().next()?;
+        let secs = match unit.to_ascii_lowercase() {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            'w' => 604800,
+            _ => return None,
+        };
+        let number: u64 = number.parse().ok()?;
+        total = total.saturating_add(number.saturating_mul(secs));
+        rest = &tail[unit.len_utf8()..];
+    }
+    (!s.trim().is_empty()).then_some(total)
 }
 
 #[cfg(test)]
@@ -147,9 +167,7 @@ mod tests {
         );
         assert_eq!(
             parse_command("/pasta"),
-            Some(ChatCommand::Pasta {
-                query: String::new()
-            })
+            Some(ChatCommand::Usage("/pasta <query>"))
         );
         assert_eq!(parse_command("/pastaadd"), Some(ChatCommand::PastaAdd));
     }
@@ -189,6 +207,48 @@ mod tests {
                 duration_secs: None,
                 reason: None,
             })
+        );
+    }
+
+    #[test]
+    fn durations_add_up() {
+        assert_eq!(parse_duration("90"), Some(90));
+        assert_eq!(parse_duration("90m"), Some(5400));
+        assert_eq!(parse_duration("1h30m"), Some(5400));
+        assert_eq!(parse_duration("1D12H"), Some(129_600));
+        assert_eq!(parse_duration("1w2d3h4m5s"), Some(788_645));
+        for reason in ["", "m", "1h30", "h1", "1x", "1h-", "spam", "1ч", "-5"] {
+            assert_eq!(parse_duration(reason), None, "{reason}");
+        }
+        assert_eq!(
+            parse_command("/timeout bob 1h30m spam"),
+            Some(ChatCommand::Timeout {
+                user: "bob".into(),
+                duration_secs: Some(5400),
+                reason: Some("spam".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_command_without_its_arguments_is_not_a_message() {
+        for text in [
+            "/ban",
+            "/ban ",
+            "/UNBAN",
+            "/untimeout",
+            "/timeout",
+            "/delete",
+            "/me",
+        ] {
+            assert!(
+                matches!(parse_command(text), Some(ChatCommand::Usage(_))),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parse_command("/me waves"),
+            Some(ChatCommand::Me("waves".into()))
         );
     }
 

@@ -14,7 +14,7 @@ pub(super) struct PastaPopup {
     /// The search query.
     pub(super) query: String,
     /// Search results (empty while loading / on error / when nothing matched).
-    pub(super) items: Vec<crate::pasta::Pasta>,
+    pub(super) items: Rc<Vec<crate::pasta::Pasta>>,
     pub(super) loading: bool,
     pub(super) error: Option<String>,
     pub(super) scroll: gpui_kit::ScrollHandle,
@@ -35,7 +35,7 @@ impl App {
         let query = query.trim().to_string();
         self.popups.pasta = Some(PastaPopup {
             query: query.clone(),
-            items: Vec::new(),
+            items: Rc::default(),
             loading: true,
             error: None,
             scroll: gpui_kit::ScrollHandle::new(),
@@ -58,7 +58,7 @@ impl App {
                         }
                         popup.loading = false;
                         match result {
-                            Ok(items) => popup.items = items,
+                            Ok(items) => popup.items = Rc::new(items),
                             Err(e) => popup.error = Some(e),
                         }
                         this.changed(cx);
@@ -77,26 +77,20 @@ impl App {
     /// Puts a picked copypasta into the message box (replacing a still-typed
     /// `/pasta ...` command, if any) and closes the popup.
     fn paste_pasta(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.message_input.read(cx).value().to_string();
-        let trimmed = current.trim();
-        let prefix = if let Some(rest) = trimmed.strip_prefix("/pasta") {
-            // The command may still be in the box (Esc closes the popup, the
-            // text is cleared on Enter): drop it.
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                ""
-            } else {
-                &current[..]
-            }
-        } else {
-            trimmed
-        };
-        let value = if prefix.is_empty() {
-            text.to_string()
-        } else {
-            format!("{prefix} {text}")
-        };
-        self.message_input
-            .update(cx, |input, cx| input.set_value(value, window, cx));
+        let current = self.message_input.read(cx).value();
+        // The command may still be in the box (Esc closes the popup, the text
+        // is cleared on Enter): drop it.
+        let is_command = current
+            .trim()
+            .strip_prefix("/pasta")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+        if is_command {
+            self.message_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.append_to_message(text, window, cx);
+        let input = self.message_input.clone();
+        self.tokenize_emotes(&input, window, cx);
         self.popups.pasta = None;
         self.focus_message_input(window, cx);
         self.changed(cx);

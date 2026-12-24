@@ -626,7 +626,7 @@ impl App {
         });
         let pasta = self.popups.pasta.as_ref().map(|p| PastaView {
             query: p.query.clone(),
-            items: Rc::new(p.items.clone()),
+            items: p.items.clone(),
             loading: p.loading,
             error: p.error.clone(),
             scroll: p.scroll.clone(),

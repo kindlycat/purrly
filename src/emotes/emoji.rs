@@ -291,7 +291,8 @@ pub fn init(cx: &mut gpui_kit::App) {
     }
     let http = cx.http_client();
     cx.spawn(async move |cx| {
-        let Ok(raw) = crate::emotes::get_json::<serde_json::Value>(&http, DATA_URL).await else {
+        let load = || crate::emotes::get_json::<serde_json::Value>(&http, DATA_URL);
+        let Some(raw) = crate::net::retry::retry(load, || true).await else {
             return;
         };
         if let Some(dir) = path.parent() {

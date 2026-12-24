@@ -5,11 +5,12 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use gpui_kit::http_client::HttpClient;
 use serde::Deserialize;
 
 use crate::emotes::{self, Emote};
+use crate::net::retry::NotThere;
 use crate::net::ws;
 
 const API_GLOBAL: &str = "https://7tv.io/v3/emote-sets/global";
@@ -123,7 +124,7 @@ pub async fn channel_emotes(
         let user: SevenTvUser = emotes::get_json(&http, &url).await?;
         let set = user
             .emote_set
-            .ok_or_else(|| anyhow!("no 7TV emote set for {twitch_user_id}"))?;
+            .ok_or_else(|| NotThere(format!("no 7TV emote set for {twitch_user_id}")))?;
         Ok(parse_emotes(set))
     })
     .await
@@ -138,7 +139,7 @@ pub async fn global_set_id(http: &Arc<dyn HttpClient>) -> Result<String> {
     }
     let set: SevenTvEmoteSet = emotes::get_json(http, API_GLOBAL).await?;
     if set.id.is_empty() {
-        return Err(anyhow!("global 7TV emote set has no id"));
+        return Err(NotThere("global 7TV emote set has no id".into()).into());
     }
     Ok(ID.get_or_init(|| set.id).clone())
 }
@@ -149,7 +150,7 @@ pub async fn channel_set_id(http: &Arc<dyn HttpClient>, twitch_user_id: &str) ->
     let user: SevenTvUser = emotes::get_json(http, &url).await?;
     user.emote_set
         .and_then(|s| (!s.id.is_empty()).then_some(s.id))
-        .ok_or_else(|| anyhow!("no 7TV emote set for {twitch_user_id}"))
+        .ok_or_else(|| NotThere(format!("no 7TV emote set for {twitch_user_id}")).into())
 }
 
 // ── 7TV EventAPI (WebSocket) — live emote set updates ────────────────────

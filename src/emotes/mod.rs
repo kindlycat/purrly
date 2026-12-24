@@ -9,7 +9,7 @@ pub mod seventv;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, http};
 use serde::{Deserialize, Serialize};
 
@@ -340,10 +340,9 @@ pub async fn get_json<T: serde::de::DeserializeOwned>(
     let mut bytes = Vec::new();
     body.read_to_end(&mut bytes).await?;
     if !status.is_success() {
-        return Err(anyhow!(
-            "HTTP {status} for {url}: {}",
-            String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
-        ));
+        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
+        let body = format!("{text} ({url})");
+        return Err(crate::net::retry::StatusError { status, body }.into());
     }
     serde_json::from_slice(&bytes).with_context(|| format!("bad json from {url}"))
 }

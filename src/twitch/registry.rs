@@ -76,6 +76,11 @@ impl EmoteRegistry {
             // Twitch does not send emote dimensions; take the aspect ratio
             // from the cached image when it is on disk (third-party sets
             // carry their own, see `insert_third_party`).
+            if self.sources.get(&e.name) != Some(&crate::emotes::EmoteSource::Twitch) {
+                // Of a third-party emote with this name.
+                self.dims.remove(&e.name);
+                self.zero_width.remove(&e.name);
+            }
             let e_url = crate::images::cache::animated_url(&e.images.url_2x);
             if !self.dims.contains_key(&e.name)
                 && let Some(dims) = crate::images::cache::image_dims(&e_url)
@@ -123,6 +128,8 @@ impl EmoteRegistry {
     fn put_third_party(&mut self, e: crate::emotes::Emote) {
         if e.width > 0 && e.height > 0 {
             self.dims.insert(e.name.clone(), (e.width, e.height));
+        } else {
+            self.dims.remove(&e.name);
         }
         if e.zero_width {
             self.zero_width.insert(e.name.clone());
@@ -210,5 +217,43 @@ impl EmoteRegistry {
         self.badges
             .get(&format!("{set}/{version}"))
             .map(|s| s.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_emote_does_not_keep_the_shape_of_one_it_replaces() {
+        let third_party = |id: &str, width| crate::emotes::Emote {
+            id: id.into(),
+            name: "same".into(),
+            url: "https://cdn.7tv.app/emote/x/2x.webp".into(),
+            width,
+            height: width / 3,
+            zero_width: width > 0,
+            source: None,
+        };
+        let twitch = Arc::new(Emote {
+            id: "3".into(),
+            name: "same".into(),
+            images: EmoteImages {
+                url_2x: "https://example.com/never-downloaded".into(),
+            },
+            emote_type: String::new(),
+            owner_id: String::new(),
+        });
+        let mut registry = EmoteRegistry::default();
+        registry.insert_third_party(vec![third_party("1", 96)]);
+        assert_eq!(registry.emote_dims("same"), Some((96, 32)));
+        // One whose size is not known.
+        registry.insert_third_party(vec![third_party("2", 0)]);
+        assert_eq!(registry.dims.get("same"), None);
+
+        registry.insert_third_party(vec![third_party("1", 96)]);
+        registry.insert_emotes_scoped([twitch], TwitchEmoteScope::Global);
+        assert_eq!(registry.dims.get("same"), None);
+        assert!(!registry.zero_width.contains("same"));
     }
 }

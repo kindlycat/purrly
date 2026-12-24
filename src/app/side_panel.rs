@@ -1,6 +1,8 @@
 //! The panels in the top right corner of the chat: the followed channels, the
 //! mentions and a reply thread. They look the same, and one is open at a time.
 
+use std::rc::Rc;
+
 use gpui_kit::component::h_flex;
 use gpui_kit::component::theme::ThemeColor;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
@@ -26,6 +28,26 @@ impl SidePanel {
             Self::Thread => "thread",
         };
         ElementId::Name(format!("{name}-{part}").into())
+    }
+}
+
+/// The rows of an open panel, kept until what they were gathered from (`K`)
+/// changes: the panel is drawn again for every step of its animated emotes.
+pub(super) struct RowCache<K, R>(std::cell::RefCell<Option<(K, Rc<Vec<R>>)>>);
+
+impl<K, R> Default for RowCache<K, R> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<K: PartialEq, R> RowCache<K, R> {
+    pub(super) fn get(&self, key: K, gather: impl FnOnce() -> Vec<R>) -> Rc<Vec<R>> {
+        let mut kept = self.0.borrow_mut();
+        match &*kept {
+            Some((of, rows)) if *of == key => rows.clone(),
+            _ => kept.insert((key, Rc::new(gather()))).1.clone(),
+        }
     }
 }
 

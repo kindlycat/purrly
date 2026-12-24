@@ -123,6 +123,9 @@ const RECONNECTED_NOTICE: std::time::Duration = std::time::Duration::from_secs(2
 pub struct ChatTab {
     pub login: String,
     pub broadcaster_id: Option<String>,
+    /// Twitch answered that it has no user with this login. It says the same of
+    /// a suspended one.
+    pub user_missing: bool,
     pub connection: ConnectionState,
     /// The connection was lost and has not come back yet.
     dropped: bool,
@@ -236,6 +239,7 @@ impl ChatTab {
         Self {
             login,
             broadcaster_id: None,
+            user_missing: false,
             connection: ConnectionState::Connecting,
             dropped: false,
             unsent: false,

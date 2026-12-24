@@ -107,6 +107,13 @@ pub(super) fn chat_status_rows(args: &ChatRenderArgs, cx: &gpui_kit::App) -> Vec
             vec![StatusAction::Reconnect(tab.clone())],
         )),
     }
+    if t.user_missing {
+        rows.push(StatusRow::new(
+            Severity::Error,
+            format!("User \"{}\" doesn't exist or is suspended", t.login),
+            vec![],
+        ));
+    }
     if t.unsent {
         rows.push(StatusRow::new(
             Severity::Error,
@@ -116,6 +123,8 @@ pub(super) fn chat_status_rows(args: &ChatRenderArgs, cx: &gpui_kit::App) -> Vec
     }
     match t.recent {
         RecentFetch::Idle => {}
+        // There is nothing to load, and the row above says why.
+        _ if t.user_missing => {}
         RecentFetch::Retrying => rows.push(StatusRow::new(
             Severity::Progress,
             "Loading recent messages…",

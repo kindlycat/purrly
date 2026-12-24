@@ -151,7 +151,16 @@ impl ChatTab {
         let channel = self.login.clone();
         self.load_task = Some(cx.spawn(async move |weak, cx| {
             let user = retry(|| helix.user_by_login(&channel), || true).await;
-            let Some(user) = user.flatten() else { return };
+            // Without an answer, whether the user exists stays as it was.
+            let Some(user) = user else { return };
+            let user_missing = user.is_none();
+            let _ = weak.update(cx, |tab, cx| {
+                if tab.user_missing != user_missing {
+                    tab.user_missing = user_missing;
+                    cx.notify();
+                }
+            });
+            let Some(user) = user else { return };
             let missing = std::cell::Cell::new(usize::MAX);
             let load = || {
                 let (helix, http, id) = (helix.clone(), http.clone(), user.id.clone());

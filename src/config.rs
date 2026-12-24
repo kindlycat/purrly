@@ -310,6 +310,17 @@ fn default_next_preset_shortcut() -> String {
 fn default_previous_preset_shortcut() -> String {
     "ctrl-[".to_string()
 }
+/// Whether `prefix` can be the tab-switch prefix: modifiers only (it becomes
+/// `<prefix>-1` .. `<prefix>-9`), or empty when the shortcut is unset.
+fn tab_prefix_ok(prefix: &str) -> bool {
+    prefix.is_empty()
+        || prefix.split('-').all(|part| {
+            matches!(
+                part.to_ascii_lowercase().as_str(),
+                "ctrl" | "control" | "alt" | "shift" | "secondary" | "cmd"
+            )
+        })
+}
 fn default_tab_shortcut() -> String {
     "secondary".to_string()
 }
@@ -656,19 +667,9 @@ impl Config {
                 config.settings.shortcut_mentions = default_mentions_shortcut();
             }
         }
-        // The tab-switch prefix must be modifiers only (it becomes
-        // `<prefix>-1` .. `<prefix>-9`); an early version could save a full
-        // key combination like `ctrl-1` — reset those to the default.
-        let prefix_ok = |p: &str| {
-            !p.is_empty()
-                && p.split('-').all(|part| {
-                    matches!(
-                        part.to_ascii_lowercase().as_str(),
-                        "ctrl" | "control" | "alt" | "shift" | "secondary" | "cmd"
-                    )
-                })
-        };
-        if !prefix_ok(&config.settings.shortcut_tab) {
+        // An early version could save a full key combination like `ctrl-1` as
+        // the tab-switch prefix: reset those to the default.
+        if !tab_prefix_ok(&config.settings.shortcut_tab) {
             config.settings.shortcut_tab = default_tab_shortcut();
         }
         config.ensure_preset();
@@ -1013,6 +1014,15 @@ mod tests {
         assert_eq!(config.active_preset, 1);
         config.next_preset();
         assert_eq!(config.active_preset, 2);
+    }
+
+    #[test]
+    fn the_tab_prefix_is_modifiers_or_unset() {
+        assert!(tab_prefix_ok(&default_tab_shortcut()));
+        assert!(tab_prefix_ok("ctrl-alt"));
+        assert!(tab_prefix_ok(""));
+        assert!(!tab_prefix_ok("ctrl-1"));
+        assert!(!tab_prefix_ok("f5"));
     }
 
     #[test]

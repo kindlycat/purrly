@@ -14,7 +14,26 @@ use gpui_kit::*;
 use super::SettingsWindow;
 use super::shortcuts::format_key_binding;
 use crate::app::presets::PresetOp;
-use crate::config;
+use crate::config::{self, Settings};
+
+/// Names the shortcuts that switch presets, as far as they are set.
+fn switch_hint(settings: &Settings) -> String {
+    let previous = settings.shortcut_previous_preset.trim();
+    let next = settings.shortcut_next_preset.trim();
+    match (previous.is_empty(), next.is_empty()) {
+        (false, false) => format!(
+            " {} and {} switch to the previous and next preset.",
+            format_key_binding(previous),
+            format_key_binding(next)
+        ),
+        (false, true) => format!(
+            " {} switches to the previous preset.",
+            format_key_binding(previous)
+        ),
+        (true, false) => format!(" {} switches to the next preset.", format_key_binding(next)),
+        (true, true) => String::new(),
+    }
+}
 
 impl SettingsWindow {
     pub(super) fn render_presets(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -65,10 +84,8 @@ impl SettingsWindow {
                     .child(format!(
                         "A preset keeps the look and behaviour settings and the window's \
                          position and size; changes are saved into the active one. \
-                         Shortcuts, proxy and updates are shared. {} and {} switch \
-                         to the previous and next preset.",
-                        format_key_binding(&config::settings().shortcut_previous_preset),
-                        format_key_binding(&config::settings().shortcut_next_preset)
+                         Shortcuts, proxy and updates are shared.{}",
+                        switch_hint(&config::settings())
                     )),
             )
             .children(rows)

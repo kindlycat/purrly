@@ -1,9 +1,13 @@
 //! Configurable shortcuts: binding them, recording new ones, and their page.
 
 use gpui::prelude::FluentBuilder as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
@@ -11,7 +15,7 @@ use super::SettingsWindow;
 use crate::config::{self, Settings};
 
 /// A shortcut that can be re-bound in the settings.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Shortcut {
     Reply,
     Mentions,
@@ -22,6 +26,215 @@ pub(super) enum Shortcut {
     PreviousPreset,
     /// Modifier prefix for switching to tab N (`<prefix>-1` .. `<prefix>-9`).
     TabPrefix,
+}
+
+impl Shortcut {
+    const ALL: [Self; 8] = [
+        Self::Reply,
+        Self::Mentions,
+        Self::OpenStream,
+        Self::Resync,
+        Self::Pin,
+        Self::NextPreset,
+        Self::PreviousPreset,
+        Self::TabPrefix,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reply => "Fast reply",
+            Self::Mentions => "Open mentions",
+            Self::OpenStream => "Open stream in browser",
+            Self::Resync => "Reload emotes/badges",
+            Self::Pin => "Pin window on top",
+            Self::NextPreset => "Next preset",
+            Self::PreviousPreset => "Previous preset",
+            Self::TabPrefix => "Switch to tab",
+        }
+    }
+
+    fn binding(self, settings: &Settings) -> &str {
+        match self {
+            Self::Reply => &settings.shortcut_reply,
+            Self::Mentions => &settings.shortcut_mentions,
+            Self::OpenStream => &settings.shortcut_open_stream,
+            Self::Resync => &settings.shortcut_resync,
+            Self::Pin => &settings.shortcut_pin,
+            Self::NextPreset => &settings.shortcut_next_preset,
+            Self::PreviousPreset => &settings.shortcut_previous_preset,
+            Self::TabPrefix => &settings.shortcut_tab,
+        }
+    }
+
+    /// Binds the shortcut to `binding`; an empty one unsets it.
+    fn set_binding(self, settings: &mut Settings, binding: String) {
+        let slot = match self {
+            Self::Reply => &mut settings.shortcut_reply,
+            Self::Mentions => &mut settings.shortcut_mentions,
+            Self::OpenStream => &mut settings.shortcut_open_stream,
+            Self::Resync => &mut settings.shortcut_resync,
+            Self::Pin => &mut settings.shortcut_pin,
+            Self::NextPreset => &mut settings.shortcut_next_preset,
+            Self::PreviousPreset => &mut settings.shortcut_previous_preset,
+            Self::TabPrefix => &mut settings.shortcut_tab,
+        };
+        *slot = binding;
+    }
+
+    /// Whether `binding` can be recorded for this shortcut.
+    fn allows(self, binding: &str) -> bool {
+        self.combinations(binding)
+            .iter()
+            .all(Combination::is_shortcut)
+    }
+
+    /// What to press, shown while recording.
+    fn hint(self) -> &'static str {
+        let mac = cfg!(target_os = "macos");
+        match (self, mac) {
+            (Self::TabPrefix, true) => "Press ⌘, ⌃ or ⌥. To include ⇧, hold it first",
+            (Self::TabPrefix, false) => "Press Ctrl or Alt. To include Shift, hold it first",
+            (_, true) => "Press a key with ⌘, ⌃ or ⌥, or one like F5, Home or Page Up. Esc cancels",
+            (_, false) => {
+                "Press a key with Ctrl or Alt, or one like F5, Home or Page Up. Esc cancels"
+            }
+        }
+    }
+
+    /// `binding` as shown to the user when it is this shortcut's.
+    fn format(self, binding: &str) -> String {
+        let keys = format_key_binding(binding);
+        if self == Self::TabPrefix {
+            format!("{keys} 1–9")
+        } else {
+            keys
+        }
+    }
+
+    /// The key combinations this shortcut takes up when bound to `binding`.
+    fn combinations(self, binding: &str) -> Vec<Combination> {
+        let binding = binding.trim();
+        if binding.is_empty() {
+            Vec::new()
+        } else if self == Self::TabPrefix {
+            (1..=9)
+                .map(|index| Combination::parse(&format!("{binding}-{index}")))
+                .collect()
+        } else {
+            vec![Combination::parse(binding)]
+        }
+    }
+}
+
+/// The keys besides F1–F24 that can be a shortcut without a modifier.
+const NAVIGATION_KEYS: [&str; 5] = ["home", "end", "pageup", "pagedown", "insert"];
+
+/// A key combination in a form that compares equal however it was spelled.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Combination {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    cmd: bool,
+    key: String,
+}
+
+impl Combination {
+    fn parse(binding: &str) -> Self {
+        let binding = binding.to_ascii_lowercase();
+        let mut this = Self::default();
+        let mut rest = binding.as_str();
+        // The key itself can be `-`, so only modifiers are split off.
+        while let Some((part, tail)) = rest.split_once('-') {
+            match part {
+                "ctrl" | "control" => this.ctrl = true,
+                "alt" | "option" => this.alt = true,
+                "shift" => this.shift = true,
+                // Cmd on macOS, Ctrl elsewhere.
+                "secondary" | "cmd" if cfg!(target_os = "macos") => this.cmd = true,
+                "secondary" | "cmd" => this.ctrl = true,
+                _ => break,
+            }
+            rest = tail;
+        }
+        this.key = rest.to_string();
+        this
+    }
+
+    /// Whether this is one of [`NAVIGATION_KEYS`] on its own.
+    fn is_navigation_key(&self) -> bool {
+        let modified = self.ctrl || self.alt || self.shift || self.cmd;
+        !modified && NAVIGATION_KEYS.contains(&self.key.as_str())
+    }
+
+    /// Whether this can be a shortcut: it has a modifier other than Shift, or
+    /// its key is F1–F24 or a lone navigation key. Anything else is needed for
+    /// typing.
+    fn is_shortcut(&self) -> bool {
+        let function_key = self
+            .key
+            .strip_prefix('f')
+            .and_then(|number| number.parse::<u8>().ok())
+            .is_some_and(|number| (1..=24).contains(&number));
+        self.ctrl || self.alt || self.cmd || function_key || self.is_navigation_key()
+    }
+}
+
+/// The other shortcuts that already use a key combination `shortcut` would
+/// take up when bound to `binding`.
+fn shortcut_conflicts(settings: &Settings, shortcut: Shortcut, binding: &str) -> Vec<Shortcut> {
+    let wanted = shortcut.combinations(binding);
+    Shortcut::ALL
+        .into_iter()
+        .filter(|other| {
+            *other != shortcut
+                && other
+                    .combinations(other.binding(settings))
+                    .iter()
+                    .any(|taken| wanted.contains(taken))
+        })
+        .collect()
+}
+
+/// Binds `shortcut` to `binding`, unsetting the shortcuts that used its keys.
+fn assign(settings: &mut Settings, shortcut: Shortcut, binding: String) {
+    for other in shortcut_conflicts(settings, shortcut, &binding) {
+        other.set_binding(settings, String::new());
+    }
+    shortcut.set_binding(settings, binding);
+}
+
+/// The title and text of the question whether `shortcut` may take `binding`
+/// from the shortcuts in `taken`.
+fn conflict_question(
+    settings: &Settings,
+    shortcut: Shortcut,
+    binding: &str,
+    taken: &[Shortcut],
+) -> (String, String) {
+    let keys = shortcut.format(binding);
+    let label = shortcut.label();
+    if shortcut == Shortcut::TabPrefix {
+        let used = taken
+            .iter()
+            .map(|other| {
+                let keys = other.format(other.binding(settings));
+                format!("{keys} ({})", other.label())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return (
+            format!("{keys} includes {used}."),
+            format!("Use it for {label} instead?"),
+        );
+    }
+    let names: Vec<_> = taken.iter().map(|other| other.label()).collect();
+    let mut text = format!("Use it for {label} instead?");
+    if taken.contains(&Shortcut::TabPrefix) {
+        let tab = Shortcut::TabPrefix.label();
+        text.push_str(&format!(" {tab} will be unset for all tabs 1–9."));
+    }
+    (format!("{keys} is {}.", names.join(" and ")), text)
 }
 
 /// Key context of the main chat window's root (where the configurable
@@ -75,16 +288,20 @@ pub fn bind_shortcuts(cx: &mut App) {
 
 fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
-    let context = gpui_kit::KeyBindingContextPredicate::parse(APP_KEY_CONTEXT)
-        .ok()
-        .map(std::rc::Rc::new);
     let mut push = |keys: &str, action: Box<dyn Action>| {
         let keys = keys.trim();
         if keys.is_empty() {
             return;
         }
-        if let Ok(binding) = KeyBinding::load(keys, action, context.clone(), false, None, cx) {
-            bindings.push(binding);
+        for context in key_contexts(keys) {
+            let context = gpui_kit::KeyBindingContextPredicate::parse(context)
+                .ok()
+                .map(std::rc::Rc::new);
+            if let Ok(binding) =
+                KeyBinding::load(keys, action.boxed_clone(), context, false, None, cx)
+            {
+                bindings.push(binding);
+            }
         }
     };
     for (keys, action_name) in [
@@ -132,15 +349,26 @@ fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
     bindings
 }
 
-/// The key contexts of the preset shortcuts. Text inputs use `ctrl-[` and
-/// `ctrl-]` for outdent and indent on Windows/Linux, and the message box
-/// usually has focus, so they are also bound inside inputs: at that depth the
-/// later binding (ours) wins.
-const PRESET_KEY_CONTEXTS: [&str; 2] = [APP_KEY_CONTEXT, "PurrlyApp > Input"];
+/// The app's key context, and text inputs inside it. The message box usually
+/// has focus and has its own use for some keys. Bound inside inputs too, a
+/// shortcut wins: at that depth the later binding (ours) does.
+const INPUT_KEY_CONTEXTS: [&str; 2] = [APP_KEY_CONTEXT, "PurrlyApp > Input"];
 
+/// The key contexts to bind `keys` in. Text inputs move the cursor with the
+/// navigation keys; other keys are left to the input.
+fn key_contexts(keys: &str) -> &'static [&'static str] {
+    if Combination::parse(keys).is_navigation_key() {
+        &INPUT_KEY_CONTEXTS
+    } else {
+        &INPUT_KEY_CONTEXTS[..1]
+    }
+}
+
+/// The preset shortcuts are always bound inside inputs, which use `ctrl-[` and
+/// `ctrl-]` for outdent and indent on Windows/Linux.
 fn preset_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
-    for context in PRESET_KEY_CONTEXTS {
+    for context in INPUT_KEY_CONTEXTS {
         let context = gpui_kit::KeyBindingContextPredicate::parse(context)
             .ok()
             .map(std::rc::Rc::new);
@@ -214,104 +442,160 @@ impl SettingsWindow {
         let colors = cx.theme().colors;
         let settings = config::settings();
 
-        let shortcut_button =
-            |shortcut: Shortcut, binding: &str, default: &'static str| -> AnyElement {
-                let capturing = self.capturing == Some(shortcut);
-                let label = if capturing {
-                    "Press keys…".to_string()
-                } else {
-                    format_key_binding(binding)
-                };
-                Button::new(ElementId::Name(format!("shortcut-{default}").into()))
-                    .ghost()
-                    .xsmall()
-                    .when(capturing, |b| b.primary())
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.capturing = Some(shortcut);
-                        cx.notify();
-                    }))
-                    .into_any_element()
+        let shortcut_row = |shortcut: Shortcut, description: &'static str| {
+            let binding = shortcut.binding(&settings).trim();
+            let capturing = self.capturing == Some(shortcut);
+            let label = if capturing {
+                "Press keys…".to_string()
+            } else if binding.is_empty() {
+                "Record shortcut".to_string()
+            } else {
+                shortcut.format(binding)
             };
-
-        let shortcut_row = |label: &'static str, description: &'static str, button: AnyElement| {
+            let id = |part: &str| {
+                ElementId::Name(format!("shortcut-{part}-{}", shortcut.label()).into())
+            };
             h_flex()
                 .w_full()
                 .gap_4()
                 .items_center()
                 .justify_between()
                 .child(
-                    v_flex().child(div().text_sm().child(label)).child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(description),
-                    ),
+                    v_flex()
+                        .child(div().text_sm().child(shortcut.label()))
+                        .child(div().text_xs().text_color(colors.muted_foreground).child(
+                            if capturing {
+                                shortcut.hint()
+                            } else {
+                                description
+                            },
+                        )),
                 )
-                .child(button)
-                .into_any_element()
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new(id("record"))
+                                .ghost()
+                                .xsmall()
+                                .when(capturing, |b| b.primary())
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.capturing = Some(shortcut);
+                                    cx.notify();
+                                })),
+                        )
+                        .when(!binding.is_empty(), |el| {
+                            el.child(
+                                Button::new(id("remove"))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Close))
+                                    .tooltip("Remove shortcut")
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.capturing = None;
+                                        this.update_settings(cx, |s| {
+                                            shortcut.set_binding(s, String::new())
+                                        });
+                                    })),
+                            )
+                        }),
+                )
         };
 
         v_flex()
             .gap_4()
             .child(shortcut_row(
-                "Fast reply",
+                Shortcut::Reply,
                 "Open the list of recent mentions to reply to",
-                shortcut_button(Shortcut::Reply, &settings.shortcut_reply, "reply"),
             ))
             .child(shortcut_row(
-                "Open mentions",
+                Shortcut::Mentions,
                 "Show or hide the mentions archive",
-                shortcut_button(Shortcut::Mentions, &settings.shortcut_mentions, "mentions"),
             ))
             .child(shortcut_row(
-                "Open stream in browser",
+                Shortcut::OpenStream,
                 "Open the active tab's Twitch stream in the browser",
-                shortcut_button(
-                    Shortcut::OpenStream,
-                    &settings.shortcut_open_stream,
-                    "open-stream",
-                ),
             ))
             .child(shortcut_row(
-                "Reload emotes/badges",
+                Shortcut::Resync,
                 "Drop the emote caches and reload emotes and badges",
-                shortcut_button(Shortcut::Resync, &settings.shortcut_resync, "resync"),
             ))
             .child(shortcut_row(
-                "Pin window on top",
+                Shortcut::Pin,
                 "Toggle whether the window floats above all other windows",
-                shortcut_button(Shortcut::Pin, &settings.shortcut_pin, "pin"),
             ))
             .child(shortcut_row(
-                "Next preset",
+                Shortcut::NextPreset,
                 "Switch to the next settings preset",
-                shortcut_button(
-                    Shortcut::NextPreset,
-                    &settings.shortcut_next_preset,
-                    "next-preset",
-                ),
             ))
             .child(shortcut_row(
-                "Previous preset",
+                Shortcut::PreviousPreset,
                 "Switch to the previous settings preset",
-                shortcut_button(
-                    Shortcut::PreviousPreset,
-                    &settings.shortcut_previous_preset,
-                    "previous-preset",
-                ),
             ))
             .child(shortcut_row(
-                "Switch to tab",
+                Shortcut::TabPrefix,
                 "Modifier for switching to tab 1–9: press a modifier to record it",
-                shortcut_button(
-                    Shortcut::TabPrefix,
-                    &format!("{}-1", settings.shortcut_tab),
-                    "tab-prefix",
-                ),
             ))
             .child(self.render_pause_modifier(cx))
             .into_any_element()
+    }
+
+    /// Ends the capture with `binding` pressed for `shortcut`: binds it, or
+    /// asks first when that takes the keys from another shortcut.
+    fn record(
+        &mut self,
+        shortcut: Shortcut,
+        binding: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.capturing = None;
+        cx.notify();
+        let settings = config::settings();
+        let taken = shortcut_conflicts(&settings, shortcut, &binding);
+        if taken.is_empty() {
+            self.update_settings(cx, |s| assign(s, shortcut, binding));
+            return;
+        }
+        let (title, text) = conflict_question(&settings, shortcut, &binding, &taken);
+        let weak = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let weak = weak.clone();
+            let binding = binding.clone();
+            dialog
+                .width(px(320.))
+                .centered()
+                .title(title.clone())
+                .description(text.clone())
+                .footer(
+                    DialogFooter::new()
+                        .flex_col()
+                        .child(
+                            DialogAction::new().child(
+                                Button::new("use-shortcut")
+                                    .primary()
+                                    .w_full()
+                                    .label(format!("Use for {}", shortcut.label())),
+                            ),
+                        )
+                        .child(
+                            DialogClose::new()
+                                .trigger(|button| button.secondary().w_full().label("Cancel")),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    if let Some(this) = weak.upgrade() {
+                        let binding = binding.clone();
+                        this.update(cx, |this, cx| {
+                            this.update_settings(cx, |s| assign(s, shortcut, binding));
+                        });
+                    }
+                    true
+                })
+        });
     }
 
     /// A modifier press while capturing the tab-switch prefix: records the
@@ -320,6 +604,7 @@ impl SettingsWindow {
     pub(super) fn on_capture_modifiers(
         &mut self,
         event: &ModifiersChangedEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.capturing != Some(Shortcut::TabPrefix) {
@@ -345,14 +630,20 @@ impl SettingsWindow {
         }
         parts.sort_unstable();
         let binding = parts.join("-");
-        self.update_settings(cx, |s| s.shortcut_tab = binding);
-        self.capturing = None;
-        cx.notify();
+        // Shift alone is not enough: keep waiting for another modifier.
+        if Shortcut::TabPrefix.allows(&binding) {
+            self.record(Shortcut::TabPrefix, binding, window, cx);
+        }
         true
     }
 
     /// A key press while capturing a shortcut: records the combination.
-    pub(super) fn on_capture_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    pub(super) fn on_capture_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(shortcut) = self.capturing else {
             return false;
         };
@@ -393,20 +684,11 @@ impl SettingsWindow {
         }
         parts.push(&key);
         let binding = parts.join("-");
-        match shortcut {
-            Shortcut::Reply => self.update_settings(cx, |s| s.shortcut_reply = binding),
-            Shortcut::Mentions => self.update_settings(cx, |s| s.shortcut_mentions = binding),
-            Shortcut::OpenStream => self.update_settings(cx, |s| s.shortcut_open_stream = binding),
-            Shortcut::Resync => self.update_settings(cx, |s| s.shortcut_resync = binding),
-            Shortcut::Pin => self.update_settings(cx, |s| s.shortcut_pin = binding),
-            Shortcut::NextPreset => self.update_settings(cx, |s| s.shortcut_next_preset = binding),
-            Shortcut::PreviousPreset => {
-                self.update_settings(cx, |s| s.shortcut_previous_preset = binding)
-            }
-            Shortcut::TabPrefix => unreachable!(),
+        // A key used for typing would no longer reach the message box: keep
+        // waiting for another combination.
+        if shortcut.allows(&binding) {
+            self.record(shortcut, binding, window, cx);
         }
-        self.capturing = None;
-        cx.notify();
         true
     }
 }
@@ -445,6 +727,14 @@ pub(super) fn format_key_binding(binding: &str) -> String {
                     _ => {}
                 }
             }
+            match part {
+                "home" => return "Home".to_string(),
+                "end" => return "End".to_string(),
+                "pageup" => return "Page Up".to_string(),
+                "pagedown" => return "Page Down".to_string(),
+                "insert" => return "Insert".to_string(),
+                _ => {}
+            }
             if part.len() == 1 {
                 part.to_uppercase()
             } else {
@@ -458,7 +748,10 @@ pub(super) fn format_key_binding(binding: &str) -> String {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's glob brings its own `#[test]` along.
-    use super::{PRESET_KEY_CONTEXTS, Settings};
+    use super::{
+        APP_KEY_CONTEXT, INPUT_KEY_CONTEXTS, NAVIGATION_KEYS, Settings, Shortcut, assign,
+        conflict_question, key_contexts, shortcut_conflicts,
+    };
     use gpui_kit::{
         KeyBinding, KeyBindingContextPredicate, KeyContext, Keymap, Keystroke, actions,
     };
@@ -466,18 +759,129 @@ mod tests {
     actions!(preset_test, [Preset, Indent]);
 
     #[test]
+    fn finds_the_shortcuts_that_use_the_same_keys() {
+        let mut settings = Settings::default();
+        // The defaults are unique, and re-recording a shortcut's own keys is
+        // fine.
+        for shortcut in Shortcut::ALL {
+            let binding = shortcut.binding(&settings);
+            assert_eq!(shortcut_conflicts(&settings, shortcut, binding), []);
+        }
+        let conflicts = |settings: &Settings, binding: &str| {
+            shortcut_conflicts(settings, Shortcut::Pin, binding)
+        };
+        assert_eq!(conflicts(&settings, "secondary-r"), [Shortcut::Reply]);
+        assert_eq!(conflicts(&settings, "secondary-shift-r"), []);
+        // Tabs 1–9 are taken, 0 is not.
+        assert_eq!(conflicts(&settings, "secondary-9"), [Shortcut::TabPrefix]);
+        assert_eq!(conflicts(&settings, "secondary-0"), []);
+        // The order of the modifiers does not matter, and `-` is a key too.
+        settings.shortcut_reply = "shift-alt--".into();
+        assert_eq!(conflicts(&settings, "alt-shift--"), [Shortcut::Reply]);
+        // Cmd and Ctrl are the same modifier outside macOS.
+        settings.shortcut_reply = "secondary-k".into();
+        assert_eq!(
+            conflicts(&settings, "ctrl-k").is_empty(),
+            cfg!(target_os = "macos")
+        );
+        // Unset shortcuts use no keys.
+        for shortcut in Shortcut::ALL {
+            shortcut.set_binding(&mut settings, String::new());
+        }
+        for shortcut in Shortcut::ALL {
+            assert_eq!(shortcut_conflicts(&settings, shortcut, ""), []);
+        }
+    }
+
+    #[test]
+    fn a_shortcut_needs_a_modifier_or_a_function_key() {
+        for binding in [
+            "secondary-r",
+            "ctrl-]",
+            "alt-shift-r",
+            "f1",
+            "shift-f12",
+            "f24",
+        ] {
+            assert!(Shortcut::Pin.allows(binding), "{binding}");
+        }
+        for binding in NAVIGATION_KEYS {
+            assert!(Shortcut::Pin.allows(binding), "{binding}");
+            // With Shift they select text (or paste).
+            assert!(!Shortcut::Pin.allows(&format!("shift-{binding}")));
+        }
+        for binding in [
+            "up", "delete", "r", "f", "1", "shift-r", "space", "enter", "-", "f0", "f25",
+        ] {
+            assert!(!Shortcut::Pin.allows(binding), "{binding}");
+        }
+        assert!(Shortcut::TabPrefix.allows("alt"));
+        assert!(Shortcut::TabPrefix.allows("secondary-shift"));
+        assert!(!Shortcut::TabPrefix.allows("shift"));
+        // Every default can be recorded again.
+        let defaults = Settings::default();
+        assert!(Shortcut::ALL.iter().all(|s| s.allows(s.binding(&defaults))));
+    }
+
+    #[test]
+    fn taken_keys_move_to_the_new_shortcut() {
+        let mut settings = Settings::default();
+        assign(&mut settings, Shortcut::Pin, "secondary-r".into());
+        assert_eq!(settings.shortcut_pin, "secondary-r");
+        assert_eq!(settings.shortcut_reply, "");
+        assert_eq!(settings.shortcut_mentions, "secondary-m");
+
+        // A tab modifier takes all nine digits.
+        settings.shortcut_reply = "alt-1".into();
+        settings.shortcut_mentions = "alt-5".into();
+        assign(&mut settings, Shortcut::TabPrefix, "alt".into());
+        assert_eq!(settings.shortcut_tab, "alt");
+        assert_eq!(settings.shortcut_reply, "");
+        assert_eq!(settings.shortcut_mentions, "");
+        assert_eq!(settings.shortcut_pin, "secondary-r");
+
+        // And loses all of them to a single one.
+        let (_, text) =
+            conflict_question(&settings, Shortcut::Pin, "alt-3", &[Shortcut::TabPrefix]);
+        assert!(text.ends_with("Switch to tab will be unset for all tabs 1–9."));
+        assign(&mut settings, Shortcut::Pin, "alt-3".into());
+        assert_eq!(settings.shortcut_tab, "");
+    }
+
+    #[test]
+    fn navigation_keys_win_inside_the_message_box() {
+        assert_eq!(key_contexts("secondary-r"), [APP_KEY_CONTEXT]);
+        for key in NAVIGATION_KEYS {
+            // The input's own binding comes first, as it does at startup.
+            let mut keymap = Keymap::default();
+            keymap.add_bindings([KeyBinding::new(key, Indent, Some("Input"))]);
+            keymap.add_bindings(
+                key_contexts(key)
+                    .iter()
+                    .map(|context| KeyBinding::new(key, Preset, Some(context))),
+            );
+            let focused: Vec<KeyContext> = ["Root", "PurrlyApp", "Input"]
+                .map(|c| KeyContext::parse(c).unwrap())
+                .into();
+            let (matches, _) =
+                keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &focused);
+            assert!(matches[0].action().partial_eq(&Preset), "{key}");
+        }
+    }
+
+    #[test]
     fn preset_shortcuts_win_inside_the_message_box() {
         let keys = Settings::default();
         assert_eq!(keys.shortcut_next_preset, "ctrl-]");
         assert_eq!(keys.shortcut_previous_preset, "ctrl-[");
-        for context in PRESET_KEY_CONTEXTS {
+        for context in INPUT_KEY_CONTEXTS {
             assert!(KeyBindingContextPredicate::parse(context).is_ok());
         }
         // The input's own binding comes first, as it does at startup.
         let mut keymap = Keymap::default();
         keymap.add_bindings([KeyBinding::new("ctrl-]", Indent, Some("Input"))]);
         keymap.add_bindings(
-            PRESET_KEY_CONTEXTS.map(|context| KeyBinding::new("ctrl-]", Preset, Some(context))),
+            INPUT_KEY_CONTEXTS.map(|context| KeyBinding::new("ctrl-]", Preset, Some(context))),
         );
         let focused: Vec<KeyContext> = ["Root", "PurrlyApp", "Input"]
             .map(|c| KeyContext::parse(c).unwrap())

@@ -103,6 +103,6 @@ pub(crate) fn run_preset_op(cx: &mut gpui_kit::App, op: PresetOp) {
             app.update(cx, |this, cx| this.apply_preset_op(op, window, cx));
         });
         // After the deferred theme change, which the colour pickers read.
-        cx.defer(crate::settings::presets_changed);
+        cx.defer(crate::settings::reload_controls);
     });
 }

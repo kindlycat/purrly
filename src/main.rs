@@ -90,8 +90,9 @@ fn main() {
             // network in the background).
             emotes::emoji::init(cx);
             let _ = &config_before_theme;
-            // Catppuccin Frappé (base #303446), loaded from the bundled theme
-            // file, with any user colour overrides from the settings applied.
+            // The chosen theme, loaded from the bundled theme files,
+            // with any user colour overrides from the settings applied.
+            theme::set_system_appearance(cx.window_appearance());
             theme::apply(cx);
             // Scrollbars fade in/out while scrolling instead of sliding in
             // from the edge (the default hover mode's entrance).

@@ -7,6 +7,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::ElementExt as _;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::theme::ThemeColor;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
@@ -329,7 +330,7 @@ impl App {
                 }
             })
             .child(tab_name(login, mentioned, colors))
-            .when(live, |el| el.child(live_dot()))
+            .when(live, |el| el.child(live_dot(colors)))
             .when(self.titlebar.shown_hovered_tab() == Some(i), |el| {
                 el.child(
                     div()
@@ -480,7 +481,7 @@ impl App {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(login),
                         )
-                        .when(live, |el| el.child(live_dot()))
+                        .when(live, |el| el.child(live_dot(cx.theme().colors)))
                     }),
             )
             .child(self.render_toolbar(cx))
@@ -517,9 +518,15 @@ impl App {
                 .text_sm()
                 .map(|el| {
                     if selected {
-                        el.bg(colors.tab_active)
-                            .text_color(colors.tab_active_foreground)
-                            .font_weight(FontWeight::SEMIBOLD)
+                        // The theme's own colour is for the tabs at the top.
+                        let chosen = config::settings().theme.tab_active.is_some();
+                        el.bg(if chosen {
+                            colors.tab_active
+                        } else {
+                            style::selected_bg(&colors)
+                        })
+                        .text_color(colors.tab_active_foreground)
+                        .font_weight(FontWeight::SEMIBOLD)
                     } else {
                         el.text_color(colors.muted_foreground).hover(|el| {
                             el.bg(colors.secondary.opacity(0.3))
@@ -538,7 +545,7 @@ impl App {
                     if self.titlebar.shown_hovered_tab() == Some(i) {
                         el.child(close_tab_button(i, cx))
                     } else {
-                        el.when(live, |el| el.child(live_dot()))
+                        el.when(live, |el| el.child(live_dot(colors)))
                     }
                 });
             rows.push(self.tab_behaviour(row, i, drag, cx));
@@ -625,7 +632,9 @@ impl App {
         use gpui_kit::assets::IconName;
         let colors = cx.theme().colors;
         let pinned = self.window.always_on_top;
+        // The same background as the strip of tabs beside it.
         style::capsule(&colors)
+            .bg(style::card_bg(&colors))
             .child(self.render_account_menu(cx))
             .child(self.render_follows_menu(cx))
             .child(
@@ -679,7 +688,7 @@ impl App {
 }
 
 /// A tab's name. It has the mention colour while the tab has unread mentions.
-fn tab_name(login: String, mentioned: bool, colors: gpui_kit::component::theme::ThemeColor) -> Div {
+fn tab_name(login: String, mentioned: bool, colors: ThemeColor) -> Div {
     div()
         .when(mentioned, |el| {
             el.text_color(crate::ui::theme::tab_mention_color(colors))
@@ -688,10 +697,10 @@ fn tab_name(login: String, mentioned: bool, colors: gpui_kit::component::theme::
 }
 
 /// The dot next to the name of a channel that is live.
-fn live_dot() -> Div {
+fn live_dot(colors: ThemeColor) -> Div {
     div()
         .size(px(7.0))
         .flex_shrink_0()
         .rounded_full()
-        .bg(gpui::rgb(0xff3b3b))
+        .bg(colors.red)
 }

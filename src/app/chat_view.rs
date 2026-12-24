@@ -294,7 +294,7 @@ impl ChatRowStyles {
             hover_bg: colors.secondary.opacity(0.2),
             alt_bg: colors.secondary.opacity(0.35),
             alt_hover_bg: colors.secondary_hover.opacity(0.45),
-            line: crate::ui::style::line(&colors).opacity(0.6),
+            line: crate::ui::style::line(&colors).opacity(0.75),
             link: colors.link,
             // As wide as the message box below them.
             side: if settings.edge_to_edge {

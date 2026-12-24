@@ -578,7 +578,7 @@ impl Render for ImageViewer {
             .on_mouse_move(cx.listener(|this, _, window, cx| this.show_controls(window, cx)))
             .relative()
             .size_full()
-            .bg(gpui_kit::rgb(style::CRUST))
+            .bg(style::crust(&cx.theme().colors))
             .child(image_area)
             .child(controls)
     }

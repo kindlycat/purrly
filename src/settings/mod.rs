@@ -23,6 +23,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::component::theme::ThemeColor;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
@@ -65,17 +66,17 @@ impl Section {
         }
     }
 
-    /// The icon in the sidebar, and the colours at the top and bottom of the
-    /// square behind it.
-    fn icon(self) -> (IconName, u32, u32) {
+    /// The icon in the sidebar, and the colour of the square behind it.
+    fn icon(self, colors: &ThemeColor) -> (IconName, Hsla) {
         match self {
-            Section::Appearance => (IconName::Palette, 0x63b0ff, 0x2f7cf0),
-            Section::Theme => (IconName::SwatchBook, 0xcd6cf6, 0xa03bf0),
-            Section::Chat => (IconName::MessageSquare, 0x68d977, 0x2eb04f),
-            Section::Emotes => (IconName::FaceSlightlySmiling, 0xffc04d, 0xf08c1a),
-            Section::Shortcuts => (IconName::Keyboard, 0x7d7f86, 0x55575e),
-            Section::Presets => (IconName::Copy, 0x57cfc8, 0x1f9da3),
-            Section::About => (IconName::Info, 0xb1b7bd, 0x8a8f99),
+            Section::Appearance => (IconName::Palette, colors.blue),
+            Section::Theme => (IconName::SwatchBook, colors.magenta),
+            Section::Chat => (IconName::MessageSquare, colors.green),
+            Section::Emotes => (IconName::FaceSlightlySmiling, colors.yellow),
+            // Peach and Teal in the theme file.
+            Section::Shortcuts => (IconName::Keyboard, colors.yellow_light),
+            Section::Presets => (IconName::Copy, colors.green_light),
+            Section::About => (IconName::Info, colors.muted_foreground),
         }
     }
 }
@@ -175,8 +176,9 @@ pub fn open(cx: &mut App) {
     .detach();
 }
 
-/// Brings an open settings window in line with the active preset.
-pub fn presets_changed(cx: &mut App) {
+/// Brings an open settings window in line with settings that changed all at
+/// once: another preset or theme.
+pub fn reload_controls(cx: &mut App) {
     let Some((handle, view)) = SETTINGS_WINDOW.with(|w| w.borrow().clone()) else {
         return;
     };
@@ -194,20 +196,21 @@ pub fn presets_changed(cx: &mut App) {
 impl Controls {
     fn new(window: &mut Window, cx: &mut Context<SettingsWindow>) -> Self {
         let settings = config::settings();
-        let mention = config::parse_hex_color(&settings.mention_color).unwrap_or_default();
-        let own = config::parse_hex_color(&settings.own_color).unwrap_or_default();
+        let colors = crate::ui::theme::configured_colors(cx);
+        let mention = crate::ui::theme::mention_color(&settings, &colors);
+        let own = crate::ui::theme::own_color(&settings, &colors);
         let mention_picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(mention));
         let own_picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(own));
         cx.subscribe(&mention_picker, |this, _, event: &ColorPickerEvent, cx| {
             if let ColorPickerEvent::Change(Some(color)) = event {
-                this.update_settings(cx, |s| s.mention_color = hex_string(*color));
+                this.update_settings(cx, |s| s.mention_color = config::hex_color(*color));
             }
             cx.notify();
         })
         .detach();
         cx.subscribe(&own_picker, |this, _, event: &ColorPickerEvent, cx| {
             if let ColorPickerEvent::Change(Some(color)) = event {
-                this.update_settings(cx, |s| s.own_color = hex_string(*color));
+                this.update_settings(cx, |s| s.own_color = config::hex_color(*color));
             }
             cx.notify();
         })
@@ -287,7 +290,6 @@ impl Controls {
         // Theme colour pickers: each starts at the override when set, else
         // the theme's current colour.
         let mut overrides = config::settings().theme.clone();
-        let current_colors = cx.theme().colors;
         let theme_pickers = overrides
             .slots_mut()
             .into_iter()
@@ -295,12 +297,14 @@ impl Controls {
                 let color = value
                     .as_deref()
                     .and_then(config::parse_hex_color)
-                    .unwrap_or_else(|| theme_slot_color(current_colors, slot));
+                    .unwrap_or_else(|| theme_slot_color(colors, slot));
                 let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(color));
                 let slot: &'static str = slot;
                 cx.subscribe(&picker, move |this, _, event: &ColorPickerEvent, cx| {
                     if let ColorPickerEvent::Change(Some(color)) = event {
-                        this.update_settings(cx, |s| s.theme.set(slot, Some(hex_string(*color))));
+                        this.update_settings(cx, |s| {
+                            s.theme.set(slot, Some(config::hex_color(*color)))
+                        });
                     }
                     cx.notify();
                 })
@@ -403,7 +407,6 @@ impl SettingsWindow {
                 s.shortcut_tab.clone(),
             ]
         };
-        let theme = |s: &Settings| serde_json::to_string(&s.theme).unwrap_or_default();
         let before = config::settings();
         config::update_settings(f);
         let after = config::settings();
@@ -413,9 +416,15 @@ impl SettingsWindow {
             let cx_app: &mut App = cx;
             cx_app.defer(bind_shortcuts);
         }
-        if theme(&before) != theme(&after) || before.font_family != after.font_family {
+        let new_flavor = before.flavor != after.flavor;
+        if new_flavor || before.theme != after.theme || before.font_family != after.font_family {
             let cx_app: &mut App = cx;
             cx_app.defer(crate::ui::theme::apply);
+        }
+        if new_flavor {
+            // The colour pickers show the new theme's colours.
+            let cx_app: &mut App = cx;
+            cx_app.defer(reload_controls);
         }
         crate::net::proxy::apply(&after);
         // Re-render this window (controls are controlled: they show the
@@ -466,7 +475,13 @@ impl SettingsWindow {
         let item = |section: Section| {
             let active = !searching && self.section == section;
             let label = section.label();
-            let (icon, top, bottom) = section.icon();
+            let (icon, square) = section.icon(&colors);
+            // A light theme's crust is too close to its yellow and orange.
+            let icon_color = if colors.background.l > 0.5 {
+                gpui::white()
+            } else {
+                crate::ui::style::crust(&colors)
+            };
             h_flex()
                 .id(ElementId::Name(format!("settings-nav-{label}").into()))
                 .w_full()
@@ -477,7 +492,7 @@ impl SettingsWindow {
                 .rounded(px(8.0))
                 .text_sm()
                 .when(active, |el| {
-                    el.bg(colors.secondary.opacity(0.6))
+                    el.bg(crate::ui::style::selected_bg(&colors))
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!active, |el| {
@@ -490,12 +505,8 @@ impl SettingsWindow {
                         .items_center()
                         .justify_center()
                         .rounded(px(5.0))
-                        .bg(gpui::linear_gradient(
-                            180.0,
-                            gpui::linear_color_stop(gpui::rgb(top), 0.0),
-                            gpui::linear_color_stop(gpui::rgb(bottom), 1.0),
-                        ))
-                        .text_color(gpui::white())
+                        .bg(square)
+                        .text_color(icon_color)
                         .child(Icon::new(icon).size(px(13.0))),
                 )
                 .child(label)
@@ -511,7 +522,7 @@ impl SettingsWindow {
             .flex_shrink_0()
             .h_full()
             .border_r_1()
-            .border_color(colors.border.opacity(0.8))
+            .border_color(crate::ui::style::line(&colors))
             .bg(colors.background)
             .child(
                 crate::platform::window::window_drag_area()
@@ -572,13 +583,6 @@ fn reset_button<T: Clone + PartialEq + 'static>(
             this.rebuild_controls(window, cx);
         })),
     )
-}
-
-/// A colour as `#rrggbb`.
-fn hex_string(color: Hsla) -> String {
-    let rgb = color.to_rgb();
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", byte(rgb.r), byte(rgb.g), byte(rgb.b))
 }
 
 impl Render for SettingsWindow {

@@ -128,7 +128,10 @@ fn render_pasta_popup(
             .px_3()
             .py_3()
             .text_sm()
-            .text_color(colors.danger)
+            .text_color(super::contrast::readable_on(
+                colors.danger,
+                style::raised_bg(colors),
+            ))
             .child(err.clone())
             .into_any_element()
     } else if pasta.items.is_empty() {

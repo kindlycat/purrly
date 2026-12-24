@@ -4,11 +4,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use gpui_kit::http_client::HttpClient;
 use serde::Deserialize;
 
 use crate::emotes::{self, Emote};
+use crate::net::retry::NotThere;
 
 const API_GLOBAL: &str = "https://api.frankerfacez.com/v1/set/global";
 const API_ROOM: &str = "https://api.frankerfacez.com/v1/room/id/";
@@ -90,7 +91,7 @@ pub async fn channel_emotes(
     emotes::load_set(&file, move || async move {
         let room: FfzRoom = emotes::get_json(&http, &url).await?;
         if room.sets.is_empty() {
-            return Err(anyhow!("no FFZ emote set for {twitch_user_id}"));
+            return Err(NotThere(format!("no FFZ emote set for {twitch_user_id}")).into());
         }
         let mut out = Vec::new();
         for set in room.sets.values() {

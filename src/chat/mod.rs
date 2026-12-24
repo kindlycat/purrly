@@ -178,6 +178,8 @@ pub struct ChatTab {
     load_task: Option<Task<()>>,
     /// Task forwarding live 7TV emote-set updates into the tab.
     seventv_task: Option<gpui_kit::Task<()>>,
+    /// The sets it follows.
+    seven_sets: Vec<(String, String)>,
     /// Task applying background emote/badge cache refreshes to the tab.
     refresh_task: Option<gpui_kit::Task<()>>,
     /// The recent-messages fetch of the current connection; replacing or
@@ -260,6 +262,7 @@ impl ChatTab {
             events_task: None,
             load_task: None,
             seventv_task: None,
+            seven_sets: Vec::new(),
             refresh_task: None,
             recent_task: None,
             recent_catch_up: false,
@@ -511,8 +514,13 @@ impl ChatTab {
                 }
             }
         }
-        // The sets being read may be from before the update.
-        if self.sets_task.is_some() {
+        // An emote that is gone may have hidden another one with its name. And
+        // the sets being read may be from before the update.
+        let hidden = update
+            .changes
+            .iter()
+            .any(|change| !matches!(change, SetChange::Added(_)));
+        if hidden || self.sets_task.is_some() {
             self.reload_sets(cx);
         }
         self.rerender_lines(cx);
@@ -1170,6 +1178,7 @@ impl ChatTab {
         self.load_task = None;
         self.sets_task = None;
         self.seventv_task = None;
+        self.seven_sets.clear();
         self.irc = None;
         self.events_task = None;
     }

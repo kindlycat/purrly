@@ -23,6 +23,26 @@ impl std::fmt::Display for StatusError {
 
 impl std::error::Error for StatusError {}
 
+/// The answer is that there is no such thing, e.g. no emotes for a channel.
+#[derive(Debug)]
+pub struct NotThere(pub String);
+
+impl std::fmt::Display for NotThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotThere {}
+
+/// `result`, with nothing in place of an error that would only repeat.
+pub fn or_nothing<T: Default>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    match result {
+        Err(e) if !e.may_pass() => Ok(T::default()),
+        result => result,
+    }
+}
+
 pub trait Retryable {
     /// Whether the same request may succeed later.
     fn may_pass(&self) -> bool;
@@ -32,6 +52,9 @@ impl Retryable for anyhow::Error {
     /// Everything but a request the server refused: a network error, a server
     /// error or a rate limit.
     fn may_pass(&self) -> bool {
+        if self.is::<NotThere>() {
+            return false;
+        }
         self.downcast_ref::<StatusError>().is_none_or(|e| {
             !e.status.is_client_error()
                 || matches!(
@@ -127,6 +150,15 @@ mod tests {
         );
         assert_eq!(run(vec![offline(), status(401)], true), (None, 2));
         assert_eq!(run(vec![offline()], false), (None, 1));
+        let not_there = anyhow::Error::from(NotThere("no emotes".into()));
+        assert_eq!(run(vec![not_there], true), (None, 1));
+    }
+
+    #[test]
+    fn only_a_lasting_error_counts_as_nothing() {
+        assert_eq!(or_nothing(Ok(3)).unwrap(), 3);
+        assert_eq!(or_nothing::<u8>(Err(status(401))).unwrap(), 0);
+        assert!(or_nothing::<u8>(Err(status(503))).is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use super::emote_sets::{
 };
 use super::line::or_now;
 use super::{ChatTab, ChatTabEvent, ConnectionState};
-use crate::net::retry::retry;
+use crate::net::retry::{Retryable as _, or_nothing, retry};
 use crate::twitch::Helix;
 use crate::twitch::irc::{IrcClient, IrcEvent};
 use crate::twitch::oauth::Tokens;
@@ -140,22 +140,39 @@ impl ChatTab {
         }));
     }
 
-    /// Looks up the channel's id, then loads its emotes and badges.
+    /// Looks up the channel's id, then loads its emotes and badges, again as
+    /// long as some are missing for a reason that may pass.
     fn load_channel(&mut self, helix: Helix, http: Arc<dyn HttpClient>, cx: &mut Context<Self>) {
         let channel = self.login.clone();
         self.load_task = Some(cx.spawn(async move |weak, cx| {
             let user = retry(|| helix.user_by_login(&channel), || true).await;
             let Some(user) = user.flatten() else { return };
-            // In the background: the sets are read from large files.
-            let data = cx
-                .background_executor()
-                .spawn(async move { ChannelData::fetch(&helix, &http, user.id).await })
-                .await;
-            cx.update(|cx| {
-                if let Some(tab) = weak.upgrade() {
-                    tab.update(cx, |tab, cx| tab.install_channel(data, cx));
+            let missing = std::cell::Cell::new(usize::MAX);
+            let load = || {
+                let (helix, http, id) = (helix.clone(), http.clone(), user.id.clone());
+                // In the background: the sets are read from large files.
+                let fetch = cx
+                    .background_executor()
+                    .spawn(async move { ChannelData::fetch(&helix, &http, id).await });
+                let (weak, missing, cx) = (weak.clone(), &missing, cx.clone());
+                async move {
+                    let data = fetch.await;
+                    let still_missing = data.missing;
+                    // Shown at once, and then whenever there is more.
+                    if still_missing < missing.replace(still_missing) {
+                        cx.update(|cx| {
+                            if let Some(tab) = weak.upgrade() {
+                                tab.update(cx, |tab, cx| tab.install_channel(data, cx));
+                            }
+                        });
+                    }
+                    match still_missing {
+                        0 => Ok(()),
+                        n => Err(anyhow::anyhow!("{n} emote or badge sets are missing")),
+                    }
                 }
-            });
+            };
+            retry(load, || weak.upgrade().is_some()).await;
         }));
     }
 
@@ -166,8 +183,11 @@ impl ChatTab {
             broadcaster_id,
             twitch_emotes,
             seven_sets,
+            missing: _,
         } = data;
-        self.twitch_emotes = twitch_emotes;
+        if let Some(emotes) = twitch_emotes {
+            self.twitch_emotes = emotes;
+        }
         self.broadcaster_id = Some(broadcaster_id.clone());
         let changed =
             crate::config::channel_id(&self.login).as_deref() != Some(broadcaster_id.as_str());
@@ -186,9 +206,18 @@ impl ChatTab {
         self.watch_seventv(seven_sets, cx);
     }
 
-    /// Applies live updates of the 7TV `seven_sets`, unless already following.
-    fn watch_seventv(&mut self, seven_sets: Vec<(String, String)>, cx: &mut Context<Self>) {
-        if !seven_sets.is_empty() && self.seventv_task.is_none() {
+    /// Applies live updates of the 7TV `found` sets, unless already following
+    /// them. A set followed so far is only given up for another one.
+    fn watch_seventv(&mut self, found: Vec<(String, String)>, cx: &mut Context<Self>) {
+        let mut seven_sets = found;
+        for set in &self.seven_sets {
+            if !seven_sets.iter().any(|(_, file)| *file == set.1) {
+                seven_sets.push(set.clone());
+            }
+        }
+        seven_sets.sort();
+        if self.seven_sets != seven_sets {
+            self.seven_sets = seven_sets.clone();
             let watch = crate::emotes::seventv::watch_sets(&cx.http_client(), seven_sets);
             self.seventv_task = Some(cx.spawn(async move |weak, cx| {
                 while let Ok(update) = watch.updates.recv().await {
@@ -323,10 +352,19 @@ fn shown_in_channel(file: &str, broadcaster_id: Option<&str>) -> bool {
 /// and badges, which are saved on disk (see [`ChatTab::reload_sets`]).
 struct ChannelData {
     broadcaster_id: String,
-    twitch_emotes: TwitchEmoteSets,
+    /// `None` when they could not be loaded.
+    twitch_emotes: Option<TwitchEmoteSets>,
     /// 7TV emote set ids to subscribe to for live updates, each with its
     /// emote-set cache file (for persisting live updates).
     seven_sets: Vec<(String, String)>,
+    /// How many of all these sets, those on disk included, failed to load for a
+    /// reason that may pass.
+    missing: usize,
+}
+
+/// Whether loading failed, and trying again may help.
+fn may_come<T>(result: &anyhow::Result<T>) -> bool {
+    result.as_ref().is_err_and(|e| e.may_pass())
 }
 
 impl ChannelData {
@@ -336,9 +374,18 @@ impl ChannelData {
         let channel_emotes = helix.channel_emotes(&broadcaster_id);
         let (global_helix, channel_helix) = (helix.clone(), helix.clone());
         let id = broadcaster_id.clone();
-        // All at the same time. Sets that are fresh on disk return at once;
-        // one that fails to load is missing until the next start.
-        let (channel_emotes, ..) = futures::join!(
+        // All at the same time. Sets that are fresh on disk return at once.
+        let (
+            channel_emotes,
+            global_badges,
+            channel_badges,
+            ffz_channel,
+            bttv_channel,
+            seventv_channel,
+            ffz_global,
+            bttv_global,
+            seventv_global,
+        ) = futures::join!(
             channel_emotes,
             crate::emotes::load_badges("global", move || async move {
                 global_helix.global_badges().await
@@ -353,15 +400,31 @@ impl ChannelData {
             crate::emotes::bttv::global_emotes(http),
             crate::emotes::seventv::global_emotes(http),
         );
-        let twitch_emotes = TwitchEmoteSets {
-            channel: share(channel_emotes.unwrap_or_default()),
-        };
 
         // The global 7TV set and this channel's set.
         let (global_id, channel_id) = futures::join!(
             crate::emotes::seventv::global_set_id(http),
             crate::emotes::seventv::channel_set_id(http, &broadcaster_id),
         );
+        let missing = [
+            may_come(&channel_emotes),
+            may_come(&global_badges),
+            may_come(&channel_badges),
+            may_come(&ffz_channel),
+            may_come(&bttv_channel),
+            may_come(&seventv_channel),
+            may_come(&ffz_global),
+            may_come(&bttv_global),
+            may_come(&seventv_global),
+            may_come(&global_id),
+            may_come(&channel_id),
+        ];
+        let missing = missing.into_iter().filter(|missing| *missing).count();
+        let twitch_emotes = or_nothing(channel_emotes)
+            .ok()
+            .map(|emotes| TwitchEmoteSets {
+                channel: share(emotes),
+            });
         let mut seven_sets: Vec<(String, String)> = Vec::new();
         if let Ok(id) = global_id {
             seven_sets.push((id, "7tv_global.json".to_string()));
@@ -374,6 +437,7 @@ impl ChannelData {
             broadcaster_id,
             twitch_emotes,
             seven_sets,
+            missing,
         }
     }
 }

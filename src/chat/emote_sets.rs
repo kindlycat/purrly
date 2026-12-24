@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::net::retry::or_nothing;
 use crate::twitch::{Emote, EmoteRegistry, Helix};
 
 /// The Twitch emotes available to the signed-in account, loaded once per
@@ -175,11 +176,13 @@ impl AccountEmotes {
     /// includes the legacy smiley emotes `/chat/emotes/user` omits) and
     /// `/chat/emotes/user` (every emote the account can use across all
     /// channels), then resolves the emote owners' ids to channel logins for
-    /// tooltips and grouping.
+    /// tooltips and grouping. Fails when trying again may help; what the
+    /// account has no access to is left empty.
     pub async fn load(helix: &Helix, user_id: &str) -> anyhow::Result<Self> {
         let (global, mine) =
             futures::join!(helix.global_emotes(), helix.user_emotes(user_id, None),);
-        let mine = share(mine.unwrap_or_default());
+        let global = or_nothing(global)?;
+        let mine = share(or_nothing(mine)?);
         let owner_ids: Vec<String> = {
             let mut ids: Vec<String> = mine
                 .iter()
@@ -191,12 +194,10 @@ impl AccountEmotes {
             ids.dedup();
             ids
         };
-        let mine_logins = match helix.users_by_ids(&owner_ids).await {
-            Ok(users) => users.into_iter().map(|(id, u)| (id, u.login)).collect(),
-            Err(_) => std::collections::HashMap::new(),
-        };
+        let owners = or_nothing(helix.users_by_ids(&owner_ids).await)?;
+        let mine_logins = owners.into_iter().map(|(id, u)| (id, u.login)).collect();
         Ok(Self {
-            global: share(global.unwrap_or_default()),
+            global: share(global),
             mine,
             mine_logins,
         })

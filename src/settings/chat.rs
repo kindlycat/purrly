@@ -257,6 +257,16 @@ impl SettingsWindow {
                     cx,
                 )
                 .keywords("links videos thumbnails"),
+            )
+            .row(
+                switch_row(
+                    "preview-on-click",
+                    "Click to show previews",
+                    |s| &mut s.preview_on_click,
+                    cx,
+                )
+                .keywords("links images clips privacy load")
+                .description("Load a preview only after a click on it"),
             );
         let sending = Card::titled("Sending").row(
             switch_row(

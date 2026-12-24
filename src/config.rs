@@ -74,6 +74,9 @@ pub struct Settings {
     /// Show clip cards below messages.
     #[serde(default = "default_true")]
     pub preview_clips: bool,
+    /// Load a preview only once it is asked for with a click.
+    #[serde(default)]
+    pub preview_on_click: bool,
     /// Chat lines kept per tab.
     #[serde(default = "default_scrollback")]
     pub scrollback_lines: usize,
@@ -409,6 +412,7 @@ impl Default for Settings {
             preview_images: true,
             preview_max_mb: default_preview_max_mb(),
             preview_clips: true,
+            preview_on_click: false,
             scrollback_lines: default_scrollback(),
             shortcut_reply: default_reply_shortcut(),
             shortcut_mentions: default_mentions_shortcut(),

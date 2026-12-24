@@ -4,7 +4,7 @@
 //! background) are shown as an image below the message; Twitch clip links
 //! get a card with the thumbnail, streamer, game, clipper and view count.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,7 +14,8 @@ use gpui_kit::http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request, http,
 };
 
-use crate::images::cache::FetchError;
+use crate::bounded::BoundedMap;
+use crate::images::cache::{FetchError, image_dimensions};
 
 /// Counts the finished lookups that can change what a message previews.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -26,8 +27,12 @@ pub struct LayoutState {
     generation: u64,
     images: bool,
     clips: bool,
+    on_click: bool,
     max_bytes: usize,
 }
+
+/// How many links the outcome of a lookup is remembered for.
+const MAX_REMEMBERED: usize = 2000;
 
 pub fn layout_state() -> LayoutState {
     let settings = crate::config::settings();
@@ -35,6 +40,7 @@ pub fn layout_state() -> LayoutState {
         generation: GENERATION.load(Ordering::Relaxed),
         images: settings.preview_images,
         clips: settings.preview_clips,
+        on_click: settings.preview_on_click,
         max_bytes: settings.preview_max_bytes(),
     }
 }
@@ -43,6 +49,37 @@ pub fn layout_state() -> LayoutState {
 fn finished(cx: &mut gpui_kit::App) {
     GENERATION.fetch_add(1, Ordering::Relaxed);
     cx.refresh_windows();
+}
+
+/// The links whose previews were asked for with a click.
+fn clicked() -> &'static Mutex<BoundedMap<String, ()>> {
+    static CLICKED: OnceLock<Mutex<BoundedMap<String, ()>>> = OnceLock::new();
+    CLICKED.get_or_init(|| Mutex::new(BoundedMap::new(MAX_REMEMBERED)))
+}
+
+/// Whether the preview of `url` still waits for a click.
+pub fn waits_for_click(url: &str) -> bool {
+    crate::config::settings().preview_on_click
+        && clicked().lock().is_ok_and(|urls| !urls.contains_key(url))
+}
+
+/// Shows the previews of `urls`, which waited for a click.
+pub fn show(urls: &[String], cx: &mut gpui_kit::App) {
+    if let Ok(mut clicked) = clicked().lock() {
+        for url in urls {
+            clicked.insert(url.clone(), ());
+        }
+    }
+    finished(cx);
+}
+
+/// What is known about something to preview.
+pub enum Found<T> {
+    Ready(T),
+    /// It is being looked up; a redraw follows.
+    Loading,
+    /// There is none, or not now.
+    Nothing,
 }
 
 /// Maximum size of a preview, in logical pixels (aspect ratio is kept).
@@ -113,11 +150,11 @@ pub fn set_helix_auth(client_id: &str, token: Option<&str>) {
 /// `slug -> (clip, when it was looked up)`; `None` when the lookup failed.
 /// A clip that was just created can take a while to be indexed, so a failed
 /// lookup is retried after [`CLIP_RETRY`].
-type ClipCache = Mutex<HashMap<String, (Option<ClipInfo>, std::time::Instant)>>;
+type ClipCache = Mutex<BoundedMap<String, (Option<ClipInfo>, std::time::Instant)>>;
 
 fn clips() -> &'static ClipCache {
     static CLIPS: OnceLock<ClipCache> = OnceLock::new();
-    CLIPS.get_or_init(|| Mutex::new(HashMap::new()))
+    CLIPS.get_or_init(|| Mutex::new(BoundedMap::new(MAX_REMEMBERED)))
 }
 
 const CLIP_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
@@ -187,21 +224,22 @@ pub fn format_date(rfc3339: &str) -> String {
 }
 
 /// The clip card data for a link, fetched in the background on first use
-/// (a redraw is triggered when it arrives). `None` for non-clip links and
-/// while the lookup is pending or failed.
-pub fn resolve_clip(url: &str, cx: &mut gpui_kit::App) -> Option<ClipInfo> {
-    let slug = clip_slug(url)?;
+/// (a redraw is triggered when it arrives).
+pub fn resolve_clip(url: &str, cx: &mut gpui_kit::App) -> Found<ClipInfo> {
+    let Some(slug) = clip_slug(url) else {
+        return Found::Nothing;
+    };
     if let Ok(clips) = clips().lock()
         && let Some((known, at)) = clips.get(&slug)
         && (known.is_some() || at.elapsed() < CLIP_RETRY)
     {
-        return known.clone();
+        return known.clone().map_or(Found::Nothing, Found::Ready);
     }
     let key = format!("clip:{slug}");
     if claim(&key) {
         let Some((client_id, token)) = helix_auth().lock().ok().and_then(|a| a.clone()) else {
             release(&key);
-            return None;
+            return Found::Nothing;
         };
         let http = cx.http_client();
         cx.spawn(async move |cx| {
@@ -219,7 +257,7 @@ pub fn resolve_clip(url: &str, cx: &mut gpui_kit::App) -> Option<ClipInfo> {
         })
         .detach();
     }
-    None
+    Found::Loading
 }
 
 async fn fetch_clip(helix: &crate::twitch::Helix, slug: &str) -> anyhow::Result<Option<ClipInfo>> {
@@ -262,8 +300,8 @@ impl<T: Clone> Lookup<T> {
     fn new(result: Result<T, FetchError>, permanent: T) -> Self {
         match result {
             Ok(value) => Self::Known(value),
-            Err(FetchError::Permanent | FetchError::TooLarge(_)) => Self::Known(permanent),
             Err(FetchError::Transient) => Self::RetryAfter(Instant::now() + RETRY),
+            Err(_) => Self::Known(permanent),
         }
     }
 
@@ -295,7 +333,7 @@ enum Download {
 }
 
 /// [`file_key`] -> outcome of the download.
-type FileCache = Mutex<HashMap<String, Lookup<Download>>>;
+type FileCache = Mutex<BoundedMap<String, Lookup<Download>>>;
 
 /// The size limit is part of the key, so changing it asks again.
 fn file_key(max_bytes: usize, url: &str) -> String {
@@ -304,7 +342,7 @@ fn file_key(max_bytes: usize, url: &str) -> String {
 
 fn files() -> &'static FileCache {
     static FILES: OnceLock<FileCache> = OnceLock::new();
-    FILES.get_or_init(|| Mutex::new(HashMap::new()))
+    FILES.get_or_init(|| Mutex::new(BoundedMap::new(MAX_REMEMBERED)))
 }
 
 /// Forgets the previews whose files were deleted, so they download again.
@@ -316,13 +354,31 @@ pub fn forget(removed: &[PathBuf]) {
     }
 }
 
+/// Forgets the lookups that found nothing, so that they are made again.
+pub fn forget_failed() {
+    if let Ok(mut files) = files().lock() {
+        files.retain(|_, lookup| {
+            !matches!(
+                lookup,
+                Lookup::Known(Download::Failed) | Lookup::RetryAfter(_)
+            )
+        });
+    }
+    if let Ok(mut probed) = probed().lock() {
+        probed.retain(|_, lookup| matches!(lookup, Lookup::Known(Some(_))));
+    }
+    if let Ok(mut clips) = clips().lock() {
+        clips.retain(|_, (clip, _)| clip.is_some());
+    }
+}
+
 /// `url -> Some(image_url)` when a link that does not look like an image by
 /// its URL turned out to serve an image; `None` when it did not.
-type ProbeCache = Mutex<HashMap<String, Lookup<Option<String>>>>;
+type ProbeCache = Mutex<BoundedMap<String, Lookup<Option<String>>>>;
 
 fn probed() -> &'static ProbeCache {
     static PROBED: OnceLock<ProbeCache> = OnceLock::new();
-    PROBED.get_or_init(|| Mutex::new(HashMap::new()))
+    PROBED.get_or_init(|| Mutex::new(BoundedMap::new(MAX_REMEMBERED)))
 }
 
 fn in_flight() -> &'static Mutex<HashSet<String>> {
@@ -346,16 +402,15 @@ fn release(key: &str) {
 
 /// The image URL to preview for `url`: direct image links, Imgur and 7TV
 /// pages immediately; any other link once its response has been checked to
-/// be an image (`Content-Type: image/*`), probed in the background. Returns
-/// `None` until the probe finishes, or when the link is not an image.
-pub fn resolve_preview_url(url: &str, cx: &mut gpui_kit::App) -> Option<String> {
+/// be an image (`Content-Type: image/*`), probed in the background.
+pub fn resolve_preview_url(url: &str, cx: &mut gpui_kit::App) -> Found<String> {
     if let Some(image_url) = preview_image_url(url) {
-        return Some(image_url);
+        return Found::Ready(image_url);
     }
     if let Ok(probed) = probed().lock()
         && let Some(known) = probed.get(url).and_then(|l| l.current(Instant::now()))
     {
-        return known.flatten();
+        return known.flatten().map_or(Found::Nothing, Found::Ready);
     }
     // Not known to be an image by its URL: check its content type once.
     let key = format!("probe:{url}");
@@ -377,7 +432,7 @@ pub fn resolve_preview_url(url: &str, cx: &mut gpui_kit::App) -> Option<String> 
         })
         .detach();
     }
-    None
+    Found::Loading
 }
 
 /// Whether `url` answers with an `image/*` content type (following
@@ -388,9 +443,13 @@ async fn probe_image(http: &Arc<dyn HttpClient>, url: &str) -> Result<bool, Fetc
         .uri(url)
         .follow_redirects(RedirectPolicy::FollowAll)
         .extension(crate::net::http::HeadersOnly)
+        .extension(crate::net::http::PublicOnly)
         .body(AsyncBody::empty())
         .map_err(|_| FetchError::Permanent)?;
-    let resp = http.send(req).await.map_err(|_| FetchError::Transient)?;
+    let resp = http
+        .send(req)
+        .await
+        .map_err(crate::images::cache::no_response)?;
     if !resp.status().is_success() {
         return Err(crate::images::cache::status_error(resp.status()));
     }
@@ -489,8 +548,7 @@ async fn load_file(
         if bytes.len() > max_bytes {
             return Err(FetchError::TooLarge(Some(bytes.len() as u64)));
         }
-        let (width, height) =
-            crate::images::cache::image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
+        let (width, height) = image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
         Ok(ImageFile {
             path: path.clone(),
             width,
@@ -499,14 +557,13 @@ async fn load_file(
     };
     let cached = read(&path);
     if !crate::images::cache::preview_is_stale(&path)
-        && matches!(cached, Ok(_) | Err(FetchError::TooLarge(_)))
+        && !matches!(cached, Err(FetchError::Transient | FetchError::Permanent))
     {
         return cached;
     }
     let downloaded = async {
         let bytes = crate::images::cache::download_image(http, url, max_bytes).await?;
-        let (width, height) =
-            crate::images::cache::image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
+        let (width, height) = image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
         let path =
             crate::images::cache::store_preview(url, &bytes).map_err(|_| FetchError::Transient)?;
         Ok(ImageFile {

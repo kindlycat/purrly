@@ -1,6 +1,7 @@
 //! A `reqwest`-backed HTTP client implementing GPUI's `HttpClient` trait, so
 //! both our API calls and GPUI's `img()` element can load remote content.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -18,6 +19,130 @@ pub struct MaxBodyBytes(pub usize);
 /// Request extension: return the status and headers without reading the body.
 #[derive(Clone, Copy)]
 pub struct HeadersOnly;
+
+/// Request extension for addresses that come from chat: anything but a public
+/// server fails with [`NotPublic`], so that a message cannot make the app send
+/// requests to devices in the user's network.
+#[derive(Clone, Copy)]
+pub struct PublicOnly;
+
+/// The error of a [`PublicOnly`] request to another address.
+#[derive(Debug)]
+pub struct NotPublic;
+
+impl std::fmt::Display for NotPublic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not a public address")
+    }
+}
+
+impl std::error::Error for NotPublic {}
+
+/// Whether `ip` is outside of private networks and this computer.
+fn is_public_ip(ip: IpAddr) -> bool {
+    fn v4(ip: Ipv4Addr) -> bool {
+        let [a, b, ..] = ip.octets();
+        // 198.18.0.0/15 is not listed: VPN clients answer every DNS lookup with
+        // an address from it, for public servers too.
+        !(ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+            || a == 0
+            // Shared by providers, and used by VPNs between a user's devices.
+            || (a == 100 && (64..128).contains(&b)))
+    }
+    fn v6(ip: Ipv6Addr) -> bool {
+        let segments = ip.segments();
+        // An IPv4 address in an IPv6 one: mapped, compatible or NAT64.
+        let embedded = segments[..5] == [0; 5] && matches!(segments[5], 0 | 0xffff)
+            || segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+        if embedded {
+            let [.., a, b, c, d] = ip.octets();
+            // Includes `::` and `::1`.
+            return v4(Ipv4Addr::new(a, b, c, d));
+        }
+        !(ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_multicast())
+    }
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => v6(ip),
+    }
+}
+
+/// The hosts of the proxies set in the environment, which reqwest uses. They
+/// may well be in the user's network.
+fn proxy_hosts() -> &'static [String] {
+    static HOSTS: OnceLock<Vec<String>> = OnceLock::new();
+    HOSTS.get_or_init(|| {
+        ["http_proxy", "https_proxy", "all_proxy"]
+            .into_iter()
+            .flat_map(|name| [name.to_string(), name.to_uppercase()])
+            .filter_map(|name| proxy_host(&std::env::var(name).ok()?))
+            .collect()
+    })
+}
+
+/// The host in the address of a proxy, which may lack the scheme.
+fn proxy_host(address: &str) -> Option<String> {
+    let address = match address.contains("://") {
+        true => address.to_string(),
+        false => format!("http://{address}"),
+    };
+    let host = Url::parse(&address).ok()?.host_str()?.to_lowercase();
+    Some(host)
+}
+
+/// Whether the host written in `url` may be public: a name is only known to be
+/// after [`PublicResolver`] looked it up.
+fn may_be_public(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // An IPv6 address is in brackets.
+    match host.trim_matches(['[', ']']).parse() {
+        Ok(ip) => is_public_ip(ip),
+        Err(_) => {
+            let host = host.trim_end_matches('.');
+            host != "localhost"
+                && !host.ends_with(".localhost")
+                && !proxy_hosts().iter().any(|proxy| proxy == host)
+        }
+    }
+}
+
+/// Looks names up, leaving out addresses that are not public.
+struct PublicResolver;
+
+impl reqwest::dns::Resolve for PublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            // On the way to another server: requests to the proxy itself are
+            // refused by `may_be_public`.
+            let is_proxy = proxy_hosts().iter().any(|proxy| proxy == name.as_str());
+            let public: Vec<SocketAddr> =
+                found.filter(|a| is_proxy || is_public_ip(a.ip())).collect();
+            if public.is_empty() {
+                return Err(NotPublic.into());
+            }
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// The error of a request that got no response.
+fn request_error(error: reqwest::Error) -> anyhow::Error {
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        if cause.is::<NotPublic>() {
+            return NotPublic.into();
+        }
+        source = cause.source();
+    }
+    anyhow!("request failed: {error}")
+}
 
 /// The error of a response over its [`MaxBodyBytes`] limit.
 #[derive(Debug)]
@@ -80,12 +205,51 @@ fn client_no_redirect() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| build_client(reqwest::redirect::Policy::none()))
 }
 
-fn build_client(redirect: reqwest::redirect::Policy) -> reqwest::Client {
+/// The client for [`PublicOnly`] requests; follows redirects.
+fn client_public_only() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let redirect = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else if !may_be_public(attempt.url()) {
+                attempt.error(NotPublic)
+            } else {
+                attempt.follow()
+            }
+        });
+        client_builder(redirect)
+            .dns_resolver(Arc::new(PublicResolver))
+            .build()
+            .expect("build reqwest client")
+    })
+}
+
+fn client_builder(redirect: reqwest::redirect::Policy) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("purrly/", env!("CARGO_PKG_VERSION")))
         .redirect(redirect)
+}
+
+fn build_client(redirect: reqwest::redirect::Policy) -> reqwest::Client {
+    client_builder(redirect)
         .build()
         .expect("build reqwest client")
+}
+
+/// Runs `future` on the [`runtime`], and stops it when the returned future is
+/// dropped.
+pub async fn run<T: Send + 'static>(
+    future: impl Future<Output = T> + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(runtime().spawn(future));
+    (&mut task.0).await
 }
 
 #[derive(Default)]
@@ -113,8 +277,13 @@ impl HttpClient for ReqwestClient {
             // body eagerly: bodies here are small (or empty for GETs).
             let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
                 .with_context(|| format!("invalid method {}", req.method()))?;
-            let url = crate::net::proxy::rewrite(&req.uri().to_string())
-                .unwrap_or_else(|| req.uri().to_string());
+            let proxied = crate::net::proxy::rewrite(&req.uri().to_string());
+            // The user's own proxy may well be in their network.
+            let public_only = proxied.is_none() && req.extensions().get::<PublicOnly>().is_some();
+            let url = proxied.unwrap_or_else(|| req.uri().to_string());
+            if public_only && !Url::parse(&url).is_ok_and(|url| may_be_public(&url)) {
+                return Err(NotPublic.into());
+            }
             let timeout = req
                 .extensions()
                 .get::<RequestTimeout>()
@@ -144,6 +313,7 @@ impl HttpClient for ReqwestClient {
             body.read_to_end(&mut body_bytes).await?;
 
             let http_client = match follow {
+                _ if public_only => client_public_only(),
                 RedirectPolicy::FollowAll | RedirectPolicy::FollowLimit(_) => client(),
                 RedirectPolicy::NoFollow => client_no_redirect(),
             };
@@ -159,7 +329,7 @@ impl HttpClient for ReqwestClient {
                 .spawn(async move { builder.send().await })
                 .await
                 .map_err(|e| anyhow!("http task failed: {e}"))?
-                .map_err(|e| anyhow!("request failed: {e}"))?;
+                .map_err(request_error)?;
 
             let status = http::StatusCode::from_u16(resp.status().as_u16())?;
             let mut head = http::HeaderMap::new();
@@ -249,6 +419,89 @@ mod tests {
         assert_eq!(ok, b"0123456789");
         let error = get(serve(b"0123456789x"), MaxBodyBytes(10)).unwrap_err();
         assert!(error.is::<BodyTooLarge>(), "{error}");
+    }
+
+    #[test]
+    fn tells_public_addresses_from_local_ones() {
+        for ip in [
+            "1.1.1.1",
+            "151.101.1.1",
+            "172.15.0.1",
+            "100.63.0.1",
+            "198.18.0.7",
+            "2606:4700::1111",
+            "::ffff:1.1.1.1",
+        ] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:192.168.1.1",
+            "64:ff9b::a00:1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn requests_from_chat_reach_only_public_servers() {
+        let url = serve(b"secret");
+        let port = Url::parse(&url).unwrap().port().unwrap();
+        // The last ones are 127.0.0.1 written differently.
+        for host in ["127.0.0.1", "localhost", "[::1]", "2130706433", "0x7f.1"] {
+            let error = get(format!("http://{host}:{port}/"), PublicOnly).unwrap_err();
+            assert!(error.is::<NotPublic>(), "{host}: {error}");
+        }
+        // Without the extension the same server answers.
+        assert_eq!(get(url, HeadersOnly).unwrap(), b"");
+    }
+
+    #[test]
+    fn names_of_local_addresses_are_not_resolved() {
+        use reqwest::dns::Resolve as _;
+        // Resolves to the address itself, without asking a server.
+        let resolve = |name: &str| {
+            let name: reqwest::dns::Name = name.parse().unwrap();
+            runtime().block_on(PublicResolver.resolve(name))
+        };
+        assert!(resolve("127.0.0.1").is_err_and(|e| e.is::<NotPublic>()));
+        assert!(resolve("1.1.1.1").is_ok());
+    }
+
+    #[test]
+    fn finds_the_host_of_a_proxy() {
+        for (address, host) in [
+            ("http://Proxy.corp:3128", Some("proxy.corp")),
+            ("proxy.corp:3128", Some("proxy.corp")),
+            ("socks5://user:pass@proxy.corp:1080", Some("proxy.corp")),
+            ("", None),
+        ] {
+            assert_eq!(proxy_host(address).as_deref(), host, "{address}");
+        }
+    }
+
+    #[test]
+    fn dropping_a_run_stops_it() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let endless = run(async move {
+            let _tx = tx;
+            futures::future::pending::<()>().await;
+        });
+        assert!(futures_lite::future::block_on(futures_lite::future::poll_once(endless)).is_none());
+        // Disconnected: the task and its sender are gone.
+        let gone = rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(gone, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
     }
 
     #[test]

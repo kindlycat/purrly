@@ -13,7 +13,7 @@ use crate::net::retry::retry;
 use crate::twitch::eventsub::Topic;
 use crate::twitch::oauth;
 
-/// How often the live dots are updated.
+/// How often the live state of the channels is checked.
 const LIVE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
 /// EventSub subsystem state (one WebSocket session for all topics: AutoMod
@@ -30,6 +30,10 @@ pub(super) struct LiveEvents {
     /// Channels (broadcaster ids) and event types subscribed to in the current
     /// EventSub session, and whether Twitch has answered.
     pub(super) subscribed: std::collections::HashMap<(String, Topic), bool>,
+    /// How many live checks were started.
+    live_checks: u64,
+    /// The number of the last live check whose answer was used.
+    last_live_check: u64,
 }
 
 /// What to do with an AutoMod-held message (the header buttons).
@@ -257,12 +261,13 @@ impl App {
         }
     }
 
-    /// Clears the live dot on every tab (signed out, or a token that cannot
-    /// read stream status).
+    /// Clears the live dot on every tab and the live notice (signed out, or a
+    /// token that cannot read stream status).
     fn clear_live(&mut self, cx: &mut Context<Self>) {
         for tab in &self.tabs {
-            tab.update(cx, |tab, cx| tab.set_live(false, cx));
+            tab.update(cx, |tab, cx| tab.clear_live(cx));
         }
+        self.live_notices.clear();
         self.changed(cx);
     }
 
@@ -298,14 +303,14 @@ impl App {
         .detach();
     }
 
-    /// Updates the live dots now.
+    /// Checks the live state of the channels now.
     pub(super) fn check_live(&mut self, cx: &mut Context<Self>) {
         self.request_live(cx).detach();
     }
 
     /// Checks which open channels are currently streaming (Helix `/streams`,
-    /// which returns only live channels) and sets the live dot on their tabs.
-    /// Best effort: on error the dots stay as they are until the next check.
+    /// which returns only live channels) and updates their tabs.
+    /// Best effort: on error they stay as they are until the next check.
     fn request_live(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(helix) = self.helix_authed() else {
             return Task::ready(());
@@ -321,6 +326,8 @@ impl App {
             return Task::ready(());
         }
         let generation = self.live_events.generation;
+        self.live_events.live_checks += 1;
+        let check = self.live_events.live_checks;
         cx.spawn(async move |weak, cx| {
             let Ok(live) = helix.live_streams(&logins).await else {
                 return;
@@ -330,19 +337,27 @@ impl App {
                     return;
                 };
                 app.update(cx, |this, cx| {
-                    if this.live_events.generation != generation {
+                    // A check started later may have been answered already.
+                    if this.live_events.generation != generation
+                        || check < this.live_events.last_live_check
+                    {
                         return;
                     }
+                    this.live_events.last_live_check = check;
                     let mut changed = false;
-                    for tab in &this.tabs {
+                    for tab in this.tabs.clone() {
                         let login = tab.read(cx).login.clone();
                         // A tab opened since then has its own check.
                         if !logins.contains(&login) {
                             continue;
                         }
-                        let is_live = live.iter().any(|l| l.eq_ignore_ascii_case(&login));
-                        changed |= tab.read(cx).live != is_live;
-                        tab.update(cx, |tab, cx| tab.set_live(is_live, cx));
+                        let stream = live
+                            .iter()
+                            .find(|s| s.user_login.eq_ignore_ascii_case(&login));
+                        let is_live = stream.is_some();
+                        changed |= tab.read(cx).is_live() != is_live;
+                        let announced = tab.update(cx, |tab, cx| tab.set_live(is_live, cx));
+                        this.note_live(&login, announced, stream, cx);
                     }
                     if changed {
                         this.changed(cx);

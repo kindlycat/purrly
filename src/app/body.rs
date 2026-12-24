@@ -156,7 +156,7 @@ impl TabLabel {
         let tab = tab.read(cx);
         Self {
             unread_mentions: tab.unread_mentions,
-            live: tab.live,
+            live: tab.is_live(),
         }
     }
 }

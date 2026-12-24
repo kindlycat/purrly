@@ -7,6 +7,7 @@ mod appearance;
 mod chat;
 mod emotes;
 mod layout;
+mod notifications;
 mod presets;
 mod search;
 mod shortcuts;
@@ -38,6 +39,7 @@ use theme::theme_slot_color;
 enum Section {
     Appearance,
     Chat,
+    Notifications,
     Theme,
     Emotes,
     Shortcuts,
@@ -49,7 +51,12 @@ impl Section {
     /// The sidebar's entries, with a gap between the groups.
     const GROUPS: [&'static [Section]; 4] = [
         &[Section::Appearance, Section::Theme],
-        &[Section::Chat, Section::Emotes, Section::Shortcuts],
+        &[
+            Section::Chat,
+            Section::Notifications,
+            Section::Emotes,
+            Section::Shortcuts,
+        ],
         &[Section::Presets],
         &[Section::About],
     ];
@@ -58,6 +65,7 @@ impl Section {
         match self {
             Section::Appearance => "Appearance",
             Section::Chat => "Chat",
+            Section::Notifications => "Notifications",
             Section::Theme => "Theme",
             Section::Emotes => "Emotes",
             Section::Shortcuts => "Shortcuts",
@@ -72,6 +80,7 @@ impl Section {
             Section::Appearance => (IconName::Palette, colors.blue),
             Section::Theme => (IconName::SwatchBook, colors.magenta),
             Section::Chat => (IconName::MessageSquare, colors.green),
+            Section::Notifications => (IconName::Bell, colors.red),
             Section::Emotes => (IconName::FaceSlightlySmiling, colors.yellow),
             // Peach and Teal in the theme file.
             Section::Shortcuts => (IconName::Keyboard, colors.yellow_light),
@@ -90,6 +99,9 @@ pub struct SettingsWindow {
     /// Error shown under the custom mention-sound picker (unreadable or
     /// undecodable file).
     sound_error: Option<String>,
+    /// Whether system notifications are turned on, but the system was told not
+    /// to show them.
+    notifications_refused: bool,
     /// Which shortcut (if any) is waiting for a key combination to be pressed.
     capturing: Option<Shortcut>,
     /// Set on a header-bar press until the pointer moves: dragging the
@@ -369,6 +381,13 @@ impl SettingsWindow {
             cx.notify();
         })
         .detach();
+        // The user may come back from allowing them in the system settings.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_notifications(cx);
+            }
+        })
+        .detach();
         Self {
             focus,
             section: Section::Appearance,
@@ -376,6 +395,7 @@ impl SettingsWindow {
             search_scroll: ScrollHandle::new(),
             controls,
             sound_error: None,
+            notifications_refused: false,
             capturing: None,
             titlebar_should_move: false,
             update: crate::updater::UpdateState::Idle,
@@ -410,6 +430,9 @@ impl SettingsWindow {
         let before = config::settings();
         config::update_settings(f);
         let after = config::settings();
+        if before.system_notifications != after.system_notifications {
+            self.check_notifications(cx);
+        }
         if shortcuts(&before) != shortcuts(&after) {
             // Rebind the configurable shortcuts (deferred: the keymap cannot
             // be borrowed while an element is dispatching this event).
@@ -438,6 +461,7 @@ impl SettingsWindow {
         match section {
             Section::Appearance => self.render_appearance(cx),
             Section::Chat => self.render_chat(cx),
+            Section::Notifications => self.render_notifications(cx),
             Section::Theme => self.render_theme(cx),
             Section::Emotes => self.render_emotes(cx),
             Section::Shortcuts => self.render_shortcuts(cx),

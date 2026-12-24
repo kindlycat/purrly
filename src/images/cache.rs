@@ -547,7 +547,7 @@ pub fn cached_image_path(url: &str) -> Option<PathBuf> {
 }
 
 /// FNV-1a 64-bit hash, used for cache file names derived from URLs.
-fn fnv1a(text: &str) -> u64 {
+pub(super) fn fnv1a(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.bytes() {
         hash ^= byte as u64;
@@ -1090,7 +1090,7 @@ fn prune_dir(dir: &std::path::Path, max_age: std::time::Duration) -> Vec<PathBuf
 }
 
 /// The files in `dir` last written at least `max_age` ago.
-fn expired_files(dir: &std::path::Path, max_age: std::time::Duration) -> Vec<PathBuf> {
+pub(super) fn expired_files(dir: &std::path::Path, max_age: std::time::Duration) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };

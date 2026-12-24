@@ -271,6 +271,13 @@ pub(super) fn moderation_notice(name: &str, duration_secs: Option<u64>) -> Strin
     }
 }
 
+/// The notice text for a stream that started or ended; `None` when the channel
+/// was already so, or `before` is unknown (the first check of a tab).
+pub(super) fn live_notice(login: &str, before: Option<bool>, live: bool) -> Option<String> {
+    let state = if live { "live" } else { "offline" };
+    (before? != live).then(|| format!("{login} is now {state}."))
+}
+
 /// Formats a duration in seconds compactly
 /// (`1d2h3m4s`, omitting zero components).
 fn format_duration(total_secs: u64) -> String {
@@ -344,6 +351,16 @@ mod tests {
         super::dim_user(&mut lines, "bob", "2", 20);
         let deleted = ["a", "b", "c", "unknown"].map(|id| super::is_deleted(&lines, id));
         assert_eq!(deleted, [true, true, false, false]);
+    }
+
+    #[test]
+    fn only_a_change_of_the_live_state_is_announced() {
+        let notice = |before, live| super::live_notice("bob", before, live);
+        assert_eq!(notice(None, true), None);
+        assert_eq!(notice(None, false), None);
+        assert_eq!(notice(Some(true), true), None);
+        assert_eq!(notice(Some(false), true).unwrap(), "bob is now live.");
+        assert_eq!(notice(Some(true), false).unwrap(), "bob is now offline.");
     }
 
     #[test]

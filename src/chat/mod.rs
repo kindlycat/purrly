@@ -24,8 +24,8 @@ use crate::twitch::irc::{ChatMessage, IrcClient, IrcEvent, UserNotice};
 use crate::twitch::{BadgeSet, EmoteRegistry};
 use emote_sets::{ThirdPartySets, TwitchEmoteSets, replace_third_party};
 use line::{
-    dim_message, dim_user, hidden_gift, is_deleted, mentions, moderation_notice, notice_shown,
-    to_line,
+    dim_message, dim_user, hidden_gift, is_deleted, live_notice, mentions, moderation_notice,
+    notice_shown, to_line,
 };
 
 /// Maximum number of chat lines kept per tab (older lines are dropped):
@@ -199,9 +199,8 @@ pub struct ChatTab {
     /// A new message mentioning the signed-in user arrived; cleared when the
     /// tab becomes active (drives the dot on the tab).
     pub unread_mentions: bool,
-    /// The channel is live (Helix `/streams`): drives the live dot
-    /// badge in the tab's top-right corner.
-    pub live: bool,
+    /// Whether the channel is live (Helix `/streams`), `None` until known.
+    live: Option<bool>,
     pub scroller: Entity<MessageScrollerState>,
     /// [`crate::images::preview::layout_state`] the rows were last measured at.
     pub previews_seen: crate::images::preview::LayoutState,
@@ -270,7 +269,7 @@ impl ChatTab {
             reply_target: None,
             scroller_stale: false,
             unread_mentions: false,
-            live: false,
+            live: None,
             version: 0,
             registry_version: 0,
             twitch_emotes: TwitchEmoteSets::default(),
@@ -345,10 +344,30 @@ impl ChatTab {
         self.role_known
     }
 
-    /// Marks the channel live or offline (drives the tab's live dot).
-    pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
-        if self.live != live {
-            self.live = live;
+    /// Whether the channel is known to be live: drives the tab's live dot.
+    pub fn is_live(&self) -> bool {
+        self.live == Some(true)
+    }
+
+    /// Marks the channel live or offline, with a notice in chat when that
+    /// changed since the last check. Returns whether it did.
+    pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) -> bool {
+        let before = self.live.replace(live);
+        if before == Some(live) {
+            return false;
+        }
+        cx.notify();
+        let notice = live_notice(&self.login, before, live);
+        let changed = notice.is_some();
+        if let Some(notice) = notice {
+            self.add_notice(notice, cx);
+        }
+        changed
+    }
+
+    /// Forgets whether the channel is live: it can no longer be checked.
+    pub fn clear_live(&mut self, cx: &mut Context<Self>) {
+        if self.live.take().is_some() {
             cx.notify();
         }
     }

@@ -456,6 +456,22 @@ pub fn set_settings(settings: Settings) {
     }
 }
 
+/// Changes the shared settings with `f` and saves them.
+pub fn update_settings(f: impl FnOnce(&mut Settings)) {
+    let mut changed = (*settings()).clone();
+    f(&mut changed);
+    set_settings(changed);
+    save_settings();
+}
+
+/// Writes the shared settings to the config file, leaving the rest of it as
+/// it is.
+pub fn save_settings() {
+    // `Config::save` takes the settings from the shared copy. The file is read
+    // without resetting that copy (as `Config::load` would).
+    Config::read_file().save();
+}
+
 /// Whether emote/emoji animations should run in a window with the given
 /// focus state: gated by the "animate emotes" setting, then by "animate only
 /// when focused" when `focused` is false.

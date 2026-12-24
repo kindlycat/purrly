@@ -12,12 +12,7 @@ impl App {
     pub(super) fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window.always_on_top = !self.window.always_on_top;
         set_window_always_on_top(window, self.window.always_on_top);
-        let mut settings = (*config::settings()).clone();
-        settings.always_on_top = self.window.always_on_top;
-        config::set_settings(settings.clone());
-        let mut config = config::Config::read_file();
-        config.settings = settings;
-        config.save();
+        config::update_settings(|s| s.always_on_top = self.window.always_on_top);
         cx.notify();
     }
 

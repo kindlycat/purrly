@@ -370,12 +370,7 @@ pub(super) fn render_emote_panel_overlay(
     let on_tone: crate::ui::emote_panel::OnToneFn = std::rc::Rc::new(move |tone, _window, cx| {
         if let Some(app) = weak_tone.upgrade() {
             app.update(cx, |this, cx| {
-                let mut settings = (*crate::config::settings()).clone();
-                settings.emoji_tone = tone;
-                crate::config::set_settings(settings.clone());
-                let mut config = crate::config::Config::read_file();
-                config.settings = settings;
-                config.save();
+                crate::config::update_settings(|s| s.emoji_tone = tone);
                 this.emote_picker.items_key = None;
                 this.changed(cx);
             });

@@ -105,7 +105,10 @@ pub fn preview_image_url(url: &str) -> Option<String> {
     let (host, path) = rest.split_once('/')?;
     let host = host.trim_start_matches("www.").to_ascii_lowercase();
     if host == "imgur.com" {
-        let id = path.split(['/', '?', '#']).next().unwrap_or("").trim();
+        // Longer paths (`a/…`, `gallery/…`, `t/…`) are pages of several images,
+        // whose links do not tell the address of any.
+        let id = path.split(['?', '#']).next().unwrap_or("");
+        let id = id.trim_end_matches('/');
         if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Some(format!("https://i.imgur.com/{id}.jpg"));
         }
@@ -588,6 +591,22 @@ mod tests {
         let transient = Lookup::new(Err(FetchError::Transient), None::<u8>);
         assert_eq!(transient.current(now), Some(None));
         assert_eq!(transient.current(now + RETRY * 2), None);
+    }
+
+    #[test]
+    fn only_imgur_links_to_one_image_have_a_preview() {
+        let image = |url| super::preview_image_url(url);
+        let abc = Some("https://i.imgur.com/aBc1234.jpg".to_string());
+        assert_eq!(image("https://imgur.com/aBc1234"), abc);
+        assert_eq!(image("https://www.imgur.com/aBc1234/?x=1#y"), abc);
+        for page in [
+            "https://imgur.com/a/aBc1234",
+            "https://imgur.com/gallery/aBc1234",
+            "https://imgur.com/t/cats/aBc1234",
+            "https://imgur.com/",
+        ] {
+            assert_eq!(image(page), None, "{page}");
+        }
     }
 
     #[test]

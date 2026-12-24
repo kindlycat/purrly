@@ -69,6 +69,13 @@ fn main() {
             }
             cx.bind_keys(bindings);
             cx.on_action(|_: &Quit, cx| cx.quit());
+            // Not left to the app's view, which is gone by the time the last
+            // window was closed.
+            cx.on_app_quit(|_| {
+                config::save_last_channel();
+                async {}
+            })
+            .detach();
             // A matched binding needs a handler: with one, Tab stops at the
             // no-op action instead of falling through to default handling.
             cx.on_action(|_: &IgnoreTab, _| {});

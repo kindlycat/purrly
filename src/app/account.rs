@@ -39,6 +39,8 @@ pub(super) struct AuthState {
     /// Looks up the account's missing login; cancelled when the account
     /// changes.
     login_task: Option<Task<()>>,
+    /// Waits for the browser and finishes the sign-in; dropping it cancels it.
+    sign_in_task: Option<Task<()>>,
     /// Whether a token that chat rejected is being replaced.
     pub(super) replacing_tokens: bool,
 }
@@ -61,13 +63,38 @@ pub(super) fn refresh_saved_tokens() -> Option<String> {
     Some(fresh.access_token)
 }
 
+/// The signed-in user's id: `saved` with the account, or else asked for.
+pub(super) async fn account_id(
+    helix: &crate::twitch::Helix,
+    saved: Option<String>,
+) -> anyhow::Result<String> {
+    if let Some(id) = saved {
+        return Ok(id);
+    }
+    let me = helix.current_user().await?;
+    Ok(me.ok_or_else(|| anyhow::anyhow!("not signed in"))?.id)
+}
+
 impl App {
-    /// If we have a saved token but no remembered login, looks it up so the
-    /// IRC session can authenticate (required to send messages).
+    /// Remembers whose tokens are used; `None` when that is not known (yet).
+    fn set_account(&mut self, user: Option<crate::twitch::User>) {
+        let (login, display_name, id) = match user {
+            Some(user) => (Some(user.login), Some(user.display_name), Some(user.id)),
+            None => (None, None, None),
+        };
+        self.config.login = login;
+        self.config.display_name = display_name;
+        self.config.user_id = id;
+    }
+
+    /// If we have a saved token but not all of the account it belongs to, looks
+    /// the account up: the IRC session needs the login to authenticate
+    /// (required to send messages).
     pub(super) fn fetch_missing_login(&mut self, cx: &mut Context<Self>) {
-        if (self.config.login.is_none() || self.config.display_name.is_none())
-            && self.config.tokens.is_some()
-        {
+        let account = &self.config;
+        let known =
+            account.login.is_some() && account.display_name.is_some() && account.user_id.is_some();
+        if !known && account.tokens.is_some() {
             let helix = self.helix_authed().unwrap();
             self.auth.login_task = Some(cx.spawn(async move |weak, cx| {
                 let user = retry(|| helix.current_user(), || true).await.flatten();
@@ -75,13 +102,11 @@ impl App {
                     if let Some(view) = weak.upgrade() {
                         view.update(cx, |this, cx| {
                             let Some(user) = user else { return };
-                            let login_was_missing = this.config.login.is_none();
-                            if this.config.login.is_none() {
-                                this.config.login = Some(user.login);
-                            }
-                            this.config.display_name = Some(user.display_name);
+                            let login_changed =
+                                this.config.login.as_deref() != Some(user.login.as_str());
+                            this.set_account(Some(user));
                             this.config.save();
-                            if login_was_missing {
+                            if login_changed {
                                 this.reconnect_tabs(cx);
                             }
                         });
@@ -119,9 +144,13 @@ impl App {
         let Some(helix) = self.helix_authed() else {
             return;
         };
+        let saved_id = self.config.user_id.clone();
         cx.spawn(async move |weak, cx| {
-            let me = retry(
-                || helix.current_user(),
+            let emotes = retry(
+                || async {
+                    let id = account_id(&helix, saved_id.clone()).await?;
+                    crate::chat::AccountEmotes::load(&helix, &id).await
+                },
                 || {
                     cx.update(|cx| {
                         weak.upgrade()
@@ -130,10 +159,7 @@ impl App {
                 },
             )
             .await;
-            let Some(me) = me.flatten() else {
-                return;
-            };
-            let Ok(emotes) = crate::chat::AccountEmotes::load(&helix, &me.id).await else {
+            let Some(emotes) = emotes else {
                 return;
             };
             cx.update(|cx| {
@@ -184,6 +210,8 @@ impl App {
     pub(super) fn adopt_tokens(&mut self, fresh: Option<&oauth::Tokens>) {
         if let (Some(current), Some(fresh)) = (&self.config.tokens, fresh)
             && current.access_token != fresh.access_token
+            // Not when the user signed in anew during the refresh.
+            && current.sign_in == fresh.sign_in
         {
             self.config.tokens = Some(fresh.clone());
             self.config.save();
@@ -277,10 +305,14 @@ impl App {
     /// Picks up tokens refreshed on a background thread (a Helix 401 retry)
     /// into the in-memory config, so later actions and the account menu see
     /// the new access token instead of the stale one. Only a strictly newer
-    /// pair on disk wins, so an in-memory sign-out is not undone. Returns the
-    /// current tokens, or `None` when signed out.
+    /// pair of the same sign-in on disk wins, so an in-memory sign-out or
+    /// account switch is not undone. Returns the current tokens, or `None` when
+    /// signed out.
     pub(super) fn sync_tokens(&mut self) -> Option<crate::twitch::oauth::Tokens> {
-        let on_disk = Config::read_file().tokens;
+        let sign_in = self.config.tokens.as_ref().map(|t| t.sign_in);
+        let on_disk = Config::read_file()
+            .tokens
+            .filter(|t| Some(t.sign_in) == sign_in);
         let newer = Config::newer_tokens(self.config.tokens.as_ref(), on_disk.as_ref());
         if newer.as_ref().map(|t| t.expires_at) > self.config.tokens.as_ref().map(|t| t.expires_at)
         {
@@ -299,11 +331,9 @@ impl App {
         self.config.tokens = None;
         self.auth.login_task = None;
         crate::images::preview::set_helix_auth(oauth::CLIENT_ID, None);
-        self.config.login = None;
-        self.config.display_name = None;
+        self.set_account(None);
         self.config.save();
-        self.auth.notice = None;
-        self.auth.pending = None;
+        self.cancel_sign_in();
         self.follows = FollowsState {
             generation: self.follows.generation + 1,
             ..Default::default()
@@ -327,30 +357,24 @@ impl App {
         cx.open_url(&url);
 
         let http = self.http.clone();
-        cx.spawn(async move |weak, cx| {
-            let pending = PendingAuth {
-                state,
-                verifier,
-                client_id: client_id.clone(),
-            };
-            let result = smol::unblock(move || oauth::wait_for_code_and_exchange(&pending)).await;
-            let result = match result {
-                Ok(tokens) => {
-                    // Fetch the account login so the IRC connection can
-                    // authenticate as this user and send messages.
-                    let helix = crate::twitch::Helix::new(
-                        client_id.clone(),
-                        tokens.access_token.clone(),
-                        http.clone(),
-                    );
-                    let user = helix.current_user().await.ok().flatten();
-                    Ok((tokens, user))
-                }
-                Err(e) => Err(e),
-            };
+        // Dropping an earlier attempt stops it waiting for the browser.
+        self.auth.sign_in_task = Some(cx.spawn(async move |weak, cx| {
+            let result = async {
+                let code = oauth::wait_for_code(&state).await?;
+                let id = client_id.clone();
+                let tokens =
+                    smol::unblock(move || oauth::exchange_code(&id, &code, &verifier)).await?;
+                // Fetch the account login so the IRC connection can
+                // authenticate as this user and send messages.
+                let helix = crate::twitch::Helix::new(client_id, tokens.access_token.clone(), http);
+                let user = helix.current_user().await.ok().flatten();
+                Ok::<_, String>((tokens, user))
+            }
+            .await;
             cx.update(|cx| {
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |this, cx| {
+                        this.auth.pending = None;
                         match result {
                             Ok((tokens, user)) => {
                                 crate::images::preview::set_helix_auth(
@@ -359,13 +383,11 @@ impl App {
                                 );
                                 this.config.tokens = Some(tokens);
                                 this.auth.login_task = None;
-                                if let Some(user) = user {
-                                    this.config.login = Some(user.login);
-                                    this.config.display_name = Some(user.display_name);
-                                }
+                                // Without an answer the account is not known:
+                                // it may not be the previous one.
+                                this.set_account(user);
                                 this.config.save();
                                 this.auth.notice = None;
-                                this.auth.pending = None;
                                 // Reconnect open tabs with the new credentials
                                 // so sending works without reopening them.
                                 // EventSub starts in parallel with IRC.
@@ -376,20 +398,23 @@ impl App {
                                 this.clear_account_emotes(cx);
                                 this.reconnect_tabs(cx);
                                 this.reload_account_emotes(cx);
+                                this.fetch_missing_login(cx);
                             }
-                            Err(e) => {
-                                // Nothing is listening for that browser tab any more.
-                                this.auth.pending = None;
-                                this.auth.notice = Some(AuthNotice::Failed(e.to_string()));
-                            }
+                            Err(e) => this.auth.notice = Some(AuthNotice::Failed(e)),
                         }
                         this.changed(cx);
                     });
                 }
             });
-        })
-        .detach();
+        }));
         self.changed(cx);
+    }
+
+    /// Stops waiting for the browser.
+    pub(super) fn cancel_sign_in(&mut self) {
+        self.auth.sign_in_task = None;
+        self.auth.pending = None;
+        self.auth.notice = None;
     }
 
     /// The account popover (person icon in the tab bar): a sign-in button

@@ -5450,6 +5450,7 @@ dependencies = [
  "futures",
  "futures-lite",
  "futures-rustls",
+ "getrandom 0.4.4",
  "gpui-kit",
  "image",
  "jiff 1.1.1",

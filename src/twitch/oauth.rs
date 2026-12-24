@@ -1,8 +1,12 @@
 //! Twitch OAuth (PKCE-enhanced Authorization Code Flow).
 
+use std::time::Duration;
+
 use base64::Engine as _;
+use futures_lite::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use smol::net::{TcpListener, TcpStream};
 
 // Baked in at build time from the `PURRLY_CLIENT_ID` entry in `.env`
 // (see `build.rs`). Never commit the real value.
@@ -25,6 +29,11 @@ pub struct Tokens {
     pub refresh_token: Option<String>,
     pub expires_at: u64,
     pub scopes: Vec<String>,
+    /// When the user signed in (unix ms), kept when the tokens are refreshed;
+    /// 0 for tokens saved before this was recorded. Tells the tokens of
+    /// different sign-ins apart.
+    #[serde(default)]
+    pub sign_in: u64,
 }
 
 impl Tokens {
@@ -61,26 +70,10 @@ pub struct PendingAuth {
 
 impl PendingAuth {
     pub fn new(client_id: String) -> Self {
-        let mut rnd = [0u8; 32];
-        if std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| {
-                use std::io::Read;
-                f.read_exact(&mut rnd)
-            })
-            .is_err()
-        {
-            // No /dev/urandom (Windows): fall back to std's per-process random
-            // keys, hashed into distinct bytes so the verifier is not all zeros.
-            use sha2::Digest as _;
-            for chunk in rnd.chunks_mut(8) {
-                let a = std::collections::hash_map::RandomState::new();
-                let b = std::collections::hash_map::RandomState::new();
-                let digest = sha2::Sha256::digest(format!("{a:?}{b:?}").as_bytes());
-                chunk.copy_from_slice(&digest[..chunk.len()]);
-            }
-        }
-        let verifier = b64url(&rnd);
-        let state = b64url(&rnd[..16]);
+        // Separate values: the state is sent in the sign-in URL, the verifier
+        // has to stay secret.
+        let verifier = b64url(&random_bytes::<32>());
+        let state = b64url(&random_bytes::<16>());
         Self {
             state,
             verifier,
@@ -100,6 +93,13 @@ impl PendingAuth {
             challenge
         )
     }
+}
+
+/// Unpredictable bytes from the system.
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).expect("the system provides random numbers");
+    bytes
 }
 
 fn b64url(bytes: &[u8]) -> String {
@@ -124,50 +124,147 @@ pub fn urlencode(s: &str) -> String {
     out
 }
 
-/// Runs the loopback server, waits for the redirect, and exchanges the code
-/// for tokens. Call on a background thread.
-pub fn wait_for_code_and_exchange(pending: &PendingAuth) -> Result<Tokens, String> {
-    let listener =
-        std::net::TcpListener::bind("127.0.0.1:3000").map_err(|e| format!("port 3000: {e}"))?;
-    let (mut stream, _) = listener
-        .accept()
-        .map_err(|e| format!("accept failed: {e}"))?;
-    use std::io::{Read, Write};
-    let mut buf = [0u8; 8192];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let line = req.lines().next().unwrap_or("");
-    let target = line.split_whitespace().nth(1).unwrap_or("/");
-    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let mut code = None;
-    let mut state = None;
-    let mut error = None;
-    for pair in query.split('&') {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let v = urldecode(v);
-        match k {
-            "code" => code = Some(v),
-            "state" => state = Some(v),
-            "error" => error = Some(v),
-            _ => {}
+/// The address of [`REDIRECT_URI`].
+const LISTEN_ADDR: &str = "127.0.0.1:3000";
+
+/// How long the user may take to authorize the app in the browser.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How long a browser may take to send its request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Waits for Twitch to send the browser back to the app and returns the
+/// authorization code. Stops listening when it is done or dropped.
+pub async fn wait_for_code(state: &str) -> Result<String, String> {
+    let listener = listen(LISTEN_ADDR)
+        .await
+        .map_err(|e| format!("port 3000: {e}"))?;
+    smol::future::or(redirected_code(listener, state), async {
+        smol::Timer::after(SIGN_IN_TIMEOUT).await;
+        Err("no answer from the browser".into())
+    })
+    .await
+}
+
+/// Listens on `addr`, waiting a moment for a sign-in cancelled just now to let
+/// go of it.
+async fn listen(addr: &str) -> std::io::Result<TcpListener> {
+    let mut attempts = 0;
+    loop {
+        match TcpListener::bind(addr).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempts < 10 => {
+                attempts += 1;
+                smol::Timer::after(Duration::from_millis(100)).await;
+            }
+            result => return result,
         }
     }
-    let body = "<html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Purrly</h2><p>You can close this tab and return to the app.</p><script> window.close();</script></body></html>";
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let _ = stream.write_all(resp.as_bytes());
+}
 
-    if let Some(err) = error {
-        return Err(format!("Authorization failed: {err}"));
+/// Answers connections until one brings the result of the sign-in with this
+/// `state`. Browsers open others too: for an icon, or in advance.
+async fn redirected_code(listener: TcpListener, state: &str) -> Result<String, String> {
+    let (tx, rx) = async_channel::unbounded();
+    let accept = async {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let (state, tx) = (state.to_string(), tx.clone());
+                    // Side by side, so that a silent one holds up nothing.
+                    smol::spawn(async move {
+                        if let Some(result) = answer_browser(stream, &state).await {
+                            let _ = tx.send(result).await;
+                        }
+                    })
+                    .detach();
+                }
+                Err(_) => {
+                    smol::Timer::after(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    };
+    let result = async {
+        rx.recv()
+            .await
+            .unwrap_or_else(|_| Err("stopped listening".into()))
+    };
+    smol::future::or(result, accept).await
+}
+
+/// Reads a request and answers it; see [`sign_in_result`].
+async fn answer_browser(mut stream: TcpStream, state: &str) -> Option<Result<String, String>> {
+    let read = async {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 2048];
+        // Only the first line matters.
+        while !request.contains(&b'\n') && request.len() < 16 * 1024 {
+            match stream.read(&mut buf).await {
+                Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                _ => return None,
+            }
+        }
+        Some(request)
+    };
+    let request = smol::future::or(read, async {
+        smol::Timer::after(REQUEST_TIMEOUT).await;
+        None
+    })
+    .await?;
+    let request = String::from_utf8_lossy(&request);
+    let result = sign_in_result(request.lines().next().unwrap_or(""), state);
+    let (status, message) = match &result {
+        Some(_) => ("200 OK", "You can close this tab and return to the app."),
+        None => (
+            "404 Not Found",
+            "This sign-in is no longer active. Start it again in the app.",
+        ),
+    };
+    let script = if result.is_some() {
+        "<script> window.close();</script>"
+    } else {
+        ""
+    };
+    let body = format!(
+        "<html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Purrly</h2><p>{message}</p>{script}</body></html>"
+    );
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    // Not longer than for the request: the result matters more.
+    smol::future::or(
+        async {
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.close().await;
+        },
+        async {
+            smol::Timer::after(REQUEST_TIMEOUT).await;
+        },
+    )
+    .await;
+    result
+}
+
+/// The authorization code, or why there is none, from the first line of a
+/// request; `None` when it does not belong to the sign-in with this `state`.
+fn sign_in_result(request_line: &str, state: &str) -> Option<Result<String, String>> {
+    let target = request_line.split_whitespace().nth(1)?;
+    let (_, query) = target.split_once('?')?;
+    let value = |name: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| urldecode(value))
+    };
+    if value("state").as_deref() != Some(state) {
+        return None;
     }
-    if state.as_deref() != Some(pending.state.as_str()) {
-        return Err("Authorization state mismatch".into());
+    if let Some(error) = value("error") {
+        return Some(Err(format!("Authorization failed: {error}")));
     }
-    let code = code.ok_or("No authorization code in redirect")?;
-    exchange_code(&pending.client_id, &code, &pending.verifier)
+    value("code").map(Ok)
 }
 
 fn urldecode(s: &str) -> String {
@@ -176,14 +273,15 @@ fn urldecode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(v);
+            b'%' => {
+                let digit = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
+                if let (Some(high), Some(low)) = (digit(i + 1), digit(i + 2)) {
+                    out.push((high * 16 + low) as u8);
                     i += 3;
-                    continue;
+                } else {
+                    out.push(b'%');
+                    i += 1;
                 }
-                out.push(b'%');
-                i += 1;
             }
             b'+' => {
                 out.push(b' ');
@@ -235,7 +333,9 @@ fn parse_token_response(status: u16, text: &str) -> Result<TokenResponse, TokenE
     }
 }
 
-fn exchange_code(client_id: &str, code: &str, verifier: &str) -> Result<Tokens, String> {
+/// Gets the tokens for an authorization code. Blocks on the network: call it on
+/// a background thread.
+pub fn exchange_code(client_id: &str, code: &str, verifier: &str) -> Result<Tokens, String> {
     let body = format!(
         "client_id={}&code={}&code_verifier={}&grant_type=authorization_code&redirect_uri={}",
         urlencode(client_id),
@@ -249,6 +349,7 @@ fn exchange_code(client_id: &str, code: &str, verifier: &str) -> Result<Tokens, 
         refresh_token: r.refresh_token,
         expires_at: crate::time::now_secs() + r.expires_in,
         scopes: scopes_of(r.scope),
+        sign_in: crate::time::now_ms(),
     })
 }
 
@@ -305,10 +406,14 @@ fn refresh_saved_unless(
     if good(&saved) {
         return Ok(saved);
     }
+    let sign_in = saved.sign_in;
     let used = saved
         .refresh_token
         .ok_or_else(|| TokenError::Rejected("no refresh token".into()))?;
-    let fresh = refresh(client_id, &used)?;
+    let fresh = Tokens {
+        sign_in,
+        ..refresh(client_id, &used)?
+    };
     if store_refreshed(&crate::config::config_path(), &used, &fresh) {
         Ok(fresh)
     } else {
@@ -346,6 +451,8 @@ fn refresh(client_id: &str, refresh_token: &str) -> Result<Tokens, TokenError> {
         refresh_token: r.refresh_token.or_else(|| Some(refresh_token.to_string())),
         expires_at: crate::time::now_secs() + r.expires_in,
         scopes: scopes_of(r.scope),
+        // Known to the caller.
+        sign_in: 0,
     })
 }
 
@@ -360,7 +467,86 @@ mod tests {
             refresh_token: Some(name.to_string()),
             expires_at: 0,
             scopes: Vec::new(),
+            sign_in: 0,
         }
+    }
+
+    #[test]
+    fn decodes_any_query_value() {
+        assert_eq!(urldecode("a%20b+c%2F"), "a b c/");
+        // Malformed: kept as it is.
+        for text in ["%", "%2", "%zz", "%+1", "%é", "100%é1"] {
+            assert_eq!(urldecode(text), text.replace('+', " "), "{text}");
+        }
+    }
+
+    #[test]
+    fn takes_only_the_result_of_its_own_sign_in() {
+        let result = |line: &str| sign_in_result(line, "s1");
+        assert_eq!(
+            result("GET /?code=abc&scope=x&state=s1 HTTP/1.1"),
+            Some(Ok("abc".into()))
+        );
+        assert!(matches!(
+            result("GET /?error=access_denied&state=s1 HTTP/1.1"),
+            Some(Err(e)) if e.contains("access_denied")
+        ));
+        for line in [
+            "",
+            "GET /favicon.ico HTTP/1.1",
+            "GET / HTTP/1.1",
+            "GET /?code=abc&state=old HTTP/1.1",
+            "GET /?code=abc HTTP/1.1",
+        ] {
+            assert_eq!(result(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn waits_through_stray_connections_and_frees_the_port() {
+        use std::io::{Read as _, Write as _};
+        smol::block_on(async {
+            let listener = listen("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let browser = smol::unblock(move || {
+                // Opened in advance, never used.
+                let idle = std::net::TcpStream::connect(addr).unwrap();
+                let request = |line: &str| {
+                    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                    write!(stream, "{line}\r\nHost: localhost\r\n\r\n").unwrap();
+                    let mut answer = String::new();
+                    let _ = stream.read_to_string(&mut answer);
+                    answer
+                };
+                let icon = request("GET /favicon.ico HTTP/1.1");
+                let done = request("GET /?code=abc&state=s1 HTTP/1.1");
+                drop(idle);
+                (icon, done)
+            });
+            let (code, (icon, done)) = futures::join!(redirected_code(listener, "s1"), browser);
+            assert_eq!(code, Ok("abc".into()));
+            assert!(icon.starts_with("HTTP/1.1 404"), "{icon}");
+            assert!(done.starts_with("HTTP/1.1 200"), "{done}");
+
+            // A sign-in that is dropped lets the next one listen.
+            let waiting = redirected_code(listen(&addr.to_string()).await.unwrap(), "s2");
+            assert!(smol::future::poll_once(waiting).await.is_none());
+            assert!(listen(&addr.to_string()).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn sign_in_secrets_are_random_and_unrelated() {
+        let a = PendingAuth::new("id".into());
+        let b = PendingAuth::new("id".into());
+        assert_ne!(a.verifier, b.verifier);
+        assert_ne!(a.state, b.state);
+        // The shortest verifier PKCE allows is 43 characters.
+        assert_eq!(a.verifier.len(), 43);
+        // The URL gives away the state, which must say nothing about the
+        // verifier (the last character holds padding bits).
+        assert!(!a.verifier.starts_with(&a.state[..a.state.len() - 1]));
+        assert!(!a.authorize_url().contains(&a.verifier));
     }
 
     #[test]

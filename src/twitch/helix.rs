@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, http};
 use serde::Deserialize;
 
@@ -11,6 +11,25 @@ use super::registry::{BadgeSet, Emote, EmoteImages};
 use crate::net::retry::StatusError;
 
 const API: &str = "https://api.twitch.tv/helix";
+
+/// Whether `login` has the form of a Twitch login name.
+pub fn is_valid_login(login: &str) -> bool {
+    (1..=25).contains(&login.len())
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[cfg(test)]
+#[test]
+fn login_names() {
+    assert!(is_valid_login("kindly_cat1"));
+    assert!(!is_valid_login(""));
+    assert!(!is_valid_login("two words"));
+    assert!(!is_valid_login("https://twitch.tv/bob"));
+    assert!(!is_valid_login("日本語"));
+    assert!(!is_valid_login(&"a".repeat(26)));
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct User {
@@ -190,10 +209,8 @@ impl Helix {
         let mut bytes = Vec::new();
         body.read_to_end(&mut bytes).await?;
         if !status.is_success() {
-            return Err(anyhow!(
-                "HTTP {status}: {}",
-                String::from_utf8_lossy(&bytes[..bytes.len().min(300)])
-            ));
+            let body = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
+            return Err(StatusError { status, body }.into());
         }
         Ok(())
     }

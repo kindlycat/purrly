@@ -19,6 +19,7 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
+use crate::bounded::BoundedMap;
 use crate::twitch::irc::{ChatMessage, IrcClient, IrcEvent, UserNotice};
 use crate::twitch::{BadgeSet, EmoteRegistry};
 use emote_sets::{ThirdPartySets, TwitchEmoteSets, replace_third_party};
@@ -110,6 +111,12 @@ pub enum RecentFetch {
     Failed,
 }
 
+/// How many ids of announcements and mass gifts are remembered.
+const MAX_REMEMBERED_IDS: usize = 500;
+
+/// How many user colours are kept at least.
+const MIN_USER_COLORS: usize = 2000;
+
 /// How long the "Reconnected" state is shown.
 const RECONNECTED_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -119,7 +126,7 @@ pub struct ChatTab {
     pub connection: ConnectionState,
     /// The connection was lost and has not come back yet.
     dropped: bool,
-    /// A message was refused because the connection was down.
+    /// A message was not sent because the connection was down.
     pub unsent: bool,
     pub recent: RecentFetch,
     /// Clears the "Reconnected" state; dropping it cancels the timer.
@@ -136,6 +143,8 @@ pub struct ChatTab {
     /// Chat colours of users seen in this channel (and our own), keyed by
     /// lowercase login or display name.
     pub user_colors: Rc<std::collections::HashMap<String, String>>,
+    /// The number of colours at which those no longer needed are dropped.
+    max_user_colors: usize,
     pub registry: EmoteRegistry,
     /// The third-party emote sets were loaded, from disk or fresh.
     sets_loaded: bool,
@@ -145,9 +154,9 @@ pub struct ChatTab {
     account_emotes: AccountEmotesHandle,
     /// Message ids of announcements EventSub already rendered, so the IRC
     /// PRIVMSG for the same message is skipped (and vice versa).
-    announcement_ids: std::collections::HashSet<String>,
+    announcement_ids: BoundedMap<String, ()>,
     /// Mass gifts whose summary is shown, to leave out their single gifts.
-    gift_batches: std::collections::HashSet<String>,
+    gift_batches: BoundedMap<String, ()>,
     /// The signed-in user's login (lowercase), used to detect mentions.
     me: Option<String>,
     /// Our own chat colour and badges, as Twitch reports them (USERSTATE /
@@ -188,7 +197,7 @@ pub struct ChatTab {
     /// A new message mentioning the signed-in user arrived; cleared when the
     /// tab becomes active (drives the dot on the tab).
     pub unread_mentions: bool,
-    /// The channel is live (stream.online /`/streams`): drives the live dot
+    /// The channel is live (Helix `/streams`): drives the live dot
     /// badge in the tab's top-right corner.
     pub live: bool,
     pub scroller: Entity<MessageScrollerState>,
@@ -235,12 +244,13 @@ impl ChatTab {
             line_base: 0,
             nicknames: Vec::new(),
             user_colors: Default::default(),
+            max_user_colors: MIN_USER_COLORS,
             registry: EmoteRegistry::default(),
             sets_loaded: false,
             sets_task: None,
             account_emotes: Default::default(),
-            announcement_ids: std::collections::HashSet::new(),
-            gift_batches: std::collections::HashSet::new(),
+            announcement_ids: BoundedMap::new(MAX_REMEMBERED_IDS),
+            gift_batches: BoundedMap::new(MAX_REMEMBERED_IDS),
             me: None,
             my_color: None,
             my_badges: Vec::new(),
@@ -383,8 +393,25 @@ impl ChatTab {
 
     fn set_user_color(&mut self, name: String, color: &str) {
         if self.user_colors.get(&name).map(String::as_str) != Some(color) {
+            if self.user_colors.len() >= self.max_user_colors {
+                self.drop_unused_colors();
+            }
             Rc::make_mut(&mut self.user_colors).insert(name, color.to_string());
         }
+    }
+
+    /// Drops the colours of users no longer seen in the chat: not in the loaded
+    /// messages, nor among the names offered while typing.
+    fn drop_unused_colors(&mut self) {
+        let mut used: std::collections::HashSet<String> = self.me.iter().cloned().collect();
+        used.extend(self.nicknames.iter().map(|name| name.to_lowercase()));
+        for line in &self.lines {
+            used.insert(line.source.login.to_lowercase());
+            used.insert(line.source.display_name.to_lowercase());
+        }
+        Rc::make_mut(&mut self.user_colors).retain(|name, _| used.contains(name));
+        // Not again until as many more were added.
+        self.max_user_colors = (self.user_colors.len() * 2).max(MIN_USER_COLORS);
     }
 
     /// Builds a display line for a message, with own/mention flags set.
@@ -523,7 +550,8 @@ impl ChatTab {
             match crate::twitch::irc::handle_line(raw) {
                 Some(IrcEvent::Message(msg)) => {
                     if !msg.id.is_empty()
-                        && (merged_ids.contains(&msg.id) || self.announcement_ids.contains(&msg.id))
+                        && (merged_ids.contains(&msg.id)
+                            || self.announcement_ids.contains_key(&msg.id))
                     {
                         continue;
                     }
@@ -730,6 +758,13 @@ impl ChatTab {
             self.role_known = true;
             cx.emit(ChatTabEvent::RoleKnown);
         }
+        // Loaded with the recent messages before it arrived here. A message
+        // held by AutoMod is shown again when it was allowed.
+        let same = |l: &Rc<Line>| l.id == msg.id && l.automod.is_none();
+        if !msg.id.is_empty() && self.lines.iter().rev().any(same) {
+            cx.notify();
+            return;
+        }
         self.lines.push(Rc::new(line));
         self.version = self.version.wrapping_add(1);
         self.scroller_added_line(cx);
@@ -798,7 +833,7 @@ impl ChatTab {
     /// recent-messages/history both carry the same message id).
     fn announcement_seen(&self, id: &str) -> bool {
         !id.is_empty()
-            && (self.announcement_ids.contains(id) || self.lines.iter().any(|l| l.id == id))
+            && (self.announcement_ids.contains_key(id) || self.lines.iter().any(|l| l.id == id))
     }
 
     /// Renders an announcement delivered by EventSub
@@ -814,7 +849,7 @@ impl ChatTab {
             return;
         }
         if !ann.message_id.is_empty() {
-            self.announcement_ids.insert(ann.message_id.clone());
+            self.announcement_ids.insert(ann.message_id.clone(), ());
         }
         let color = self
             .user_colors
@@ -848,7 +883,7 @@ impl ChatTab {
             return None;
         }
         if !a.id.is_empty() {
-            self.announcement_ids.insert(a.id.clone());
+            self.announcement_ids.insert(a.id.clone(), ());
         }
         self.record_sender(&a.login, &a.display_name, a.color.as_deref());
         let mut msg = Self::announcement_message(

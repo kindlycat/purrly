@@ -1,18 +1,22 @@
-//! The EventSub session: live state of the channels, AutoMod holds and
-//! announcements.
+//! The EventSub session (AutoMod holds and announcements) and the live state
+//! of the channels.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::*;
 
 use super::App;
-use super::account::refresh_saved_tokens;
+use super::account::{account_id, refresh_saved_tokens};
 use crate::chat::ChatTab;
 use crate::net::retry::retry;
 use crate::twitch::oauth;
 
+/// How often the live dots are updated.
+const LIVE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+
 /// EventSub subsystem state (one WebSocket session for all topics: AutoMod
-/// review, chat notifications, stream online/offline).
+/// review, chat notifications).
 #[derive(Default)]
 pub(super) struct LiveEvents {
     /// The signed-in user's id.
@@ -92,15 +96,13 @@ impl App {
         if !oauth::has_required_scopes(&tokens.scopes) {
             return;
         }
-        // The EventSub session also serves the live status (stream.online /
-        // stream.offline), and the initial `/streams` check needs no extra
-        // scope beyond a valid user token.
-        self.check_live(cx);
+        self.keep_checking_live(generation, cx);
         let helix = self.helix_authed().unwrap();
+        let saved_id = self.config.user_id.clone();
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
             let me = retry(
-                || helix.current_user(),
+                || account_id(&helix, saved_id.clone()),
                 || {
                     cx.update(|cx| {
                         weak.upgrade()
@@ -109,7 +111,7 @@ impl App {
                 },
             )
             .await;
-            let Some(me) = me.flatten() else {
+            let Some(me) = me else {
                 return;
             };
             let installed = cx.update(|cx| {
@@ -120,7 +122,7 @@ impl App {
                     if this.live_events.generation != generation {
                         return;
                     }
-                    this.live_events.user_id = Some(me.id.clone());
+                    this.live_events.user_id = Some(me);
                 });
                 true
             });
@@ -151,8 +153,8 @@ impl App {
         .detach();
     }
 
-    /// Handles any EventSub event (AutoMod holds/updates, chat notifications,
-    /// stream online/offline) on the app's context.
+    /// Handles any EventSub event (AutoMod holds/updates, chat notifications)
+    /// on the app's context.
     fn handle_eventsub_event(
         &mut self,
         event: crate::twitch::eventsub::Event,
@@ -167,10 +169,10 @@ impl App {
                 // Subscriptions from earlier sessions (a previous run or a
                 // dropped WebSocket) are stale: they linger as
                 // `websocket_disconnected` and count against the client's
-                // subscription limit, so delete the ones not for this session.
+                // subscription limit, so delete them. The enabled ones of
+                // another session belong to another running copy of the app.
                 if let Some(tokens) = self.sync_tokens() {
                     let http = self.http.clone();
-                    let sid = session_id.clone();
                     cx.spawn(async move |_, _cx| {
                         let helix = crate::twitch::Helix::new(
                             oauth::CLIENT_ID,
@@ -189,8 +191,7 @@ impl App {
                                 .iter()
                                 .chain(MODERATOR_TOPICS)
                                 .any(|(topic, _)| sub["type"] == *topic);
-                            let sub_session = sub["transport"]["session_id"].as_str();
-                            if is_ours && sub_session != Some(sid.as_str()) {
+                            if is_ours && sub["status"] != "enabled" {
                                 let _ = helix.delete_eventsub_subscription(id).await;
                             }
                         }
@@ -212,6 +213,7 @@ impl App {
                     .collect();
                 self.subscribe(MODERATOR_TOPICS, &ids, &session_id, cx);
             }
+            Event::Moved(session_id) => self.live_events.session = Some(session_id),
             Event::AutoModHold(hold) => {
                 let Some(tab) = self.tab_by_login(&hold.broadcaster_login, cx) else {
                     return;
@@ -237,12 +239,6 @@ impl App {
                 };
                 tab.update(cx, |tab, cx| tab.push_announcement(&ann, cx));
             }
-            Event::StreamOnline { broadcaster_login } => {
-                self.set_tab_live(&broadcaster_login, true, cx);
-            }
-            Event::StreamOffline { broadcaster_login } => {
-                self.set_tab_live(&broadcaster_login, false, cx);
-            }
         }
     }
 
@@ -262,26 +258,52 @@ impl App {
             .cloned()
     }
 
-    /// Marks the tab for `login` live or offline (the live dot).
-    fn set_tab_live(&mut self, login: &str, live: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab_by_login(login, cx) else {
-            return;
-        };
-        tab.update(cx, |tab, cx| tab.set_live(live, cx));
-        self.changed(cx);
+    /// Checks the live status of the open channels now and every
+    /// [`LIVE_CHECK_INTERVAL`], until the `generation` is superseded or the
+    /// app is dropped.
+    fn keep_checking_live(&mut self, generation: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            loop {
+                let check = cx.update(|cx| {
+                    weak.update(cx, |this, cx| {
+                        let current = this.live_events.generation == generation;
+                        current.then(|| this.request_live(cx))
+                    })
+                    .ok()
+                    .flatten()
+                });
+                let Some(check) = check else {
+                    break;
+                };
+                // The request may take longer than the interval.
+                check.await;
+                smol::Timer::after(LIVE_CHECK_INTERVAL).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Updates the live dots now.
+    pub(super) fn check_live(&mut self, cx: &mut Context<Self>) {
+        self.request_live(cx).detach();
     }
 
     /// Checks which open channels are currently streaming (Helix `/streams`,
     /// which returns only live channels) and sets the live dot on their tabs.
-    /// Best effort: on error the dots stay as they are (EventSub events
-    /// still keep them up to date).
-    pub(super) fn check_live(&mut self, cx: &mut Context<Self>) {
+    /// Best effort: on error the dots stay as they are until the next check.
+    fn request_live(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(helix) = self.helix_authed() else {
-            return;
+            return Task::ready(());
         };
-        let logins: Vec<String> = self.tabs.iter().map(|t| t.read(cx).login.clone()).collect();
+        // One malformed name would make Twitch refuse the whole request.
+        let logins: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|t| t.read(cx).login.clone())
+            .filter(|login| crate::twitch::is_valid_login(login))
+            .collect();
         if logins.is_empty() {
-            return;
+            return Task::ready(());
         }
         let generation = self.live_events.generation;
         cx.spawn(async move |weak, cx| {
@@ -296,20 +318,28 @@ impl App {
                     if this.live_events.generation != generation {
                         return;
                     }
+                    let mut changed = false;
                     for tab in &this.tabs {
                         let login = tab.read(cx).login.clone();
+                        // A tab opened since then has its own check.
+                        if !logins.contains(&login) {
+                            continue;
+                        }
                         let is_live = live.iter().any(|l| l.eq_ignore_ascii_case(&login));
+                        changed |= tab.read(cx).live != is_live;
                         tab.update(cx, |tab, cx| tab.set_live(is_live, cx));
                     }
-                    this.changed(cx);
+                    if changed {
+                        this.changed(cx);
+                    }
                 });
             });
         })
-        .detach();
     }
 
     /// Creates the EventSub subscriptions to `topics` in the channels
-    /// `broadcaster_ids` (once per session). Failures are ignored.
+    /// `broadcaster_ids` (once per session), trying again after a failure that
+    /// may pass.
     pub(super) fn subscribe(
         &mut self,
         topics: &'static [crate::twitch::eventsub::Topic],
@@ -333,10 +363,27 @@ impl App {
                 let helix = helix.clone();
                 let session_id = session_id.to_string();
                 let condition = crate::twitch::eventsub::condition(topic, broadcaster_id, &user_id);
-                cx.spawn(async move |_, _| {
-                    let _ = helix
-                        .create_eventsub_subscription(topic, version, condition, &session_id)
-                        .await;
+                cx.spawn(async move |weak, cx| {
+                    retry(
+                        || {
+                            let condition = condition.clone();
+                            helix.create_eventsub_subscription(
+                                topic,
+                                version,
+                                condition,
+                                &session_id,
+                            )
+                        },
+                        || {
+                            cx.update(|cx| {
+                                weak.upgrade().is_some_and(|app| {
+                                    let current = &app.read(cx).live_events.session;
+                                    current.as_ref() == Some(&session_id)
+                                })
+                            })
+                        },
+                    )
+                    .await;
                 })
                 .detach();
             }

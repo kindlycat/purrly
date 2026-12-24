@@ -193,9 +193,8 @@ impl App {
         cx.subscribe(&tab, |this, tab, event: &ChatTabEvent, cx| {
             if matches!(event, ChatTabEvent::ChannelLoaded) {
                 // The channel id is known now: subscribe to its chat
-                // notifications (announcements) and stream online/offline
-                // events when the EventSub session is up, and check
-                // whether it is live right away.
+                // notifications (announcements) when the EventSub session is
+                // up, and check whether it is live right away.
                 if let Some(session) = this.live_events.session.clone()
                     && let Some(id) = tab.read(cx).broadcaster_id.clone()
                 {

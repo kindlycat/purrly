@@ -6,6 +6,7 @@ mod about;
 mod appearance;
 mod chat;
 mod emotes;
+mod layout;
 mod presets;
 mod shortcuts;
 mod theme;
@@ -16,7 +17,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
-use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -38,6 +40,46 @@ enum Section {
     Presets,
     About,
 }
+
+impl Section {
+    /// The sidebar's entries, with a gap between the groups.
+    const GROUPS: [&'static [Section]; 4] = [
+        &[Section::Appearance, Section::Theme],
+        &[Section::Chat, Section::Emotes, Section::Shortcuts],
+        &[Section::Presets],
+        &[Section::About],
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Section::Appearance => "Appearance",
+            Section::Chat => "Chat",
+            Section::Theme => "Theme",
+            Section::Emotes => "Emotes",
+            Section::Shortcuts => "Shortcuts",
+            Section::Presets => "Presets",
+            Section::About => "About",
+        }
+    }
+
+    /// The icon in the sidebar, and the colours at the top and bottom of the
+    /// square behind it.
+    fn icon(self) -> (IconName, u32, u32) {
+        match self {
+            Section::Appearance => (IconName::Palette, 0x63b0ff, 0x2f7cf0),
+            Section::Theme => (IconName::SwatchBook, 0xcd6cf6, 0xa03bf0),
+            Section::Chat => (IconName::MessageSquare, 0x68d977, 0x2eb04f),
+            Section::Emotes => (IconName::FaceSlightlySmiling, 0xffc04d, 0xf08c1a),
+            Section::Shortcuts => (IconName::Keyboard, 0x7d7f86, 0x55575e),
+            Section::Presets => (IconName::Copy, 0x57cfc8, 0x1f9da3),
+            Section::About => (IconName::Info, 0xb1b7bd, 0x8a8f99),
+        }
+    }
+}
+
+/// Height of the strip at the top of the window that moves it. It holds the
+/// page's title and, on macOS, the traffic lights.
+const HEADER_HEIGHT: f32 = 50.0;
 
 pub struct SettingsWindow {
     focus: FocusHandle,
@@ -92,17 +134,19 @@ pub fn open(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(760.0), px(520.0)),
+            size(px(820.0), px(600.0)),
             cx,
         ))),
-        // A transparent title bar: the window draws its own header bar in
-        // the tab bar colour, with the traffic lights floating over it.
+        // No title bar: the sidebar reaches the top of the window, with the
+        // traffic lights floating over it.
         titlebar: Some(TitlebarOptions {
             title: Some("Settings".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(12.), px(10.0))),
+            traffic_light_position: Some(point(px(19.), px(18.0))),
         }),
         app_owns_titlebar_drag: true,
+        // Narrower, the controls would no longer fit next to their labels.
+        window_min_size: Some(size(px(680.0), px(400.0))),
         focus: true,
         show: true,
         ..Default::default()
@@ -139,11 +183,7 @@ pub fn presets_changed(cx: &mut App) {
             return;
         };
         view.update(cx, |this, cx| {
-            this.controls = Controls::new(window, cx);
-            this.sound_error = None;
-            // The focused field may be one that was just replaced.
-            window.focus(&this.focus, cx);
-            cx.notify();
+            this.rebuild_controls(window, cx);
         });
     });
 }
@@ -318,6 +358,16 @@ impl SettingsWindow {
         }
     }
 
+    /// Makes the stateful widgets show settings that were not changed through
+    /// them.
+    fn rebuild_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.controls = Controls::new(window, cx);
+        self.sound_error = None;
+        // The focused field may be one that was just replaced.
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     /// Applies `f` to the persisted settings and repaints the chat windows.
     fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
         let shortcuts = |s: &Settings| {
@@ -355,67 +405,109 @@ impl SettingsWindow {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
-        let item = |section: Section, label: &'static str, icon: IconName| {
+        let item = |section: Section| {
             let active = self.section == section;
+            let label = section.label();
+            let (icon, top, bottom) = section.icon();
             h_flex()
                 .id(ElementId::Name(format!("settings-nav-{label}").into()))
                 .w_full()
                 .gap_2()
                 .items_center()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .cursor_pointer()
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(8.0))
                 .text_sm()
                 .when(active, |el| {
-                    el.bg(colors.accent).text_color(colors.accent_foreground)
+                    el.bg(colors.secondary.opacity(0.6))
+                        .font_weight(FontWeight::SEMIBOLD)
                 })
-                .when(!active, |el| el.hover(|s| s.bg(colors.secondary)))
-                .child(Icon::new(icon))
+                .when(!active, |el| {
+                    el.hover(|s| s.bg(colors.secondary.opacity(0.3)))
+                })
+                .child(
+                    h_flex()
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .bg(gpui::linear_gradient(
+                            180.0,
+                            gpui::linear_color_stop(gpui::rgb(top), 0.0),
+                            gpui::linear_color_stop(gpui::rgb(bottom), 1.0),
+                        ))
+                        .text_color(gpui::white())
+                        .child(Icon::new(icon).size(px(13.0))),
+                )
                 .child(label)
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     this.section = section;
                     cx.notify();
                 }))
-                .into_any_element()
         };
         v_flex()
-            .w(px(180.0))
+            .w(px(214.0))
+            .flex_shrink_0()
             .h_full()
-            .p_3()
-            .gap_1()
             .border_r_1()
-            .border_color(colors.border)
-            .bg(colors.sidebar)
-            .child(item(Section::Appearance, "Appearance", IconName::Palette))
-            .child(item(Section::Chat, "Chat", IconName::MessageSquare))
-            .child(item(Section::Theme, "Theme", IconName::SwatchBook))
-            .child(item(
-                Section::Emotes,
-                "Emotes",
-                IconName::FaceSlightlySmiling,
-            ))
-            .child(item(Section::Shortcuts, "Shortcuts", IconName::Keyboard))
-            .child(item(Section::Presets, "Presets", IconName::Copy))
-            .child(item(Section::About, "About", IconName::Info))
+            .border_color(colors.border.opacity(0.8))
+            .bg(colors.background)
+            .child(
+                crate::platform::window::window_drag_area()
+                    .w_full()
+                    .h(px(HEADER_HEIGHT))
+                    .flex_shrink_0(),
+            )
+            .child(
+                v_flex()
+                    .px(px(10.0))
+                    .gap_4()
+                    .children(Section::GROUPS.map(|group| {
+                        v_flex()
+                            .gap(px(2.0))
+                            .children(group.iter().map(|section| item(*section)))
+                    })),
+            )
             .into_any_element()
     }
 }
 
-/// A checkbox for an on/off setting.
-fn setting_checkbox(
-    id: &'static str,
-    label: &'static str,
-    checked: bool,
-    set: fn(&mut Settings, bool),
+/// Picks one setting out of all of them.
+type Field<T> = fn(&mut Settings) -> &mut T;
+
+fn default_value<T: Clone>(field: Field<T>) -> T {
+    field(&mut Settings::default()).clone()
+}
+
+/// The value of a setting when it is not the default one.
+fn changed_value<T: Clone + PartialEq>(settings: &Settings, field: Field<T>) -> Option<T> {
+    let value = field(&mut settings.clone()).clone();
+    (value != default_value(field)).then_some(value)
+}
+
+/// The button that takes a changed setting back to its default.
+fn undo_button(id: &str) -> Button {
+    Button::new(ElementId::Name(format!("reset-{id}").into()))
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(IconName::Undo2))
+        .tooltip("Reset to default")
+}
+
+/// An [`undo_button`] for the setting `field`, unless it is at its default.
+fn reset_button<T: Clone + PartialEq + 'static>(
+    id: &str,
+    field: Field<T>,
     cx: &Context<SettingsWindow>,
-) -> Checkbox {
-    Checkbox::new(id)
-        .label(label)
-        .checked(checked)
-        .on_click(cx.listener(move |this, checked: &bool, _window, cx| {
-            this.update_settings(cx, |s| set(s, *checked));
-        }))
+) -> Option<Button> {
+    changed_value(&config::settings(), field)?;
+    Some(
+        undo_button(id).on_click(cx.listener(move |this, _, window, cx| {
+            this.update_settings(cx, |s| *field(s) = default_value(field));
+            this.rebuild_controls(window, cx);
+        })),
+    )
 }
 
 /// A colour as `#rrggbb`.
@@ -434,51 +526,39 @@ impl Render for SettingsWindow {
             Section::Theme => self.render_theme(cx),
             Section::Emotes => self.render_emotes(cx),
             Section::Shortcuts => self.render_shortcuts(cx),
-            Section::Presets => self.render_presets(cx),
+            Section::Presets => self.render_presets(),
             Section::About => self.render_about(cx),
         };
-        // Three cells of equal width keep the title centred while the drag
-        // area stops short of the caption buttons: a control area under them
-        // would win Windows's caption hit-test over the buttons.
-        let titlebar = h_flex()
+        // The drag area stops short of the caption buttons: a control area
+        // under them would win Windows's caption hit-test over the buttons.
+        let header = h_flex()
             .w_full()
-            .h(px(TITLEBAR_HEIGHT))
-            .items_center()
-            .bg(colors.tab_bar)
-            .border_b_1()
-            .border_color(colors.border)
+            .h(px(HEADER_HEIGHT))
+            .flex_shrink_0()
+            .items_start()
             .child(
                 crate::platform::window::window_drag_area()
-                    .flex_1()
-                    .h_full(),
-            )
-            .child(
-                crate::platform::window::window_drag_area()
-                    .h_full()
                     .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .items_center()
-                    .justify_center()
+                    .px_5()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.foreground)
-                            .child("Settings"),
+                        page_width().px(layout::ROW_INSET).child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.section.label()),
+                        ),
                     ),
             )
             .child(
-                h_flex()
-                    .flex_1()
-                    .h_full()
-                    .justify_end()
-                    .child(
-                        crate::platform::window::window_drag_area()
-                            .flex_1()
-                            .h_full(),
-                    )
+                div()
+                    .h(px(TITLEBAR_HEIGHT))
+                    .flex_shrink_0()
                     .child(crate::platform::window::WindowCaptionButtons),
             );
-        v_flex()
+        h_flex()
             .id("settings-root")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -502,7 +582,7 @@ impl Render for SettingsWindow {
                         return;
                     }
                     this.titlebar_should_move =
-                        event.position.y <= px(TITLEBAR_HEIGHT) && !window.default_prevented();
+                        event.position.y <= px(HEADER_HEIGHT) && !window.default_prevented();
                 }),
             )
             .on_mouse_up(
@@ -524,25 +604,53 @@ impl Render for SettingsWindow {
                 }
             }))
             .size_full()
-            .bg(colors.background)
+            .items_start()
+            // Slightly darker than the sidebar.
+            .bg(colors.background.blend(gpui::black().opacity(0.08)))
             .text_color(colors.foreground)
-            .child(titlebar)
+            .child(self.render_sidebar(cx))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.render_sidebar(cx))
-                    .child(
-                        div()
-                            .id("settings-content")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .p_6()
-                            .child(content),
-                    ),
+                v_flex().flex_1().min_w_0().h_full().child(header).child(
+                    div()
+                        // Each page keeps its own scroll position.
+                        .id(("settings-content", self.section as usize))
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .px_5()
+                        .pt_3()
+                        .pb_5()
+                        .child(page_width().child(content)),
+                ),
             )
+    }
+}
+
+/// The column of the page's title and cards. It is centred in a wide window,
+/// so that the controls stay near their labels.
+fn page_width() -> Div {
+    div().w_full().max_w(px(720.0)).mx_auto()
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui's glob brings its own `#[test]` along.
+    use super::{Settings, changed_value, default_value};
+
+    #[test]
+    fn only_changed_settings_can_be_reset() {
+        let mut settings = Settings::default();
+        assert_eq!(changed_value(&settings, |s| &mut s.font_size), None);
+        assert_eq!(changed_value(&settings, |s| &mut s.font_family), None);
+
+        settings.font_size = 20.0;
+        settings.font_family = Some("Menlo".into());
+        assert_eq!(changed_value(&settings, |s| &mut s.font_size), Some(20.0));
+        assert!(changed_value(&settings, |s| &mut s.font_family).is_some());
+        assert_eq!(changed_value(&settings, |s| &mut s.own_color), None);
+
+        settings.font_size = default_value(|s| &mut s.font_size);
+        assert_eq!(changed_value(&settings, |s| &mut s.font_size), None);
     }
 }

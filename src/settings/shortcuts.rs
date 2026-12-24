@@ -2,16 +2,16 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
-use super::SettingsWindow;
+use super::layout::{Card, Row, cards, pill_button, segmented};
+use super::{SettingsWindow, reset_button, undo_button};
 use crate::config::{self, Settings};
 
 /// A shortcut that can be re-bound in the settings.
@@ -99,6 +99,11 @@ impl Shortcut {
                 "Press a key with Ctrl or Alt, or one like F5, Home or Page Up. Esc cancels"
             }
         }
+    }
+
+    fn is_changed(self, settings: &Settings) -> bool {
+        self.combinations(self.binding(settings))
+            != self.combinations(self.binding(&Settings::default()))
     }
 
     /// `binding` as shown to the user when it is this shortcut's.
@@ -396,50 +401,30 @@ fn preset_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
 }
 
 impl SettingsWindow {
-    fn render_pause_modifier(&self, cx: &mut Context<Self>) -> Div {
-        let colors = cx.theme().colors;
+    fn render_pause_modifier(&self, cx: &Context<Self>) -> Row {
         let settings = config::settings();
-        v_flex()
-            .gap_1()
-            .child(div().text_sm().child("Pause scrolling"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child("Modifier that pauses auto-scrolling while held"),
-            )
-            .child(
-                h_flex().gap_2().mt_1().children(
-                    [
-                        ("option", pause_label("Option", "Alt")),
-                        ("cmd", pause_label("Cmd", "Ctrl")),
-                        ("control", "Ctrl"),
-                        ("shift", "Shift"),
-                    ]
-                    .into_iter()
-                    .map(|(value, label)| {
-                        let active = settings.pause_scroll_modifier == value;
-                        let weak = cx.weak_entity();
-                        Button::new(ElementId::Name(format!("pause-modifier-{label}").into()))
-                            .xsmall()
-                            .when(active, |b| b.primary())
-                            .label(label)
-                            .on_click(move |_, _, cx| {
-                                if let Some(app) = weak.upgrade() {
-                                    app.update(cx, |this, cx| {
-                                        this.update_settings(cx, |s| {
-                                            s.pause_scroll_modifier = value.to_string()
-                                        });
-                                    });
-                                }
-                            })
-                    }),
-                ),
-            )
+        let modifiers = segmented(
+            "pause-modifier",
+            [
+                ("option", pause_label("Option", "Alt")),
+                ("cmd", pause_label("Cmd", "Ctrl")),
+                ("control", "Ctrl"),
+                ("shift", "Shift"),
+            ]
+            .map(|(value, label)| (value, label.into(), settings.pause_scroll_modifier == value)),
+            |s, value| s.pause_scroll_modifier = value.to_string(),
+            cx,
+        );
+        Row::new("Pause scrolling", modifiers)
+            .description("Modifier that pauses auto-scrolling while held")
+            .reset(reset_button(
+                "pause-modifier",
+                |s| &mut s.pause_scroll_modifier,
+                cx,
+            ))
     }
 
     pub(super) fn render_shortcuts(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
         let settings = config::settings();
 
         let shortcut_row = |shortcut: Shortcut, description: &'static str| {
@@ -455,95 +440,94 @@ impl SettingsWindow {
             let id = |part: &str| {
                 ElementId::Name(format!("shortcut-{part}-{}", shortcut.label()).into())
             };
-            h_flex()
-                .w_full()
-                .gap_4()
+            let reset = shortcut.is_changed(&settings).then(|| {
+                undo_button(shortcut.label()).on_click(cx.listener(move |this, _, window, cx| {
+                    let defaults = Settings::default();
+                    let binding = shortcut.binding(&defaults).to_string();
+                    this.record(shortcut, binding, window, cx);
+                }))
+            });
+            let control = h_flex()
+                .gap_2()
                 .items_center()
-                .justify_between()
+                .when(!binding.is_empty(), |el| {
+                    el.child(
+                        Button::new(id("remove"))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Close))
+                            .tooltip("Remove shortcut")
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.capturing = None;
+                                this.update_settings(cx, |s| {
+                                    shortcut.set_binding(s, String::new())
+                                });
+                            })),
+                    )
+                })
                 .child(
-                    v_flex()
-                        .child(div().text_sm().child(shortcut.label()))
-                        .child(div().text_xs().text_color(colors.muted_foreground).child(
-                            if capturing {
-                                shortcut.hint()
-                            } else {
-                                description
-                            },
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            Button::new(id("record"))
-                                .ghost()
-                                .xsmall()
-                                .when(capturing, |b| b.primary())
-                                .label(label)
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.capturing = Some(shortcut);
-                                    cx.notify();
-                                })),
-                        )
-                        .when(!binding.is_empty(), |el| {
-                            el.child(
-                                Button::new(id("remove"))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::Close))
-                                    .tooltip("Remove shortcut")
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.capturing = None;
-                                        this.update_settings(cx, |s| {
-                                            shortcut.set_binding(s, String::new())
-                                        });
-                                    })),
-                            )
-                        }),
-                )
+                    pill_button(id("record"))
+                        .map(|b| match (capturing, binding.is_empty()) {
+                            (true, _) => b.primary(),
+                            (false, true) => b.ghost(),
+                            (false, false) => b,
+                        })
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.capturing = Some(shortcut);
+                            cx.notify();
+                        })),
+                );
+            Row::new(shortcut.label(), control)
+                .description(if capturing {
+                    shortcut.hint()
+                } else {
+                    description
+                })
+                .reset(reset)
         };
 
-        v_flex()
-            .gap_4()
-            .child(shortcut_row(
+        let chat = Card::titled("Chat")
+            .row(shortcut_row(
                 Shortcut::Reply,
                 "Open the list of recent mentions to reply to",
             ))
-            .child(shortcut_row(
+            .row(shortcut_row(
                 Shortcut::Mentions,
                 "Show or hide the mentions archive",
             ))
-            .child(shortcut_row(
+            .row(self.render_pause_modifier(cx));
+        let window = Card::titled("Window and tabs")
+            .row(shortcut_row(
                 Shortcut::OpenStream,
                 "Open the active tab's Twitch stream in the browser",
             ))
-            .child(shortcut_row(
-                Shortcut::Resync,
-                "Drop the emote caches and reload emotes and badges",
-            ))
-            .child(shortcut_row(
+            .row(shortcut_row(
                 Shortcut::Pin,
                 "Toggle whether the window floats above all other windows",
             ))
-            .child(shortcut_row(
+            .row(shortcut_row(
+                Shortcut::TabPrefix,
+                "Modifier for switching to tab 1–9: press a modifier to record it",
+            ));
+        let presets = Card::titled("Presets")
+            .row(shortcut_row(
                 Shortcut::NextPreset,
                 "Switch to the next settings preset",
             ))
-            .child(shortcut_row(
+            .row(shortcut_row(
                 Shortcut::PreviousPreset,
                 "Switch to the previous settings preset",
-            ))
-            .child(shortcut_row(
-                Shortcut::TabPrefix,
-                "Modifier for switching to tab 1–9: press a modifier to record it",
-            ))
-            .child(self.render_pause_modifier(cx))
-            .into_any_element()
+            ));
+        let emotes = Card::titled("Emotes").row(shortcut_row(
+            Shortcut::Resync,
+            "Drop the emote caches and reload emotes and badges",
+        ));
+
+        cards([chat, window, presets, emotes]).into_any_element()
     }
 
-    /// Ends the capture with `binding` pressed for `shortcut`: binds it, or
+    /// Ends the capture with `binding` chosen for `shortcut`: binds it, or
     /// asks first when that takes the keys from another shortcut.
     fn record(
         &mut self,
@@ -821,6 +805,23 @@ mod tests {
         // Every default can be recorded again.
         let defaults = Settings::default();
         assert!(Shortcut::ALL.iter().all(|s| s.allows(s.binding(&defaults))));
+    }
+
+    #[test]
+    fn a_shortcut_is_changed_when_its_keys_differ() {
+        let mut settings = Settings::default();
+        assert!(Shortcut::ALL.iter().all(|s| !s.is_changed(&settings)));
+        // The same keys spelled differently.
+        settings.shortcut_reply = if cfg!(target_os = "macos") {
+            "cmd-r".into()
+        } else {
+            "ctrl-r".into()
+        };
+        assert!(!Shortcut::Reply.is_changed(&settings));
+        settings.shortcut_reply = String::new();
+        assert!(Shortcut::Reply.is_changed(&settings));
+        settings.shortcut_tab = "alt".into();
+        assert!(Shortcut::TabPrefix.is_changed(&settings));
     }
 
     #[test]

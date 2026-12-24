@@ -50,19 +50,36 @@ pub fn start(
             tab.load_channel(helix, http, account_emotes, cx);
         }
 
-        cx.spawn(async move |weak, cx| {
-            while let Ok(ev) = events.recv().await {
+        tab.events_task = Some(cx.spawn(async move |weak, cx| {
+            while let Some(batch) = next_batch(&events).await {
                 cx.update(|cx| {
                     if let Some(tab) = weak.upgrade() {
                         tab.update(cx, |tab, cx| {
-                            tab.handle_irc_event(ev, recent_http.clone(), cx)
+                            for ev in batch {
+                                tab.handle_irc_event(ev, recent_http.clone(), cx);
+                            }
                         });
                     }
                 });
+                cx.background_executor().timer(EVENTS_INTERVAL).await;
             }
-        })
-        .detach();
+        }));
     });
+}
+
+/// The shortest time between two updates of a tab by chat events. Every update
+/// redraws the chat, so a fast chat shows several messages at once; a message
+/// after a pause shows immediately.
+const EVENTS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Waits for an event and returns it with all others that are there by then,
+/// in order; `None` once the channel is closed and empty.
+async fn next_batch<T>(events: &async_channel::Receiver<T>) -> Option<Vec<T>> {
+    let mut batch = vec![events.recv().await.ok()?];
+    while let Ok(event) = events.try_recv() {
+        batch.push(event);
+    }
+    Some(batch)
 }
 
 impl ChatTab {
@@ -453,5 +470,20 @@ mod tests {
             assert!(!shown_in_channel(file, Some("2")), "{file}");
             assert!(!shown_in_channel(file, None), "{file}");
         }
+    }
+
+    #[test]
+    fn events_waiting_together_come_as_one_batch() {
+        smol::block_on(async {
+            let (tx, rx) = async_channel::unbounded();
+            for n in 1..=3 {
+                tx.send(n).await.unwrap();
+            }
+            assert_eq!(super::next_batch(&rx).await, Some(vec![1, 2, 3]));
+            tx.send(4).await.unwrap();
+            drop(tx);
+            assert_eq!(super::next_batch(&rx).await, Some(vec![4]));
+            assert_eq!(super::next_batch(&rx).await, None);
+        });
     }
 }

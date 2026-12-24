@@ -100,6 +100,12 @@ fn main() {
                 gpui_kit::component::scroll::ScrollbarMode::Scrolling,
                 cx,
             );
+            // Every blink of the text cursor redraws the chat, so it stops
+            // while nothing is typed.
+            gpui_kit::component::theme::Theme::update(cx, |theme| {
+                theme.cursor_blink = gpui_kit::base::input::CursorBlink::default()
+                    .with_idle_timeout(std::time::Duration::from_secs(5));
+            });
             // Restore the last window position and size, when it is still on
             // a connected display.
             let restored = config_before_theme

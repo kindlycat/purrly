@@ -48,17 +48,55 @@ pub(super) type NameClickFn = Rc<dyn Fn(&str, ReplyTarget, bool, &mut Window, &m
 /// message's id and the action.
 pub(super) type AutoModActionFn = OnAutoModActionFn;
 
+/// How long after the last scroll movement the hovered row's buttons show again.
+const SCROLL_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
 impl App {
+    /// Hides the hovered row's buttons until scrolling stops. Rows passing
+    /// under a still pointer each count as hovered, so the buttons would
+    /// otherwise flash on every one of them.
+    pub(super) fn note_scroll(&mut self, cx: &mut Context<Self>) {
+        let started = self.scroll_settle.is_none();
+        // Replacing the task cancels the previous timer.
+        self.scroll_settle = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(SCROLL_SETTLE).await;
+            cx.update(|cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.scroll_settle = None;
+                        if this.hovered_row.is_some() {
+                            this.changed(cx);
+                        }
+                    });
+                }
+            });
+        }));
+        if started && self.hovered_row.is_some() {
+            self.changed(cx);
+        }
+    }
+
+    /// The row of `tab` whose action buttons show: the hovered one, or none
+    /// while scrolling.
+    pub(super) fn shown_hovered_row(&self, tab: EntityId) -> Option<usize> {
+        if self.scroll_settle.is_some() {
+            return None;
+        }
+        self.hovered_row
+            .filter(|(id, _)| *id == tab)
+            .map(|(_, ix)| ix)
+    }
+
     /// Records the hovered message row (from the row's hover listener).
     fn set_row_hover(&mut self, tab: EntityId, ix: usize, hovered: bool, cx: &mut Context<Self>) {
-        let next = if hovered { Some((tab, ix)) } else { None };
-        if hovered {
-            if self.hovered_row != next {
-                self.hovered_row = next;
-                self.changed(cx);
-            }
-        } else if self.hovered_row == Some((tab, ix)) {
-            self.hovered_row = None;
+        let row = Some((tab, ix));
+        // A row being left only counts if no other row took over already.
+        if hovered == (self.hovered_row == row) {
+            return;
+        }
+        self.hovered_row = if hovered { row } else { None };
+        // No buttons show while scrolling, so there is nothing to redraw.
+        if self.scroll_settle.is_none() {
             self.changed(cx);
         }
     }
@@ -108,10 +146,7 @@ impl App {
         let authorized = self.config.tokens.is_some();
         let tab_entity = tab_entity.clone();
         let snapshot = self.snapshot_for(&tab_entity, cx);
-        let hovered_row = self
-            .hovered_row
-            .filter(|(id, _)| *id == tab_entity.entity_id())
-            .map(|(_, ix)| ix);
+        let hovered_row = self.shown_hovered_row(tab_entity.entity_id());
         let autocomplete_visible = authorized
             && self.message_input.focus_handle(cx).is_focused(window)
             && self.nick_list.read(cx).delegate().visible_count(cx) > 0;

@@ -77,6 +77,9 @@ pub struct App {
     /// The message row currently under the mouse (tab entity, snapshot row
     /// index); only that row renders its hover action buttons.
     hovered_row: Option<(EntityId, usize)>,
+    /// Set while the user is scrolling: the timer that ends the scroll. The
+    /// hovered row's buttons stay hidden until then.
+    scroll_settle: Option<gpui_kit::Task<()>>,
     follows: FollowsState,
     /// The title bar and tab strips: pointer state and measurements.
     titlebar: TitlebarState,
@@ -212,6 +215,7 @@ impl App {
             input_bounds: Rc::new(std::cell::Cell::new(Bounds::default())),
             snapshot: None,
             hovered_row: None,
+            scroll_settle: None,
             follows: FollowsState::default(),
             titlebar: TitlebarState::new(),
             window: WindowState {
@@ -401,6 +405,7 @@ impl Render for App {
 
         let tab_bar_height = self.titlebar.height.clone();
         let click_height = tab_bar_height.clone();
+        let weak_app = cx.weak_entity();
         let mut root = v_flex()
             .id("app-root")
             .key_context(crate::settings::APP_KEY_CONTEXT)
@@ -457,6 +462,26 @@ impl Render for App {
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
             this.drag_titlebar(event, window, cx)
         }))
+        // Before the body, and in the capture phase: the message scroller
+        // handles scroll events too and may stop them.
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |_, (), window, _| {
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                        let delta = event.delta.pixel_delta(window.line_height());
+                        if phase == DispatchPhase::Capture
+                            && !delta.y.is_zero()
+                            && let Some(app) = weak_app.upgrade()
+                        {
+                            app.update(cx, |this, cx| this.note_scroll(cx));
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0(),
+        )
         .child(body.cached(StyleRefinement::default().size_full()))
         // The caption buttons are drawn outside the cached body: when the
         // body is reused from the previous frame, the control hitboxes it
@@ -494,10 +519,7 @@ impl App {
             return popups;
         };
         let snapshot = self.snapshot_for(&tab_entity, cx);
-        let hovered_row = self
-            .hovered_row
-            .filter(|(id, _)| *id == tab_entity.entity_id())
-            .map(|(_, ix)| ix);
+        let hovered_row = self.shown_hovered_row(tab_entity.entity_id());
         let authorized = self.config.tokens.is_some();
         let autocomplete_visible = authorized
             && self.message_input.focus_handle(cx).is_focused(window)

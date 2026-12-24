@@ -320,7 +320,6 @@ impl SettingsWindow {
 
     /// Applies `f` to the persisted settings and repaints the chat windows.
     fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
-        let mut settings = (*config::settings()).clone();
         let shortcuts = |s: &Settings| {
             [
                 s.shortcut_reply.clone(),
@@ -333,31 +332,21 @@ impl SettingsWindow {
                 s.shortcut_tab.clone(),
             ]
         };
-        let before = shortcuts(&settings);
-        let theme_before = serde_json::to_string(&settings.theme).unwrap_or_default();
-        let font_family_before = settings.font_family.clone();
-        f(&mut settings);
-        let after = shortcuts(&settings);
-        let theme_after = serde_json::to_string(&settings.theme).unwrap_or_default();
-        let font_family_changed = settings.font_family != font_family_before;
-        // Publish the new settings first: `Config::save` writes the shared
-        // settings. The rest of the config is read without resetting the
-        // shared copy (as `Config::load` would).
-        config::set_settings(settings.clone());
-        let mut config = config::Config::read_file();
-        config.settings = settings;
-        config.save();
-        if before != after {
+        let theme = |s: &Settings| serde_json::to_string(&s.theme).unwrap_or_default();
+        let before = config::settings();
+        config::update_settings(f);
+        let after = config::settings();
+        if shortcuts(&before) != shortcuts(&after) {
             // Rebind the configurable shortcuts (deferred: the keymap cannot
             // be borrowed while an element is dispatching this event).
             let cx_app: &mut App = cx;
             cx_app.defer(bind_shortcuts);
         }
-        if theme_before != theme_after || font_family_changed {
+        if theme(&before) != theme(&after) || before.font_family != after.font_family {
             let cx_app: &mut App = cx;
             cx_app.defer(crate::ui::theme::apply);
         }
-        crate::net::proxy::apply(&config::settings());
+        crate::net::proxy::apply(&after);
         // Re-render this window (controls are controlled: they show the
         // values read back from the settings) and the chat windows.
         cx.notify();

@@ -182,10 +182,7 @@ impl App {
         self.titlebar.should_move = false;
         if self.titlebar.side_tab_drag.take().is_some() {
             // Persist the new width when the drag ends.
-            let width = config::settings().side_tab_width;
-            let mut config = config::Config::read_file();
-            config.settings.side_tab_width = width;
-            config.save();
+            config::save_settings();
             self.changed(cx);
         }
     }

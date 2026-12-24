@@ -16,6 +16,7 @@ use super::moderation::{ModClickFn, ModTarget};
 use crate::chat::{self, Fragment, ReplyTarget};
 use crate::config;
 use crate::ui::style::{self, BLOCK_RADIUS, PILL};
+use crate::ui::theme;
 
 /// A Twitch clip preview card: the thumbnail with the clip's title,
 /// "<streamer> playing <game>" and "Clipped <date> by <user> – <num> views"
@@ -202,7 +203,7 @@ pub(super) fn line_items(
     let (blocked, blocked_color) = match &row.automod {
         Some(automod) if !automod.blocked.is_empty() => (
             automod.blocked.clone(),
-            Some(readable_on(Hsla::from(gpui::rgb(0xe78284u32)), row_bg)),
+            Some(readable_on(cx.theme().colors.red, row_bg)),
         ),
         _ => (Vec::new(), None),
     };
@@ -452,35 +453,30 @@ fn row_style(
     cx: &mut gpui_kit::App,
 ) -> RowStyle {
     let settings = config::settings();
-    let own_tint = config::parse_hex_color(&settings.own_color)
-        .unwrap_or(Hsla::from(gpui::rgb(0xa6d189u32)))
-        .opacity(0.18);
-    let mention_tint = config::parse_hex_color(&settings.mention_color)
-        .unwrap_or(Hsla::from(gpui::rgb(0xe78284u32)))
-        .opacity(0.20);
-    let first_msg_tint = Hsla::from(gpui::rgb(0xca9ee6u32)).opacity(0.18);
-    let automod_tint = Hsla::from(gpui::rgb(0x8caaeeu32)).opacity(0.18);
+    let colors = cx.theme().colors;
+    let own_tint = theme::own_color(&settings, &colors).opacity(0.18);
+    let mention_tint = theme::mention_color(&settings, &colors).opacity(0.20);
+    let first_msg_tint = colors.magenta.opacity(0.18);
+    let automod_tint = colors.blue.opacity(0.18);
     let highlight_own = settings.highlight_own;
     let highlight_mentions = settings.highlight_mentions;
     let alternating = settings.alternating_rows;
-    let announcement_color: Option<Hsla> = row.announcement.as_deref().map(|name| {
-        match name {
-            "BLUE" => gpui::rgb(0x8caaeeu32),
-            "GREEN" => gpui::rgb(0xa6d189u32),
-            "ORANGE" => gpui::rgb(0xef9f76u32),
-            "PURPLE" => gpui::rgb(0xca9ee6u32),
-            _ => gpui::rgb(0x81c8beu32),
-        }
-        .into()
+    let announcement_color: Option<Hsla> = row.announcement.as_deref().map(|name| match name {
+        "BLUE" => colors.blue,
+        "GREEN" => colors.green,
+        // Peach and Teal in the theme file.
+        "ORANGE" => colors.yellow_light,
+        "PURPLE" => colors.magenta,
+        _ => colors.green_light,
     });
-    let base_bg = style::content_bg(&cx.theme().colors);
+    let base_bg = style::content_bg(&colors);
     // The tint painted over the row, highest priority first.
     let tint = if let Some(color) = announcement_color {
         Some(color.opacity(0.22))
     } else if row.raid {
-        Some(cx.theme().colors.blue.opacity(0.22))
+        Some(colors.blue.opacity(0.22))
     } else if row.event.is_some() {
-        Some(Hsla::from(gpui::rgb(0xf4b8e4u32)).opacity(0.18))
+        Some(colors.magenta_light.opacity(0.18))
     } else if row.automod.is_some() {
         Some(automod_tint)
     } else if row.own && highlight_own {
@@ -553,16 +549,18 @@ fn reply_header(
 }
 
 /// AutoMod header above a held message: the reason and the review buttons
-/// (Catppuccin Frappé: green allow, yellow deny, red ban). Once it is decided
+/// (green allow, yellow deny, red ban). Once it is decided
 /// the buttons are replaced by the resulting status.
 fn automod_header(
     ix: usize,
     automod: &chat::AutoModInfo,
+    row_bg: Hsla,
     muted_color: Hsla,
     on_automod: &AutoModActionFn,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
     use gpui_kit::component::button::ButtonCustomVariant;
+    let colors = cx.theme().colors;
     let reason = automod.reason.replace('_', " ");
     let header = h_flex()
         .w_full()
@@ -577,11 +575,10 @@ fn automod_header(
                 .min_w_0()
                 .gap_1()
                 .items_center()
-                // "Automod" in Catppuccin Frappé mauve (purple).
                 .child(
                     div()
                         .flex_none()
-                        .text_color(Hsla::from(gpui::rgb(0xca9ee6u32)))
+                        .text_color(readable_on(colors.magenta, row_bg))
                         .child("Automod"),
                 )
                 .child(
@@ -597,7 +594,8 @@ fn automod_header(
         let on_action = on_automod.clone();
         let variant = ButtonCustomVariant::new(cx)
             .color(color)
-            .foreground(color)
+            // The kit fills the button with a fifth of its colour.
+            .foreground(readable_on(color, row_bg.blend(color.opacity(0.2))))
             .hover(color.opacity(0.35))
             .active(color.opacity(0.5));
         Button::new(id)
@@ -613,19 +611,19 @@ fn automod_header(
             .child(colored(
                 "Allow",
                 ("automod-allow", ix),
-                Hsla::from(gpui::rgb(0xa6d189u32)),
+                colors.green,
                 AutoModAction::Allow,
             ))
             .child(colored(
                 "Deny",
                 ("automod-deny", ix),
-                Hsla::from(gpui::rgb(0xe5c890u32)),
+                colors.yellow,
                 AutoModAction::Deny,
             ))
             .child(colored(
                 "Ban",
                 ("automod-ban", ix),
-                Hsla::from(gpui::rgb(0xe78284u32)),
+                colors.red,
                 AutoModAction::Ban,
             )),
         status => header.child(match status {
@@ -844,9 +842,6 @@ fn oversized_text(size: Option<u64>, max_bytes: usize) -> String {
     }
 }
 
-/// Background of the hover action buttons: Catppuccin Frappé crust.
-const BUTTONS_BG: u32 = style::CRUST;
-
 /// The hover action buttons (Reply / Copy / Copy & send). They float over the
 /// top-right of the message without taking any layout space, so the message
 /// never reflows when the buttons appear or disappear.
@@ -877,7 +872,7 @@ fn hover_buttons(
     } else {
         ((styles.line_height - button_height) / 2.0).floor()
     };
-    let bg = Hsla::from(gpui::rgb(BUTTONS_BG));
+    let bg = style::crust(&cx.theme().colors);
     let icon_color = readable_on(cx.theme().colors.foreground, bg);
     // The buttons sit on a solid strip, so they never let the message text
     // show through. The buttons themselves have no hover/active fill at all
@@ -969,8 +964,8 @@ pub(super) fn render_line(
     external_emotes: bool,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
-    let muted_color = cx.theme().colors.muted_foreground;
     let row_style = row_style(row, hovered, styles, cx);
+    let muted_color = readable_on(cx.theme().colors.muted_foreground, row_style.row_bg);
     let ctx = LineCtx {
         user_colors,
         on_reply,
@@ -1018,7 +1013,14 @@ pub(super) fn render_line(
         .flex()
         .flex_col()
         .when_some(row.automod.as_ref(), |el, automod| {
-            el.child(automod_header(ix, automod, muted_color, ctx.on_automod, cx))
+            el.child(automod_header(
+                ix,
+                automod,
+                row_style.row_bg,
+                muted_color,
+                ctx.on_automod,
+                cx,
+            ))
         })
         .when_some(row_style.announcement_color, |el, color| {
             el.child(announcement_header(color, row_style.row_bg, muted_color))

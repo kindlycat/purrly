@@ -15,6 +15,7 @@ use gpui_kit::*;
 
 use super::App;
 use super::chat_view::ChatRenderArgs;
+use super::contrast::readable_on;
 use super::input_tokens::{input_token_hover, render_input_token};
 use crate::chat::ReplyTarget;
 use crate::ui::autocomplete::NickDelegate;
@@ -104,7 +105,7 @@ fn render_reply_banner(
     let (text, color) = if deleted {
         (
             "Can't reply, the message was deleted. Close this to send without replying.".into(),
-            colors.danger,
+            readable_on(colors.danger, style::raised_bg(&colors)),
         )
     } else {
         (

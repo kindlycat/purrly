@@ -8,7 +8,7 @@ pub mod body;
 mod chat_view;
 mod compose;
 mod composer_view;
-mod contrast;
+pub(crate) mod contrast;
 mod emote_picker;
 mod follows;
 mod input_tokens;
@@ -144,6 +144,16 @@ struct Popups {
     follows_open: bool,
 }
 
+/// Applies the theme again when the system went from light to dark mode or
+/// back.
+fn follow_system_appearance(window: &Window, cx: &mut gpui_kit::App) {
+    if crate::ui::theme::set_system_appearance(window.appearance()) {
+        // Deferred: the change callbacks update the chat window's view.
+        cx.defer(crate::ui::theme::apply);
+        cx.defer(crate::settings::reload_controls);
+    }
+}
+
 impl App {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, http: Arc<dyn HttpClient>) -> Self {
         let config = Config::load();
@@ -186,6 +196,13 @@ impl App {
         register_actions(cx);
 
         crate::ui::theme::register_view(cx);
+        // The window knows the system's light or dark mode better than the app
+        // does at startup: Linux reports it late.
+        follow_system_appearance(window, cx);
+        cx.observe_window_appearance(window, |_, window, cx| {
+            follow_system_appearance(window, cx);
+        })
+        .detach();
         // Theme colours are read when each message row is rendered: drop the
         // chat lists' cached rows so existing messages repaint with the new
         // colours instead of only new ones.

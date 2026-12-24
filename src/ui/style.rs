@@ -13,10 +13,6 @@ use gpui_kit::*;
 /// A corner radius larger than any button, which rounds it into a pill.
 pub const PILL: Pixels = px(999.0);
 
-/// The darkest colour of the default theme, for what lies behind or over
-/// pictures and messages: Catppuccin Crust.
-pub const CRUST: u32 = 0x232634;
-
 /// Space between the edges of the chat column and the panels and bars in it.
 pub const EDGE: f32 = 12.0;
 
@@ -31,21 +27,48 @@ pub const BLOCK_PADDING: f32 = 10.0;
 /// Space between a toolbar button and the popover it opens.
 pub const POPOVER_OFFSET: Pixels = px(10.0);
 
+/// Catppuccin Crust, for what lies behind or over pictures and messages. The
+/// kit has no such colour, but the themes' overlay is a transparent Crust.
+pub fn crust(colors: &ThemeColor) -> Hsla {
+    Hsla {
+        a: 1.0,
+        ..colors.overlay
+    }
+}
+
 /// Background of the chat: slightly darker than the theme's background, which
 /// the popups have.
 pub fn content_bg(colors: &ThemeColor) -> Hsla {
-    colors.background.blend(gpui::black().opacity(0.08))
+    // As much on a light theme would be a dull grey that hides the cards.
+    let shade = if colors.background.l > 0.5 {
+        0.03
+    } else {
+        0.08
+    };
+    colors.background.blend(gpui::black().opacity(shade))
 }
 
-/// A surface that stands out a little from the chat: cards and tabs.
+/// A surface that stands out a little from the chat: cards, tabs and the
+/// toolbar next to them.
 pub fn card_bg(colors: &ThemeColor) -> Hsla {
     colors.secondary.opacity(0.3)
 }
 
-/// A surface that stands out clearly: toolbars, the message box and the cards
-/// in popups.
+/// A surface that stands out clearly: the message box and the cards in popups.
+/// Always opaque, as it may cover messages.
 pub fn raised_bg(colors: &ThemeColor) -> Hsla {
     content_bg(colors).blend(colors.secondary.opacity(0.67))
+}
+
+/// Background of the selected row in the autocomplete list, which has a
+/// [`raised_bg`].
+pub fn selected_row_bg(colors: &ThemeColor) -> Hsla {
+    raised_bg(colors).blend(colors.accent)
+}
+
+/// Background of the selected entry in a sidebar.
+pub fn selected_bg(colors: &ThemeColor) -> Hsla {
+    colors.secondary.opacity(0.6)
 }
 
 /// Thin lines between things.

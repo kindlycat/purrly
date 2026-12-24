@@ -138,7 +138,10 @@ impl App {
         if self.follows.loading && self.follows.streams.is_empty() {
             follows_note("Loading…", colors.muted_foreground)
         } else if let Some(err) = &self.follows.error {
-            follows_note(err.clone(), colors.danger)
+            follows_note(
+                err.clone(),
+                super::contrast::readable_on(colors.danger, style::raised_bg(&colors)),
+            )
         } else if self.follows.streams.is_empty() {
             follows_note("No followed channels are live.", colors.muted_foreground)
         } else {

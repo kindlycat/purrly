@@ -109,8 +109,8 @@ impl App {
                 Some((source, size(width, height)))
             })
         };
-        // Resolves a user's chat colour (readable on the autocomplete popup
-        // and the message box backgrounds) by login or display name.
+        // Resolves a user's chat colour by login or display name. Readable on
+        // the selected row, it is on the others too.
         let user_color: crate::ui::autocomplete::UserColorFn = {
             let weak_app = weak_app.clone();
             Rc::new(move |cx: &gpui_kit::App, name: &str| {
@@ -121,7 +121,7 @@ impl App {
                 let color = crate::chat::parse_color(hex)?;
                 Some(readable_on(
                     color,
-                    crate::ui::style::raised_bg(&cx.theme().colors),
+                    crate::ui::style::selected_row_bg(&cx.theme().colors),
                 ))
             })
         };
@@ -155,7 +155,7 @@ impl App {
                             Some((row, snap.user_colors.clone()))
                         })
                     };
-                    let base_bg = crate::ui::style::raised_bg(&cx.theme().colors);
+                    let base_bg = crate::ui::style::selected_row_bg(&cx.theme().colors);
                     let link_color = cx.theme().colors.link;
                     let (row, user_colors) = match found {
                         Some(found) => found,

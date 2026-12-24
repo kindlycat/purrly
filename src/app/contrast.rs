@@ -1,9 +1,9 @@
-//! Keeping user colours readable on the chat background.
+//! Keeping coloured text readable on its background.
 
 use gpui_kit::*;
 
-/// Minimum contrast ratio (WCAG AA for normal text) a nickname is shown with.
-const MIN_CONTRAST: f32 = 4.5;
+/// Minimum contrast ratio (WCAG AA for normal text) of text on its background.
+pub(crate) const MIN_CONTRAST: f32 = 4.5;
 
 /// WCAG relative luminance of a colour (sRGB, 0..1 range, alpha ignored).
 fn luminance(c: Hsla) -> f32 {
@@ -19,7 +19,7 @@ fn luminance(c: Hsla) -> f32 {
 }
 
 /// WCAG contrast ratio between two colours (1..21).
-fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+pub(crate) fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
@@ -28,8 +28,9 @@ fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
 /// Returns `color` adjusted so it stays readable on `bg`: if its contrast is
 /// below [`MIN_CONTRAST`], its lightness is moved toward white (on dark
 /// backgrounds) or black (on light ones) just far enough to pass, keeping
-/// hue and saturation.
-pub(super) fn readable_on(color: Hsla, bg: Hsla) -> Hsla {
+/// hue, saturation and alpha. The alpha is the user's choice, so it does not
+/// count towards the contrast.
+pub(crate) fn readable_on(color: Hsla, bg: Hsla) -> Hsla {
     // Memoised: this runs for every visible row on every frame.
     fn bits(c: Hsla) -> [u32; 4] {
         [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()]
@@ -78,7 +79,22 @@ fn readable_on_uncached(color: Hsla, bg: Hsla) -> Hsla {
     }
     Hsla {
         l: if lighten { hi } else { lo },
-        a: 1.0,
         ..color
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MIN_CONTRAST, contrast_ratio, readable_on};
+    use crate::config::parse_hex_color;
+
+    #[test]
+    fn a_colour_made_readable_keeps_its_alpha() {
+        let background = parse_hex_color("#303446").unwrap();
+        let faint = parse_hex_color("#40445680").unwrap();
+        let readable = readable_on(faint, background);
+        assert_eq!(readable.a, faint.a);
+        assert!(readable.l > faint.l);
+        assert!(contrast_ratio(readable, background) >= MIN_CONTRAST);
     }
 }

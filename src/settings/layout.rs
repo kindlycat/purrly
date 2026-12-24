@@ -13,8 +13,9 @@ use gpui_kit::*;
 
 use super::search::Query;
 use super::{Field, SettingsWindow, reset_button};
+use crate::app::contrast::readable_on;
 use crate::config::{self, Settings};
-use crate::ui::style::PILL;
+use crate::ui::style::{self, PILL};
 
 /// Space between the edge of a card and its rows. Headings and the page title
 /// line up with the rows.
@@ -106,7 +107,7 @@ impl RenderOnce for Card {
                     .w_full()
                     .px(ROW_INSET)
                     .rounded(px(10.0))
-                    .bg(colors.secondary.opacity(0.3))
+                    .bg(style::card_bg(&colors))
                     .children(self.rows.into_iter().enumerate().map(|(index, (_, row))| {
                         h_flex()
                             .w_full()
@@ -114,7 +115,7 @@ impl RenderOnce for Card {
                             .py_1p5()
                             .items_center()
                             .when(index > 0, |el| {
-                                el.border_t_1().border_color(colors.border.opacity(0.8))
+                                el.border_t_1().border_color(style::line(&colors))
                             })
                             .child(row)
                     })),
@@ -223,7 +224,10 @@ impl RenderOnce for Row {
                         self.description
                             .map(|text| small(text, colors.muted_foreground)),
                     )
-                    .children(self.error.map(|text| small(text, colors.danger)))
+                    .children(self.error.map(|text| {
+                        let card = style::content_bg(&colors).blend(style::card_bg(&colors));
+                        small(text, readable_on(colors.danger, card))
+                    }))
                     .when_some(self.on_label_click, |el, handler| el.on_click(handler)),
             )
             .child(
@@ -317,7 +321,7 @@ pub(super) fn button_frame(cx: &App) -> Div {
         .gap(px(2.0))
         .items_center()
         .rounded_full()
-        .bg(cx.theme().colors.secondary.opacity(0.6))
+        .bg(style::selected_bg(&cx.theme().colors))
 }
 
 /// Joined buttons to pick one of a few values: (value, label, selected).

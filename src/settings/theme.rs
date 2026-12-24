@@ -1,13 +1,15 @@
 //! The Theme page.
 
-use gpui_kit::component::Sizable as _;
+use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerState};
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::layout::{Card, Row, setting_switch, toggle_row};
+use super::layout::{Card, Row, segmented, setting_switch, toggle_row};
 use super::{Field, SettingsWindow, reset_button, undo_button};
 use crate::config;
+use crate::ui::theme::{ColorScheme, Flavor, system_is_dark};
 
 impl SettingsWindow {
     pub(super) fn render_theme(&self, cx: &mut Context<Self>) -> Vec<Card> {
@@ -40,8 +42,8 @@ impl SettingsWindow {
                 let reset = settings.theme.get(slot).is_some().then(|| {
                     undo_button(&format!("theme-{slot}")).on_click(cx.listener(
                         move |this, _, window, cx| {
-                            // Bring the picker back to the bundled
-                            // palette's colour (`cx.theme()` still holds
+                            // Bring the picker back to the theme's own
+                            // colour (`cx.theme()` still holds
                             // the override until `theme::apply` runs).
                             if let Some(color) = crate::ui::theme::default_slot_color(cx, slot)
                                 && let Some((_, _, picker)) = this
@@ -63,6 +65,27 @@ impl SettingsWindow {
                     .keywords("color palette")
                     .reset(reset)
             };
+        let theme = Card::new()
+            .custom_row(
+                "Color scheme auto light dark system mode appearance theme",
+                self.render_color_scheme(cx),
+            )
+            .row(flavor_row(
+                "light-theme",
+                "Light theme",
+                Flavor::LIGHT,
+                Flavor::light_from_key(&settings.light_flavor),
+                |s, flavor| s.set_light_flavor(flavor, system_is_dark()),
+                cx,
+            ))
+            .row(flavor_row(
+                "dark-theme",
+                "Dark theme",
+                Flavor::DARK,
+                Flavor::dark_from_key(&settings.dark_flavor),
+                |s, flavor| s.set_dark_flavor(flavor, system_is_dark()),
+                cx,
+            ));
         let highlights = Card::titled("Highlights")
             .row(highlight_row(
                 "highlight-mentions",
@@ -87,9 +110,115 @@ impl SettingsWindow {
             )
         });
         let controls =
-            controls.note("Colour overrides on top of the bundled Catppuccin Frappé palette");
-        vec![highlights, text, tabs, controls]
+            controls.note("Your colours replace the theme's. Each theme keeps its own changes.");
+        vec![theme, highlights, text, tabs, controls]
     }
+
+    /// The choice between following the system, light and dark, as pictures.
+    fn render_color_scheme(&self, cx: &Context<Self>) -> Div {
+        let colors = cx.theme().colors;
+        let chosen = ColorScheme::from_key(&config::settings().color_scheme);
+        let reset = (chosen != ColorScheme::Auto).then(|| {
+            undo_button("color-scheme").on_click(cx.listener(|this, _, _window, cx| {
+                this.update_settings(cx, |s| {
+                    s.set_color_scheme(ColorScheme::Auto, system_is_dark());
+                });
+            }))
+        });
+        let options = ColorScheme::ALL.map(|scheme| {
+            let selected = scheme == chosen;
+            v_flex()
+                .id(ElementId::Name(
+                    format!("color-scheme-{}", scheme.key()).into(),
+                ))
+                .gap_1()
+                .items_center()
+                .cursor_pointer()
+                .child(
+                    // The frame is always there, so that nothing moves.
+                    div()
+                        .p(px(2.0))
+                        .rounded(px(15.0))
+                        .border_2()
+                        .border_color(if selected {
+                            colors.primary
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .child(img(scheme_picture(scheme)).w(px(108.0)).h(px(84.0))),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
+                        .when(!selected, |el| el.text_color(colors.muted_foreground))
+                        .child(scheme.label()),
+                )
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.update_settings(cx, |s| s.set_color_scheme(scheme, system_is_dark()));
+                }))
+        });
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .h(px(20.0))
+                    .justify_between()
+                    .text_sm()
+                    .child("Color scheme")
+                    .children(reset),
+            )
+            // The pictures, not their frames, line up with the text.
+            .child(h_flex().ml(px(-4.0)).flex_wrap().gap_2().children(options))
+    }
+}
+
+/// The choice of the theme for the light or the dark scheme. The first option
+/// is the default.
+fn flavor_row(
+    id: &'static str,
+    label: &'static str,
+    options: [Flavor; 3],
+    chosen: Flavor,
+    set: fn(&mut config::Settings, Flavor),
+    cx: &Context<SettingsWindow>,
+) -> Row {
+    let default = options[0];
+    let choice = segmented(
+        id,
+        options.map(|option| (option, option.label().into(), option == chosen)),
+        set,
+        cx,
+    );
+    let reset = (chosen != default).then(|| {
+        undo_button(id).on_click(cx.listener(move |this, _, _window, cx| {
+            this.update_settings(cx, |s| set(s, default));
+        }))
+    });
+    Row::new(label, choice)
+        .keywords("color palette flavor mode catppuccin latte frappe frappé macchiato mocha rose rosé pine dawn github")
+        .reset(reset)
+}
+
+/// A small window in the colours of the scheme.
+fn scheme_picture(scheme: ColorScheme) -> std::sync::Arc<Image> {
+    static PICTURES: std::sync::LazyLock<[std::sync::Arc<Image>; 3]> =
+        std::sync::LazyLock::new(|| {
+            [
+                include_bytes!("../../assets/scheme-auto.svg").as_slice(),
+                include_bytes!("../../assets/scheme-light.svg").as_slice(),
+                include_bytes!("../../assets/scheme-dark.svg").as_slice(),
+            ]
+            .map(|svg| Image::from_bytes(ImageFormat::Svg, svg.to_vec()).into())
+        });
+    let [auto, light, dark] = &*PICTURES;
+    match scheme {
+        ColorScheme::Auto => auto,
+        ColorScheme::Light => light,
+        ColorScheme::Dark => dark,
+    }
+    .clone()
 }
 
 /// The cards the palette's colours are split into.

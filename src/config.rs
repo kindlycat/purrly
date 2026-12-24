@@ -39,10 +39,10 @@ pub struct Settings {
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     /// Alternate message row backgrounds.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub alternating_rows: bool,
     /// A thin separator between messages.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub message_separators: bool,
     /// Messages take the whole width of the chat, instead of being rounded
     /// blocks with space around them.
@@ -57,7 +57,7 @@ pub struct Settings {
     #[serde(default = "default_mention_color")]
     pub mention_color: String,
     /// Tint the signed-in user's own messages, and with which colour.
-    #[serde(default = "default_highlight_own")]
+    #[serde(default)]
     pub highlight_own: bool,
     #[serde(default = "default_own_color")]
     pub own_color: String,
@@ -134,9 +134,28 @@ pub struct Settings {
     /// Width of the left/right tab bar (logical pixels).
     #[serde(default = "default_side_tab_width")]
     pub side_tab_width: f32,
-    /// Colour overrides for the app theme (`None`: the bundled palette).
+    /// The key of the colour scheme ([`crate::ui::theme::ColorScheme`]).
+    /// Changed with [`Settings::set_color_scheme`].
+    #[serde(default = "default_color_scheme")]
+    pub color_scheme: String,
+    /// The key of the theme for the light scheme. Changed with
+    /// [`Settings::set_light_flavor`].
+    #[serde(default = "default_light_flavor")]
+    pub light_flavor: String,
+    /// The key of the theme for the dark scheme. Changed with
+    /// [`Settings::set_dark_flavor`].
+    #[serde(default = "default_flavor")]
+    pub dark_flavor: String,
+    /// The key of the theme in use ([`crate::ui::theme::Flavor`]), which
+    /// follows from the three above ([`Settings::sync_flavor`]).
+    #[serde(default = "default_flavor")]
+    pub flavor: String,
+    /// Colour overrides for the theme in use (`None`: the theme's colour).
     #[serde(default)]
     pub theme: ThemeOverrides,
+    /// The overrides of the other themes, by the theme's key.
+    #[serde(default)]
+    pub other_themes: std::collections::BTreeMap<String, ThemeOverrides>,
     /// Route 7TV/BTTV/FFZ API, CDN and WebSocket traffic through the proxy.
     #[serde(default)]
     pub proxy_enabled: bool,
@@ -168,9 +187,9 @@ pub struct Settings {
     pub allow_duplicate_messages: bool,
 }
 
-/// Theme colour overrides (`#rrggbb` each; `None` keeps the bundled
-/// Catppuccin Frappé colour for that slot).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Theme colour overrides (`#rrggbb` or `#rrggbbaa` each; `None` keeps the theme's colour
+/// for that slot).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThemeOverrides {
     pub background: Option<String>,
     pub foreground: Option<String>,
@@ -280,14 +299,27 @@ fn default_true() -> bool {
 fn default_highlight_mentions() -> bool {
     true
 }
-fn default_mention_color() -> String {
-    "#e78284".to_string()
+/// The default highlight colours. They stand for the red and the green of the
+/// theme in use; these are Catppuccin Frappé's.
+pub const DEFAULT_MENTION_COLOR: &str = "#e78284";
+pub const DEFAULT_OWN_COLOR: &str = "#a6d189";
+
+fn default_color_scheme() -> String {
+    crate::ui::theme::ColorScheme::Auto.key().to_string()
 }
-fn default_highlight_own() -> bool {
-    true
+
+fn default_light_flavor() -> String {
+    crate::ui::theme::Flavor::Latte.key().to_string()
+}
+
+fn default_flavor() -> String {
+    crate::ui::theme::Flavor::Frappe.key().to_string()
+}
+fn default_mention_color() -> String {
+    DEFAULT_MENTION_COLOR.to_string()
 }
 fn default_own_color() -> String {
-    "#a6d189".to_string()
+    DEFAULT_OWN_COLOR.to_string()
 }
 /// The preview size limits that can be set, in MB.
 pub const PREVIEW_MB_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
@@ -365,13 +397,13 @@ impl Default for Settings {
         Self {
             font_family: None,
             font_size: default_font_size(),
-            alternating_rows: true,
-            message_separators: true,
+            alternating_rows: false,
+            message_separators: false,
             edge_to_edge: false,
             compact_messages: false,
             highlight_mentions: default_highlight_mentions(),
             mention_color: default_mention_color(),
-            highlight_own: default_highlight_own(),
+            highlight_own: false,
             own_color: default_own_color(),
             always_on_top: false,
             preview_images: true,
@@ -395,7 +427,12 @@ impl Default for Settings {
             mention_sound_file: None,
             tab_bar_position: default_tab_bar_position(),
             side_tab_width: default_side_tab_width(),
+            color_scheme: default_color_scheme(),
+            light_flavor: default_light_flavor(),
+            dark_flavor: default_flavor(),
+            flavor: default_flavor(),
             theme: ThemeOverrides::default(),
+            other_themes: Default::default(),
             proxy_enabled: false,
             proxy_url: default_proxy_url(),
             beta_updates: true,
@@ -441,6 +478,56 @@ impl Settings {
             (false, true) => 6.0,
             (true, false) => 12.0,
             (true, true) => 8.0,
+        }
+    }
+
+    /// Chooses the colour scheme, and with it the theme.
+    pub fn set_color_scheme(&mut self, scheme: crate::ui::theme::ColorScheme, system_dark: bool) {
+        self.color_scheme = scheme.key().to_string();
+        self.sync_flavor(system_dark);
+    }
+
+    /// Chooses the theme for the light scheme.
+    pub fn set_light_flavor(&mut self, flavor: crate::ui::theme::Flavor, system_dark: bool) {
+        self.light_flavor = flavor.key().to_string();
+        self.sync_flavor(system_dark);
+    }
+
+    /// Chooses the theme for the dark scheme.
+    pub fn set_dark_flavor(&mut self, flavor: crate::ui::theme::Flavor, system_dark: bool) {
+        self.dark_flavor = flavor.key().to_string();
+        self.sync_flavor(system_dark);
+    }
+
+    /// Switches to the theme for the colour scheme, given whether the system
+    /// is in dark mode. Returns whether it was another one.
+    pub fn sync_flavor(&mut self, system_dark: bool) -> bool {
+        use crate::ui::theme::{ColorScheme, Flavor};
+        let dark = match ColorScheme::from_key(&self.color_scheme) {
+            ColorScheme::Auto => system_dark,
+            ColorScheme::Light => false,
+            ColorScheme::Dark => true,
+        };
+        let flavor = if dark {
+            Flavor::dark_from_key(&self.dark_flavor)
+        } else {
+            Flavor::light_from_key(&self.light_flavor)
+        };
+        let changed = self.flavor != flavor.key();
+        self.set_flavor(flavor.key());
+        changed
+    }
+
+    /// Switches to another theme. Each one has its own colour overrides.
+    fn set_flavor(&mut self, key: &str) {
+        if self.flavor == key {
+            return;
+        }
+        let overrides = self.other_themes.remove(key).unwrap_or_default();
+        let previous = std::mem::replace(&mut self.theme, overrides);
+        let previous_key = std::mem::replace(&mut self.flavor, key.to_string());
+        if previous != ThemeOverrides::default() {
+            self.other_themes.insert(previous_key, previous);
         }
     }
 
@@ -583,14 +670,32 @@ pub fn set_channel_ids(ids: std::collections::HashMap<String, String>) {
     }
 }
 
-/// Parses a `#rrggbb` (or `rrggbb`) colour; `None` when malformed.
+/// Parses a `#rrggbb` or `#rrggbbaa` colour (the `#` is optional); `None` when
+/// malformed.
 pub fn parse_hex_color(hex: &str) -> Option<gpui_kit::Hsla> {
     let hex = hex.trim().trim_start_matches('#');
-    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !matches!(hex.len(), 6 | 8) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     let value = u32::from_str_radix(hex, 16).ok()?;
-    Some(gpui_kit::Hsla::from(gpui_kit::rgb(value | 0xff00_0000)))
+    let rgba = if hex.len() == 6 {
+        value << 8 | 0xff
+    } else {
+        value
+    };
+    Some(gpui_kit::Hsla::from(gpui_kit::rgba(rgba)))
+}
+
+/// A colour as [`parse_hex_color`] reads it: `#rrggbb`, or `#rrggbbaa` when it
+/// is not opaque.
+pub fn hex_color(color: gpui_kit::Hsla) -> String {
+    let rgb = color.to_rgb();
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut hex = format!("#{:02x}{:02x}{:02x}", byte(rgb.r), byte(rgb.g), byte(rgb.b));
+    if byte(rgb.a) < 0xff {
+        hex.push_str(&format!("{:02x}", byte(rgb.a)));
+    }
+    hex
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1042,6 +1147,31 @@ mod tests {
     }
 
     #[test]
+    fn colours_keep_their_alpha() {
+        for hex in ["#e78284", "#e7828480", "#00000000", "#12345601"] {
+            assert_eq!(hex_color(parse_hex_color(hex).unwrap()), hex);
+        }
+        assert_eq!(parse_hex_color("#e78284").unwrap().a, 1.0);
+        assert_eq!(parse_hex_color("e78284ff"), parse_hex_color("#e78284"));
+        for malformed in ["", "#fff", "#e782848", "#e78284801", "#gg8284"] {
+            assert_eq!(parse_hex_color(malformed), None);
+        }
+    }
+
+    #[test]
+    fn messages_are_plain_unless_the_config_says_otherwise() {
+        let read = |json: &str| serde_json::from_str::<Settings>(json).unwrap();
+        for plain in [Settings::default(), read("{}")] {
+            assert!(!plain.alternating_rows && !plain.message_separators);
+            assert!(!plain.highlight_own && plain.highlight_mentions);
+        }
+        let saved = read(
+            r#"{"alternating_rows": true, "message_separators": true, "highlight_own": true}"#,
+        );
+        assert!(saved.alternating_rows && saved.message_separators && saved.highlight_own);
+    }
+
+    #[test]
     fn compact_messages_have_less_padding() {
         let normal: Settings = serde_json::from_str("{}").unwrap();
         let compact = Settings {
@@ -1060,6 +1190,63 @@ mod tests {
         }
         // The chat measures its rows again when this changes.
         assert_ne!(normal.row_layout(), compact.row_layout());
+    }
+
+    #[test]
+    fn each_theme_keeps_its_own_colours() {
+        // A config from before there was a choice of themes.
+        let mut settings: Settings =
+            serde_json::from_str(r##"{"theme": {"background": "#101010"}}"##).unwrap();
+        assert_eq!(settings.flavor, "frappe");
+        settings.set_flavor("latte");
+        assert_eq!(settings.theme, ThemeOverrides::default());
+        settings.theme.set("link", Some("#123456".into()));
+        settings.set_flavor("frappe");
+        assert_eq!(settings.theme.get("background"), Some("#101010"));
+        assert_eq!(settings.theme.get("link"), None);
+        // Choosing the theme in use changes nothing.
+        settings.set_flavor("frappe");
+        assert_eq!(settings.theme.get("background"), Some("#101010"));
+        settings.set_flavor("latte");
+        assert_eq!(settings.theme.get("link"), Some("#123456"));
+    }
+
+    #[test]
+    fn the_theme_follows_the_colour_scheme() {
+        use crate::ui::theme::{ColorScheme, Flavor};
+        let mut settings: Settings =
+            serde_json::from_str(r##"{"theme": {"background": "#101010"}}"##).unwrap();
+        // By default the system decides.
+        assert!(!settings.sync_flavor(true));
+        assert_eq!(settings.flavor, "frappe");
+        assert!(settings.sync_flavor(false));
+        assert_eq!(settings.flavor, "latte");
+        assert_eq!(settings.theme, ThemeOverrides::default());
+        // The dark theme can be chosen while the light one is shown.
+        settings.set_dark_flavor(Flavor::Mocha, false);
+        assert_eq!(settings.flavor, "latte");
+        assert!(settings.sync_flavor(true));
+        assert_eq!(settings.flavor, "mocha");
+        settings.set_color_scheme(ColorScheme::Light, true);
+        assert_eq!(settings.flavor, "latte");
+        assert!(!settings.sync_flavor(true));
+        settings.set_color_scheme(ColorScheme::Dark, false);
+        assert_eq!(settings.flavor, "mocha");
+        // The colours chosen for the first theme are still there.
+        settings.set_dark_flavor(Flavor::Frappe, false);
+        assert_eq!(settings.theme.get("background"), Some("#101010"));
+        // Latte is no dark theme.
+        settings.dark_flavor = "latte".into();
+        settings.sync_flavor(false);
+        assert_eq!(settings.flavor, "frappe");
+        // The same for the light one.
+        settings.set_light_flavor(Flavor::GithubLight, false);
+        assert_eq!(settings.flavor, "frappe");
+        settings.set_color_scheme(ColorScheme::Light, true);
+        assert_eq!(settings.flavor, "github-light");
+        settings.light_flavor = "mocha".into();
+        settings.sync_flavor(true);
+        assert_eq!(settings.flavor, "latte");
     }
 
     #[test]

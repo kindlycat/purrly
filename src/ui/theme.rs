@@ -409,7 +409,7 @@ fn highlight_color(value: &str, default: &str, theme_color: Hsla) -> Hsla {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // Not `super::*`: gpui's glob brings its own `#[test]` along.
     use super::{Flavor, THEMES, Theme, ThemeColor, apply_overrides, mention_color, own_color};
     use crate::config::{Settings, ThemeOverrides, parse_hex_color};
@@ -437,7 +437,7 @@ mod tests {
     ];
 
     /// The theme's colours in the app.
-    fn colors(flavor: Flavor) -> ThemeColor {
+    pub(crate) fn colors(flavor: Flavor) -> ThemeColor {
         let sets = THEMES.map(|themes| serde_json::from_str::<ThemeSet>(themes).unwrap());
         let mut themes = sets.into_iter().flat_map(|set| set.themes);
         let config = themes.find(|theme| theme.name == flavor.name());

@@ -4,6 +4,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::theme::ThemeColor;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
@@ -20,18 +21,17 @@ use crate::ui::theme;
 
 /// A Twitch clip preview card: the thumbnail with the clip's title,
 /// "<streamer> playing <game>" and "Clipped <date> by <user> – <num> views"
-/// to its right, on a rounded panel.
+/// to its right, on a rounded panel as wide as the message.
 fn render_clip_card(
     ix: usize,
     clip: &crate::images::preview::ClipInfo,
+    card_bg: Hsla,
     external_emotes: bool,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
     let colors = cx.theme().colors;
-    let card_bg = style::card_bg(&colors);
-    let solid_bg = style::content_bg(&colors).blend(card_bg);
-    let text_color = readable_on(colors.foreground, solid_bg);
-    let muted_color = readable_on(colors.muted_foreground, solid_bg);
+    let text_color = readable_on(colors.foreground, card_bg);
+    let muted_color = readable_on(colors.muted_foreground, card_bg);
     let (w, h) = crate::images::preview::CLIP_THUMBNAIL_SIZE;
     let thumbnail = crate::ui::chatline::LineItem::Atom {
         source: crate::images::cache::image_source(&clip.thumbnail_url, cx),
@@ -63,7 +63,7 @@ fn render_clip_card(
         });
     h_flex()
         .mt(px(5.0))
-        .max_w(px(480.0))
+        .w_full()
         .items_center()
         .gap_3()
         .p_2()
@@ -428,6 +428,8 @@ struct RowStyle {
     /// What is painted over the chat's background: a highlight tint, or the
     /// background of an alternating or hovered row (not part of `row_bg`).
     fill: Option<Hsla>,
+    /// Background of a card in the message.
+    card_bg: Hsla,
     announcement_color: Option<Hsla>,
     link_color: Hsla,
 }
@@ -444,8 +446,56 @@ struct LineCtx<'a> {
     on_automod: &'a AutoModActionFn,
 }
 
-/// The row background: announcement tint wins, then events (subscriptions,
-/// raids, …), AutoMod, our own message, first-time chatter, mentions and finally the alternating row.
+/// The colour of an announcement.
+fn announcement_color(line: &chat::Line, colors: &ThemeColor) -> Option<Hsla> {
+    line.announcement.as_deref().map(|name| match name {
+        "BLUE" => colors.blue,
+        "GREEN" => colors.green,
+        // Peach and Teal in the theme file.
+        "ORANGE" => colors.yellow_light,
+        "PURPLE" => colors.magenta,
+        _ => colors.green_light,
+    })
+}
+
+/// The tint that highlights a message: announcements win, then events
+/// (subscriptions, raids, …), AutoMod, our own message, first-time chatter and
+/// mentions.
+fn highlight_tint(
+    line: &chat::Line,
+    settings: &config::Settings,
+    colors: &ThemeColor,
+) -> Option<Hsla> {
+    if let Some(color) = announcement_color(line, colors) {
+        Some(color.opacity(0.22))
+    } else if line.raid {
+        Some(colors.blue.opacity(0.22))
+    } else if line.event.is_some() {
+        Some(colors.magenta_light.opacity(0.18))
+    } else if line.automod.is_some() {
+        Some(colors.blue.opacity(0.18))
+    } else if line.own && settings.highlight_own {
+        Some(theme::own_color(settings, colors).opacity(0.18))
+    } else if !line.own && line.first_msg {
+        Some(colors.magenta.opacity(0.18))
+    } else if !line.own && line.mentions_me && settings.highlight_mentions {
+        Some(theme::mention_color(settings, colors).opacity(0.20))
+    } else {
+        None
+    }
+}
+
+/// Background of a card in a message. No colour stands out on every highlight,
+/// so on a message with a background of its own the card shows the chat's.
+fn card_bg(on_background: bool, colors: &ThemeColor) -> Hsla {
+    if on_background {
+        style::content_bg(colors)
+    } else {
+        style::raised_bg(colors)
+    }
+}
+
+/// The row background: a highlight's tint, or else the alternating row.
 fn row_style(
     row: &LineRow,
     hovered: bool,
@@ -454,40 +504,9 @@ fn row_style(
 ) -> RowStyle {
     let settings = config::settings();
     let colors = cx.theme().colors;
-    let own_tint = theme::own_color(&settings, &colors).opacity(0.18);
-    let mention_tint = theme::mention_color(&settings, &colors).opacity(0.20);
-    let first_msg_tint = colors.magenta.opacity(0.18);
-    let automod_tint = colors.blue.opacity(0.18);
-    let highlight_own = settings.highlight_own;
-    let highlight_mentions = settings.highlight_mentions;
-    let alternating = settings.alternating_rows;
-    let announcement_color: Option<Hsla> = row.announcement.as_deref().map(|name| match name {
-        "BLUE" => colors.blue,
-        "GREEN" => colors.green,
-        // Peach and Teal in the theme file.
-        "ORANGE" => colors.yellow_light,
-        "PURPLE" => colors.magenta,
-        _ => colors.green_light,
-    });
     let base_bg = style::content_bg(&colors);
-    // The tint painted over the row, highest priority first.
-    let tint = if let Some(color) = announcement_color {
-        Some(color.opacity(0.22))
-    } else if row.raid {
-        Some(colors.blue.opacity(0.22))
-    } else if row.event.is_some() {
-        Some(colors.magenta_light.opacity(0.18))
-    } else if row.automod.is_some() {
-        Some(automod_tint)
-    } else if row.own && highlight_own {
-        Some(own_tint)
-    } else if !row.own && row.first_msg {
-        Some(first_msg_tint)
-    } else if !row.own && row.mentions_me && highlight_mentions {
-        Some(mention_tint)
-    } else {
-        None
-    };
+    let tint = highlight_tint(row, &settings, &colors);
+    let alternating = settings.alternating_rows;
     let row_bg = tint.map_or(base_bg, |t| base_bg.blend(t));
     let alternate = alternating && row.stream_ix % 2 == 1;
     let fill = tint.or(match (alternate, hovered) {
@@ -499,7 +518,8 @@ fn row_style(
     RowStyle {
         row_bg,
         fill,
-        announcement_color,
+        card_bg: card_bg(tint.is_some() || alternate, &colors),
+        announcement_color: announcement_color(row, &colors),
         link_color: styles.link,
     }
 }
@@ -711,7 +731,8 @@ fn message_body(
                         return None;
                     }
                     let clip = crate::images::preview::resolve_clip(url, cx)?;
-                    clip_preview = Some(render_clip_card(ix, &clip, external_emotes, cx));
+                    let card_bg = row_style.card_bg;
+                    clip_preview = Some(render_clip_card(ix, &clip, card_bg, external_emotes, cx));
                     return None;
                 }
                 if !settings.preview_images {
@@ -1115,7 +1136,104 @@ pub(super) fn render_line(
 
 #[cfg(test)]
 mod tests {
-    use super::split_highlighted;
+    use super::super::chat_view::ChatRowStyles;
+    use super::super::contrast::{MIN_CONTRAST, contrast_ratio, readable_on};
+    use super::{card_bg, highlight_tint, split_highlighted};
+    use crate::chat::{AutoModInfo, AutoModStatus, Line, plain_line};
+    use crate::ui::style;
+    use crate::ui::theme::Flavor;
+    use gpui_kit::Hsla;
+
+    /// How different two colours look, by their distance in OKLab; 1 is about
+    /// the least that can be seen.
+    fn difference(a: Hsla, b: Hsla) -> f32 {
+        let lab = |color: Hsla| {
+            let rgb = color.to_rgb();
+            let [r, g, b] = [rgb.r, rgb.g, rgb.b].map(|v| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            let l = (0.41222 * r + 0.53633 * g + 0.05145 * b).cbrt();
+            let m = (0.21190 * r + 0.68070 * g + 0.10740 * b).cbrt();
+            let s = (0.08830 * r + 0.28172 * g + 0.62998 * b).cbrt();
+            [
+                0.21045 * l + 0.79362 * m - 0.00407 * s,
+                1.97800 * l - 2.42859 * m + 0.45059 * s,
+                0.02590 * l + 0.78277 * m - 0.80868 * s,
+            ]
+        };
+        let (a, b) = (lab(a), lab(b));
+        100.0 * (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+    }
+
+    #[test]
+    fn cards_stand_out_on_every_message_background() {
+        let settings = crate::config::Settings {
+            highlight_own: true,
+            highlight_mentions: true,
+            ..Default::default()
+        };
+        let line = |change: &dyn Fn(&mut Line)| {
+            let mut line = plain_line("1", "User", "text");
+            change(&mut line);
+            line
+        };
+        let mut highlighted = vec![
+            ("own", line(&|l| l.own = true)),
+            ("mention", line(&|l| l.mentions_me = true)),
+            ("first message", line(&|l| l.first_msg = true)),
+            ("event", line(&|l| l.event = Some("subscribed".into()))),
+            ("raid", line(&|l| l.raid = true)),
+            (
+                "AutoMod",
+                line(&|l| {
+                    l.automod = Some(AutoModInfo {
+                        msg_id: String::new(),
+                        reason: String::new(),
+                        blocked: Vec::new(),
+                        status: AutoModStatus::Pending,
+                    })
+                }),
+            ),
+        ];
+        for color in ["PRIMARY", "BLUE", "GREEN", "ORANGE", "PURPLE"] {
+            highlighted.push((color, line(&|l| l.announcement = Some(color.into()))));
+        }
+        for flavor in Flavor::ALL {
+            let colors = crate::ui::theme::tests::colors(flavor);
+            let chat = style::content_bg(&colors);
+            let styles = ChatRowStyles::new(colors);
+            // Each background, whether it is the message's own, and how much
+            // the card has to differ from it. A striped row is faint itself.
+            let mut rows = vec![
+                ("plain", chat, false, 3.5),
+                ("hovered", chat.blend(styles.hover_bg), false, 2.5),
+                ("striped", chat.blend(styles.alt_bg), true, 1.9),
+                (
+                    "striped, hovered",
+                    chat.blend(styles.alt_hover_bg),
+                    true,
+                    4.0,
+                ),
+            ];
+            for (what, line) in &highlighted {
+                let tint = highlight_tint(line, &settings, &colors).expect(what);
+                rows.push((*what, chat.blend(tint), true, 4.0));
+            }
+            for (what, row, on_background, min) in rows {
+                let card = card_bg(on_background, &colors);
+                let found = difference(card, row);
+                assert!(found >= min, "{} {what}: {found}", flavor.label());
+                for text in [colors.foreground, colors.muted_foreground] {
+                    let ratio = contrast_ratio(readable_on(text, card), card);
+                    assert!(ratio >= MIN_CONTRAST - 0.01, "{} {what}", flavor.label());
+                }
+            }
+        }
+    }
 
     #[test]
     fn splits_blocked_terms_in_text() {

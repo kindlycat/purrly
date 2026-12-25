@@ -1,6 +1,12 @@
 # Rust build artifacts
 /target/
 
+# Git worktrees, one per task
+/.worktrees/
+
+# Personal instructions for coding agents
+/.agents/AGENTS.local.md
+
 # Local environment / secrets
 .env
 .env.*

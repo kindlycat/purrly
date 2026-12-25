@@ -210,6 +210,26 @@ impl SettingsWindow {
                     .description("Lines kept in each tab, at least 50")
                     .reset(reset_button("scrollback", |s| &mut s.scrollback_lines, cx)),
             );
+        let buttons = Card::titled("Message buttons")
+            .row(
+                switch_row("reply-button", "Reply", |s| &mut s.reply_button, cx)
+                    .keywords("hover actions show hide"),
+            )
+            .row(
+                switch_row("copy-button", "Copy", |s| &mut s.copy_button, cx)
+                    .keywords("hover actions show hide"),
+            )
+            .row(
+                switch_row(
+                    "copy-send-button",
+                    "Copy and send",
+                    |s| &mut s.copy_send_button,
+                    cx,
+                )
+                .description("Copy the message and send it in the same channel")
+                .keywords("hover actions show hide repeat"),
+            )
+            .note("Shown on the message under the pointer");
         let sound = Card::titled("Mention sound")
             .row(
                 switch_row(
@@ -279,6 +299,6 @@ impl SettingsWindow {
             .description("Get repeated messages past Twitch's unique-chat check"),
         );
 
-        vec![messages, sound, previews, sending]
+        vec![messages, buttons, sound, previews, sending]
     }
 }

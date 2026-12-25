@@ -39,6 +39,7 @@ enum Severity {
 enum StatusAction {
     Reconnect(Entity<ChatTab>),
     DismissUnsent(Entity<ChatTab>),
+    DismissCommandError,
     RetryRecent(Entity<ChatTab>, Arc<dyn HttpClient>),
     DismissRecent(Entity<ChatTab>),
     SignIn,
@@ -119,6 +120,13 @@ pub(super) fn chat_status_rows(args: &ChatRenderArgs, cx: &gpui_kit::App) -> Vec
             Severity::Error,
             "Not connected, message not sent",
             vec![StatusAction::DismissUnsent(tab.clone())],
+        ));
+    }
+    if let Some(err) = args.command_error.clone() {
+        rows.push(StatusRow::new(
+            Severity::Error,
+            err,
+            vec![StatusAction::DismissCommandError],
         ));
     }
     match t.recent {
@@ -220,6 +228,7 @@ fn render_status_button(action: StatusAction, cx: &mut Context<App>) -> AnyEleme
         StatusAction::CancelSignIn => pill_button("status-cancel-sign-in", "Cancel"),
         StatusAction::CancelUploads => pill_button("status-cancel-upload", "Cancel"),
         StatusAction::DismissUnsent(_) => dismiss("status-dismiss-unsent"),
+        StatusAction::DismissCommandError => dismiss("status-dismiss-command"),
         StatusAction::DismissRecent(_) => dismiss("status-dismiss-recent"),
         StatusAction::DismissAuth => dismiss("status-dismiss-auth"),
         StatusAction::DismissUploadError => dismiss("status-dismiss-upload"),
@@ -234,6 +243,7 @@ fn render_status_button(action: StatusAction, cx: &mut Context<App>) -> AnyEleme
                     tab.unsent = false;
                     cx.notify();
                 }),
+                StatusAction::DismissCommandError => this.command_error = None,
                 StatusAction::RetryRecent(tab, http) => {
                     tab.update(cx, |tab, cx| tab.retry_recent(http.clone(), cx));
                 }

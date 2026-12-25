@@ -97,6 +97,9 @@ pub struct App {
     emote_picker: EmotePicker,
     /// Image uploads.
     uploads: Uploads,
+    /// Why the command in the message box could not be run, shown in the status
+    /// bar until dismissed or until the text changes.
+    command_error: Option<String>,
     /// The EventSub session.
     live_events: LiveEvents,
     /// The notice about a new version, while it is shown.
@@ -271,6 +274,7 @@ impl App {
             },
             emote_picker: EmotePicker::default(),
             uploads: Uploads::default(),
+            command_error: None,
             live_events: LiveEvents::default(),
             update_notice: None,
             announced_update: None,

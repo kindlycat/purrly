@@ -185,6 +185,7 @@ impl App {
         let Some(tab) = self.tabs.get(self.active).cloned() else {
             return true;
         };
+        self.clear_command_error(cx);
         // A `/command` is handled here (Twitch's IRC server no longer
         // accepts chat commands over PRIVMSG: it answers "Unrecognized
         // command"). Moderation commands go through the Helix API; `/me` is
@@ -195,9 +196,18 @@ impl App {
         send_to_chat(text, &tab, cx)
     }
 
+    /// Removes the command error from the status bar: the text it is about was
+    /// changed or sent.
+    pub(super) fn clear_command_error(&mut self, cx: &mut Context<Self>) {
+        if self.command_error.take().is_some() {
+            self.changed(cx);
+        }
+    }
+
     /// Runs a `/command` typed in the message box. Moderation commands go
-    /// through the Helix API; `/me` is sent as an ordinary message; a command
-    /// that cannot be run gets a notice in the tab. Returns whether it was run.
+    /// through the Helix API; `/me` is sent as an ordinary message; an unknown
+    /// or incomplete command is reported in the status bar. Returns whether it
+    /// was run.
     fn run_chat_command(
         &mut self,
         command: crate::command::ChatCommand,
@@ -207,12 +217,11 @@ impl App {
         use crate::command::ChatCommand;
         let run = match command {
             ChatCommand::Unknown(name) => {
-                let text = format!("Unrecognized command: {name}");
-                tab.update(cx, |tab, cx| tab.add_notice(text, cx));
+                self.command_error = Some(format!("Unrecognized command: {name}"));
                 false
             }
             ChatCommand::Usage(usage) => {
-                tab.update(cx, |tab, cx| tab.add_notice(format!("Usage: {usage}"), cx));
+                self.command_error = Some(format!("Usage: {usage}"));
                 false
             }
             // Twitch turns `/me` into a CTCP ACTION and echoes it back.

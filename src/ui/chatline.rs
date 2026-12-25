@@ -304,11 +304,11 @@ pub fn paint_registered_emotes(layer: EmoteLayer, window: &mut Window, cx: &mut 
                 continue;
             }
             let data = &emote.image;
-            let count = data.frame_count();
-            let (frame_ix, until) = if count <= 1 || !animate {
-                (0, None)
-            } else {
-                animation_frame(data, elapsed)
+            let (frame_ix, until) = match layer {
+                _ if data.frame_count() <= 1 => (0, None),
+                EmoteLayer::Panel => panel_animation_frame(data, elapsed, animate),
+                EmoteLayer::Body if animate => animation_frame(data, elapsed),
+                EmoteLayer::Body => (0, None),
             };
             window.with_content_mask(Some(ContentMask { bounds: emote.clip }), |window| {
                 paint_atom(emote.bounds, emote.radius, data, frame_ix, window);
@@ -1355,9 +1355,30 @@ pub(crate) fn animation_frame(
     data: &RenderImage,
     elapsed: std::time::Duration,
 ) -> (usize, Option<std::time::Duration>) {
-    let count = data.frame_count();
-    let timeline = frame_timeline(data);
-    if count == 0 || timeline.total == 0 {
+    frame_of(&frame_timeline(data), elapsed)
+}
+
+/// [`animation_frame`] in the emote panel, where an animation goes on after its
+/// opening and starts with something to see. Unless it is to `animate`, it stays
+/// on the first frame that is not empty.
+fn panel_animation_frame(
+    data: &RenderImage,
+    elapsed: std::time::Duration,
+    animate: bool,
+) -> (usize, Option<std::time::Duration>) {
+    let timeline = panel_timeline(data, elapsed.as_nanos());
+    if animate {
+        frame_of(&timeline, elapsed)
+    } else {
+        (timeline.first, None)
+    }
+}
+
+fn frame_of(
+    timeline: &FrameTimeline,
+    elapsed: std::time::Duration,
+) -> (usize, Option<std::time::Duration>) {
+    if timeline.total == 0 {
         return (0, None);
     }
     let (frame, until) = timeline.frame(elapsed.as_nanos());
@@ -1368,11 +1389,12 @@ pub(crate) fn animation_frame(
 }
 
 /// The frame of a loop of `delays` (adding up to `total`, not zero) to show at
-/// `elapsed`, and the time until the next one; all in nanoseconds.
-fn frame_at(delays: &[u128], total: u128, elapsed: u128) -> (usize, u128) {
+/// `elapsed`, if it started `skip` into the loop, and the time until the next
+/// one; all in nanoseconds.
+fn frame_at(delays: &[u128], total: u128, skip: u128, elapsed: u128) -> (usize, u128) {
     let grid = MIN_ANIMATION_INTERVAL.as_nanos();
     let past_grid = elapsed % grid;
-    let mut t = (elapsed - past_grid) % total;
+    let mut t = (elapsed - past_grid + skip) % total;
     for (i, &d) in delays.iter().enumerate() {
         if t < d {
             // At least one grid step, so the wait is never zero.
@@ -1389,9 +1411,12 @@ fn frame_at(delays: &[u128], total: u128, elapsed: u128) -> (usize, u128) {
 struct FrameTimeline {
     delays: Vec<u128>,
     total: u128,
-    /// When it started on the animation clock: 0 unless it had an opening, so
-    /// that copies of an animation run together.
+    /// When it started on the animation clock: 0 outside the emote panel, so
+    /// that emotes made to play together do, but for an opening.
     start: u128,
+    /// The frame it started with: in the emote panel, the first one that is not
+    /// empty.
+    first: usize,
     /// Whether it is the opening of an animation, which is not repeated.
     opening: bool,
 }
@@ -1405,6 +1430,7 @@ impl FrameTimeline {
             total: delays.iter().sum(),
             delays,
             start: 0,
+            first: 0,
             opening: false,
         }
     }
@@ -1415,7 +1441,8 @@ impl FrameTimeline {
         if self.opening && elapsed >= self.total {
             return (self.delays.len() - 1, None);
         }
-        let (frame, until) = frame_at(&self.delays, self.total, elapsed);
+        let skip = self.delays[..self.first].iter().sum();
+        let (frame, until) = frame_at(&self.delays, self.total, skip, elapsed);
         (frame, Some(until))
     }
 
@@ -1432,16 +1459,28 @@ fn on_grid(elapsed: u128) -> u128 {
     elapsed - elapsed % MIN_ANIMATION_INTERVAL.as_nanos()
 }
 
+type Timelines = RefCell<std::collections::HashMap<ImageId, std::rc::Rc<FrameTimeline>>>;
+
 thread_local! {
     /// The timelines by image id. Avoids summing the delays of every animated
     /// emote on every paint.
-    static TIMELINES: RefCell<std::collections::HashMap<ImageId, std::rc::Rc<FrameTimeline>>> =
-        RefCell::default();
+    static TIMELINES: Timelines = RefCell::default();
+    /// Those of whole animations in the emote panel. Apart from the others: the
+    /// chat may show the same image.
+    static PANEL_TIMELINES: Timelines = RefCell::default();
 }
 
 fn set_timeline(data: &RenderImage, timeline: FrameTimeline) -> std::rc::Rc<FrameTimeline> {
+    set_timeline_in(&TIMELINES, data, timeline)
+}
+
+fn set_timeline_in(
+    timelines: &'static std::thread::LocalKey<Timelines>,
+    data: &RenderImage,
+    timeline: FrameTimeline,
+) -> std::rc::Rc<FrameTimeline> {
     let timeline = std::rc::Rc::new(timeline);
-    TIMELINES.with_borrow_mut(|timelines| {
+    timelines.with_borrow_mut(|timelines| {
         // An image decoded again has a new id: forget the old ones now and
         // then.
         if timelines.len() >= 5000 {
@@ -1456,6 +1495,25 @@ fn frame_timeline(data: &RenderImage) -> std::rc::Rc<FrameTimeline> {
     TIMELINES
         .with_borrow(|timelines| timelines.get(&data.id).cloned())
         .unwrap_or_else(|| set_timeline(data, FrameTimeline::new(data)))
+}
+
+/// The timeline of `data` in the emote panel at `now`. Without an opening to go
+/// on after, only an animation that starts empty has one of its own.
+fn panel_timeline(data: &RenderImage, now: u128) -> std::rc::Rc<FrameTimeline> {
+    if let Some(timeline) = PANEL_TIMELINES.with_borrow(|t| t.get(&data.id).cloned()) {
+        return timeline;
+    }
+    let shared = frame_timeline(data);
+    if shared.opening {
+        return shared;
+    }
+    let first = crate::images::cache::empty_frames(data);
+    let timeline = FrameTimeline {
+        start: if first > 0 { on_grid(now) } else { 0 },
+        first,
+        ..FrameTimeline::new(data)
+    };
+    set_timeline_in(&PANEL_TIMELINES, data, timeline)
 }
 
 /// How long the frames of `data` take together.
@@ -1473,12 +1531,27 @@ pub(crate) fn play_opening(opening: &RenderImage) {
     set_timeline(opening, timeline);
 }
 
-/// Lets `whole` go on where its `opening` is.
+/// Lets `opening` go on where `short`, less of the same opening, is.
+pub(crate) fn play_opening_on(short: &RenderImage, opening: &RenderImage) {
+    let mut timeline = FrameTimeline {
+        opening: true,
+        ..FrameTimeline::new(opening)
+    };
+    let now = animation_epoch().elapsed().as_nanos();
+    timeline.go_on(&frame_timeline(short), now);
+    set_timeline(opening, timeline);
+}
+
+/// Lets `whole` go on where its `opening` is, in the emote panel. An opening
+/// leaves out the empty frames at the start.
 pub(crate) fn play_on(opening: &RenderImage, whole: &RenderImage) {
-    let mut timeline = FrameTimeline::new(whole);
+    let mut timeline = FrameTimeline {
+        first: crate::images::cache::empty_frames(whole),
+        ..FrameTimeline::new(whole)
+    };
     let now = animation_epoch().elapsed().as_nanos();
     timeline.go_on(&frame_timeline(opening), now);
-    set_timeline(whole, timeline);
+    set_timeline_in(&PANEL_TIMELINES, whole, timeline);
 }
 
 /// Requests a redraw of `view` at `deadline` (one pending timer per view; an
@@ -1684,6 +1757,7 @@ mod tests {
             delays: vec![100 * MS; frames],
             total: frames as u128 * 100 * MS,
             start,
+            first: 0,
             opening,
         };
         let opening = timeline(3, 1000 * MS, true);
@@ -1699,13 +1773,57 @@ mod tests {
         // The opening had ended.
         whole.go_on(&opening, 5000 * MS);
         assert_eq!(whole.frame(5000 * MS), (3, Some(100 * MS)));
+
+        // Its opening left out two empty frames.
+        whole.first = 2;
+        whole.go_on(&opening, 1240 * MS);
+        assert_eq!(whole.frame(1240 * MS), (4, Some(60 * MS)));
+
+        // A longer opening goes on after a short one, and ends too.
+        let mut longer = timeline(5, 0, true);
+        longer.go_on(&timeline(1, 1000 * MS, true), 3000 * MS);
+        assert_eq!(longer.frame(3000 * MS), (1, Some(100 * MS)));
+        assert_eq!(longer.frame(9000 * MS), (4, None));
+    }
+
+    #[test]
+    fn only_the_panel_has_its_own_start_of_an_animation() {
+        let image = |alphas: &[u8]| {
+            let frame = |&alpha: &u8| {
+                let buffer = image::RgbaImage::from_pixel(1, 1, image::Rgba([9, 9, 9, alpha]));
+                let delay = image::Delay::from_numer_denom_ms(100, 1);
+                image::Frame::from_parts(buffer, 0, 0, delay)
+            };
+            super::RenderImage::new(alphas.iter().map(frame).collect::<Vec<_>>())
+        };
+        let ms = std::time::Duration::from_millis;
+        let in_chat = |data| super::animation_frame(data, ms(1000)).0;
+        let in_panel = |data| super::panel_animation_frame(data, ms(1000), true).0;
+
+        // Decoded in the panel, after an opening that began just now.
+        let (opening, whole) = (image(&[255]), image(&[255; 7]));
+        super::play_opening(&opening);
+        super::play_on(&opening, &whole);
+        assert_eq!(in_chat(&whole), 3);
+        let start = super::panel_timeline(&whole, 0).start;
+        assert_eq!(start, super::frame_timeline(&opening).start);
+        assert_eq!(super::frame_timeline(&whole).start, 0);
+
+        // It starts empty: the panel skips that, also while nothing moves.
+        let late = image(&[0, 0, 255, 255, 255, 255, 255]);
+        assert_eq!((in_chat(&late), in_panel(&late)), (3, 2));
+        assert_eq!(super::panel_animation_frame(&late, ms(1300), true).0, 5);
+        assert_eq!(super::panel_animation_frame(&late, ms(1300), false).0, 2);
+        // Without that, both play it alike.
+        let plain = image(&[255; 7]);
+        assert_eq!((in_chat(&plain), in_panel(&plain)), (3, 3));
     }
 
     #[test]
     fn an_emote_redraws_only_when_its_frame_changes() {
         const MS: u128 = 1_000_000;
         // Two frames of 90 ms, on a grid of 20 ms.
-        let at = |ms| super::frame_at(&[90 * MS, 90 * MS], 180 * MS, ms * MS);
+        let at = |ms| super::frame_at(&[90 * MS, 90 * MS], 180 * MS, 0, ms * MS);
         assert_eq!(at(0), (0, 100 * MS));
         assert_eq!(at(99), (0, MS));
         assert_eq!(at(100), (1, 80 * MS));
@@ -1714,13 +1832,13 @@ mod tests {
         let fast = [20 * MS; 5];
         for i in 0..5 {
             let now = i as u128 * 20 * MS;
-            assert_eq!(super::frame_at(&fast, 100 * MS, now), (i, 20 * MS));
+            assert_eq!(super::frame_at(&fast, 100 * MS, 0, now), (i, 20 * MS));
         }
         // Following the waits shows every frame, none for less than the grid.
         let delays = [40 * MS, 0, 70 * MS, 20 * MS, 100 * MS];
         let (mut now, mut shown) = (0, Vec::new());
         while now < 10_000 * MS {
-            let (frame, wait) = super::frame_at(&delays, 230 * MS, now);
+            let (frame, wait) = super::frame_at(&delays, 230 * MS, 0, now);
             assert!(wait >= 20 * MS);
             shown.push(frame);
             now += wait;

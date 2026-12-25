@@ -172,7 +172,11 @@ impl Render for EmoteGrid {
             }
         });
         let picker = &app.read(cx).emote_picker;
-        let (tab, y) = (picker.tab, picker.scroll.offset().y.as_f32());
+        let tab = picker.tab;
+        // A scroll at the end of the list goes past it until the grid is laid
+        // out. It must not count as one, or the emotes would not play.
+        let end = -picker.scroll.max_offset().y.as_f32();
+        let y = picker.scroll.offset().y.as_f32().max(end).min(0.0);
         let scrolling = self.scrolling(tab, y, cx);
         app.update(cx, |app, cx| {
             let picker = &app.emote_picker;
@@ -482,6 +486,9 @@ pub(super) fn render_emote_panel_overlay(
         // cached emote sets from disk, so it is not done every frame); the
         // search filters it below.
         app.emote_picker.items = app.load_emote_panel_items(tab, cx);
+        let images = app.emote_picker.items.iter();
+        let urls = images.filter_map(|item| item.image.as_deref());
+        crate::images::cache::load_first_frames(urls, cx);
         app.emote_picker.layout = None;
         app.emote_picker.items_key = Some(item_key);
     }

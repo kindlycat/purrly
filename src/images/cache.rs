@@ -94,6 +94,10 @@ struct Seen {
     loading: bool,
     /// The last frame that drew its opening.
     opening_frame: u64,
+    /// Whether [`OpeningLoader`] was started for it and is not done.
+    opening: bool,
+    /// What is drawn while [`OpeningLoader`] decodes a longer opening.
+    short: Option<std::sync::Arc<gpui_kit::RenderImage>>,
 }
 
 /// The decoded images, and which of them are on screen.
@@ -165,22 +169,29 @@ impl SeenImages {
     }
 
     /// Returns the images that went off screen before [`PaddedLoader`] was done
-    /// with them. Nothing would count what it decodes.
-    fn take_unfinished(&mut self) -> Vec<gpui_kit::Resource> {
-        let unfinished: Vec<_> = self
-            .images
-            .iter()
-            .filter(|(_, seen)| {
-                seen.loading && seen.decoded != Decoded::Whole && !self.on_screen(seen)
-            })
-            .map(|(resource, _)| resource.clone())
-            .collect();
-        for resource in &unfinished {
+    /// with them, and those before [`OpeningLoader`] was. Nothing would count
+    /// what these decode.
+    fn take_unfinished(&mut self) -> (Vec<gpui_kit::Resource>, Vec<gpui_kit::Resource>) {
+        let unfinished = |is_unfinished: fn(&Seen) -> bool| -> Vec<_> {
+            self.images
+                .iter()
+                .filter(|(_, seen)| is_unfinished(seen) && !self.on_screen(seen))
+                .map(|(resource, _)| resource.clone())
+                .collect()
+        };
+        let whole = unfinished(|seen| seen.loading && seen.decoded != Decoded::Whole);
+        let openings = unfinished(|seen| seen.opening);
+        for resource in &whole {
             if let Some(seen) = self.images.get_mut(resource) {
                 seen.loading = false;
             }
         }
-        unfinished
+        for resource in &openings {
+            if let Some(seen) = self.images.get_mut(resource) {
+                seen.opening = false;
+            }
+        }
+        (whole, openings)
     }
 
     /// Forgets and returns the images to drop: emotes off screen that do not
@@ -254,8 +265,15 @@ fn set_decoded(resource: &gpui_kit::Resource, decoded: Decoded, image: &gpui_kit
         if let Some(seen) = seen.images.get_mut(resource) {
             seen.decoded = decoded;
             seen.bytes = decoded_bytes(image);
+            seen.opening = false;
+            seen.short = None;
         }
     });
+}
+
+/// The opening that is drawn while a longer one is decoded.
+fn short_opening(resource: &gpui_kit::Resource) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+    SEEN.with_borrow(|seen| seen.images.get(resource)?.short.clone())
 }
 
 /// Runs `f`, which draws a part of the emote panel's grid.
@@ -287,13 +305,118 @@ pub fn begin_panel_pass(cx: &mut gpui_kit::App) {
 /// Call while the emote panel is closed: its images are off screen.
 pub fn panel_closed() {
     SEEN.with_borrow_mut(|seen| seen.panel_frame = None);
+    FIRST_FRAMES.with_borrow_mut(|first| {
+        if first.task.is_some() {
+            *first = FirstFrames::default();
+        }
+    });
+}
+
+/// How many bytes of [`FirstFrames`] are kept. Those of a channel with a
+/// thousand emotes take about 25 MB.
+const FIRST_FRAMES_BYTES: usize = 48 * 1024 * 1024;
+
+/// The first frames of all the emotes that the open emote panel lists. They are
+/// drawn until more is decoded, so that nothing is blank however far the list
+/// jumps, as it does with a mouse wheel.
+#[derive(Default)]
+struct FirstFrames {
+    frames: std::collections::HashMap<PathBuf, Arc<gpui_kit::RenderImage>>,
+    /// Decodes them; kept when it is done, until the panel closes.
+    task: Option<gpui_kit::Task<()>>,
+}
+
+thread_local! {
+    static FIRST_FRAMES: std::cell::RefCell<FirstFrames> = std::cell::RefCell::default();
+}
+
+/// Decodes the first frames of the emotes at `urls`, which the emote panel lists
+/// from now on. Skips those that are not downloaded.
+pub fn load_first_frames<'a>(urls: impl Iterator<Item = &'a str>, cx: &mut gpui_kit::App) {
+    /// How many are decoded by one thread at a time, and by how many threads.
+    const BATCH: usize = 32;
+    const THREADS: usize = 4;
+    let paths: Vec<PathBuf> = urls
+        .filter(|url| is_cached(url))
+        .filter_map(cached_image_path)
+        .collect();
+    FIRST_FRAMES.with_borrow_mut(|first| {
+        // Those of another tab of the panel are not needed any more.
+        let listed: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        first.frames.retain(|path, _| listed.contains(path));
+    });
+    let task = cx.spawn(async move |cx| {
+        for paths in paths.chunks(BATCH * THREADS) {
+            let missing: Vec<PathBuf> = FIRST_FRAMES.with_borrow(|first| {
+                let missing = |path: &&PathBuf| !first.frames.contains_key(*path);
+                paths.iter().filter(missing).cloned().collect()
+            });
+            let batches: Vec<_> = missing
+                .chunks(BATCH)
+                .map(|batch| {
+                    let batch = batch.to_vec();
+                    cx.background_executor().spawn(async move {
+                        let decode = |path: PathBuf| Some((decode_first(&path)?, path));
+                        batch.into_iter().filter_map(decode).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut full = false;
+            for batch in batches {
+                let batch = batch.await;
+                FIRST_FRAMES.with_borrow_mut(|first| {
+                    let frames = batch
+                        .into_iter()
+                        .map(|(image, path)| (path, Arc::new(image)));
+                    first.frames.extend(frames);
+                    let bytes: usize = first.frames.values().map(|i| decoded_bytes(i)).sum();
+                    full = bytes >= FIRST_FRAMES_BYTES;
+                });
+            }
+            // Those in view may be among them.
+            cx.update(crate::app::emote_picker::notify_grid_view);
+            if full {
+                break;
+            }
+        }
+    });
+    FIRST_FRAMES.with_borrow_mut(|first| first.task = Some(task));
+}
+
+/// The first frame of an emote that the open emote panel lists, once decoded.
+pub fn first_frame(resource: &gpui_kit::Resource) -> Option<Arc<gpui_kit::RenderImage>> {
+    let gpui_kit::Resource::Path(path) = resource else {
+        return None;
+    };
+    FIRST_FRAMES.with_borrow(|first| first.frames.get(path.as_ref()).cloned())
+}
+
+/// Decodes the first frame of the image at `path`, padded.
+fn decode_first(path: &std::path::Path) -> Option<gpui_kit::RenderImage> {
+    if let Some((image, _)) = decode_animation(path, std::time::Duration::ZERO) {
+        return Some(image);
+    }
+    let mut image = image::load_from_memory(&std::fs::read(path).ok()?)
+        .ok()?
+        .into_rgba8();
+    // GPUI draws BGRA.
+    for px in image.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let (w, h) = image.dimensions();
+    let frame = image::Frame::new(pad_frame(&image, w, h));
+    Some(gpui_kit::RenderImage::new(smallvec::smallvec![frame]))
 }
 
 /// Drops the decoded images that are no longer needed (see
 /// [`SeenImages::take_unfinished`] and [`SeenImages::take_expired`]).
 fn evict_unseen_images(cx: &mut gpui_kit::App) {
-    for resource in SEEN.with_borrow_mut(SeenImages::take_unfinished) {
+    let (whole, openings) = SEEN.with_borrow_mut(SeenImages::take_unfinished);
+    for resource in whole {
         cx.remove_asset::<PaddedLoader>(&resource);
+    }
+    for resource in openings {
+        cx.remove_asset::<OpeningLoader>(&resource);
     }
     let dir = image_cache_dir();
     let is_emote = |resource: &gpui_kit::Resource| matches!(resource, gpui_kit::Resource::Path(path) if path.parent() == Some(&dir));
@@ -335,10 +458,22 @@ impl gpui_kit::Asset for PaddedLoader {
         source: Self::Source,
         cx: &mut gpui_kit::App,
     ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        // In the emote panel, after the openings of what comes into view
+        // meanwhile. The chat shows nothing until this is done.
+        let priority = if IN_PANEL.get() {
+            gpui_kit::Priority::Low
+        } else {
+            gpui_kit::Priority::Medium
+        };
+        let executor = cx.background_executor().clone();
         let loaded = load_padded(source, std::time::Duration::MAX, cx);
         let running = RunningLoad::start();
         async move {
-            let _running = running;
+            // A load that is cancelled counts until its thread is done with it.
+            let loaded = executor.spawn_with_priority(priority, async move {
+                let _running = running;
+                loaded.await
+            });
             Ok(loaded.await?.0)
         }
     }
@@ -347,8 +482,7 @@ impl gpui_kit::Asset for PaddedLoader {
 /// How many images [`PaddedLoader`] is decoding.
 static RUNNING_LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Counts in [`RUNNING_LOADS`] until it is dropped, also when the load is
-/// cancelled.
+/// Counts in [`RUNNING_LOADS`] until it is dropped, with the load it is part of.
 struct RunningLoad;
 
 impl RunningLoad {
@@ -366,7 +500,7 @@ impl Drop for RunningLoad {
 
 /// How many animations are decoded at once while the emote panel scrolls. Many
 /// are gone before they are ready, so this bounds what a fast scroll costs.
-const SCROLLING_LOADS: usize = 1;
+pub const SCROLLING_LOADS: usize = 1;
 
 /// The most of an animation that [`OpeningLoader`] decodes: about as long as an
 /// emote is in view when the panel scrolls almost too fast to decode the rest.
@@ -437,6 +571,9 @@ const MAX_IMAGE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// at `length` or later, and tells whether that is all of it. Each frame is
 /// padded as it comes, so that there is never a second copy of the whole
 /// animation. `None` for any other file, and for one that cannot be decoded.
+///
+/// Some emotes start with empty frames. Those are left out unless this is all of
+/// the animation, so that there is something to see at once.
 fn decode_animation(
     path: &std::path::Path,
     length: std::time::Duration,
@@ -463,6 +600,7 @@ fn decode_animation(
         _ => return None,
     };
     let mut padded: smallvec::SmallVec<[image::Frame; 1]> = smallvec::SmallVec::new();
+    let mut empty = Vec::new();
     let mut decoded = std::time::Duration::ZERO;
     // What comes before a broken frame is kept. Going on after one may never
     // end: a GIF that is cut short gives the same error again and again.
@@ -474,14 +612,32 @@ fn decode_animation(
             px.swap(0, 2);
         }
         let (w, h) = buffer.dimensions();
-        let buffer = pad_frame(&buffer, w, h);
-        padded.push(image::Frame::from_parts(buffer, 0, 0, delay));
+        let is_empty = padded.is_empty() && is_transparent(&buffer);
+        let frame = image::Frame::from_parts(pad_frame(&buffer, w, h), 0, 0, delay);
+        if is_empty {
+            empty.push(frame);
+            continue;
+        }
+        padded.push(frame);
         decoded = decoded.saturating_add(delay.into());
         if decoded >= length {
             return Some((gpui_kit::RenderImage::new(padded), false));
         }
     }
+    padded.insert_many(0, empty);
     (!padded.is_empty()).then(|| (gpui_kit::RenderImage::new(padded), true))
+}
+
+/// Whether nothing is to be seen in `pixels`, of 4 bytes with the alpha last.
+fn is_transparent(pixels: &[u8]) -> bool {
+    pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0)
+}
+
+/// How many frames `image` starts with that are empty; 0 if they all are.
+pub fn empty_frames(image: &gpui_kit::RenderImage) -> usize {
+    (0..image.frame_count())
+        .position(|i| image.as_bytes(i).is_some_and(|px| !is_transparent(px)))
+        .unwrap_or(0)
 }
 
 /// Uses the padded asset for `resource` from a prepaint/paint pass of
@@ -529,7 +685,13 @@ pub fn use_padded(
     set_loading(resource, true);
     let loaded = window.use_asset::<PaddedLoader>(resource, cx);
     if before != Decoded::Opening {
-        let data = loaded?.ok()?;
+        let short = short_opening(resource);
+        let Some(Ok(data)) = loaded else {
+            return short;
+        };
+        if let Some(short) = short {
+            crate::ui::chatline::play_on(&short, &data);
+        }
         if before == Decoded::Nothing {
             // It may have been started, but is not needed any more.
             cx.remove_asset::<OpeningLoader>(resource);
@@ -549,24 +711,26 @@ pub fn use_padded(
     Some(data)
 }
 
-/// [`use_padded`] for an image that scrolls past: an animation plays its
-/// opening, of about `length`, at once. With `load_rest`, the rest is decoded for a few images at a
-/// time (see [`SCROLLING_LOADS`]).
-pub fn use_while_scrolling(
+/// [`use_padded`] for an image in a list that scrolls: an animation plays its
+/// opening, of about `length`, at once. That takes a small part of the time that
+/// all of it does, so a whole page moves soon after a fast scroll stops. The
+/// rest is decoded once the opening is there, while fewer than `loads`
+/// animations are being decoded.
+pub fn use_opening_first(
     resource: &gpui_kit::Resource,
     length: std::time::Duration,
-    load_rest: bool,
+    loads: usize,
     window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::App,
 ) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
-    OPENING_LENGTH.set(length);
-    let opening = use_opening(resource, length, window, cx);
-    OPENING_LENGTH.set(OPENING);
-    let opening = opening?;
+    if animations_off(cx) {
+        return use_padded(resource, window, cx);
+    }
+    let opening = use_opening(resource, length, window, cx)?;
     let load = SEEN.with_borrow(|seen| {
         seen.images.get(resource).is_some_and(|seen| {
-            let free = RUNNING_LOADS.load(std::sync::atomic::Ordering::Relaxed) < SCROLLING_LOADS;
-            seen.decoded == Decoded::Opening && (seen.loading || load_rest && free)
+            let free = RUNNING_LOADS.load(std::sync::atomic::Ordering::Relaxed) < loads;
+            seen.decoded == Decoded::Opening && (seen.loading || free)
         })
     });
     if load {
@@ -576,9 +740,21 @@ pub fn use_while_scrolling(
     }
 }
 
+/// The [`OpeningLoader`] copy of an image, of `length` if this starts it.
+fn opening_asset(
+    resource: &gpui_kit::Resource,
+    length: std::time::Duration,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> Option<<OpeningLoader as gpui_kit::Asset>::Output> {
+    OPENING_LENGTH.set(length);
+    window.use_asset::<OpeningLoader>(resource, cx)
+}
+
 /// The image if it is decoded, else its opening, which plays from when it comes
-/// into view. If much less than `length` of it was decoded the last time it was
-/// in view, that is done again.
+/// into view. If much less than `length` of it is decoded, a longer one is, and
+/// the short one stays until that is ready. During a fast scroll, with a `length`
+/// below [`OPENING`], that is only done for an image that comes into view.
 fn use_opening(
     resource: &gpui_kit::Resource,
     length: std::time::Duration,
@@ -588,26 +764,58 @@ fn use_opening(
     note_visible(resource);
     let in_panel = IN_PANEL.with(|p| p.get());
     let comes_into_view = SEEN.with_borrow_mut(|seen| seen.note_opening(resource, in_panel));
-    let mut before = decoded(resource);
+    let before = decoded(resource);
     if before == Decoded::Whole {
         return window.use_asset::<PaddedLoader>(resource, cx)?.ok();
     }
-    if before == Decoded::Opening
-        && comes_into_view
-        && let Some(Ok((data, _))) = window.use_asset::<OpeningLoader>(resource, cx)
-        && crate::ui::chatline::animation_length(&data) < length / 2
+    let mut short = short_opening(resource);
+    // With nothing to draw yet, the first frame is decoded by itself.
+    let nothing = before == Decoded::Nothing && short.is_none();
+    let at_first = if nothing && length == OPENING && first_frame(resource).is_none() {
+        std::time::Duration::ZERO
+    } else {
+        length
+    };
+    let mut loaded = opening_asset(resource, at_first, window, cx);
+    if short.is_none()
+        && (comes_into_view || length == OPENING)
+        && let Some(Ok((data, false))) = &loaded
+        && crate::ui::chatline::animation_length(data) < length / 2
     {
+        let data = data.clone();
+        if before == Decoded::Nothing || comes_into_view {
+            crate::ui::chatline::play_opening(&data);
+        }
         cx.remove_asset::<OpeningLoader>(resource);
         set_decoded(resource, Decoded::Nothing, &data);
-        before = Decoded::Nothing;
+        SEEN.with_borrow_mut(|seen| {
+            if let Some(seen) = seen.images.get_mut(resource) {
+                seen.short = Some(data.clone());
+            }
+        });
+        short = Some(data);
+        loaded = opening_asset(resource, length, window, cx);
     }
-    let (data, complete) = window.use_asset::<OpeningLoader>(resource, cx)?.ok()?;
+    let Some(Ok((data, complete))) = loaded else {
+        let pending = loaded.is_none();
+        SEEN.with_borrow_mut(|seen| {
+            if let Some(seen) = seen.images.get_mut(resource) {
+                seen.opening = pending;
+            }
+        });
+        return short;
+    };
     if complete {
+        if let Some(short) = short {
+            crate::ui::chatline::play_on(&short, &data);
+        }
         set_decoded(resource, Decoded::Complete, &data);
         stop_loading(resource, cx);
         return Some(data);
     }
-    if before == Decoded::Nothing || comes_into_view {
+    if let Some(short) = short {
+        crate::ui::chatline::play_opening_on(&short, &data);
+    } else if before == Decoded::Nothing || comes_into_view {
         crate::ui::chatline::play_opening(&data);
     }
     set_decoded(resource, Decoded::Opening, &data);
@@ -1977,7 +2185,7 @@ mod padding_tests {
 
 #[cfg(test)]
 mod decoding_tests {
-    use super::{decode_animation, pad_frame};
+    use super::{decode_animation, decode_first, pad_frame};
     use image::{Delay, Frame, RgbaImage};
     use std::time::Duration;
 
@@ -2026,6 +2234,55 @@ mod decoding_tests {
         assert_eq!(opening.as_bytes(1), decoded.as_bytes(1));
         assert_eq!(cut.unwrap().0.frame_count(), 3);
         assert!(other.is_none());
+    }
+
+    #[test]
+    fn the_first_frame_of_a_still_image_is_all_of_it() {
+        let path = std::env::temp_dir().join(format!("purrly-first-{}", std::process::id()));
+        let still = RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]));
+        still
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let first = decode_first(&path);
+        std::fs::write(&path, "not an image").unwrap();
+        let other = decode_first(&path);
+        std::fs::remove_file(&path).unwrap();
+        let expected = pad_frame(&[30, 20, 10, 255].repeat(6), 3, 2);
+        let first = first.unwrap();
+        assert_eq!(first.frame_count(), 1);
+        assert_eq!(first.as_bytes(0).unwrap(), expected.as_raw().as_slice());
+        assert!(other.is_none());
+    }
+
+    #[test]
+    fn an_animation_starts_with_something_to_see() {
+        let path = std::env::temp_dir().join(format!("purrly-empty-{}", std::process::id()));
+        let decode = |alphas: &[u8], length| {
+            let mut file = Vec::new();
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut file);
+            for (i, &alpha) in alphas.iter().enumerate() {
+                let delay = Delay::from_numer_denom_ms(20 * (i as u32 + 1), 1);
+                let buffer = RgbaImage::from_pixel(3, 2, image::Rgba([255, 0, 0, alpha]));
+                encoder
+                    .encode_frame(Frame::from_parts(buffer, 0, 0, delay))
+                    .unwrap();
+            }
+            drop(encoder);
+            std::fs::write(&path, &file).unwrap();
+            let (image, complete) = decode_animation(&path, length).unwrap();
+            let delays: Vec<_> = (0..image.frame_count())
+                .map(|i| Duration::from(image.delay(i)).as_millis())
+                .collect();
+            (delays, complete, super::empty_frames(&image))
+        };
+        let first = decode(&[0, 0, 255, 255], Duration::ZERO);
+        let whole = decode(&[0, 0, 255, 255], Duration::MAX);
+        let nothing = decode(&[0, 0], Duration::ZERO);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(first, (vec![60], false, 0));
+        // All of it is as in the file, to stay in step with other emotes.
+        assert_eq!(whole, (vec![20, 40, 60, 80], true, 2));
+        assert_eq!(nothing, (vec![20, 40], true, 0));
     }
 }
 
@@ -2119,23 +2376,27 @@ mod eviction_tests {
     #[test]
     fn what_goes_off_screen_while_it_loads_is_dropped() {
         let mut seen = SeenImages::default();
-        draw_body(&mut seen, 1, &["shown", "ready", "loading", "opening"]);
-        for (name, decoded, loading) in [
-            ("shown", Decoded::Opening, true),
-            ("ready", Decoded::Whole, true),
-            ("loading", Decoded::Opening, true),
-            ("opening", Decoded::Opening, false),
+        let all = ["shown", "ready", "loading", "opening", "longer"];
+        draw_body(&mut seen, 1, &all);
+        for (name, decoded, loading, opening) in [
+            ("shown", Decoded::Opening, true, true),
+            ("ready", Decoded::Whole, true, false),
+            ("loading", Decoded::Opening, true, false),
+            ("opening", Decoded::Opening, false, false),
+            // Its first frame is drawn while a longer opening is decoded.
+            ("longer", Decoded::Nothing, false, true),
         ] {
             let seen = seen.images.get_mut(&image(name)).unwrap();
-            (seen.decoded, seen.loading) = (decoded, loading);
+            (seen.decoded, seen.loading, seen.opening) = (decoded, loading, opening);
         }
-        assert_eq!(seen.take_unfinished(), []);
+        assert_eq!(seen.take_unfinished(), (vec![], vec![]));
         draw_body(&mut seen, 2, &["shown"]);
-        assert_eq!(seen.take_unfinished(), [image("loading")]);
-        assert_eq!(seen.take_unfinished(), []);
-        // Its opening is still kept within the budget.
+        let unfinished = (vec![image("loading")], vec![image("longer")]);
+        assert_eq!(seen.take_unfinished(), unfinished);
+        assert_eq!(seen.take_unfinished(), (vec![], vec![]));
+        // What is decoded of them is still kept within the budget.
         assert_eq!(expired(&mut seen, 3, usize::MAX), []);
-        assert_eq!(expired(&mut seen, 3, 0).len(), 3);
+        assert_eq!(expired(&mut seen, 3, 0).len(), 4);
     }
 
     #[test]

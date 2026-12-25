@@ -22,7 +22,7 @@ pub enum Animate {
 /// How the list an [`EmoteImage`] is in scrolls, which decides what is loaded.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Scrolling {
-    /// It rests: everything in view.
+    /// It rests: everything in view, in the emote panel the openings first.
     No,
     /// The openings of animations, and the rest of them one after another.
     Slow,
@@ -105,19 +105,16 @@ impl Element for EmoteImage {
         let ImageSource::Resource(resource) = &self.source else {
             return None;
         };
-        let load = |window: &mut Window, cx: &mut App| match self.scrolling {
-            Scrolling::No => cache::use_padded(resource, window, cx),
-            Scrolling::Slow => {
-                cache::use_while_scrolling(resource, cache::OPENING, true, window, cx)
-            }
-            Scrolling::Fast(in_view) => {
-                cache::use_while_scrolling(resource, in_view, false, window, cx)
-            }
-        };
-        match self.animate {
-            Animate::Layer(EmoteLayer::Panel) => cache::in_panel(|| load(window, cx)),
-            _ => load(window, cx),
+        if !matches!(self.animate, Animate::Layer(EmoteLayer::Panel)) {
+            return cache::use_padded(resource, window, cx);
         }
+        let (length, loads) = match self.scrolling {
+            Scrolling::No => (cache::OPENING, usize::MAX),
+            Scrolling::Slow => (cache::OPENING, cache::SCROLLING_LOADS),
+            Scrolling::Fast(in_view) => (in_view, 0),
+        };
+        cache::in_panel(|| cache::use_opening_first(resource, length, loads, window, cx))
+            .or_else(|| cache::first_frame(resource))
     }
 
     fn paint(

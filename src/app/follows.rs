@@ -253,7 +253,7 @@ fn render_followed_stream(
             if event.modifiers().shift {
                 if let Some(app) = weak_app.upgrade() {
                     app.update(cx, |this, cx| {
-                        this.add_tab(login.clone(), window, cx);
+                        this.add_live_tab(login.clone(), window, cx);
                     });
                 }
             } else {

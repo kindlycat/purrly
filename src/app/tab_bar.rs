@@ -807,17 +807,25 @@ impl App {
 /// a live dot appearing on another tab, for one, pushes it out of the strip.
 /// A tab the user has scrolled away from stays where it is.
 fn keep_in_view(scroll: &ScrollHandle, idx: usize) {
+    if in_view(scroll, idx, Axis::Horizontal) {
+        scroll.scroll_to_item(idx);
+    }
+}
+
+/// Whether the tab at `idx` was whole in the last frame of a strip along
+/// `axis`.
+pub(super) fn in_view(scroll: &ScrollHandle, idx: usize, axis: Axis) -> bool {
     // GPUI rounds the scroll range to hundredths of a pixel.
     const TOLERANCE: Pixels = px(0.02);
     // Both are from the last frame; the offset includes scrolling since then.
     let strip = scroll.bounds();
     let Some(tab) = scroll.bounds_for_item(idx) else {
-        return;
+        return false;
     };
-    let x = scroll.offset().x;
-    if tab.left() + x >= strip.left() - TOLERANCE && tab.right() + x <= strip.right() + TOLERANCE {
-        scroll.scroll_to_item(idx);
-    }
+    let start = tab.origin.along(axis) + scroll.offset().along(axis);
+    let strip_start = strip.origin.along(axis);
+    start >= strip_start - TOLERANCE
+        && start + tab.size.along(axis) <= strip_start + strip.size.along(axis) + TOLERANCE
 }
 
 /// How fast a tab strip `length` long scrolls, in pixels per second, with a

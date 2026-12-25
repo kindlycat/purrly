@@ -251,6 +251,17 @@ pub(super) fn dim_user(lines: &mut [Rc<Line>], login: &str, user_id: &str, ts: u
     name
 }
 
+/// Dims every message sent up to `ts`, the time the chat was cleared. Notices
+/// and messages held by AutoMod are not part of the chat.
+pub(super) fn dim_all(lines: &mut [Rc<Line>], ts: u64) {
+    for line in lines {
+        let sent = !line.system && line.automod.is_none() && (ts == 0 || line.ts <= ts);
+        if sent && !line.deleted {
+            Rc::make_mut(line).deleted = true;
+        }
+    }
+}
+
 /// The time of a live event: `ts`, or now when Twitch sent none.
 pub(super) fn or_now(ts: u64) -> u64 {
     if ts == 0 { crate::time::now_ms() } else { ts }
@@ -368,6 +379,16 @@ mod tests {
     fn a_timeout_dims_only_earlier_messages() {
         let mut lines = vec![line("a", "1", 10), line("b", "2", 11), line("c", "1", 30)];
         assert_eq!(super::dim_user(&mut lines, "bob", "1", 20), "Bob");
+        let dimmed: Vec<bool> = lines.iter().map(|l| l.deleted).collect();
+        assert_eq!(dimmed, [true, false, false]);
+    }
+
+    #[test]
+    fn clearing_the_chat_dims_only_earlier_messages() {
+        let mut notice = super::Line::clone(&line("n", "", 5));
+        notice.system = true;
+        let mut lines = vec![line("a", "1", 10), notice.into(), line("b", "2", 30)];
+        super::dim_all(&mut lines, 20);
         let dimmed: Vec<bool> = lines.iter().map(|l| l.deleted).collect();
         assert_eq!(dimmed, [true, false, false]);
     }

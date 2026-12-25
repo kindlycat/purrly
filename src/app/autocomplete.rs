@@ -15,12 +15,13 @@ use super::contrast::readable_on;
 use super::message_row::line_items;
 use crate::chat;
 use crate::ui::autocomplete::{
-    CandidatesFn, EmoteImageFn, MentionItem, MentionPickedFn, MentionRowFn, NickDelegate,
+    Candidates, CandidatesFn, EmoteImageFn, MentionItem, MentionPickedFn, MentionRowFn,
+    NickDelegate,
 };
 use crate::ui::emote_image::{Animate, EmoteImage};
 
 impl App {
-    /// The nickname, emote and mention autocomplete list of the message input.
+    /// The nickname, emote, command and mention autocomplete list of the message input.
     /// Nickname candidates are the display names seen in the active tab's messages.
     pub(super) fn build_nick_list(
         message_input: &Entity<TextareaState>,
@@ -37,7 +38,10 @@ impl App {
                 let this = entity.read(cx);
                 this.tabs
                     .get(this.active)
-                    .map(|tab| tab.read(cx).nicknames.clone())
+                    .map(|tab| {
+                        let senders = &tab.read(cx).senders;
+                        senders.iter().map(|s| s.display_name.clone()).collect()
+                    })
                     .unwrap_or_default()
             })
         };
@@ -54,6 +58,31 @@ impl App {
                 let mut names: Vec<String> = tab.read(cx).registry.names().cloned().collect();
                 names.sort_unstable();
                 names
+            })
+        };
+        // Only the commands that the user can use in the channel.
+        let commands: CandidatesFn = {
+            let weak_app = weak_app.clone();
+            Rc::new(move |cx: &gpui_kit::App| {
+                let role = |is: fn(&crate::chat::ChatTab) -> bool| {
+                    weak_app.upgrade().is_some_and(|entity| {
+                        let this = entity.read(cx);
+                        this.tabs
+                            .get(this.active)
+                            .is_some_and(|tab| is(tab.read(cx)))
+                    })
+                };
+                let can_moderate = role(crate::chat::ChatTab::can_moderate);
+                let is_broadcaster = role(crate::chat::ChatTab::is_broadcaster);
+                crate::command::COMMANDS
+                    .iter()
+                    .filter(|command| match command.access {
+                        crate::command::Access::Everyone => true,
+                        crate::command::Access::Moderator => can_moderate,
+                        crate::command::Access::Broadcaster => is_broadcaster,
+                    })
+                    .map(|command| command.name.to_string())
+                    .collect()
             })
         };
         let emote_image: EmoteImageFn = {
@@ -184,8 +213,11 @@ impl App {
             ListState::new(
                 NickDelegate::new(
                     message_input.clone(),
-                    nicknames,
-                    emotes,
+                    Candidates {
+                        nicknames,
+                        emotes,
+                        commands,
+                    },
                     emote_image,
                     user_color,
                     mention_row,

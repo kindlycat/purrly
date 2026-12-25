@@ -9,20 +9,25 @@ use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::*;
 
-use super::account::account_id;
+use super::commands::Outcome;
 use super::{App, OnCloseFn};
-use crate::chat::ChatTab;
 use crate::ui::style::{self, PILL};
+
+/// The Twitch user called `login`.
+pub(super) async fn user_named(
+    helix: &crate::twitch::Helix,
+    login: &str,
+) -> anyhow::Result<crate::twitch::User> {
+    let user = helix.user_by_login(login).await?;
+    user.ok_or_else(|| anyhow::anyhow!("user {login} not found"))
+}
 
 /// The Twitch user id of `login`.
 pub(super) async fn user_id_of(
     helix: &crate::twitch::Helix,
     login: &str,
 ) -> anyhow::Result<String> {
-    let user = helix.user_by_login(login).await?;
-    Ok(user
-        .ok_or_else(|| anyhow::anyhow!("user {login} not found"))?
-        .id)
+    Ok(user_named(helix, login).await?.id)
 }
 
 type OnModActionFn = Rc<dyn Fn(ModAction, &mut Window, &mut gpui_kit::App)>;
@@ -72,41 +77,6 @@ pub(super) type ModClickFn = OnModTargetFn;
 type ModActionFn = OnModActionFn;
 
 impl App {
-    /// Runs a moderation request in the tab's channel. `request` gets the ids
-    /// of the channel and of the signed-in user; an error is shown in the tab
-    /// after `failure`.
-    pub(super) fn moderate(
-        &mut self,
-        helix: crate::twitch::Helix,
-        tab: &Entity<ChatTab>,
-        failure: String,
-        cx: &mut Context<Self>,
-        request: impl AsyncFnOnce(&crate::twitch::Helix, &str, &str) -> anyhow::Result<()> + 'static,
-    ) {
-        let broadcaster_id = tab.read(cx).broadcaster_id.clone();
-        let saved_id = self.config.user_id.clone();
-        let tab = tab.clone();
-        cx.spawn(async move |weak, cx| {
-            let result: anyhow::Result<()> = async {
-                let broadcaster_id =
-                    broadcaster_id.ok_or_else(|| anyhow::anyhow!("channel is not loaded yet"))?;
-                let me = account_id(&helix, saved_id).await?;
-                request(&helix, &broadcaster_id, &me).await
-            }
-            .await;
-            cx.update(|cx| {
-                if let Err(e) = result {
-                    tab.update(cx, |tab, cx| tab.add_notice(format!("{failure}: {e}"), cx));
-                }
-                if let Some(app) = weak.upgrade() {
-                    app.update(cx, |this, _| this.sync_tokens());
-                }
-            });
-        })
-        .detach();
-        self.changed(cx);
-    }
-
     /// Opens the moderation popup at `position` (window coordinates) for the
     /// clicked message. Only moderators and the broadcaster can moderate, so
     /// for anyone else nothing opens.
@@ -186,7 +156,7 @@ impl App {
         // The bans API needs the target's user id, which is looked up when the
         // message came without one.
         if !matches!(action, ModAction::DeleteMessage) && popup.user_id.is_empty() {
-            self.run_ban_command(&tab, popup.login, secs, None, cx);
+            self.run_ban_command(&tab, popup.login, secs, None, None, cx);
             self.changed(cx);
             return;
         }
@@ -206,14 +176,25 @@ impl App {
                 format!("Failed to moderate {}", popup.display_name)
             }
         };
-        self.moderate(helix, &tab, failure, cx, async move |helix, channel, me| {
-            if matches!(action, ModAction::DeleteMessage) {
-                return helix.delete_chat_message(channel, me, &popup.msg_id).await;
-            }
-            helix
-                .ban_chat_user(channel, me, &popup.user_id, secs, None)
-                .await
-        });
+        self.request(
+            helix,
+            &tab,
+            failure,
+            None,
+            cx,
+            async move |helix, channel, me| {
+                if matches!(action, ModAction::DeleteMessage) {
+                    helix
+                        .delete_chat_message(channel, me, &popup.msg_id)
+                        .await?;
+                } else {
+                    helix
+                        .ban_chat_user(channel, me, &popup.user_id, secs, None)
+                        .await?;
+                }
+                Ok(Outcome::Done)
+            },
+        );
     }
 }
 

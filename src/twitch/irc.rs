@@ -99,6 +99,10 @@ pub enum IrcEvent {
         duration: Option<u64>,
         ts: u64,
     },
+    /// All messages of the chat were removed (`CLEARCHAT` without a user).
+    ClearAll {
+        ts: u64,
+    },
     /// Our own user's state (from USERSTATE / GLOBALUSERSTATE): the chat
     /// colour and badges Twitch would attach to our messages. `badges` is the
     /// channel-specific list from USERSTATE; `GLOBALUSERSTATE` carries only
@@ -886,12 +890,15 @@ pub fn handle_line(raw: &str) -> Option<IrcEvent> {
         }
         "CLEARCHAT" => {
             // `CLEARCHAT #channel :username` for a ban/timeout;
-            // `CLEARCHAT #channel` (no trailing user) for a full chat clear
-            // (ignored: only per-user bans are shown).
+            // `CLEARCHAT #channel` (no trailing user) for a full chat clear.
             let user = rest
                 .split_once(' ')
                 .map(|(_, after)| after.trim_start().trim_start_matches(':').trim());
-            let user = user.filter(|u| !u.is_empty())?;
+            let Some(user) = user.filter(|u| !u.is_empty()) else {
+                return Some(IrcEvent::ClearAll {
+                    ts: event_ts(&tags),
+                });
+            };
             let user_id = tags
                 .get("target-user-id")
                 .copied()
@@ -1355,9 +1362,12 @@ mod clear_tests {
             handle_line(raw),
             Some(IrcEvent::ClearChat { duration: None, .. })
         ));
-        // Full chat clear (no user): ignored.
-        let raw = "@room-id=1 :tmi.twitch.tv CLEARCHAT #chan";
-        assert!(handle_line(raw).is_none());
+        // Full chat clear (no user).
+        let raw = "@room-id=1;tmi-sent-ts=5 :tmi.twitch.tv CLEARCHAT #chan";
+        assert!(matches!(
+            handle_line(raw),
+            Some(IrcEvent::ClearAll { ts: 5 })
+        ));
     }
 }
 

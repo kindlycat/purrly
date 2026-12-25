@@ -1,5 +1,7 @@
 //! Twitch Helix API client: users, streams, clips, emotes, badges, moderation.
 
+mod commands;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -289,6 +291,9 @@ impl Helix {
             .header("Authorization", format!("Bearer {token}"));
         if has_body {
             builder = builder.header("Content-Type", "application/json");
+        } else if matches!(*method, http::Method::POST | http::Method::PUT) {
+            // Servers may refuse these without a length.
+            builder = builder.header("Content-Length", "0");
         }
         let req = builder.body(body)?;
         self.http.send(req).await
@@ -303,6 +308,18 @@ impl Helix {
         url: &str,
         json_body: Option<serde_json::Value>,
     ) -> Result<()> {
+        self.send_authorized_for_body(method, url, json_body)
+            .await?;
+        Ok(())
+    }
+
+    /// [`Self::send_authorized`], returning the body of the response.
+    async fn send_authorized_for_body(
+        &self,
+        method: http::Method,
+        url: &str,
+        json_body: Option<serde_json::Value>,
+    ) -> Result<Vec<u8>> {
         use futures_lite::io::AsyncReadExt as _;
         let mut resp = self
             .send_authorized_once(&method, url, &self.token, json_body.as_ref())
@@ -322,7 +339,7 @@ impl Helix {
             let body = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
             return Err(StatusError { status, body }.into());
         }
-        Ok(())
+        Ok(bytes)
     }
 
     /// Deletes a chat message (moderator:manage:chat_messages).

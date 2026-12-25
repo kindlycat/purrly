@@ -212,6 +212,11 @@ impl App {
                 this.check_live(cx);
                 return;
             }
+            if matches!(event, ChatTabEvent::Reconnected) {
+                // It may have changed elsewhere, such as on twitch.tv.
+                this.load_blocked_users(cx);
+                return;
+            }
             if matches!(event, ChatTabEvent::RoleKnown) {
                 // Our channel role is known now: subscribe to the channel's
                 // AutoMod events only when we may moderate it (moderator or

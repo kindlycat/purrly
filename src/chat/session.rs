@@ -9,7 +9,7 @@ use super::emote_sets::{
     AccountEmotesHandle, TwitchEmoteSets, cached_badges, cached_third_party, share,
 };
 use super::line::or_now;
-use super::{ChatTab, ChatTabEvent, ConnectionState};
+use super::{ChatTab, ChatTabEvent, ConnectionState, is_blocked};
 use crate::net::retry::{Retryable as _, StatusError, or_nothing, retry};
 use crate::twitch::Helix;
 use crate::twitch::irc::{IrcClient, IrcEvent};
@@ -285,6 +285,9 @@ impl ChatTab {
                 let after_drop = self.dropped;
                 self.set_connected(cx);
                 self.catch_up_recent(after_drop, recent_http, cx);
+                if after_drop {
+                    cx.emit(ChatTabEvent::Reconnected);
+                }
                 cx.notify();
             }
             IrcEvent::SelfState {
@@ -335,6 +338,8 @@ impl ChatTab {
                 }
                 self.push_message(&msg, cx);
             }
+            IrcEvent::Announcement(a) if is_blocked(&a.user_id, cx) => {}
+            IrcEvent::UserNotice(notice) if is_blocked(&notice.message.user_id, cx) => {}
             IrcEvent::Announcement(a) => {
                 if let Some(line) = self.irc_announcement_line(&a) {
                     self.push_line(line, cx);
@@ -358,6 +363,11 @@ impl ChatTab {
                 ts,
             } => {
                 if let Some(line) = self.clear_user(&login, &user_id, duration, or_now(ts)) {
+                    self.push_line(line, cx);
+                }
+            }
+            IrcEvent::ClearAll { ts } => {
+                if let Some(line) = self.clear_all(or_now(ts)) {
                     self.push_line(line, cx);
                 }
             }

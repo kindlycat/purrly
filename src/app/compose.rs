@@ -213,6 +213,7 @@ impl App {
         let Some(tab) = self.tabs.get(self.active).cloned() else {
             return true;
         };
+        self.clear_command_error(cx);
         // A `/command` is handled here (Twitch's IRC server no longer
         // accepts chat commands over PRIVMSG: it answers "Unrecognized
         // command").
@@ -221,6 +222,14 @@ impl App {
             return self.run_chat_command(command, info, trimmed, tab, cx);
         }
         send_to_chat(text, &tab, cx)
+    }
+
+    /// Removes the command error from the status bar: the text it is about was
+    /// changed or sent.
+    pub(super) fn clear_command_error(&mut self, cx: &mut Context<Self>) {
+        if self.command_error.take().is_some() {
+            self.changed(cx);
+        }
     }
 
     /// The Helix client, or `None` with a notice in the tab that signing in is

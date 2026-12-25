@@ -40,6 +40,7 @@ impl App {
         }
 
         let previous_window = self.config.window.clone();
+        let grouped = config::settings().group_online_tabs;
         let saved = Config::update_presets(|config| match op {
             PresetOp::Add => config.add_preset(),
             PresetOp::Select(index) => config.switch_preset(index),
@@ -55,6 +56,9 @@ impl App {
         self.window.always_on_top = self.config.settings.always_on_top;
         set_window_always_on_top(window, self.window.always_on_top);
         self.titlebar.side_tab_drag = None;
+        if self.config.settings.group_online_tabs && !grouped {
+            self.regroup_tabs(&[], cx);
+        }
         // Deferred: its change callbacks update this view.
         cx.defer(crate::ui::theme::apply);
 
@@ -89,6 +93,13 @@ thread_local! {
     /// the window geometry and the pin state).
     pub(super) static CHAT_APP: std::cell::RefCell<Option<gpui_kit::WeakEntity<App>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Puts the tabs of online channels first: the setting was turned on.
+pub(crate) fn group_online_tabs(cx: &mut gpui_kit::App) {
+    if let Some(app) = CHAT_APP.with(|app| app.borrow().as_ref().and_then(|a| a.upgrade())) {
+        app.update(cx, |this, cx| this.regroup_tabs(&[], cx));
+    }
 }
 
 /// Runs a preset operation once the current update has finished, then brings

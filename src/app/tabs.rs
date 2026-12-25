@@ -11,6 +11,7 @@ use gpui_kit::*;
 use super::App;
 use super::contrast::readable_on;
 use super::status_bar::AuthNotice;
+use super::tab_bar::in_view;
 use crate::chat::{self, ChatTab, ChatTabEvent};
 use crate::config;
 use crate::sound::{mention_sound_applies, play_mention_sound};
@@ -19,6 +20,32 @@ use crate::twitch::oauth;
 /// Whether something was entered that does not name a channel.
 fn not_a_channel(value: &str) -> bool {
     !value.trim().is_empty() && crate::twitch::channel_login(value).is_none()
+}
+
+/// The order of the tabs, as their old positions, with the live ones first.
+/// `tabs` says of each tab whether it is live and whether that just changed.
+/// The changed ones go to the end of the live ones; otherwise the order stays.
+fn regrouped(tabs: &[(bool, bool)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..tabs.len()).collect();
+    order.sort_by_key(|&i| match tabs[i] {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    });
+    order
+}
+
+/// Where the tab at `from` lands when it is dragged to `to` and live tabs are
+/// kept first: as close as it gets without mixing them with the others. `live`
+/// says of each tab whether it is live; the live ones are first.
+fn position_in_group(live: &[bool], from: usize, to: usize) -> usize {
+    let online = live.iter().filter(|&&live| live).count();
+    if live[from] {
+        to.min(online - 1)
+    } else {
+        to.max(online)
+    }
 }
 
 impl App {
@@ -146,10 +173,20 @@ impl App {
     }
 
     /// Moves the tab at `from` to position `to` (drag-reordering the tab
-    /// strip). The active tab stays the same one.
+    /// strip), or as close as the setting to keep online channels first allows.
+    /// The active tab stays the same one.
     pub(super) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         let n = self.tabs.len();
-        if from >= n || to >= n || from == to {
+        if from >= n || to >= n {
+            return;
+        }
+        let to = if config::settings().group_online_tabs {
+            let live: Vec<_> = self.tabs.iter().map(|t| t.read(cx).is_live()).collect();
+            position_in_group(&live, from, to)
+        } else {
+            to
+        };
+        if from == to {
             return;
         }
         self.titlebar.hovered_tab = None;
@@ -160,6 +197,36 @@ impl App {
             && let Some(ix) = self.tabs.iter().position(|t| *t == a)
         {
             self.active = ix;
+        }
+        self.config.channels = self.tabs.iter().map(|t| t.read(cx).login.clone()).collect();
+        self.config.save();
+        self.changed(cx);
+    }
+
+    /// Puts the tabs of online channels first, with the ones that just went
+    /// online or offline (`changed`) at the end of them. The active tab stays
+    /// the same one, and stays in view.
+    pub(super) fn regroup_tabs(&mut self, changed: &[Entity<ChatTab>], cx: &mut Context<Self>) {
+        let states: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| (t.read(cx).is_live(), changed.contains(t)))
+            .collect();
+        let order = regrouped(&states);
+        if order.is_sorted() {
+            return;
+        }
+        self.tabs = order.iter().map(|&i| self.tabs[i].clone()).collect();
+        if let Some(active) = order.iter().position(|&i| i == self.active) {
+            for (scroll, axis) in [
+                (&self.titlebar.tab_scroll, Axis::Horizontal),
+                (&self.titlebar.side_tab_scroll, Axis::Vertical),
+            ] {
+                if in_view(scroll, self.active, axis) {
+                    scroll.scroll_to_item(active);
+                }
+            }
+            self.active = active;
         }
         self.config.channels = self.tabs.iter().map(|t| t.read(cx).login.clone()).collect();
         self.config.save();
@@ -180,6 +247,29 @@ impl App {
             self.connect_tabs(vec![self.tabs[idx].clone()], cx);
         }
         idx
+    }
+
+    /// Opens the channel `login`, which was just listed as live. Its tab is
+    /// shown as live at once, before the next check confirms it.
+    pub(super) fn add_live_tab(
+        &mut self,
+        login: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.tabs.len();
+        let idx = self.add_tab(login, window, cx);
+        // An already open channel has its own checks.
+        if self.tabs.len() == count {
+            return;
+        }
+        let tab = self.tabs[idx].clone();
+        tab.update(cx, |tab, cx| tab.set_live(true, cx));
+        if config::settings().group_online_tabs {
+            self.regroup_tabs(&[tab], cx);
+            // Scrolls to its new place: it was not drawn at the old one yet.
+            self.select_tab(self.active, cx);
+        }
     }
 
     pub(super) fn create_tab(
@@ -444,5 +534,53 @@ impl App {
         self.select_tab(idx, cx);
         self.focus_message_input(window, cx);
         self.changed(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{position_in_group, regrouped};
+
+    const ON: (bool, bool) = (true, false);
+    const OFF: (bool, bool) = (false, false);
+    const WENT_ON: (bool, bool) = (true, true);
+    const WENT_OFF: (bool, bool) = (false, true);
+
+    #[test]
+    fn a_changed_tab_goes_to_the_end_of_the_online_ones() {
+        assert_eq!(regrouped(&[ON, ON, OFF, WENT_ON]), [0, 1, 3, 2]);
+        assert_eq!(regrouped(&[WENT_OFF, ON, ON, OFF]), [1, 2, 0, 3]);
+        // Without other online tabs, that is the start.
+        assert_eq!(regrouped(&[OFF, OFF, WENT_ON]), [2, 0, 1]);
+        assert_eq!(regrouped(&[WENT_OFF, OFF]), [0, 1]);
+    }
+
+    #[test]
+    fn tabs_that_changed_together_keep_their_order() {
+        // The first check after the start.
+        assert_eq!(regrouped(&[OFF, WENT_ON, OFF, WENT_ON]), [1, 3, 0, 2]);
+        assert_eq!(regrouped(&[WENT_OFF, ON, OFF, WENT_ON]), [1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn a_dragged_tab_stays_in_its_group() {
+        let live = [true, true, false, false];
+        // Within the group, it goes where it is dropped.
+        assert_eq!(position_in_group(&live, 0, 1), 1);
+        assert_eq!(position_in_group(&live, 3, 2), 2);
+        // Past its end, it stops there.
+        assert_eq!(position_in_group(&live, 0, 3), 1);
+        assert_eq!(position_in_group(&live, 3, 0), 2);
+        // With a single group, it goes anywhere.
+        assert_eq!(position_in_group(&[true, true], 0, 1), 1);
+        assert_eq!(position_in_group(&[false, false], 1, 0), 0);
+    }
+
+    #[test]
+    fn online_tabs_come_first_whatever_the_order_was() {
+        assert_eq!(regrouped(&[OFF, ON, OFF, ON]), [1, 3, 0, 2]);
+        // A channel opened while an online one is behind an offline one.
+        assert_eq!(regrouped(&[ON, OFF, ON, WENT_ON]), [0, 2, 3, 1]);
+        assert!(regrouped(&[]).is_empty());
     }
 }

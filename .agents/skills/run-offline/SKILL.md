@@ -12,7 +12,11 @@ cargo build --profile fast --locked
 
 This runs the app in a temporary home with two invented channels (ids 1 and 2), then stops it and prints the CPU time used. To use a home of your own, set `KEEP_HOME=<folder>`.
 
-The app opens a window on the user's screen: run it only when needed, and briefly.
+The user is working on the same screen, so disturb them as little as possible:
+
+- Use `cargo test` for whatever it can check. Run the app only for the rest, such as looks or CPU use, and briefly.
+- The script sets `PURRLY_BACKGROUND=1`: the app starts without taking the focus and, on macOS, without a Dock icon. A binary built before this was added ignores it and takes the focus.
+- When the window has to be in front, ask the user first, then run with `PURRLY_BACKGROUND=0`.
 
 ## Fake messages
 
@@ -26,6 +30,7 @@ For emotes, add `emotes/7tv_user_<channel id>.json` and the images in `emotes/im
 
 ## Measuring CPU use
 
+- Ask the user before measuring, then run every version in front with `PURRLY_BACKGROUND=0`. In the background, emotes stand still and fewer frames are drawn, so the numbers come out too low.
 - Run the old and new versions one after the other, with the same setup.
 - Ignore the first seconds, when the app is starting.
-- macOS stops drawing covered windows. Count drawn frames in the copy, and discard runs without any.
+- macOS stops drawing covered windows, and a window started in the background may be covered. Count drawn frames in the copy, and discard runs without any.

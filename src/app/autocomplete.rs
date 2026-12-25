@@ -247,6 +247,7 @@ impl App {
     ) {
         match ev {
             InputEvent::Change => {
+                self.clear_command_error(cx);
                 let raw = self.message_input.read(cx).value().to_string();
                 self.tokenize_finished_word(&raw, window, cx);
                 self.tokenize_typed_emoji(&raw, window, cx);

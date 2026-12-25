@@ -5,7 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::*;
 
-use super::layout::{Card, Row, button_frame, dropdown_button, segmented};
+use super::layout::{Card, Row, button_frame, dropdown_button, segmented, switch_row};
 use super::{SettingsWindow, reset_button};
 use crate::config;
 
@@ -109,11 +109,24 @@ impl SettingsWindow {
                         .keywords("text zoom bigger smaller")
                         .reset(reset_button("font-size", |s| &mut s.font_size, cx)),
                 ),
-            Card::titled("Layout").row(
-                Row::new("Tab bar", tab_bar)
-                    .keywords("tabs position top compact left right sidebar")
-                    .reset(reset_button("tab-bar", |s| &mut s.tab_bar_position, cx)),
-            ),
+            Card::titled("Layout")
+                .row(
+                    Row::new("Tab bar", tab_bar)
+                        .keywords("tabs position top compact left right sidebar")
+                        .reset(reset_button("tab-bar", |s| &mut s.tab_bar_position, cx)),
+                )
+                .row(
+                    switch_row(
+                        "group-online-tabs",
+                        "Keep online channels first",
+                        |s| &mut s.group_online_tabs,
+                        cx,
+                    )
+                    .description(
+                        "Move a tab to the end of the online ones when its channel goes online or offline",
+                    )
+                    .keywords("tabs order sort live stream"),
+                ),
         ]
     }
 }

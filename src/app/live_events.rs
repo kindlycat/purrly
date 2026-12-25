@@ -9,6 +9,7 @@ use gpui_kit::*;
 use super::App;
 use super::account::{account_id, refresh_saved_tokens};
 use crate::chat::ChatTab;
+use crate::config;
 use crate::net::retry::retry;
 use crate::twitch::eventsub::Topic;
 use crate::twitch::oauth;
@@ -342,7 +343,7 @@ impl App {
                         return;
                     }
                     this.live_events.last_live_check = check;
-                    let mut changed = false;
+                    let mut changed = Vec::new();
                     for tab in this.tabs.clone() {
                         let login = tab.read(cx).login.clone();
                         // A tab opened since then has its own check.
@@ -353,11 +354,16 @@ impl App {
                             .iter()
                             .find(|s| s.user_login.eq_ignore_ascii_case(&login));
                         let is_live = stream.is_some();
-                        changed |= tab.read(cx).is_live() != is_live;
+                        if tab.read(cx).is_live() != is_live {
+                            changed.push(tab.clone());
+                        }
                         let announced = tab.update(cx, |tab, cx| tab.set_live(is_live, cx));
                         this.note_live(&login, announced, stream, cx);
                     }
-                    if changed {
+                    if !changed.is_empty() {
+                        if config::settings().group_online_tabs {
+                            this.regroup_tabs(&changed, cx);
+                        }
                         this.changed(cx);
                     }
                 });

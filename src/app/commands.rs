@@ -29,9 +29,9 @@ pub(super) enum Outcome {
 
 impl App {
     /// Runs the `/command` that was `typed` in the message box, of which `info`
-    /// is the listed one. `/me` is sent as an ordinary message, most others go through
-    /// the Helix API; one that cannot be run gets a notice in the tab. Returns
-    /// whether it was run.
+    /// is the listed one. `/me` is sent as an ordinary message, most others go
+    /// through the Helix API; an unknown or incomplete command is reported in
+    /// the status bar. Returns whether it was run.
     pub(super) fn run_chat_command(
         &mut self,
         mut command: ChatCommand,
@@ -46,8 +46,8 @@ impl App {
             ChatCommand::Invalid(problem) => Some(problem.to_string()),
             _ => None,
         };
-        if let Some(text) = refusal {
-            tab.update(cx, |tab, cx| tab.add_notice(text, cx));
+        if refusal.is_some() {
+            self.command_error = refusal;
             self.changed(cx);
             return false;
         }

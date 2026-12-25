@@ -1326,6 +1326,10 @@ async fn download_to(
     body.read_to_end(&mut bytes)
         .await
         .map_err(|_| FetchError::Transient)?;
+    // A proxy or the login page of a network may answer with a page of its own.
+    if image::guess_format(&bytes).is_err() {
+        return Err(FetchError::Transient);
+    }
     let (url, path) = (url.to_string(), path.to_path_buf());
     Ok(smol::unblock(move || {
         remember_image_dims(&url, std::io::Cursor::new(&bytes));
@@ -1614,6 +1618,53 @@ pub fn fetch_image_bytes(
 #[cfg(test)]
 mod tests {
     use super::cached_image_path;
+
+    /// Answers every request with this body.
+    struct FakeServer(Vec<u8>);
+
+    impl gpui_kit::http_client::HttpClient for FakeServer {
+        fn user_agent(&self) -> Option<&super::http::HeaderValue> {
+            None
+        }
+
+        fn proxy(&self) -> Option<&gpui_kit::http_client::Url> {
+            None
+        }
+
+        fn send(
+            &self,
+            _: super::Request<super::AsyncBody>,
+        ) -> futures::future::BoxFuture<
+            'static,
+            anyhow::Result<gpui_kit::http_client::Response<super::AsyncBody>>,
+        > {
+            let body = super::AsyncBody::from(self.0.clone());
+            Box::pin(async move { Ok(gpui_kit::http_client::Response::new(body)) })
+        }
+    }
+
+    #[test]
+    fn only_images_are_saved() {
+        use super::{FetchError, Saved, download_to};
+        let dir = std::env::temp_dir().join(format!("purrly-not-image-{}", std::process::id()));
+        let path = dir.join("emote.img");
+        let get = |body: &[u8]| {
+            let http: std::sync::Arc<dyn super::HttpClient> =
+                std::sync::Arc::new(FakeServer(body.to_vec()));
+            smol::block_on(download_to(&http, "https://example.com/not-image", &path))
+        };
+
+        let page = get(b"<html>Sign in to the network</html>");
+        assert!(matches!(page, Err(FetchError::Transient)));
+        assert!(!path.exists());
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        assert!(matches!(get(png.get_ref()), Ok(Saved::Yes)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn released_download_can_be_claimed_again() {

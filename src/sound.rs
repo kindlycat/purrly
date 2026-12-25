@@ -1,7 +1,9 @@
 //! The mention notification sound.
 
-use std::sync::Arc;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Whether a mention should play the notification sound: when the app is not
 /// focused, or when the mention is in a tab other than the active one (so the
@@ -18,8 +20,6 @@ pub fn play_mention_sound(volume: f32) {
     if volume <= 0.0 {
         return;
     }
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
     static LAST: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
     let last = LAST.get_or_init(|| Mutex::new(None));
     if let Ok(mut last) = last.lock() {
@@ -28,11 +28,21 @@ pub fn play_mention_sound(volume: f32) {
         }
         *last = Some(Instant::now());
     }
-    let bytes = crate::config::mention_sound_bytes();
+    // Opening the output may take a while.
+    smol::unblock(move || play(crate::config::mention_sound_bytes(), volume)).detach();
+}
 
-    // The output stream must stay alive, so keep one for the process and queue
-    // a player onto its mixer for each play.
-    static OUTPUT: Mutex<Option<Output>> = Mutex::new(None);
+/// The output stream, open while it is in use: an open one plays silence, which
+/// takes power and may keep the computer awake.
+static OUTPUT: Mutex<Option<Output>> = Mutex::new(None);
+
+/// How often an open output is checked for being unused.
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+fn play(bytes: impl AsRef<[u8]> + Send + Sync + 'static, volume: f32) {
+    let Ok(decoder) = rodio::Decoder::new(std::io::Cursor::new(bytes)) else {
+        return;
+    };
     let Ok(mut output) = OUTPUT.lock() else {
         return;
     };
@@ -42,20 +52,51 @@ pub fn play_mention_sound(volume: f32) {
     }
     if output.is_none() {
         *output = Output::open(device);
+        if output.is_some() {
+            smol::spawn(close_when_idle()).detach();
+        }
     }
-    let Some(Output { sink, .. }) = output.as_ref() else {
-        return;
-    };
-    let Ok(decoder) = rodio::Decoder::new(std::io::Cursor::new(bytes)) else {
+    let Some(Output { sink, players, .. }) = output.as_mut() else {
         return;
     };
     use rodio::Source as _;
-    sink.mixer().add(decoder.amplify(volume));
+    let player = rodio::Player::connect_new(sink.mixer());
+    player.append(decoder.amplify(volume));
+    players.push(player);
+}
+
+/// Closes the output once nothing has played for a while.
+async fn close_when_idle() {
+    loop {
+        smol::Timer::after(IDLE_CHECK_INTERVAL).await;
+        if let ControlFlow::Break(unused) = take_idle_output() {
+            smol::unblock(move || drop(unused)).await;
+            return;
+        }
+    }
+}
+
+/// Takes the output away when nothing has played since the last check.
+fn take_idle_output() -> ControlFlow<Option<Output>> {
+    let Ok(mut output) = OUTPUT.lock() else {
+        return ControlFlow::Break(None);
+    };
+    match output.as_mut() {
+        // Not right after the last sound: its end may still be on the way to
+        // the speakers.
+        Some(open) if !open.players.is_empty() => {
+            open.players.retain(|player| !player.empty());
+            ControlFlow::Continue(())
+        }
+        _ => ControlFlow::Break(output.take()),
+    }
 }
 
 /// An open output stream.
 struct Output {
     sink: rodio::MixerDeviceSink,
+    /// The sounds playing, and those that ended since the last check.
+    players: Vec<rodio::Player>,
     /// The default device it was opened for.
     device: Option<rodio::cpal::DeviceId>,
     /// The stream stopped working.
@@ -68,7 +109,7 @@ impl Output {
         let flag = failed.clone();
         // Not `open_default_sink`: it presets a fixed 2048-sample buffer, which
         // CoreAudio rejects (its max is 1024), so it fails on macOS.
-        let sink = rodio::DeviceSinkBuilder::from_default_device()
+        let mut sink = rodio::DeviceSinkBuilder::from_default_device()
             .map(|b| {
                 b.with_error_callback(move |error: rodio::cpal::Error| {
                     if ends_stream(error.kind()) {
@@ -78,8 +119,10 @@ impl Output {
             })
             .and_then(|b| b.open_sink_or_fallback())
             .ok()?;
+        sink.log_on_drop(false);
         Some(Self {
             sink,
+            players: Vec::new(),
             device,
             failed,
         })

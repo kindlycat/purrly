@@ -13,10 +13,14 @@ use super::{SettingsWindow, reset_button};
 use crate::config;
 
 impl SettingsWindow {
-    pub(super) fn set_scrollback(&mut self, text: &str, cx: &mut Context<Self>) {
-        match text.trim().parse::<usize>() {
-            Ok(n) if n >= 50 => self.update_settings(cx, |s| s.scrollback_lines = n),
-            _ => {}
+    /// Uses the scrollback limit in the text field from now on.
+    pub(super) fn apply_scrollback(&self, cx: &App) {
+        let text = self.controls.scrollback_input.read(cx).value();
+        if let Ok(lines) = text.trim().parse::<usize>()
+            && lines >= 50
+            && lines != config::settings().scrollback_lines
+        {
+            config::update_settings(|s| s.scrollback_lines = lines);
         }
     }
 

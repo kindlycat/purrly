@@ -53,6 +53,31 @@ fn move_to_front(names: &mut Vec<String>, name: &str, max: usize) {
     }
 }
 
+/// Adds a line inserted at `pos` to the positions of those inserted before it,
+/// which it may have moved.
+fn note_insertion(inserted: &mut Vec<usize>, pos: usize) {
+    for earlier in inserted.iter_mut().filter(|earlier| **earlier >= pos) {
+        *earlier += 1;
+    }
+    inserted.push(pos);
+}
+
+/// The ranges of lines inserted at `positions` that lie between the first
+/// `shown` of the others, in order. Those after them are left out.
+fn shown_runs(mut positions: Vec<usize>, mut shown: usize) -> Vec<std::ops::Range<usize>> {
+    positions.sort_unstable();
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for pos in positions {
+        match runs.last_mut() {
+            Some(run) if run.end == pos => run.end += 1,
+            _ if pos < shown => runs.push(pos..pos + 1),
+            _ => break,
+        }
+        shown += 1;
+    }
+    runs
+}
+
 /// How many of the oldest lines to drop from `len` lines with a scrollback
 /// limit of `max`. While the reader is scrolled up, lines are kept until there
 /// are twice the limit, then a quarter of the limit is dropped at once: every
@@ -591,16 +616,18 @@ impl ChatTab {
             .map(|l| l.id.clone())
             .filter(|id| !id.is_empty())
             .collect();
+        // Where the new lines are now, for the scroller.
+        let mut inserted: Vec<usize> = Vec::new();
         // Insert a line in timestamp order (after the last line not newer).
-        let insert_at = |lines: &mut Vec<Rc<Line>>, line: Line| {
+        let mut insert_at = |lines: &mut Vec<Rc<Line>>, line: Line| {
             let pos = lines
                 .iter()
                 .rposition(|l| l.ts == 0 || l.ts <= line.ts)
                 .map(|i| i + 1)
                 .unwrap_or(0);
             lines.insert(pos, Rc::new(line));
+            note_insertion(&mut inserted, pos);
         };
-        let mut added = 0usize;
         let mut merged_ids = existing;
         for raw in raw_lines {
             match crate::twitch::irc::handle_line(raw) {
@@ -617,26 +644,22 @@ impl ChatTab {
                     self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
                     let line = self.build_line(&msg);
                     insert_at(&mut self.lines, line);
-                    added += 1;
                 }
                 Some(IrcEvent::Announcement(a)) => {
                     if let Some(line) = self.irc_announcement_line(&a) {
                         merged_ids.insert(a.id);
                         insert_at(&mut self.lines, line);
-                        added += 1;
                     }
                 }
                 Some(IrcEvent::UserNotice(notice)) => {
                     if let Some(line) = self.user_notice_line(&notice) {
                         merged_ids.insert(line.id.clone());
                         insert_at(&mut self.lines, line);
-                        added += 1;
                     }
                 }
                 Some(IrcEvent::ClearMsg { msg_id, ts }) => {
                     if let Some(line) = self.clear_message(&msg_id, ts) {
                         insert_at(&mut self.lines, line);
-                        added += 1;
                     }
                 }
                 Some(IrcEvent::ClearChat {
@@ -647,39 +670,44 @@ impl ChatTab {
                 }) => {
                     if let Some(line) = self.clear_user(&login, &user_id, duration, ts) {
                         insert_at(&mut self.lines, line);
-                        added += 1;
                     }
                 }
                 _ => {}
             }
         }
-        if added == 0 {
+        if inserted.is_empty() {
             return;
         }
         self.version = self.version.wrapping_add(1);
-        // The scroller is reset below, back to the tail.
-        self.trim_lines(false);
-        self.sync_scroller(cx);
+        self.scroller_inserted_lines(inserted, cx);
         cx.notify();
+    }
+
+    /// Updates the virtual list for lines inserted at `positions` of `lines`.
+    /// One that follows the tail shows the newest message again; otherwise the
+    /// message being read stays where it is.
+    fn scroller_inserted_lines(&mut self, positions: Vec<usize>, cx: &mut Context<Self>) {
+        let suppressed = autoscroll_suppressed();
+        // The rows shown address `lines` by position, also while the update is
+        // held back, so rows between them are added in any case.
+        if suppressed || !self.scroller.read(cx).is_following_tail() {
+            self.scroller.update(cx, |scroller, cx| {
+                for run in shown_runs(positions, scroller.item_count()) {
+                    scroller.splice(run.start..run.start, run.len(), cx);
+                }
+            });
+        }
+        // What is left goes to the end.
+        self.mark_scroller_stale();
+        if !suppressed {
+            self.flush_scroller(cx);
+        }
     }
 
     /// Marks the scroller as needing to catch up once the modifier is
     /// released.
     fn mark_scroller_stale(&mut self) {
         self.scroller_stale = true;
-    }
-
-    /// Brings the scroller's row count in line with `lines` (or marks it
-    /// stale when auto-scrolling is suppressed).
-    fn sync_scroller(&mut self, cx: &mut Context<Self>) {
-        if autoscroll_suppressed() {
-            self.mark_scroller_stale();
-            return;
-        }
-        self.scroller_stale = false;
-        let count = self.lines.len();
-        let scroller = self.scroller.clone();
-        scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
     }
 
     /// Drops the cached row elements so every message re-renders (e.g. after
@@ -1246,7 +1274,27 @@ const RECENT_RETRY_DELAYS_SECS: [u64; 4] = [1, 2, 4, 8];
 
 #[cfg(test)]
 mod tests {
-    use super::{excess_lines, move_to_front};
+    use super::{excess_lines, move_to_front, note_insertion, shown_runs};
+
+    #[test]
+    fn inserted_lines_are_found_again() {
+        // Lines a b c d: x goes before b, y after d, z before x.
+        let mut inserted = Vec::new();
+        for pos in [1, 5, 1] {
+            note_insertion(&mut inserted, pos);
+        }
+        // a z x b c d y
+        inserted.sort_unstable();
+        assert_eq!(inserted, [1, 2, 6]);
+    }
+
+    #[test]
+    fn lines_after_the_shown_ones_are_no_insertion() {
+        assert_eq!(shown_runs(vec![4, 1, 0], 3), [0..2, 4..5]);
+        // The last one goes after all the others.
+        assert_eq!(shown_runs(vec![0, 2, 5], 3), [0..1, 2..3]);
+        assert!(shown_runs(vec![0, 1], 0).is_empty());
+    }
 
     #[test]
     fn who_wrote_last_is_first() {

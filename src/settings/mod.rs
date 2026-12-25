@@ -118,6 +118,8 @@ struct Controls {
     own_picker: Entity<ColorPickerState>,
     mention_volume: Entity<SliderState>,
     scrollback_input: Entity<InputState>,
+    /// Applies the limit typed into `scrollback_input` after a pause.
+    scrollback_task: Option<Task<()>>,
     preview_max_input: Entity<InputState>,
     proxy_input: Entity<InputState>,
     /// Applies the address typed into `proxy_input` after a pause.
@@ -207,8 +209,9 @@ pub fn reload_controls(cx: &mut App) {
     });
 }
 
-/// How long after the last letter a typed proxy address is applied.
-const PROXY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long after the last key a typed proxy address or scrollback limit is
+/// applied.
+const TYPING_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Controls {
     fn new(window: &mut Window, cx: &mut Context<SettingsWindow>) -> Self {
@@ -258,11 +261,24 @@ impl Controls {
         cx.subscribe_in(
             &scrollback_input,
             window,
-            |this, input, event: &InputEvent, _window, cx| {
-                if let InputEvent::Change = event {
-                    let text = input.read(cx).value().to_string();
-                    this.set_scrollback(&text, cx);
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    // Not with every digit: the start of a larger number is a
+                    // smaller limit, which would drop messages.
+                    this.controls.scrollback_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(TYPING_DELAY).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.apply_scrollback(cx);
+                            cx.notify();
+                        });
+                    }));
                 }
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.controls.scrollback_task = None;
+                    this.apply_scrollback(cx);
+                    cx.notify();
+                }
+                _ => {}
             },
         )
         .detach();
@@ -298,7 +314,7 @@ impl Controls {
                     // Not with every letter: requests would go to the hosts
                     // that a half-typed address names.
                     this.controls.proxy_task = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(PROXY_DELAY).await;
+                        cx.background_executor().timer(TYPING_DELAY).await;
                         let _ = this.update(cx, |this, cx| {
                             this.apply_proxy_address(cx);
                             cx.notify();
@@ -362,6 +378,7 @@ impl Controls {
             own_picker,
             mention_volume,
             scrollback_input,
+            scrollback_task: None,
             preview_max_input,
             proxy_input,
             proxy_task: None,
@@ -399,9 +416,12 @@ impl SettingsWindow {
             }
         })
         .detach();
-        // The window may be closed before a typed address is applied.
-        cx.on_release(|this, cx| this.apply_proxy_address(cx))
-            .detach();
+        // The window may be closed before what was typed is applied.
+        cx.on_release(|this, cx| {
+            this.apply_proxy_address(cx);
+            this.apply_scrollback(cx);
+        })
+        .detach();
         Self {
             focus,
             section: Section::Appearance,

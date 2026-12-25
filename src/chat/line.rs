@@ -86,6 +86,21 @@ pub enum AutoModStatus {
     Pending,
     Allowed,
     Denied,
+    /// Nobody reviewed it in time.
+    Expired,
+}
+
+impl AutoModStatus {
+    /// The status Twitch reports for a message that was held.
+    pub fn from_update(status: &str) -> Option<Self> {
+        [
+            ("approved", Self::Allowed),
+            ("denied", Self::Denied),
+            ("expired", Self::Expired),
+        ]
+        .into_iter()
+        .find_map(|(name, known)| status.eq_ignore_ascii_case(name).then_some(known))
+    }
 }
 
 /// Details of a message held by AutoMod, kept on its chat line.
@@ -334,6 +349,19 @@ mod tests {
         line.user_id = user_id.into();
         line.ts = ts;
         line.into()
+    }
+
+    #[test]
+    fn a_held_message_is_settled_by_any_known_status() {
+        use super::AutoModStatus;
+        for (status, expected) in [
+            ("approved", Some(AutoModStatus::Allowed)),
+            ("Denied", Some(AutoModStatus::Denied)),
+            ("EXPIRED", Some(AutoModStatus::Expired)),
+            ("held", None),
+        ] {
+            assert_eq!(AutoModStatus::from_update(status), expected);
+        }
     }
 
     #[test]

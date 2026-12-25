@@ -314,10 +314,9 @@ impl ChatTab {
                 // the account's global badges and would wipe
                 // them).
                 if let Some(badges) = badges {
-                    if !badges.is_empty() {
-                        self.my_badges = badges;
-                    }
-                    if !self.role_known {
+                    let could_moderate = self.can_moderate();
+                    self.my_badges = badges;
+                    if !self.role_known || (!could_moderate && self.can_moderate()) {
                         self.role_known = true;
                         cx.emit(ChatTabEvent::RoleKnown);
                     }

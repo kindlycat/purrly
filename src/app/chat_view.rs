@@ -192,7 +192,8 @@ pub(super) struct ChatRenderArgs {
 pub(super) struct ChatHandlers {
     pub(super) on_reply: OnReplyFn,
     pub(super) on_thread: OnThreadFn,
-    pub(super) on_copy_send: OnThreadFn,
+    /// `None` when signed out: there is nobody to send as.
+    pub(super) on_copy_send: Option<OnThreadFn>,
     pub(super) on_row_hover: OnRowHoverFn,
     pub(super) on_mod_click: ModClickFn,
     on_automod: AutoModActionFn,
@@ -200,7 +201,7 @@ pub(super) struct ChatHandlers {
 }
 
 impl ChatHandlers {
-    pub(super) fn new(tab: Entity<ChatTab>, cx: &mut Context<App>) -> Self {
+    pub(super) fn new(tab: Entity<ChatTab>, signed_in: bool, cx: &mut Context<App>) -> Self {
         let tab_id = tab.entity_id();
         let weak = cx.weak_entity();
         let weak2 = cx.weak_entity();
@@ -220,10 +221,12 @@ impl ChatHandlers {
                     app.update(cx, |this, cx| this.open_thread(thread_id, cx));
                 }
             }),
-            on_copy_send: Rc::new(move |text, _window, cx| {
-                if let Some(app) = weak3.upgrade() {
-                    app.update(cx, |this, cx| this.copy_and_send(text, cx));
-                }
+            on_copy_send: signed_in.then(|| -> OnThreadFn {
+                Rc::new(move |text, _window, cx| {
+                    if let Some(app) = weak3.upgrade() {
+                        app.update(cx, |this, cx| this.copy_and_send(text, cx));
+                    }
+                })
             }),
             on_row_hover: Rc::new(move |ix, hovered, _window, cx| {
                 if let Some(app) = weak4.upgrade() {
@@ -319,7 +322,7 @@ fn render_chat(
 ) -> impl IntoElement {
     let colors = cx.theme().colors;
     let reply_target = args.tab.read(cx).reply_target.clone();
-    let handlers = ChatHandlers::new(args.tab.clone(), cx);
+    let handlers = ChatHandlers::new(args.tab.clone(), args.authorized, cx);
     let styles = ChatRowStyles::new(colors);
 
     let status_rows = chat_status_rows(&args, cx);
@@ -436,7 +439,7 @@ fn render_message_list(
                                 styles,
                                 &on_reply,
                                 &on_thread,
-                                &on_copy_send,
+                                on_copy_send.as_ref(),
                                 &on_row_hover,
                                 &on_mod_click,
                                 &on_name_click,

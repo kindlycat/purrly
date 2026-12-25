@@ -74,6 +74,7 @@ pub struct AutoModUpdate {
 pub struct ChatAnnouncement {
     pub broadcaster_login: String,
     pub message_id: String,
+    pub user_id: String,
     pub user_login: String,
     pub user_name: String,
     /// The announcement text (`message.text`).
@@ -95,7 +96,7 @@ pub enum Event {
     Moved(String),
     /// A message was held by AutoMod.
     AutoModHold(AutoModHold),
-    /// A held message was approved or denied.
+    /// A held message was approved or denied, or nobody reviewed it in time.
     AutoModUpdate(AutoModUpdate),
     /// An announcement was shown in chat (carries its colour).
     Announcement(ChatAnnouncement),
@@ -337,6 +338,7 @@ async fn listen(ws: &mut ws::Connection, tx: &async_channel::Sender<Event>) -> S
                                 .unwrap_or("")
                                 .to_string(),
                             message_id: event["message_id"].as_str().unwrap_or("").to_string(),
+                            user_id: event["chatter_user_id"].as_str().unwrap_or("").to_string(),
                             user_login: event["chatter_user_login"]
                                 .as_str()
                                 .unwrap_or("")

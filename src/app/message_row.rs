@@ -445,7 +445,8 @@ struct LineCtx<'a> {
     user_colors: &'a std::collections::HashMap<String, String>,
     on_reply: &'a OnReplyFn,
     on_thread: &'a OnThreadFn,
-    on_copy_send: &'a OnThreadFn,
+    /// `None` when signed out.
+    on_copy_send: Option<&'a OnThreadFn>,
     on_name_click: &'a NameClickFn,
     on_automod: &'a AutoModActionFn,
 }
@@ -653,6 +654,7 @@ fn automod_header(
         status => header.child(match status {
             chat::AutoModStatus::Allowed => "Allowed",
             chat::AutoModStatus::Denied => "Denied",
+            chat::AutoModStatus::Expired => "Expired",
             chat::AutoModStatus::Pending => "",
         }),
     }
@@ -934,7 +936,8 @@ fn hover_buttons(
     let settings = config::settings();
     // Twitch drops replies to a deleted message.
     let show_reply = settings.reply_button && !row.deleted;
-    if !show_reply && !settings.copy_button && !settings.copy_send_button {
+    let on_copy_send = ctx.on_copy_send.filter(|_| settings.copy_send_button);
+    if !show_reply && !settings.copy_button && on_copy_send.is_none() {
         return None;
     }
     let target = ReplyTarget {
@@ -1016,9 +1019,8 @@ fn hover_buttons(
                         }),
                 )
             })
-            .when(settings.copy_send_button, |el| {
+            .when_some(on_copy_send.cloned(), |el, on_copy_send| {
                 let text = row.text.clone();
-                let on_copy_send = ctx.on_copy_send.clone();
                 el.child(
                     button(("copy-send-btn", ix), gpui_kit::assets::IconName::Send)
                         .tooltip("Copy message and send it in this channel")
@@ -1041,7 +1043,7 @@ pub(super) fn render_line(
     styles: ChatRowStyles,
     on_reply: &OnReplyFn,
     on_thread: &OnThreadFn,
-    on_copy_send: &OnThreadFn,
+    on_copy_send: Option<&OnThreadFn>,
     on_row_hover: &OnRowHoverFn,
     on_mod_click: &ModClickFn,
     on_name_click: &NameClickFn,

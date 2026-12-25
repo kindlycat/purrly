@@ -240,10 +240,8 @@ impl App {
                 tab.update(cx, |tab, cx| tab.push_automod(&hold, cx));
             }
             Event::AutoModUpdate(update) => {
-                let status = match update.status.as_str() {
-                    "approved" => AutoModStatus::Allowed,
-                    "denied" => AutoModStatus::Denied,
-                    _ => return,
+                let Some(status) = AutoModStatus::from_update(&update.status) else {
+                    return;
                 };
                 let Some(tab) = self.tab_by_login(&update.broadcaster_login, cx) else {
                     return;

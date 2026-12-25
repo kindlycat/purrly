@@ -43,7 +43,7 @@ pub(super) struct ModTarget {
 /// The moderation popup opened by clicking the sender's nickname.
 #[derive(Clone)]
 pub(super) struct ModPopup {
-    /// Sender's login (for the IRC command fallback).
+    /// Sender's login, to look up a missing user id.
     login: String,
     display_name: String,
     msg_id: String,
@@ -168,8 +168,8 @@ impl App {
         self.changed(cx);
     }
 
-    /// Runs a moderation action on the message of the open popup by sending
-    /// the matching Twitch chat command in the active tab.
+    /// Runs a moderation action on the message of the open popup in the active
+    /// tab.
     fn mod_action(&mut self, action: ModAction, cx: &mut Context<Self>) {
         let Some(popup) = self.popups.moderation.take() else {
             return;
@@ -178,23 +178,25 @@ impl App {
         let Some(tab) = self.tabs.get(self.active).cloned() else {
             return;
         };
-        // The bans API needs the target's user id; without one (e.g. a locally
-        // echoed message) fall back to the IRC chat command.
-        if matches!(action, ModAction::Timeout(_) | ModAction::Ban) && popup.user_id.is_empty() {
-            let command = moderation_command(action, &popup);
-            tab.update(cx, |tab, cx| tab.send(&command, cx));
+        let secs = match action {
+            ModAction::DeleteMessage => None,
+            ModAction::Timeout(secs) => Some(secs),
+            ModAction::Ban => None,
+        };
+        // The bans API needs the target's user id, which is looked up when the
+        // message came without one.
+        if !matches!(action, ModAction::DeleteMessage) && popup.user_id.is_empty() {
+            self.run_ban_command(&tab, popup.login, secs, None, cx);
             self.changed(cx);
             return;
         }
-        // A message not yet confirmed by Twitch (local echo, no real id) or
-        // no Helix token: use the IRC chat command instead.
-        let local_id = popup.msg_id.starts_with("local-");
-        let helix = self.helix_authed().filter(|_| !local_id);
-        let Some(helix) = helix else {
-            if !local_id {
-                let command = moderation_command(action, &popup);
-                tab.update(cx, |tab, cx| tab.send(&command, cx));
-            }
+        // A message not yet confirmed by Twitch (local echo, no real id) can't
+        // be moderated.
+        if popup.msg_id.starts_with("local-") {
+            self.changed(cx);
+            return;
+        }
+        let Some(helix) = self.helix_or_notice("moderate", &tab, cx) else {
             self.changed(cx);
             return;
         };
@@ -205,26 +207,13 @@ impl App {
             }
         };
         self.moderate(helix, &tab, failure, cx, async move |helix, channel, me| {
-            let secs = match action {
-                ModAction::DeleteMessage => {
-                    return helix.delete_chat_message(channel, me, &popup.msg_id).await;
-                }
-                ModAction::Timeout(secs) => Some(secs),
-                ModAction::Ban => None,
-            };
+            if matches!(action, ModAction::DeleteMessage) {
+                return helix.delete_chat_message(channel, me, &popup.msg_id).await;
+            }
             helix
                 .ban_chat_user(channel, me, &popup.user_id, secs, None)
                 .await
         });
-    }
-}
-
-/// The Twitch chat command for a moderation action on a popup's message.
-fn moderation_command(action: ModAction, popup: &ModPopup) -> String {
-    match action {
-        ModAction::DeleteMessage => format!("/delete {}", popup.msg_id),
-        ModAction::Timeout(secs) => format!("/timeout {} {secs}", popup.login),
-        ModAction::Ban => format!("/ban {}", popup.login),
     }
 }
 

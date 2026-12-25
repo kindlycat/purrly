@@ -268,6 +268,7 @@ impl App {
         let client_id = oauth::CLIENT_ID.to_string();
         let tokens = self.sync_tokens();
         let login_user = self.config.login.clone();
+        let sign_in = tokens.as_ref().map(|t| t.sign_in);
         for tab in &tabs {
             tab.update(cx, |tab, cx| {
                 tab.load_history(login_user.as_deref(), self.http.clone(), cx)
@@ -295,6 +296,13 @@ impl App {
             cx.update(|cx| {
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |this, cx| {
+                        // The user signed in or out during the refresh, which
+                        // reconnected all tabs with the account used now.
+                        if this.config.tokens.as_ref().map(|t| t.sign_in) != sign_in
+                            || this.config.login != login_user
+                        {
+                            return;
+                        }
                         if fresh.is_some() {
                             this.adopt_tokens(fresh.as_ref());
                         } else if this.config.tokens.is_some() {

@@ -48,6 +48,7 @@ pub struct Announcement {
     pub id: String,
     pub ts: u64,
     pub login: String,
+    pub user_id: String,
     pub display_name: String,
     pub color: Option<String>,
     pub badges: Vec<(String, String)>,
@@ -928,6 +929,7 @@ pub fn handle_line(raw: &str) -> Option<IrcEvent> {
                 id,
                 ts: event_ts(&tags),
                 login,
+                user_id: tags.get("user-id").copied().unwrap_or("").to_string(),
                 display_name,
                 color: tags
                     .get("color")
@@ -1212,12 +1214,13 @@ mod tests {
 
     #[test]
     fn parses_announcement_usernotice() {
-        let raw = "@msg-id=announcement;msg-param-color=BLUE;id=abc-1;display-name=KindlyCat;login=kindlycat;tmi-sent-ts=5;color=#B0FFA8 :tmi.twitch.tv USERNOTICE #kindly_kitten :hello all";
+        let raw = "@msg-id=announcement;msg-param-color=BLUE;id=abc-1;display-name=KindlyCat;login=kindlycat;user-id=77;tmi-sent-ts=5;color=#B0FFA8 :tmi.twitch.tv USERNOTICE #kindly_kitten :hello all";
         match handle_line(raw) {
             Some(IrcEvent::Announcement(a)) => {
                 assert_eq!(a.id, "abc-1");
                 assert_eq!(a.ts, 5);
                 assert_eq!(a.login, "kindlycat");
+                assert_eq!(a.user_id, "77");
                 assert_eq!(a.display_name, "KindlyCat");
                 assert_eq!(a.color.as_deref(), Some("#B0FFA8"));
                 assert_eq!(a.announcement_color, "BLUE");

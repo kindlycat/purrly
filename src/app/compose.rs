@@ -265,7 +265,7 @@ impl App {
     /// Runs `/ban` (duration `None`) or `/timeout` (`Some(secs)`) for `user`
     /// through the Helix bans API, reporting failures in the tab. Returns
     /// `false` when nobody is signed in.
-    fn run_ban_command(
+    pub(super) fn run_ban_command(
         &mut self,
         tab: &Entity<ChatTab>,
         user: String,
@@ -288,7 +288,7 @@ impl App {
 
     /// The Helix client, or `None` with a notice in the tab that signing in is
     /// needed to do `what`.
-    fn helix_or_notice(
+    pub(super) fn helix_or_notice(
         &mut self,
         what: &str,
         tab: &Entity<ChatTab>,
@@ -309,8 +309,11 @@ impl App {
         let text =
             crate::emotes::emoji::replace_shortcodes(&text, crate::config::settings().emoji_tone);
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
-        // Sends as a plain message, not as a reply.
-        if let Some(tab) = self.tabs.get(self.active).cloned() {
+        // Sends as a plain message, not as a reply. The user may have signed out
+        // since the button was drawn.
+        if self.config.tokens.is_some()
+            && let Some(tab) = self.tabs.get(self.active).cloned()
+        {
             tab.update(cx, |tab, cx| tab.send(&text, cx));
         }
         self.changed(cx);

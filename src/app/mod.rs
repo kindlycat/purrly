@@ -623,7 +623,7 @@ impl App {
             error: p.error.clone(),
             scroll: p.scroll.clone(),
         });
-        let handlers = ChatHandlers::new(tab_entity.clone(), cx);
+        let handlers = ChatHandlers::new(tab_entity.clone(), self.config.tokens.is_some(), cx);
         if let Some(popup) = render_thread_overlay(
             thread,
             hovered_row,

@@ -93,7 +93,8 @@ pub enum ChatTabEvent {
     /// channel was looked up.
     ChannelLoaded,
     /// Our moderator/broadcaster status in this channel became known (from
-    /// USERSTATE or our own echoed message): AutoMod can be subscribed to.
+    /// USERSTATE or our own echoed message), or we became a moderator: AutoMod
+    /// can be subscribed to.
     RoleKnown,
     /// Chat can't be joined with this access token: it expired, or Twitch
     /// refused it. It must be refreshed or the user signed in again.
@@ -336,7 +337,7 @@ impl ChatTab {
     }
 
     /// Whether `text` is an actual chat message (not a `/command` sent over
-    /// IRC, like a moderation fallback): `/me` counts, `/ban` does not.
+    /// IRC): `/me` counts, `/ban` does not.
     fn is_chat_message(text: &str) -> bool {
         !text.starts_with('/')
             || text
@@ -864,6 +865,7 @@ impl ChatTab {
         id: &str,
         ts: u64,
         login: &str,
+        user_id: &str,
         display_name: &str,
         color: Option<String>,
         badges: Vec<(String, String)>,
@@ -872,7 +874,7 @@ impl ChatTab {
             id: id.to_string(),
             ts,
             login: login.to_string(),
-            user_id: String::new(),
+            user_id: user_id.to_string(),
             display_name: display_name.to_string(),
             color,
             text: String::new(),
@@ -914,6 +916,7 @@ impl ChatTab {
             &ann.message_id,
             ann.ts,
             &ann.user_login,
+            &ann.user_id,
             &ann.user_name,
             color,
             Vec::new(),
@@ -945,6 +948,7 @@ impl ChatTab {
             &a.id,
             a.ts,
             &a.login,
+            &a.user_id,
             &a.display_name,
             a.color.clone(),
             a.badges.clone(),
@@ -1158,7 +1162,13 @@ impl ChatTab {
         http: Arc<dyn HttpClient>,
         cx: &mut Context<Self>,
     ) {
-        self.me = login.map(str::to_lowercase);
+        let me = login.map(str::to_lowercase);
+        if self.me != me {
+            // The role was that of the previous account.
+            self.my_badges.clear();
+            self.role_known = false;
+        }
+        self.me = me;
         if self.recent_task.is_none() && self.recent_newest.is_none() {
             self.recent = RecentFetch::Idle;
             self.fetch_recent(http, cx);

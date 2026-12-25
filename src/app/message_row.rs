@@ -915,9 +915,10 @@ fn oversized_text(size: Option<u64>, max_bytes: usize) -> String {
     }
 }
 
-/// The hover action buttons (Reply / Copy / Copy & send). They float over the
-/// top-right of the message without taking any layout space, so the message
-/// never reflows when the buttons appear or disappear.
+/// The hover action buttons (Reply / Copy / Copy & send) that are turned on in
+/// the settings. They float over the top-right of the message without taking
+/// any layout space, so the message never reflows when the buttons appear or
+/// disappear.
 fn hover_buttons(
     ix: usize,
     hovered: bool,
@@ -928,6 +929,12 @@ fn hover_buttons(
 ) -> Option<AnyElement> {
     let textless_event = row.event.is_some() && row.text.is_empty();
     if !hovered || row.system || row.automod.is_some() || textless_event {
+        return None;
+    }
+    let settings = config::settings();
+    // Twitch drops replies to a deleted message.
+    let show_reply = settings.reply_button && !row.deleted;
+    if !show_reply && !settings.copy_button && !settings.copy_send_button {
         return None;
     }
     let target = ReplyTarget {
@@ -988,8 +995,7 @@ fn hover_buttons(
             // Without occlusion a press also reaches the text underneath,
             // where links and names act on it. The buttons handle it first.
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-            // Twitch drops replies to a deleted message.
-            .when(!row.deleted, |el| {
+            .when(show_reply, |el| {
                 el.child(
                     button(("reply-btn", ix), gpui_kit::assets::IconName::CornerUpLeft)
                         .tooltip("Reply")
@@ -998,22 +1004,28 @@ fn hover_buttons(
                         }),
                 )
             })
-            .child({
+            .when(settings.copy_button, |el| {
                 let text = row.text.clone();
-                button(("copy-btn", ix), gpui_kit::assets::IconName::Copy)
-                    .tooltip("Copy message")
-                    .on_click(move |_: &ClickEvent, _window, cx| {
-                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
-                    })
+                el.child(
+                    button(("copy-btn", ix), gpui_kit::assets::IconName::Copy)
+                        .tooltip("Copy message")
+                        .on_click(move |_: &ClickEvent, _window, cx| {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                text.clone(),
+                            ));
+                        }),
+                )
             })
-            .child({
+            .when(settings.copy_send_button, |el| {
                 let text = row.text.clone();
                 let on_copy_send = ctx.on_copy_send.clone();
-                button(("copy-send-btn", ix), gpui_kit::assets::IconName::Send)
-                    .tooltip("Copy message and send it in this channel")
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        on_copy_send(text.clone(), window, cx)
-                    })
+                el.child(
+                    button(("copy-send-btn", ix), gpui_kit::assets::IconName::Send)
+                        .tooltip("Copy message and send it in this channel")
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            on_copy_send(text.clone(), window, cx)
+                        }),
+                )
             })
             .into_any_element(),
     )

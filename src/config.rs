@@ -51,6 +51,14 @@ pub struct Settings {
     /// Messages have almost no space around their text.
     #[serde(default)]
     pub compact_messages: bool,
+    /// Which buttons a message shows under the pointer: reply, copy, and copy
+    /// and send.
+    #[serde(default = "default_true")]
+    pub reply_button: bool,
+    #[serde(default = "default_true")]
+    pub copy_button: bool,
+    #[serde(default = "default_true")]
+    pub copy_send_button: bool,
     /// Tint messages that mention the signed-in user, and with which colour.
     #[serde(default = "default_highlight_mentions")]
     pub highlight_mentions: bool,
@@ -413,6 +421,9 @@ impl Default for Settings {
             message_separators: false,
             edge_to_edge: false,
             compact_messages: false,
+            reply_button: true,
+            copy_button: true,
+            copy_send_button: true,
             highlight_mentions: default_highlight_mentions(),
             mention_color: default_mention_color(),
             highlight_own: false,
@@ -1270,6 +1281,16 @@ mod tests {
             r#"{"alternating_rows": true, "message_separators": true, "highlight_own": true}"#,
         );
         assert!(saved.alternating_rows && saved.message_separators && saved.highlight_own);
+    }
+
+    #[test]
+    fn message_buttons_show_unless_the_config_says_otherwise() {
+        let read = |json: &str| serde_json::from_str::<Settings>(json).unwrap();
+        for settings in [Settings::default(), read("{}")] {
+            assert!(settings.reply_button && settings.copy_button && settings.copy_send_button);
+        }
+        let saved = read(r#"{"copy_send_button": false}"#);
+        assert!(saved.reply_button && saved.copy_button && !saved.copy_send_button);
     }
 
     #[test]

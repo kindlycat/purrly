@@ -2,7 +2,21 @@
 
 # Purrly
 
-A Twitch chat desktop app built with Rust and GPUI Kit. Purely vibecoded.
+Purrly is a desktop app for Twitch. Built with Rust and GPUI Kit. Purely vibecoded.
+
+## Features
+
+- **Channels in tabs:** at the top, left or right of the window, with recent messages loaded when you open a channel. You can read chats without signing in.
+- **Emotes:** Twitch, 7TV, BetterTTV, FrankerFaceZ and emoji, with a searchable emote panel, autocomplete and larger previews on hover.
+- **Replies and mentions:** reply threads, highlighted mentions with an optional sound, and one list of mentions from all open channels.
+- **Previews:** images and Twitch clips shown right in the chat, and an image viewer with zoom and rotation.
+- **Live channels:** a list of the live channels you follow, and notifications when a channel in your tabs goes online or offline.
+- **Moderation:** delete messages, time out and ban from the chat or with commands, and review messages held by AutoMod.
+- **Themes:** Latte, Rosé Pine Dawn, GitHub Light, Frappé, Macchiato and Mocha, following the system's light or dark mode if you want, with your own colors on top.
+- **Layout:** compact or edge-to-edge messages, separators, alternating rows, font and timestamp format.
+- **Presets and shortcuts:** save sets of settings and switch between them, and change the keyboard shortcuts.
+- **Always on top:** pin the window above the others (macOS and Windows).
+- **Updates:** the installed app checks for new versions and installs them when you agree.
 
 ## Screenshots
 

@@ -1,13 +1,17 @@
 //! The emote panel's state: which items it lists and what picking one does.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use super::{App, OnCloseFn, OnPickFn};
 use crate::config;
-use crate::ui::emote_panel::PanelItem;
+use crate::ui::chatline::EmoteLayer;
+use crate::ui::emote_image::Scrolling;
+use crate::ui::emote_panel::{EmoteTab, GridLayout, PanelItem};
 
 /// The emote panel.
 #[derive(Default)]
@@ -22,15 +26,171 @@ pub(super) struct EmotePicker {
     /// panel opens or the tab changes (searching filters it without touching
     /// disk).
     pub(super) items: Vec<PanelItem>,
-    /// The positions in `items` of those that match a search, and that search.
-    /// Kept because the panel is drawn again for every animation step.
-    matching: Option<(String, Vec<usize>)>,
+    /// The rows of `items` that match the search; `None` after `items` was
+    /// loaded anew.
+    layout: Option<GridLayout>,
+    /// The view of the item grid.
+    grid: Option<Entity<EmoteGrid>>,
     /// The (channel tab, its registry version, panel tab, emoji style, emoji
     /// tone) `items` was loaded for; re-loaded when any changes (or when
     /// the panel is reopened).
     pub(super) items_key: Option<EmoteItemsKey>,
     /// Scroll position of the emote panel's item grid.
     pub(super) scroll: gpui_kit::ScrollHandle,
+}
+
+/// The emote panel's item grid, a cached view: an animation step draws only the
+/// emotes again, which a layer above the grid paints (see [`EmoteLayer`]).
+pub struct EmoteGrid {
+    app: WeakEntity<App>,
+    /// The tab it was last drawn with.
+    tab: Option<EmoteTab>,
+    /// The latest scroll positions of that tab.
+    track: ScrollTrack,
+    /// Draws the grid again when a scroll has ended.
+    settle: Option<Task<()>>,
+}
+
+/// The speed, in pixels a second, from which emotes scrolling into view are
+/// not downloaded, and only the openings of animations are decoded: they are
+/// gone within that time.
+const FAST_SCROLL: f32 = 500.0;
+
+/// How long the grid has to rest until everything in view is loaded.
+const SCROLL_SETTLE: Duration = Duration::from_millis(100);
+
+impl EmoteGrid {
+    /// How the grid is scrolling. Call once each time it is drawn.
+    fn scrolling(&mut self, tab: EmoteTab, y: f32, cx: &mut Context<Self>) -> Scrolling {
+        if self.tab.replace(tab) != Some(tab) {
+            self.track = ScrollTrack::default();
+        }
+        if self.track.moved_to(y, Instant::now()) {
+            self.settle = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SCROLL_SETTLE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.settle = None;
+                    cx.notify();
+                });
+            }));
+        }
+        // It may be drawn for another reason while it scrolls, without having
+        // moved since.
+        let speed = self.track.speed();
+        if self.settle.is_none() {
+            Scrolling::No
+        } else if speed <= FAST_SCROLL {
+            Scrolling::Slow
+        } else {
+            Scrolling::Fast(time_in_view(speed))
+        }
+    }
+}
+
+/// The scroll positions of about the last [`Self::WINDOW`]. The speed is their
+/// average, because the time between two redraws says little about it: images
+/// that arrive cause some too, and a mouse wheel moves in jumps.
+#[derive(Default)]
+struct ScrollTrack {
+    /// When each position was reached, the oldest first.
+    moves: VecDeque<(Instant, f32)>,
+}
+
+impl ScrollTrack {
+    const WINDOW: Duration = Duration::from_millis(100);
+
+    /// Adds the position `y` at `now`, and tells whether that is a scroll.
+    fn moved_to(&mut self, y: f32, now: Instant) -> bool {
+        if self.moves.back().is_some_and(|&(_, last)| last == y) {
+            return false;
+        }
+        self.moves.push_back((now, y));
+        // A move after a pause is measured from before the pause.
+        while self.moves.len() > 2 && now.duration_since(self.moves[0].0) > Self::WINDOW {
+            self.moves.pop_front();
+        }
+        self.moves.len() > 1
+    }
+
+    /// The speed in pixels a second, in either direction.
+    fn speed(&self) -> f32 {
+        // No shorter than a frame of a fast display.
+        const SHORTEST: f32 = 0.008;
+        let (Some((start, _)), Some((end, _))) = (self.moves.front(), self.moves.back()) else {
+            return 0.0;
+        };
+        let positions = self.moves.iter().map(|&(_, y)| y);
+        let distance: f32 = positions
+            .clone()
+            .zip(positions.skip(1))
+            .map(|(from, to)| (to - from).abs())
+            .sum();
+        distance / end.duration_since(*start).as_secs_f32().max(SHORTEST)
+    }
+}
+
+/// About how long an emote stays in view while the grid scrolls at `speed`, with
+/// some time to spare because a scroll slows down. It is not worth decoding more
+/// of an animation, nor any of it if the emote only flies past.
+fn time_in_view(speed: f32) -> Duration {
+    const FLIES_PAST: f32 = 2000.0;
+    const SPARE: f32 = 1.5;
+    if speed > FLIES_PAST {
+        return Duration::ZERO;
+    }
+    let time = SPARE * crate::ui::emote_panel::SCROLL_HEIGHT / speed.max(1.0);
+    Duration::from_secs_f32(time).min(crate::images::cache::OPENING)
+}
+
+thread_local! {
+    /// The grid's view, for downloads to notify.
+    static GRID_VIEW: std::cell::Cell<Option<EntityId>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notifies the emote panel's grid (if any) so it shows a newly downloaded
+/// image.
+pub fn notify_grid_view(cx: &mut gpui_kit::App) {
+    if let Some(view) = GRID_VIEW.with(|v| v.get()) {
+        cx.notify(view);
+    }
+}
+
+impl Render for EmoteGrid {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The cells drawn in this pass register their animated emotes again.
+        crate::ui::chatline::begin_emote_pass(EmoteLayer::Panel);
+        crate::images::cache::begin_panel_pass(cx);
+        let Some(app) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        let weak = self.app.clone();
+        let on_pick: OnPickFn = std::rc::Rc::new(move |text, window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |this, cx| {
+                    this.pick_emote(text, window, cx);
+                });
+            }
+        });
+        let picker = &app.read(cx).emote_picker;
+        let (tab, y) = (picker.tab, picker.scroll.offset().y.as_f32());
+        let scrolling = self.scrolling(tab, y, cx);
+        app.update(cx, |app, cx| {
+            let picker = &app.emote_picker;
+            let Some(layout) = &picker.layout else {
+                return div().into_any_element();
+            };
+            crate::ui::emote_panel::render_grid(
+                picker.tab,
+                &picker.items,
+                layout,
+                &picker.scroll,
+                scrolling,
+                &on_pick,
+                window,
+                cx,
+            )
+        })
+    }
 }
 
 /// Key the emote panel's item list is cached under: the channel tab and its
@@ -300,7 +460,6 @@ pub(super) fn render_emote_panel_overlay(
     }
     let search = app.emote_picker.search.clone().unwrap();
     let query = search.read(cx).value().to_string();
-    let query_lower = query.trim().to_lowercase();
     let tab = app.emote_picker.tab;
     let settings = crate::config::settings();
     let emoji_style = settings.emoji_style.clone();
@@ -323,23 +482,27 @@ pub(super) fn render_emote_panel_overlay(
         // cached emote sets from disk, so it is not done every frame); the
         // search filters it below.
         app.emote_picker.items = app.load_emote_panel_items(tab, cx);
-        app.emote_picker.matching = None;
+        app.emote_picker.layout = None;
         app.emote_picker.items_key = Some(item_key);
     }
-    if !matches!(&app.emote_picker.matching, Some((q, _)) if *q == query_lower) {
-        let all = app.emote_picker.items.iter().enumerate();
-        let matching = all
-            .filter(|(_, item)| item.matches(&query_lower))
-            .map(|(ix, _)| ix)
-            .collect();
-        app.emote_picker.matching = Some((query_lower, matching));
-    }
-    // By reference: the panel only needs the items' fields for the cells it
-    // renders.
-    let picker = &app.emote_picker;
-    let matching = picker.matching.iter().flat_map(|(_, matching)| matching);
-    let items: Vec<&PanelItem> = matching.map(|&ix| &picker.items[ix]).collect();
-    let scroll = app.emote_picker.scroll.clone();
+    let picker = &mut app.emote_picker;
+    let query = query.trim().to_lowercase();
+    let redraw = GridLayout::update(&mut picker.layout, &picker.items, &query, &picker.scroll);
+    let grid = picker.grid.get_or_insert_with(|| {
+        let app = cx.weak_entity();
+        let grid = cx.new(|cx| {
+            crate::ui::theme::register_view(cx);
+            EmoteGrid {
+                app,
+                tab: None,
+                track: ScrollTrack::default(),
+                settle: None,
+            }
+        });
+        GRID_VIEW.with(|v| v.set(Some(grid.entity_id())));
+        grid
+    });
+    let grid = grid.clone();
 
     let weak_close = cx.weak_entity();
     let on_close: OnCloseFn = std::rc::Rc::new(move |window, cx| {
@@ -365,14 +528,6 @@ pub(super) fn render_emote_panel_overlay(
             });
         }
     });
-    let weak_pick = cx.weak_entity();
-    let on_pick: OnPickFn = std::rc::Rc::new(move |text, window, cx| {
-        if let Some(app) = weak_pick.upgrade() {
-            app.update(cx, |this, cx| {
-                this.pick_emote(text, window, cx);
-            });
-        }
-    });
     let weak_tone = cx.weak_entity();
     let on_tone: crate::ui::emote_panel::OnToneFn = std::rc::Rc::new(move |tone, _window, cx| {
         if let Some(app) = weak_tone.upgrade() {
@@ -384,29 +539,16 @@ pub(super) fn render_emote_panel_overlay(
         }
     });
 
-    let weak_scroll = cx.weak_entity();
-    let on_scroll: crate::ui::emote_panel::OnScrollFn = std::rc::Rc::new(move |_window, cx| {
-        // A scroll of the item grid changes which cells are inside the
-        // viewport (only those get their image decoded), so re-render.
-        if let Some(app) = weak_scroll.upgrade() {
-            app.update(cx, |_this, cx| cx.notify());
-        }
-    });
-
     let panel = crate::ui::emote_panel::render_panel(
         tab,
-        &query,
-        &items,
         &search,
-        &scroll,
+        grid.into(),
+        redraw,
         &colors,
         &on_tab,
-        &on_pick,
         &on_close,
-        Some(&on_tone),
-        &on_scroll,
+        &on_tone,
         bounds,
-        cx,
     );
     Some(
         deferred(
@@ -434,7 +576,50 @@ impl App {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's glob brings its own `#[test]` along.
-    use super::push_section;
+    use super::{FAST_SCROLL, ScrollTrack, push_section, time_in_view};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_scroll_speed_is_an_average() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut track = ScrollTrack::default();
+        assert!(!track.moved_to(0.0, at(0)));
+        assert_eq!(track.speed(), 0.0);
+        // One notch of a mouse wheel after a pause.
+        assert!(track.moved_to(-100.0, at(1000)));
+        assert_eq!(track.speed(), 100.0);
+
+        // 1000 pixels a second, but every other redraw comes late.
+        let mut y = -100.0;
+        for i in 1..=20 {
+            y -= 16.0;
+            assert!(track.moved_to(y, at(1000 + i * 16 + i % 2 * 10)));
+            assert!(!track.moved_to(y, at(1000 + i * 16 + i % 2 * 10 + 3)));
+            if i > 6 {
+                assert!(
+                    (850.0..1150.0).contains(&track.speed()),
+                    "{}",
+                    track.speed()
+                );
+            }
+        }
+        // Back up, as fast.
+        assert!(track.moved_to(y + 16.0, at(1336)));
+        assert!((850.0..1150.0).contains(&track.speed()));
+
+        let mut track = ScrollTrack::default();
+        track.moved_to(0.0, start);
+        track.moved_to(5.0, start);
+        assert!(track.speed().is_finite());
+    }
+
+    #[test]
+    fn less_is_decoded_the_faster_it_scrolls() {
+        assert_eq!(time_in_view(FAST_SCROLL), crate::images::cache::OPENING);
+        assert!(time_in_view(1500.0) < Duration::from_millis(400));
+        assert_eq!(time_in_view(3000.0), Duration::ZERO);
+    }
 
     #[test]
     fn emotes_that_differ_in_letter_case_are_all_listed() {

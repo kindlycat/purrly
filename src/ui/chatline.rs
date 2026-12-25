@@ -151,28 +151,60 @@ pub struct ChatLineElement {
     atom_radius: Pixels,
 }
 
-/// An animated emote atom registered by a [`ChatLine`] painted inside the
-/// cached chat body, for the emote overlay to keep animating.
+/// A cached view whose animated emotes are painted by a layer above it, so
+/// that an animation step does not redraw the view.
+#[derive(Clone, Copy)]
+pub enum EmoteLayer {
+    /// The chat body, under the emote overlay.
+    Body,
+    /// The grid of the emote panel.
+    Panel,
+}
+
+/// An emote drawn inside a cached view, for the layer above it to paint.
 struct RegisteredEmote {
     bounds: Bounds<Pixels>,
-    /// The clip region the line was painted in (the message list's viewport):
-    /// the overlay paints the emote clipped to it, like the line would.
+    /// The clip region it was drawn in (e.g. the message list's viewport): the
+    /// layer clips it the same way.
     clip: Bounds<Pixels>,
     image: std::sync::Arc<RenderImage>,
     radius: Pixels,
-    /// Whether the atom is selected (the overlay repaints the highlight over
+    /// Whether the atom is selected (the layer repaints the highlight over
     /// the emote).
     selected: bool,
 }
 
 thread_local! {
-    static REGISTERED_EMOTES: RefCell<Vec<RegisteredEmote>> = const { RefCell::new(Vec::new()) };
+    /// The registered emotes of each [`EmoteLayer`].
+    static REGISTERED_EMOTES: [RefCell<Vec<RegisteredEmote>>; 2] =
+        const { [const { RefCell::new(Vec::new()) }; 2] };
 }
 
-/// Clears the registered emote atoms at the start of a chat-body render pass;
-/// the lines painted in the pass re-register them.
-pub fn begin_emote_pass() {
-    REGISTERED_EMOTES.with(|list| list.borrow_mut().clear());
+fn with_registered<R>(layer: EmoteLayer, f: impl FnOnce(&mut Vec<RegisteredEmote>) -> R) -> R {
+    REGISTERED_EMOTES.with(|layers| f(&mut layers[layer as usize].borrow_mut()))
+}
+
+/// Clears the registered emotes of a layer when its view is drawn anew;
+/// what is painted in it registers them again.
+pub fn begin_emote_pass(layer: EmoteLayer) {
+    with_registered(layer, Vec::clear);
+}
+
+/// Hands an emote over to `layer`. Call while painting.
+pub fn register_emote(
+    layer: EmoteLayer,
+    bounds: Bounds<Pixels>,
+    image: std::sync::Arc<RenderImage>,
+    window: &Window,
+) {
+    let emote = RegisteredEmote {
+        bounds,
+        clip: window.content_mask().bounds,
+        image,
+        radius: Pixels::ZERO,
+        selected: false,
+    };
+    with_registered(layer, |list| list.push(emote));
 }
 
 /// Hides the already registered emotes behind an element painted over the
@@ -180,8 +212,8 @@ pub fn begin_emote_pass() {
 /// has to clip them itself. Call while painting the covering element; lines
 /// painted after it (in panels above it) are not affected.
 pub fn cover_emotes(cover: Bounds<Pixels>) {
-    REGISTERED_EMOTES.with(|list| {
-        for emote in list.borrow_mut().iter_mut() {
+    with_registered(EmoteLayer::Body, |list| {
+        for emote in list {
             emote.clip = clip_above(emote.clip, cover);
         }
     });
@@ -197,7 +229,7 @@ fn clip_above(mut clip: Bounds<Pixels>, cover: Bounds<Pixels>) -> Bounds<Pixels>
 }
 
 /// Paints one frame of an atom's image so that it fills `bounds`.
-fn paint_atom(
+pub(crate) fn paint_atom(
     bounds: Bounds<Pixels>,
     radius: Pixels,
     data: &std::sync::Arc<RenderImage>,
@@ -221,18 +253,49 @@ fn paint_atom(
     );
 }
 
-/// Paints every registered emote atom at its current frame and schedules the
-/// next redraw for the view being painted (the emote overlay, an uncached
-/// view above the cached chat body).
-pub fn paint_registered_emotes(window: &mut Window, cx: &mut App) {
+/// How often the frames of an image that are no longer shown are let go of.
+/// Not at every step: GPUI goes through everything on screen for it.
+const RELEASE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Lets go of the frames of `data` on the GPU that are no longer shown. Call
+/// after painting one: it stays. GPUI would keep up to 64 MB of old frames for
+/// the next round, on top of the decoded ones, though sending one again is
+/// cheap.
+pub(crate) fn release_old_frames(data: &std::sync::Arc<RenderImage>, window: &mut Window) {
+    thread_local! {
+        /// The images this was done for within the last interval.
+        static RELEASED: RefCell<std::collections::HashMap<ImageId, std::time::Instant>> =
+            RefCell::default();
+    }
+    if data.frame_count() <= 1 {
+        return;
+    }
+    let due = RELEASED.with_borrow_mut(|released| {
+        let recent = |at: &std::time::Instant| at.elapsed() < RELEASE_INTERVAL;
+        if released.get(&data.id).is_some_and(recent) {
+            return false;
+        }
+        released.retain(|_, at| recent(at));
+        released.insert(data.id, std::time::Instant::now());
+        true
+    });
+    if due {
+        let _ = window.drop_image(data.clone());
+    }
+}
+
+/// Paints every emote registered for `layer` at its current frame and
+/// schedules the next redraw for the view being painted (an uncached view
+/// above the cached one).
+pub fn paint_registered_emotes(layer: EmoteLayer, window: &mut Window, cx: &mut App) {
     use gpui_kit::component::ActiveTheme as _;
     let selection_color = cx.theme().colors.selection;
     let now = std::time::Instant::now();
     let elapsed = now.duration_since(animation_epoch());
     let animate = crate::config::animate_emotes(window.is_window_active()) && !cx.reduce_motion();
     let mut next_change: Option<std::time::Duration> = None;
-    REGISTERED_EMOTES.with(|list| {
-        for emote in list.borrow().iter() {
+    with_registered(layer, |list| {
+        for emote in list.iter() {
             // The list's viewport clip when the line was painted: the overlay
             // sits above the tab bar and composer too, so it must clip the
             // emote the way the line was clipped.
@@ -249,6 +312,7 @@ pub fn paint_registered_emotes(window: &mut Window, cx: &mut App) {
             };
             window.with_content_mask(Some(ContentMask { bounds: emote.clip }), |window| {
                 paint_atom(emote.bounds, emote.radius, data, frame_ix, window);
+                release_old_frames(data, window);
                 if emote.selected {
                     window.paint_quad(PaintQuad {
                         bounds: emote.bounds,
@@ -980,8 +1044,8 @@ impl Element for ChatLineElement {
                         // cached body; lines here only hand them over (the
                         // overlay also paints their selection highlight).
                         if count > 1 && on_screen {
-                            REGISTERED_EMOTES.with(|list| {
-                                list.borrow_mut().push(RegisteredEmote {
+                            with_registered(EmoteLayer::Body, |list| {
+                                list.push(RegisteredEmote {
                                     bounds: *bounds,
                                     clip: visible,
                                     image: data.clone(),
@@ -999,6 +1063,7 @@ impl Element for ChatLineElement {
                             animation_frame(data, elapsed)
                         };
                         paint_atom(*bounds, self.atom_radius, data, frame_ix, window);
+                        release_old_frames(data, window);
                         if let Some(until) = until {
                             next_change = Some(match next_change {
                                 Some(c) => c.min(until),
@@ -1275,10 +1340,10 @@ pub(crate) fn animation_epoch() -> std::time::Instant {
     *EPOCH.get_or_init(std::time::Instant::now)
 }
 
-/// Grid the animation clock is sampled on: emote frame delays are usually
-/// 40-100ms, so a ~30fps grid shows every frame close to its native pace while
-/// emotes changing at about the same time share a redraw.
-const MIN_ANIMATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+/// Grid the animation clock is sampled on: hardly any emote is faster than
+/// 50fps, so this grid shows every frame at its native pace while emotes
+/// changing at about the same time share a redraw.
+const MIN_ANIMATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The frame to show at `elapsed` since the animation epoch and how long
 /// until the next frame is due.
@@ -1295,8 +1360,11 @@ pub(crate) fn animation_frame(
     if count == 0 || timeline.total == 0 {
         return (0, None);
     }
-    let (frame, until) = frame_at(&timeline.delays, timeline.total, elapsed.as_nanos());
-    (frame, Some(std::time::Duration::from_nanos(until as u64)))
+    let (frame, until) = timeline.frame(elapsed.as_nanos());
+    (
+        frame,
+        until.map(|until| std::time::Duration::from_nanos(until as u64)),
+    )
 }
 
 /// The frame of a loop of `delays` (adding up to `total`, not zero) to show at
@@ -1315,43 +1383,102 @@ fn frame_at(delays: &[u128], total: u128, elapsed: u128) -> (usize, u128) {
     unreachable!("the position is within the loop")
 }
 
-/// Per-frame delays of a `RenderImage`, flattened and cached by image id:
-/// `delays[i]` is frame `i`'s duration, `total` the loop length. Avoids summing
-/// the delays of every animated emote on every paint.
+/// Per-frame delays of a `RenderImage`, flattened: `delays[i]` is frame `i`'s
+/// duration, `total` the loop length. All in nanoseconds.
+#[derive(Debug, PartialEq)]
 struct FrameTimeline {
     delays: Vec<u128>,
     total: u128,
+    /// When it started on the animation clock: 0 unless it had an opening, so
+    /// that copies of an animation run together.
+    start: u128,
+    /// Whether it is the opening of an animation, which is not repeated.
+    opening: bool,
 }
 
-fn frame_timeline(data: &RenderImage) -> std::sync::Arc<FrameTimeline> {
-    use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<
-        Mutex<std::collections::HashMap<gpui_kit::ImageId, Arc<FrameTimeline>>>,
-    > = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Ok(mut cache) = cache.lock() {
-        if let Some(timeline) = cache.get(&data.id) {
-            return timeline.clone();
-        }
+impl FrameTimeline {
+    fn new(data: &RenderImage) -> Self {
         let delays: Vec<u128> = (0..data.frame_count())
             .map(|i| std::time::Duration::from(data.delay(i)).as_nanos())
             .collect();
-        let total = delays.iter().sum();
-        let timeline = Arc::new(FrameTimeline { delays, total });
+        Self {
+            total: delays.iter().sum(),
+            delays,
+            start: 0,
+            opening: false,
+        }
+    }
+
+    /// The frame to show at `elapsed`, and the time until the next one, if any.
+    fn frame(&self, elapsed: u128) -> (usize, Option<u128>) {
+        let elapsed = elapsed.saturating_sub(self.start);
+        if self.opening && elapsed >= self.total {
+            return (self.delays.len() - 1, None);
+        }
+        let (frame, until) = frame_at(&self.delays, self.total, elapsed);
+        (frame, Some(until))
+    }
+
+    /// Goes on at `now` where `opening` is, or was when it ended.
+    fn go_on(&mut self, opening: &Self, now: u128) {
+        self.start = opening
+            .start
+            .max(on_grid(now.saturating_sub(opening.total)));
+    }
+}
+
+/// The last step of the animation clock's grid at `elapsed` nanoseconds.
+fn on_grid(elapsed: u128) -> u128 {
+    elapsed - elapsed % MIN_ANIMATION_INTERVAL.as_nanos()
+}
+
+thread_local! {
+    /// The timelines by image id. Avoids summing the delays of every animated
+    /// emote on every paint.
+    static TIMELINES: RefCell<std::collections::HashMap<ImageId, std::rc::Rc<FrameTimeline>>> =
+        RefCell::default();
+}
+
+fn set_timeline(data: &RenderImage, timeline: FrameTimeline) -> std::rc::Rc<FrameTimeline> {
+    let timeline = std::rc::Rc::new(timeline);
+    TIMELINES.with_borrow_mut(|timelines| {
         // An image decoded again has a new id: forget the old ones now and
         // then.
-        if cache.len() >= 1000 {
-            cache.clear();
+        if timelines.len() >= 5000 {
+            timelines.clear();
         }
-        cache.insert(data.id, timeline.clone());
-        return timeline;
-    }
-    // Lock poisoned: fall back to an uncached timeline rather than panic.
-    let delays: Vec<u128> = (0..data.frame_count())
-        .map(|i| std::time::Duration::from(data.delay(i)).as_nanos())
-        .collect();
-    let total = delays.iter().sum();
-    Arc::new(FrameTimeline { delays, total })
+        timelines.insert(data.id, timeline.clone());
+    });
+    timeline
+}
+
+fn frame_timeline(data: &RenderImage) -> std::rc::Rc<FrameTimeline> {
+    TIMELINES
+        .with_borrow(|timelines| timelines.get(&data.id).cloned())
+        .unwrap_or_else(|| set_timeline(data, FrameTimeline::new(data)))
+}
+
+/// How long the frames of `data` take together.
+pub(crate) fn animation_length(data: &RenderImage) -> std::time::Duration {
+    std::time::Duration::from_nanos(frame_timeline(data).total as u64)
+}
+
+/// Plays `opening`, the start of an animation, once from now on.
+pub(crate) fn play_opening(opening: &RenderImage) {
+    let timeline = FrameTimeline {
+        start: on_grid(animation_epoch().elapsed().as_nanos()),
+        opening: true,
+        ..FrameTimeline::new(opening)
+    };
+    set_timeline(opening, timeline);
+}
+
+/// Lets `whole` go on where its `opening` is.
+pub(crate) fn play_on(opening: &RenderImage, whole: &RenderImage) {
+    let mut timeline = FrameTimeline::new(whole);
+    let now = animation_epoch().elapsed().as_nanos();
+    timeline.go_on(&frame_timeline(opening), now);
+    set_timeline(whole, timeline);
 }
 
 /// Requests a redraw of `view` at `deadline` (one pending timer per view; an
@@ -1551,20 +1678,50 @@ mod tests {
     }
 
     #[test]
+    fn an_animation_goes_on_where_its_opening_is() {
+        const MS: u128 = 1_000_000;
+        let timeline = |frames: usize, start, opening| super::FrameTimeline {
+            delays: vec![100 * MS; frames],
+            total: frames as u128 * 100 * MS,
+            start,
+            opening,
+        };
+        let opening = timeline(3, 1000 * MS, true);
+        assert_eq!(opening.frame(1000 * MS), (0, Some(100 * MS)));
+        assert_eq!(opening.frame(1240 * MS), (2, Some(60 * MS)));
+        // It stays on its last frame.
+        assert_eq!(opening.frame(5000 * MS), (2, None));
+
+        let mut whole = timeline(10, 0, false);
+        whole.go_on(&opening, 1240 * MS);
+        assert_eq!(whole.frame(1240 * MS), (2, Some(60 * MS)));
+        assert_eq!(whole.frame(2040 * MS), (0, Some(60 * MS)));
+        // The opening had ended.
+        whole.go_on(&opening, 5000 * MS);
+        assert_eq!(whole.frame(5000 * MS), (3, Some(100 * MS)));
+    }
+
+    #[test]
     fn an_emote_redraws_only_when_its_frame_changes() {
         const MS: u128 = 1_000_000;
-        // Two frames of 100 ms, on a grid of 33 ms.
-        let at = |ms| super::frame_at(&[100 * MS, 100 * MS], 200 * MS, ms * MS);
-        assert_eq!(at(0), (0, 132 * MS));
-        assert_eq!(at(131), (0, MS));
-        assert_eq!(at(132), (1, 99 * MS));
-        assert_eq!(at(231), (0, 99 * MS));
+        // Two frames of 90 ms, on a grid of 20 ms.
+        let at = |ms| super::frame_at(&[90 * MS, 90 * MS], 180 * MS, ms * MS);
+        assert_eq!(at(0), (0, 100 * MS));
+        assert_eq!(at(99), (0, MS));
+        assert_eq!(at(100), (1, 80 * MS));
+        assert_eq!(at(180), (0, 100 * MS));
+        // An emote of 50 frames a second shows every one of them.
+        let fast = [20 * MS; 5];
+        for i in 0..5 {
+            let now = i as u128 * 20 * MS;
+            assert_eq!(super::frame_at(&fast, 100 * MS, now), (i, 20 * MS));
+        }
         // Following the waits shows every frame, none for less than the grid.
         let delays = [40 * MS, 0, 70 * MS, 20 * MS, 100 * MS];
         let (mut now, mut shown) = (0, Vec::new());
         while now < 10_000 * MS {
             let (frame, wait) = super::frame_at(&delays, 230 * MS, now);
-            assert!(wait >= 33 * MS);
+            assert!(wait >= 20 * MS);
             shown.push(frame);
             now += wait;
         }

@@ -15,6 +15,8 @@ use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
 use gpui_kit::component::{IndexPath, h_flex};
 use gpui_kit::*;
 
+use super::emote_image::EmoteImage;
+
 /// Height of a reply-to-mention list row (fits an emote atom).
 const MENTION_ROW_HEIGHT: f32 = 30.0;
 
@@ -254,7 +256,7 @@ pub type MentionRowFn = Rc<dyn Fn(&mut App, &MentionItem) -> AnyElement>;
 
 /// Resolves an emote name to its image source and display size for the
 /// autocomplete rows.
-pub type EmoteImageFn = Rc<dyn Fn(&mut App, &str) -> Option<(ImageSource, Size<Pixels>)>>;
+pub type EmoteImageFn = Rc<dyn Fn(&mut App, &str) -> Option<EmoteImage>>;
 
 /// Resolves a user's chat colour (ready to draw on the popup background) for
 /// the user autocomplete rows.
@@ -604,16 +606,8 @@ where
         match self.kind {
             Some(TokenKind::Emote) | Some(TokenKind::BareEmote) => {
                 let mut row = h_flex().items_center().gap_2();
-                if let Some((source, sz)) = (self.emote_image)(cx, &name) {
-                    // An element id is needed for animated emotes: GPUI keeps
-                    // the current frame in the element's state across frames.
-                    row = row.child(
-                        gpui::img(source)
-                            .id("emote-autocomplete-img")
-                            .w(sz.width)
-                            .h(sz.height)
-                            .object_fit(ObjectFit::Contain),
-                    );
+                if let Some(image) = (self.emote_image)(cx, &name) {
+                    row = row.child(image);
                 } else if let Some(emoji) = name
                     .strip_prefix(':')
                     .and_then(|n| n.strip_suffix(':'))

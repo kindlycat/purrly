@@ -6,6 +6,8 @@ use gpui_kit::*;
 
 use super::App;
 use super::contrast::readable_on;
+use crate::ui::chatline::EmoteLayer;
+use crate::ui::emote_image::{Animate, EmoteImage};
 
 /// The tooltip for a message-box token: an emoji token's shortcode and
 /// category, or an emote token's name and source (from the active tab's
@@ -137,21 +139,15 @@ pub(super) fn render_input_token(
                 .absolute()
                 .top(px((f32::from(line_height) - base.height).max(0.0)))
                 .left(lx(base.width))
-                // An element id is needed for animated emotes: GPUI keeps the
-                // current frame in the element's state across frames.
-                .child(emote_img(&base, ("input-emote-img", ctx.range().start), cx)),
+                .child(emote_img(&base, cx)),
         )
         .child(token_tip_claim(tip))
-        .children(overlays.iter().enumerate().map(|(k, overlay)| {
+        .children(overlays.iter().map(|overlay| {
             div()
                 .absolute()
                 .top(px((f32::from(line_height) - overlay.height).max(0.0)))
                 .left(lx(overlay.width))
-                .child(emote_img(
-                    overlay,
-                    ("input-emote-overlay-img", ctx.range().start + k + 1),
-                    cx,
-                ))
+                .child(emote_img(overlay, cx).on_top())
         }))
         .into_any_element()
 }
@@ -214,12 +210,12 @@ fn render_emoji_token(
     let selected = ctx.is_selected();
     let size = f32::from(line_height).max(12.0);
     let inner: AnyElement = match url {
-        Some(url) => gpui::img(crate::images::cache::image_source(&url, cx))
-            .id(("input-emoji-img", ctx.range().start))
-            .w(px(size))
-            .h(px(size))
-            .object_fit(gpui_kit::ObjectFit::Contain)
-            .into_any_element(),
+        Some(url) => EmoteImage::new(
+            crate::images::cache::image_source(&url, cx),
+            gpui_kit::size(px(size), px(size)),
+            Animate::Layer(EmoteLayer::Body),
+        )
+        .into_any_element(),
         None => div().text_size(px(size)).child(glyph).into_any_element(),
     };
     div()
@@ -237,7 +233,7 @@ fn render_emoji_token(
         .into_any_element()
 }
 
-struct EmoteImage {
+struct TokenImage {
     url: String,
     width: f32,
     height: f32,
@@ -249,8 +245,8 @@ struct EmoteImage {
 /// nothing), with its slot widened to the widest of them so nothing
 /// spills over neighbouring text.
 struct EmoteToken {
-    base: EmoteImage,
-    overlays: Vec<EmoteImage>,
+    base: TokenImage,
+    overlays: Vec<TokenImage>,
     /// The token is itself an overlay, drawn by its base emote's token.
     overlay_only: bool,
 }
@@ -267,7 +263,7 @@ impl EmoteToken {
         let tab = this.tabs.get(this.active)?.read(cx);
         let registry = &tab.registry;
         let line_height_f = f32::from(ctx.line_height());
-        let emote_image = |name: &str| -> Option<EmoteImage> {
+        let emote_image = |name: &str| -> Option<TokenImage> {
             let known = registry.get(name)?;
             let url = known.url().into_owned();
             if url.is_empty() {
@@ -286,7 +282,7 @@ impl EmoteToken {
             } else {
                 height
             };
-            Some(EmoteImage { url, width, height })
+            Some(TokenImage { url, width, height })
         };
         let name = ctx.token().text().to_string();
         let current = emote_image(&name)?;
@@ -346,16 +342,12 @@ impl EmoteToken {
     }
 }
 
-fn emote_img(
-    image: &EmoteImage,
-    id: (&'static str, usize),
-    cx: &mut gpui_kit::App,
-) -> gpui::Stateful<gpui::Img> {
-    // Explicit size: the box is exactly one line tall (the token slot),
-    // sized from the emote's aspect ratio, so the image never exceeds it.
-    gpui::img(crate::images::cache::image_source(&image.url, cx))
-        .id(id)
-        .w(px(image.width))
-        .h(px(image.height))
-        .object_fit(gpui_kit::ObjectFit::Contain)
+/// The image fills its box, which is at most a line tall and has the emote's
+/// aspect ratio. The emote overlay animates it, like the emotes in chat.
+fn emote_img(image: &TokenImage, cx: &mut gpui_kit::App) -> EmoteImage {
+    EmoteImage::new(
+        crate::images::cache::image_source(&image.url, cx),
+        size(px(image.width), px(image.height)),
+        Animate::Layer(EmoteLayer::Body),
+    )
 }

@@ -17,6 +17,7 @@ use crate::chat;
 use crate::ui::autocomplete::{
     CandidatesFn, EmoteImageFn, MentionItem, MentionPickedFn, MentionRowFn, NickDelegate,
 };
+use crate::ui::emote_image::{Animate, EmoteImage};
 
 impl App {
     /// The nickname, emote and mention autocomplete list of the message input.
@@ -57,6 +58,9 @@ impl App {
         };
         let emote_image: EmoteImageFn = {
             let weak_app = weak_app.clone();
+            // The popup is drawn with the App view. Notifying the list itself
+            // would redraw the chat, which observes it.
+            let animate = Animate::View(weak_app.entity_id());
             Rc::new(move |cx: &mut gpui_kit::App, name: &str| {
                 // An emoji suggestion (`:name:`): its image from the selected
                 // set, or none for the native style (the row shows the
@@ -74,9 +78,10 @@ impl App {
                         style,
                     )
                     .map(|url| {
-                        (
+                        EmoteImage::new(
                             crate::images::cache::image_source(&url, cx),
                             size(px(24.0), px(24.0)),
+                            animate,
                         )
                     });
                 }
@@ -102,7 +107,7 @@ impl App {
                     Some((w, h)) if w > 0 && h > 0 => px(height_px * w as f32 / h as f32),
                     _ => height,
                 };
-                Some((source, size(width, height)))
+                Some(EmoteImage::new(source, size(width, height), animate))
             })
         };
         // Resolves a user's chat colour by login or display name. Readable on

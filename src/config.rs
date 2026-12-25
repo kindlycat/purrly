@@ -145,6 +145,10 @@ pub struct Settings {
     /// Width of the left/right tab bar (logical pixels).
     #[serde(default = "default_side_tab_width")]
     pub side_tab_width: f32,
+    /// Keep the tabs of online channels first. One that went online or offline
+    /// moves to the end of them.
+    #[serde(default)]
+    pub group_online_tabs: bool,
     /// The key of the colour scheme ([`crate::ui::theme::ColorScheme`]).
     /// Changed with [`Settings::set_color_scheme`].
     #[serde(default = "default_color_scheme")]
@@ -451,6 +455,7 @@ impl Default for Settings {
             mention_sound_file: None,
             tab_bar_position: default_tab_bar_position(),
             side_tab_width: default_side_tab_width(),
+            group_online_tabs: false,
             color_scheme: default_color_scheme(),
             light_flavor: default_light_flavor(),
             dark_flavor: default_flavor(),

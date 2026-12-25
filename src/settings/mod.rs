@@ -482,6 +482,10 @@ impl SettingsWindow {
             let cx_app: &mut App = cx;
             cx_app.defer(bind_shortcuts);
         }
+        if after.group_online_tabs && !before.group_online_tabs {
+            let cx_app: &mut App = cx;
+            cx_app.defer(crate::app::presets::group_online_tabs);
+        }
         let new_flavor = before.flavor != after.flavor;
         if new_flavor || before.theme != after.theme || before.font_family != after.font_family {
             let cx_app: &mut App = cx;

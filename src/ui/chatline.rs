@@ -167,6 +167,9 @@ struct RegisteredEmote {
     /// The clip region it was drawn in (e.g. the message list's viewport): the
     /// layer clips it the same way.
     clip: Bounds<Pixels>,
+    /// A strip with fully rounded ends that lies over the emote (the buttons
+    /// of the message under the pointer): the layer paints around it.
+    strip: Option<Bounds<Pixels>>,
     image: std::sync::Arc<RenderImage>,
     radius: Pixels,
     /// Whether the atom is selected (the layer repaints the highlight over
@@ -200,6 +203,7 @@ pub fn register_emote(
     let emote = RegisteredEmote {
         bounds,
         clip: window.content_mask().bounds,
+        strip: None,
         image,
         radius: Pixels::ZERO,
         selected: false,
@@ -217,6 +221,46 @@ pub fn cover_emotes(cover: Bounds<Pixels>) {
             emote.clip = clip_above(emote.clip, cover);
         }
     });
+}
+
+/// Like [`cover_emotes`], for a strip with fully rounded ends that floats over
+/// a message: the emotes stay visible on all sides of it.
+pub fn cover_emotes_with_strip(strip: Bounds<Pixels>) {
+    with_registered(EmoteLayer::Body, |list| {
+        for emote in list {
+            if emote.bounds.intersects(&strip) {
+                emote.strip = Some(strip);
+            }
+        }
+    });
+}
+
+/// The parts of `clip` around a strip with fully rounded ends. They do not
+/// overlap. Clips are rectangles, so the ends are followed in rows of a pixel.
+fn clips_around(clip: Bounds<Pixels>, strip: Bounds<Pixels>) -> Vec<Bounds<Pixels>> {
+    let part = |left, top, right, bottom| {
+        Bounds::from_corners(point(left, top), point(right, bottom)).intersect(&clip)
+    };
+    let mut parts = vec![
+        part(clip.left(), clip.top(), clip.right(), strip.top()),
+        part(clip.left(), strip.bottom(), clip.right(), clip.bottom()),
+    ];
+    let height = f32::from(strip.size.height);
+    let radius = height.min(f32::from(strip.size.width)) / 2.0;
+    let mut y = 0.0;
+    while y < height {
+        let end = (y + 1.0).min(height);
+        let middle = (y + end) / 2.0;
+        // How far the row is into the rounded part, and what that cuts off.
+        let into = (radius - middle.min(height - middle)).max(0.0);
+        let inset = px(radius - (radius * radius - into * into).max(0.0).sqrt());
+        let (top, bottom) = (strip.top() + px(y), strip.top() + px(end));
+        parts.push(part(clip.left(), top, strip.left() + inset, bottom));
+        parts.push(part(strip.right() - inset, top, clip.right(), bottom));
+        y = end;
+    }
+    parts.retain(|part| part.size.width > Pixels::ZERO && part.size.height > Pixels::ZERO);
+    parts
 }
 
 /// `clip` cut off at the top of `cover`, if the two overlap.
@@ -310,20 +354,27 @@ pub fn paint_registered_emotes(layer: EmoteLayer, window: &mut Window, cx: &mut 
                 EmoteLayer::Body if animate => animation_frame(data, elapsed),
                 EmoteLayer::Body => (0, None),
             };
-            window.with_content_mask(Some(ContentMask { bounds: emote.clip }), |window| {
-                paint_atom(emote.bounds, emote.radius, data, frame_ix, window);
-                release_old_frames(data, window);
-                if emote.selected {
-                    window.paint_quad(PaintQuad {
-                        bounds: emote.bounds,
-                        background: selection_color.into(),
-                        corner_radii: Corners::default(),
-                        border_widths: Edges::default(),
-                        border_color: transparent_black(),
-                        border_style: BorderStyle::default(),
-                    });
-                }
-            });
+            let clips = match emote.strip {
+                // Only the parts that show some of the emote.
+                Some(strip) => clips_around(visible, strip),
+                None => vec![emote.clip],
+            };
+            for bounds in clips {
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    paint_atom(emote.bounds, emote.radius, data, frame_ix, window);
+                    if emote.selected {
+                        window.paint_quad(PaintQuad {
+                            bounds: emote.bounds,
+                            background: selection_color.into(),
+                            corner_radii: Corners::default(),
+                            border_widths: Edges::default(),
+                            border_color: transparent_black(),
+                            border_style: BorderStyle::default(),
+                        });
+                    }
+                });
+            }
+            release_old_frames(data, window);
             if let Some(until) = until {
                 next_change = Some(match next_change {
                     Some(c) => c.min(until),
@@ -1048,6 +1099,7 @@ impl Element for ChatLineElement {
                                 list.push(RegisteredEmote {
                                     bounds: *bounds,
                                     clip: visible,
+                                    strip: None,
                                     image: data.clone(),
                                     radius: self.atom_radius,
                                     selected,
@@ -1674,6 +1726,31 @@ mod tests {
         // A list beside the cover keeps its clip.
         let aside = rect(400.0, 40.0, 300.0, 400.0);
         assert_eq!(super::clip_above(aside, bar), aside);
+    }
+
+    #[test]
+    fn emotes_are_painted_on_all_sides_of_a_strip() {
+        let emote = b(100.0, 40.0, 60.0, 40.0);
+        let strip = b(120.0, 48.0, 80.0, 24.0);
+        let parts = super::clips_around(emote, strip);
+        let covers = |x: f32, y: f32| {
+            parts
+                .iter()
+                .filter(|p| p.contains(&point(px(x), px(y))))
+                .count()
+        };
+        // Above, below and beside the strip, and in the corner of its round end.
+        for (x, y) in [(150.5, 41.5), (150.5, 78.5), (105.5, 60.5), (120.5, 48.5)] {
+            assert_eq!(covers(x, y), 1, "at {x}, {y}");
+        }
+        // Under the strip, up to the tip of its round end.
+        for (x, y) in [(140.5, 48.5), (140.5, 71.5), (121.5, 60.5), (159.5, 60.5)] {
+            assert_eq!(covers(x, y), 0, "at {x}, {y}");
+        }
+        // Nothing is painted outside the emote.
+        assert!(parts.iter().all(|part| part.intersect(&emote) == *part));
+        // An emote that the strip covers whole is not painted.
+        assert!(super::clips_around(b(140.0, 50.0, 20.0, 20.0), strip).is_empty());
     }
 
     #[test]

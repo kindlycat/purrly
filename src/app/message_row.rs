@@ -927,6 +927,7 @@ fn hover_buttons(
     row: &LineRow,
     styles: ChatRowStyles,
     ctx: &LineCtx<'_>,
+    external_emotes: bool,
     cx: &mut gpui_kit::App,
 ) -> Option<AnyElement> {
     let textless_event = row.event.is_some() && row.text.is_empty();
@@ -998,6 +999,19 @@ fn hover_buttons(
             // Without occlusion a press also reaches the text underneath,
             // where links and names act on it. The buttons handle it first.
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            // The emote overlay draws above the buttons, so it has to leave
+            // them out. Painted after the message, so its emotes are
+            // registered by now.
+            .when(external_emotes, |el| {
+                el.child(
+                    canvas(
+                        |_, _, _| {},
+                        |bounds, (), _, _| crate::ui::chatline::cover_emotes_with_strip(bounds),
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .when(show_reply, |el| {
                 el.child(
                     button(("reply-btn", ix), gpui_kit::assets::IconName::CornerUpLeft)
@@ -1064,7 +1078,7 @@ pub(super) fn render_line(
     let is_system = row.system;
     let on_row_hover = on_row_hover.clone();
 
-    let buttons = hover_buttons(ix, hovered, row, styles, &ctx, cx);
+    let buttons = hover_buttons(ix, hovered, row, styles, &ctx, external_emotes, cx);
     let mod_target = ModTarget {
         login: row.login.clone(),
         display_name: row.display_name.clone(),

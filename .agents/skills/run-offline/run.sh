@@ -31,6 +31,7 @@ JSON
 
 unset XDG_DATA_HOME
 export HOME="$home"
+export PURRLY_BACKGROUND="${PURRLY_BACKGROUND:-1}"
 case $(uname) in
     Darwin)
         sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip))' "$binary" & ;;

@@ -42,12 +42,19 @@ fn main() {
         }
     });
     let http_client = http::new();
-    gpui_kit::application()
+    let background = platform::starts_in_background();
+    let mut application = gpui_kit::application();
+    // Keeps the app out of the Dock. Its window still opens and draws on
+    // macOS, but would not on Linux.
+    if background && cfg!(target_os = "macos") {
+        application = application.with_windowing(WindowingRequest::Headless);
+    }
+    application
         .with_assets(AppAssets)
         .with_http_client(http_client.clone())
         // Quit when the last window is closed (including macOS).
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             // Windows and Linux show it with the system notifications. The
             // identifier is the one in Packager.toml.
@@ -159,16 +166,21 @@ fn main() {
                 // `start_window_move`), so AppKit must not treat it as a
                 // system-owned drag region.
                 app_owns_titlebar_drag: true,
+                focus: !background,
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                window.activate_window();
+                if !background {
+                    window.activate_window();
+                }
                 cx.new(|cx| app::App::new(window, cx, http_client.clone()))
             })
             .detach_and_log_err(cx);
             // Bring the app to the foreground when launched from a terminal
             // (e.g. `cargo run`), so the window isn't opened behind it.
-            cx.activate(true);
+            if !background {
+                cx.activate(true);
+            }
         });
 }
 

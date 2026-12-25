@@ -2,12 +2,15 @@
 //! listing the channel's emotes, the user's own/global emotes, and emoji,
 //! with a name search that filters the selected tab.
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::theme::ThemeColor;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::chatline::{self, EmoteLayer};
+use super::emote_image::{Animate, EmoteImage, Scrolling};
 use super::style;
 
 /// Called with the tab clicked in the panel.
@@ -17,10 +20,6 @@ pub type OnTabFn = std::rc::Rc<dyn Fn(EmoteTab, &mut Window, &mut App)>;
 pub type OnPickFn = std::rc::Rc<dyn Fn(&str, &mut Window, &mut App)>;
 /// Called when the panel is dismissed (click outside).
 pub type OnCloseFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
-/// Called when the item grid scrolls (so the view re-renders the newly
-/// visible cells and loads their images).
-pub type OnScrollFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
-
 /// The panel's tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EmoteTab {
@@ -85,128 +84,11 @@ impl PanelItem {
     }
 }
 
-/// A 32×32 emote image drawn by the panel itself instead of `gpui::img`: the
-/// `img` element only advances animation frames when it has a stable element
-/// id and the view repaints per frame, and here every emote is painted with
-/// the same `animation_frame` timing the chat lines use, driving the next
-/// frame through `schedule_animation_notify` (the popup lives in the uncached
-/// root view, which re-renders on that notification).
-struct PanelImage {
-    resource: gpui_kit::Resource,
-}
-
-struct PanelImagePrepaint {
-    data: Option<std::sync::Arc<RenderImage>>,
-    frame: usize,
-    until: Option<std::time::Duration>,
-}
-
-impl Element for PanelImage {
-    type RequestLayoutState = ();
-    type PrepaintState = PanelImagePrepaint;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let style = Style {
-            size: size(px(32.0).into(), px(32.0).into()),
-            ..Default::default()
-        };
-        (window.request_layout(style, None, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let data = match crate::images::cache::in_panel(|| {
-            crate::images::cache::use_padded(&self.resource, window, cx)
-        }) {
-            Some(data) => data,
-            None => {
-                return PanelImagePrepaint {
-                    data: None,
-                    frame: 0,
-                    until: None,
-                };
-            }
-        };
-        // Off-screen items (clipped by the panel's scroll area) neither
-        // animate nor keep the animation clock ticking: a full grid renders
-        // every item, and scheduling a redraw for a hidden one would repaint
-        // the whole panel for nothing.
-        let on_screen = _bounds.intersects(&window.content_mask().bounds);
-        let animate = on_screen
-            && crate::config::animate_emotes(window.is_window_active())
-            && !cx.reduce_motion();
-        let (frame, until) = if data.frame_count() <= 1 || !animate {
-            (0, None)
-        } else {
-            let now = std::time::Instant::now();
-            let elapsed = now.duration_since(crate::ui::chatline::animation_epoch());
-            crate::ui::chatline::animation_frame(&data, elapsed)
-        };
-        PanelImagePrepaint {
-            data: Some(data),
-            frame,
-            until,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let Some(data) = prepaint.data.clone() else {
-            return;
-        };
-        let image_bounds = crate::images::cache::padded_bounds(bounds, data.size(prepaint.frame));
-        let _ = window.paint_image(
-            image_bounds,
-            image_bounds,
-            gpui_kit::Corners::default(),
-            data,
-            prepaint.frame,
-            false,
-        );
-        if let Some(until) = prepaint.until {
-            crate::ui::chatline::schedule_animation_notify(
-                std::time::Instant::now() + until,
-                window.current_view(),
-                cx,
-            );
-        }
-    }
-}
-
 /// Called with the skin tone clicked in the emoji tab (0 = none, 1..=5).
 pub type OnToneFn = std::rc::Rc<dyn Fn(u8, &mut Window, &mut App)>;
 
 /// Height of the panel's scroll viewport, in pixels.
-const SCROLL_HEIGHT: f32 = 280.0;
+pub(crate) const SCROLL_HEIGHT: f32 = 280.0;
 /// Height of the emoji tab's scroll viewport: it has the skin-tone row above
 /// the grid (under the search field), so the viewport is shortened by the row
 /// height plus the panel's `gap_2` (8px) to keep the panel the same total
@@ -221,17 +103,20 @@ const GRID_PAD: f32 = 4.0;
 /// One cell (`w/h(px(40.0))`) and the gap between cells (`gap_1` = 4px).
 const CELL: f32 = 40.0;
 const CELL_GAP: f32 = 4.0;
+/// The box an emote image is fitted into, inside its cell.
+const IMAGE: f32 = 32.0;
 /// Height of a section heading row (`text_xs` line).
 const HEADING_HEIGHT: f32 = 16.0;
 
 /// A row of the emote grid: either a full-width section heading or `cols`
 /// cells (the last row of a section may be partially filled).
-enum GridRow<'a> {
-    Heading(&'a str),
-    Cells(Vec<usize>),
+enum GridRow {
+    Heading(SharedString),
+    /// Positions in the list of shown items.
+    Cells(std::ops::Range<usize>),
 }
 
-impl GridRow<'_> {
+impl GridRow {
     fn height(&self) -> f32 {
         match self {
             GridRow::Heading(_) => HEADING_HEIGHT,
@@ -255,30 +140,68 @@ fn grid_columns(scroll: &ScrollHandle) -> usize {
     cols.max(1)
 }
 
-/// Splits the filtered `items` into grid rows (headings + cell rows).
-fn grid_rows<'a>(items: &'a [&PanelItem], cols: usize) -> Vec<GridRow<'a>> {
+/// Splits the shown `items` into grid rows (headings + cell rows).
+fn grid_rows<'a>(items: impl Iterator<Item = &'a PanelItem>, cols: usize) -> Vec<GridRow> {
     let mut rows = Vec::new();
     let mut last_section: Option<&str> = None;
-    let mut row: Vec<usize> = Vec::with_capacity(cols);
-    for (ix, item) in items.iter().enumerate() {
+    for (ix, item) in items.enumerate() {
         if last_section != Some(item.section.as_str()) {
-            if !row.is_empty() {
-                rows.push(GridRow::Cells(std::mem::take(&mut row)));
-            }
             if !item.section.is_empty() {
-                rows.push(GridRow::Heading(item.section.as_str()));
+                rows.push(GridRow::Heading(item.section.clone().into()));
             }
             last_section = Some(item.section.as_str());
+            rows.push(GridRow::Cells(ix..ix + 1));
+            continue;
         }
-        row.push(ix);
-        if row.len() == cols {
-            rows.push(GridRow::Cells(std::mem::take(&mut row)));
+        match rows.last_mut() {
+            Some(GridRow::Cells(cells)) if cells.len() < cols => cells.end = ix + 1,
+            _ => rows.push(GridRow::Cells(ix..ix + 1)),
         }
-    }
-    if !row.is_empty() {
-        rows.push(GridRow::Cells(row));
     }
     rows
+}
+
+/// The items that match a search, laid out in rows. Kept between frames:
+/// going through a large emote set takes a while.
+pub struct GridLayout {
+    /// The search, in lowercase.
+    query: String,
+    cols: usize,
+    /// The positions of the matching items in the full list.
+    matching: Vec<usize>,
+    rows: Vec<GridRow>,
+}
+
+impl GridLayout {
+    /// Brings `layout` up to date with the search and the width of the grid,
+    /// and returns whether it changed. The caller clears it when it loads
+    /// other `items`.
+    pub fn update(
+        layout: &mut Option<Self>,
+        items: &[PanelItem],
+        query: &str,
+        scroll: &ScrollHandle,
+    ) -> bool {
+        Self::update_to(layout, items, query, grid_columns(scroll))
+    }
+
+    fn update_to(layout: &mut Option<Self>, items: &[PanelItem], query: &str, cols: usize) -> bool {
+        if matches!(layout, Some(l) if l.query == query && l.cols == cols) {
+            return false;
+        }
+        let all = items.iter().enumerate();
+        let matching: Vec<usize> = all
+            .filter(|(_, item)| item.matches(query))
+            .map(|(ix, _)| ix)
+            .collect();
+        *layout = Some(Self {
+            query: query.to_string(),
+            cols,
+            rows: grid_rows(matching.iter().map(|&ix| &items[ix]), cols),
+            matching,
+        });
+        true
+    }
 }
 
 /// The rows to render: the ones intersecting the scroll viewport, plus the
@@ -484,62 +407,40 @@ impl Element for PanelTooltip {
     }
 }
 
-/// Renders the emote panel body (tab bar, search field, item grid).
-///
-/// `items` are the already-filtered entries for the active tab.
-#[allow(clippy::too_many_arguments)]
-pub fn render_panel(
-    tab: EmoteTab,
-    query: &str,
-    items: &[&PanelItem],
-    search_input: &Entity<InputState>,
-    scroll: &ScrollHandle,
-    colors: &ThemeColor,
-    on_tab: &OnTabFn,
-    on_pick: &OnPickFn,
-    on_close: &OnCloseFn,
-    on_tone: Option<&OnToneFn>,
-    on_scroll: &OnScrollFn,
-    keep_open_bounds: Bounds<Pixels>,
-    cx: &mut App,
-) -> AnyElement {
-    let tone_row = (tab == EmoteTab::Emoji).then(|| render_tone_row(colors, on_tone));
-
-    let scroll_height = if tab == EmoteTab::Emoji {
+/// Height of the grid's scroll viewport in a tab.
+fn scroll_height(tab: EmoteTab) -> f32 {
+    if tab == EmoteTab::Emoji {
         EMOJI_SCROLL_HEIGHT
     } else {
         SCROLL_HEIGHT
-    };
-    let cols = grid_columns(scroll);
-    let rows = grid_rows(items, cols);
-    let visible = visible_rows(scroll, &rows, scroll_height);
+    }
+}
 
-    let body_children: Vec<AnyElement> = if items.is_empty() {
-        vec![
-            div()
-                .py_4()
-                .text_xs()
-                .text_color(colors.muted_foreground)
-                .child(if query.is_empty() {
-                    "No emotes available."
-                } else {
-                    "No matches."
-                })
-                .into_any_element(),
-        ]
-    } else {
-        render_grid(items, &rows, visible, cols, colors, on_pick, cx)
-    };
-
+/// Renders the emote panel (search field, tab bar, item grid).
+///
+/// `grid` is the view that renders [`render_grid`]. It is not drawn anew for
+/// an animation step: a layer above it paints the animated emotes. With
+/// `redraw`, what it shows has changed.
+#[allow(clippy::too_many_arguments)]
+pub fn render_panel(
+    tab: EmoteTab,
+    search_input: &Entity<InputState>,
+    grid: AnyView,
+    redraw: bool,
+    colors: &ThemeColor,
+    on_tab: &OnTabFn,
+    on_close: &OnCloseFn,
+    on_tone: &OnToneFn,
+    keep_open_bounds: Bounds<Pixels>,
+) -> AnyElement {
+    let tone_row = (tab == EmoteTab::Emoji).then(|| render_tone_row(colors, on_tone));
     let on_close = on_close.clone();
-    let on_scroll = on_scroll.clone();
-    // The extent needed to map scroll offsets to the visible item band is
-    // only known after the panel is laid out: re-render once when it changes
-    // (first layout, or a tab/search change), then `on_scroll` takes over as
-    // the list scrolls.
-    let scroll_extent = scroll.max_offset().y;
-    let on_laid_out = on_scroll.clone();
-    let laid_out_extent = scroll.clone();
+    let grid = if redraw {
+        grid.into_any_element()
+    } else {
+        grid.cached(StyleRefinement::default().size_full())
+            .into_any_element()
+    };
     style::popup(colors)
         .id("emote-panel")
         .w(px(PANEL_WIDTH))
@@ -558,32 +459,79 @@ pub fn render_panel(
         .children(tone_row)
         .child(
             div()
-                .on_children_prepainted(move |_, window, cx| {
-                    if laid_out_extent.max_offset().y != scroll_extent {
-                        on_laid_out(window, cx);
-                    }
-                })
-                .id("emote-panel-scroll")
+                .relative()
                 .w_full()
-                .h(px(scroll_height))
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                // The painted grid depends on the scroll position (only the
-                // items inside the viewport get their image decoded): redraw
-                // the panel when the list scrolls so the next band loads.
-                .on_scroll(move |_: &gpui_kit::ScrollEvent, window, cx| {
-                    on_scroll(window, cx);
-                })
-                // Only the rows in view are rendered (spacers above/below
-                // keep the scroll extent), so a large emote set neither builds
-                // thousands of elements per frame nor decodes all of its
-                // images at once.
-                .flex()
-                .flex_col()
-                .gap_0()
-                .p(px(GRID_PAD))
-                .children(body_children),
+                .h(px(scroll_height(tab)))
+                .child(grid)
+                // After the grid, whose paint registers the emotes.
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        |_, (), window, cx| {
+                            chatline::paint_registered_emotes(EmoteLayer::Panel, window, cx);
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                ),
         )
+        .into_any_element()
+}
+
+/// Renders the scrolling grid of the items in `layout`, for a view of its own.
+#[allow(clippy::too_many_arguments)]
+pub fn render_grid(
+    tab: EmoteTab,
+    items: &[PanelItem],
+    layout: &GridLayout,
+    scroll: &ScrollHandle,
+    scrolling: Scrolling,
+    on_pick: &OnPickFn,
+    window: &Window,
+    cx: &mut App,
+) -> AnyElement {
+    let colors = &cx.theme().colors.clone();
+    let visible = visible_rows(scroll, &layout.rows, scroll_height(tab));
+    let children = if layout.matching.is_empty() {
+        vec![
+            div()
+                .py_4()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(if layout.query.is_empty() {
+                    "No emotes available."
+                } else {
+                    "No matches."
+                })
+                .into_any_element(),
+        ]
+    } else {
+        render_rows(items, layout, visible, scrolling, colors, on_pick, cx)
+    };
+    // The extent needed to map scroll offsets to the visible item band is
+    // only known after the grid is laid out: draw it once more when it changes
+    // (first layout, or a tab/search change). Scrolling redraws it by itself.
+    let extent = scroll.max_offset().y;
+    let laid_out = scroll.clone();
+    let view = window.current_view();
+    div()
+        .on_children_prepainted(move |_, _, cx| {
+            if laid_out.max_offset().y != extent {
+                cx.defer(move |cx| cx.notify(view));
+            }
+        })
+        .id("emote-panel-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        // Only the rows in view are rendered (spacers above/below keep the
+        // scroll extent), so a large emote set neither builds thousands of
+        // elements nor decodes all of its images at once.
+        .flex()
+        .flex_col()
+        .gap_0()
+        .p(px(GRID_PAD))
+        .children(children)
         .into_any_element()
 }
 
@@ -614,13 +562,13 @@ fn render_tabs(tab: EmoteTab, colors: &ThemeColor, on_tab: &OnTabFn) -> Div {
 }
 
 /// The skin tone choices of the emoji tab.
-fn render_tone_row(colors: &ThemeColor, on_tone: Option<&OnToneFn>) -> AnyElement {
+fn render_tone_row(colors: &ThemeColor, on_tone: &OnToneFn) -> AnyElement {
     let current = crate::config::settings().emoji_tone;
     h_flex()
         .gap_1()
         .items_center()
         .children((0u8..=5).map(|tone| {
-            let on_tone = on_tone.cloned();
+            let on_tone = on_tone.clone();
             // The neutral option (0) shows the base hand (yellow),
             // the others the same hand in each skin tone.
             let glyph = crate::emotes::emoji::shortcode("wave")
@@ -640,11 +588,7 @@ fn render_tone_row(colors: &ThemeColor, on_tone: Option<&OnToneFn>) -> AnyElemen
                 .when(selected, |el| el.bg(colors.secondary_hover))
                 .hover(|s| s.bg(colors.secondary))
                 .child(glyph)
-                .on_click(move |_, window, cx| {
-                    if let Some(on_tone) = &on_tone {
-                        on_tone(tone, window, cx);
-                    }
-                })
+                .on_click(move |_, window, cx| on_tone(tone, window, cx))
         }))
         .into_any_element()
 }
@@ -654,6 +598,7 @@ fn render_tone_row(colors: &ThemeColor, on_tone: Option<&OnToneFn>) -> AnyElemen
 fn render_cell(
     ix: usize,
     item: &PanelItem,
+    scrolling: Scrolling,
     colors: &ThemeColor,
     on_pick: &OnPickFn,
     cx: &mut App,
@@ -662,6 +607,11 @@ fn render_cell(
     let text = item.text.clone();
     let tooltip = item.tooltip.clone();
     let content: AnyElement = match &item.image {
+        Some(url)
+            if matches!(scrolling, Scrolling::Fast(_)) && !crate::images::cache::is_cached(url) =>
+        {
+            div().into_any_element()
+        }
         Some(url) => {
             let placeholder = |name: String| {
                 div()
@@ -676,13 +626,14 @@ fn render_cell(
             let source =
                 crate::images::cache::in_panel(|| crate::images::cache::image_source(url, cx));
             match source {
-                gpui_kit::ImageSource::Resource(resource)
-                    if matches!(
-                        &resource,
-                        gpui_kit::Resource::Path(_) | gpui_kit::Resource::Embedded(_)
-                    ) =>
-                {
-                    PanelImage { resource }.into_any_element()
+                ImageSource::Resource(Resource::Path(_) | Resource::Embedded(_)) => {
+                    EmoteImage::new(
+                        source,
+                        size(px(IMAGE), px(IMAGE)),
+                        Animate::Layer(EmoteLayer::Panel),
+                    )
+                    .scrolling(scrolling)
+                    .into_any_element()
                 }
                 _ => placeholder(item.name.clone()),
             }
@@ -701,10 +652,8 @@ fn render_cell(
         .hover(|s| s.bg(colors.secondary))
         .child(content)
         .on_click(move |_, window, cx| on_pick(&text, window, cx));
-    // The tooltip hover area sits over the cell. (The panel is drawn in
-    // the App view, not the cached chat body, so the shared emote tooltip
-    // — painted by `EmoteOverlay` above the popups — works here like on a
-    // chat line.)
+    // The tooltip hover area sits over the cell. (`EmoteOverlay` paints the
+    // tooltip above the popups.)
     match tooltip {
         Some(tip) => div()
             .relative()
@@ -733,17 +682,17 @@ fn render_cell(
 /// The visible rows as a fixed-column grid; a spacer above and below reserves
 /// the height of the rows scrolled out of view (so the scrollbar's extent and
 /// the scroll position stay exact).
-fn render_grid(
-    items: &[&PanelItem],
-    rows: &[GridRow],
+fn render_rows(
+    items: &[PanelItem],
+    layout: &GridLayout,
     visible: VisibleRows,
-    cols: usize,
+    scrolling: Scrolling,
     colors: &ThemeColor,
     on_pick: &OnPickFn,
     cx: &mut App,
 ) -> Vec<AnyElement> {
     let mut grid_children: Vec<AnyElement> = Vec::new();
-    for row in &rows[visible.rows.clone()] {
+    for row in &layout.rows[visible.rows.clone()] {
         match row {
             GridRow::Heading(section) => grid_children.push(
                 div()
@@ -753,12 +702,13 @@ fn render_grid(
                     .px_1()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child((*section).to_string())
+                    .child(section.clone())
                     .into_any_element(),
             ),
             GridRow::Cells(cells) => {
-                for &ix in cells {
-                    grid_children.push(render_cell(ix, items[ix], colors, on_pick, cx));
+                for ix in cells.clone() {
+                    let item = &items[layout.matching[ix]];
+                    grid_children.push(render_cell(ix, item, scrolling, colors, on_pick, cx));
                 }
             }
         }
@@ -778,7 +728,7 @@ fn render_grid(
             .w_full()
             .flex_none()
             .grid()
-            .grid_cols(cols as u16)
+            .grid_cols(layout.cols as u16)
             .content_start()
             .items_start()
             .gap_1()
@@ -800,7 +750,8 @@ fn render_grid(
 #[cfg(test)]
 mod grid_tests {
     use super::{
-        CELL_GAP, GridRow, PanelItem, SCROLL_HEIGHT, VisibleRows, grid_rows, visible_rows_at,
+        CELL_GAP, GridLayout, GridRow, PanelItem, SCROLL_HEIGHT, VisibleRows, grid_rows,
+        visible_rows_at,
     };
 
     fn item(section: &str) -> PanelItem {
@@ -814,16 +765,12 @@ mod grid_tests {
         }
     }
 
-    fn rows_for(sections: &[(&str, usize)], cols: usize) -> Vec<GridRow<'static>> {
-        // Owned items, leaked so the rows can borrow them for `'static`.
+    fn rows_for(sections: &[(&str, usize)], cols: usize) -> Vec<GridRow> {
         let items: Vec<PanelItem> = sections
             .iter()
             .flat_map(|(s, n)| (0..*n).map(move |_| item(s)))
             .collect();
-        let items: &'static [PanelItem] = Box::leak(items.into_boxed_slice());
-        let refs: &'static [&'static PanelItem] =
-            Box::leak(items.iter().collect::<Vec<_>>().into_boxed_slice());
-        grid_rows(refs, cols)
+        grid_rows(items.iter(), cols)
     }
 
     /// What the rendered children's total height will be for the visible
@@ -845,10 +792,10 @@ mod grid_tests {
         let rows = rows_for(&[("7TV", 10), ("FFZ", 3)], 7);
         // 7TV: heading + 2 cell rows; FFZ: heading + 1 cell row.
         assert_eq!(rows.len(), 5);
-        assert!(matches!(rows[0], GridRow::Heading("7TV")));
+        assert!(matches!(&rows[0], GridRow::Heading(s) if s == "7TV"));
         assert!(matches!(&rows[1], GridRow::Cells(c) if c.len() == 7));
         assert!(matches!(&rows[2], GridRow::Cells(c) if c.len() == 3));
-        assert!(matches!(rows[3], GridRow::Heading("FFZ")));
+        assert!(matches!(&rows[3], GridRow::Heading(s) if s == "FFZ"));
         assert!(matches!(&rows[4], GridRow::Cells(c) if c.len() == 3));
     }
 
@@ -857,6 +804,30 @@ mod grid_tests {
         let rows = rows_for(&[("", 9)], 7);
         assert_eq!(rows.len(), 2);
         assert!(matches!(rows[0], GridRow::Cells(_)));
+    }
+
+    #[test]
+    fn layout_is_rebuilt_only_when_it_changes() {
+        let named = |name: &str| PanelItem {
+            search: name.into(),
+            ..item("7TV")
+        };
+        let items = [named("cat"), named("dog"), named("catjam")];
+        let mut layout = None;
+        assert!(GridLayout::update_to(&mut layout, &items, "", 2));
+        assert_eq!(layout.as_ref().unwrap().rows.len(), 3);
+        assert!(!GridLayout::update_to(&mut layout, &items, "", 2));
+        // Another search.
+        assert!(GridLayout::update_to(&mut layout, &items, "cat", 2));
+        let l = layout.as_ref().unwrap();
+        assert_eq!((l.matching.as_slice(), l.rows.len()), (&[0, 2][..], 2));
+        // Another width.
+        assert!(GridLayout::update_to(&mut layout, &items, "cat", 1));
+        assert_eq!(layout.as_ref().unwrap().rows.len(), 3);
+        // Other items: the caller clears it.
+        layout = None;
+        assert!(GridLayout::update_to(&mut layout, &items[..1], "cat", 1));
+        assert_eq!(layout.unwrap().matching, [0]);
     }
 
     #[test]

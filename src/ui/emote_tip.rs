@@ -519,10 +519,11 @@ impl Element for Preview {
             image_bounds,
             image_bounds,
             Corners::default(),
-            data,
+            data.clone(),
             prepaint.frame,
             false,
         );
+        crate::ui::chatline::release_old_frames(&data, window);
         if let Some(until) = prepaint.until {
             crate::ui::chatline::schedule_animation_notify(
                 std::time::Instant::now() + until,
@@ -857,11 +858,9 @@ fn preview_ready(url: &str, window: &mut Window, cx: &mut App) -> bool {
     let source = crate::images::cache::image_source(url, cx);
     match &source {
         ImageSource::Resource(resource) => {
-            // The asset is registered with this view (`use_asset`), so the
+            // The asset is registered with this view (`use_padded`), so the
             // asset system notifies it once the load finishes.
-            let decoded = window
-                .use_asset::<crate::images::cache::PaddedLoader>(resource, cx)
-                .is_some_and(|r| r.is_ok());
+            let decoded = crate::images::cache::use_padded(resource, window, cx).is_some();
             // The card's box size comes from the cached file's pixel size:
             // without it `Preview` would fall back to a placeholder size and
             // the card would be measured too small (and overflow the window

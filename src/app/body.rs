@@ -13,6 +13,7 @@ use super::status_bar::{auth_status_row, render_status_bar};
 use crate::chat::ChatTab;
 use crate::config;
 use crate::ui::autocomplete::NickDelegate;
+use crate::ui::chatline::EmoteLayer;
 
 /// The cached view holding the window content: title bar, chat panel and
 /// composer. GPUI reuses a cached view's last layout and paint while the view
@@ -134,11 +135,9 @@ impl Render for AppBody {
         self.observe_tabs(tabs, cx);
         // A fresh body render pass: the lines painted in it re-register their
         // animated emote atoms for the overlay.
-        crate::ui::chatline::begin_emote_pass();
-        // Once this frame has painted (its prepaint re-noted every visible
-        // image), drop decoded images that have not been referenced for a
-        // while: keeps the asset cache bounded to roughly what is on screen.
-        cx.defer(crate::images::cache::evict_unseen_images);
+        crate::ui::chatline::begin_emote_pass(EmoteLayer::Body);
+        // Drops the decoded images that this frame turns out not to need.
+        crate::images::cache::begin_body_pass(cx);
         app.update(cx, |app, app_cx| app.render_body(window, app_cx))
             .into_any_element()
     }
@@ -187,7 +186,7 @@ impl Render for EmoteOverlay {
             .child(canvas(
                 |_, _, _| {},
                 |_bounds, (), window, cx| {
-                    crate::ui::chatline::paint_registered_emotes(window, cx);
+                    crate::ui::chatline::paint_registered_emotes(EmoteLayer::Body, window, cx);
                 },
             ))
             .child(tooltip)

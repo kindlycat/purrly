@@ -9,7 +9,7 @@ mod chat_view;
 mod compose;
 mod composer_view;
 pub(crate) mod contrast;
-mod emote_picker;
+pub mod emote_picker;
 mod follows;
 mod input_tokens;
 mod live_events;
@@ -41,6 +41,7 @@ use crate::config::{self, Config};
 use crate::platform::window::{WindowCaptionButtons, main_header_height, set_window_always_on_top};
 use crate::twitch::oauth;
 use crate::ui::autocomplete::NickDelegate;
+use crate::ui::chatline::EmoteLayer;
 use account::AuthState;
 use action_handlers::register_actions;
 use archive::{ArchivePopup, ArchiveView, render_archive_overlay};
@@ -416,21 +417,11 @@ impl Render for App {
         let body = self.body_entity(cx);
         let overlay = self.emote_overlay_entity(cx);
 
-        // The emote panel (and its images) is rendered from this view, not
-        // from the cached body. The panel loads the images of the band of
-        // cells scrolled into view; evict the ones it no longer references,
-        // or scrolling through a channel's large emote set would keep every
-        // page decoded in memory. Only panel-noted images are considered (the
-        // cached chat body is not repainted while the panel scrolls, so its
-        // on-screen images would otherwise look unreferenced).
-        if self.emote_picker.open || crate::images::cache::has_panel_images() {
-            cx.defer(crate::images::cache::evict_unseen_panel_images);
-            // Scrolling stops between pages and only static emotes may be on
-            // screen (no animation ticks), so schedule a follow-up pass for
-            // when the keep-alive window of the pages scrolled away expires.
-            // (This also runs after the panel is closed, until the images it
-            // loaded have all expired.)
-            crate::images::cache::arm_eviction(cx);
+        crate::images::cache::begin_frame();
+        if !self.emote_picker.open {
+            // Lets go of the images of the closed panel.
+            crate::images::cache::panel_closed();
+            crate::ui::chatline::begin_emote_pass(EmoteLayer::Panel);
         }
 
         // Popups sit above the emote overlay (so the overlay cannot paint

@@ -1,11 +1,9 @@
-//! What the message box does: sending, chat commands, replies, mentions and
-//! image uploads.
+//! What the message box does: sending, replies, mentions and image uploads.
 
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::*;
 
 use super::App;
-use super::moderation::user_id_of;
 use crate::chat::{ChatTab, ReplyTarget};
 use crate::ui::autocomplete::MentionItem;
 
@@ -25,7 +23,7 @@ pub(super) struct Uploads {
 /// which is what adds it to the transcript. Returns `false` when nothing was
 /// sent: the connection is down, or the message being replied to was deleted
 /// (the reply banner says so).
-fn send_to_chat(text: &str, tab: &Entity<ChatTab>, cx: &mut gpui_kit::App) -> bool {
+pub(super) fn send_to_chat(text: &str, tab: &Entity<ChatTab>, cx: &mut gpui_kit::App) -> bool {
     tab.update(cx, |tab, cx| {
         if tab.reply_target_deleted() {
             return false;
@@ -111,22 +109,10 @@ impl App {
     fn finish_upload(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
         match result {
             Ok(link) => {
-                // Changing the message box needs its window, which can only be
-                // updated once this update of the app has finished. The
-                // settings and image viewer windows are left alone.
-                let weak = cx.weak_entity();
-                let handle = self.window.handle;
-                cx.defer(move |cx| {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        let Some(app) = weak.upgrade() else {
-                            return;
-                        };
-                        app.update(cx, |this, cx| {
-                            this.append_to_message(&link, window, cx);
-                            this.focus_message_input(window, cx);
-                            this.changed(cx);
-                        });
-                    });
+                self.defer_in_window(cx, move |this, window, cx| {
+                    this.append_to_message(&link, window, cx);
+                    this.focus_message_input(window, cx);
+                    this.changed(cx);
                 });
             }
             Err(e) => {
@@ -134,6 +120,48 @@ impl App {
                 self.changed(cx);
             }
         }
+    }
+
+    /// Runs `change` with the chat window: changing the message box needs it, and
+    /// it can only be updated once this update of the app has finished. The
+    /// settings and image viewer windows are left alone.
+    fn defer_in_window(
+        &self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let weak = cx.weak_entity();
+        let handle = self.window.handle;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| change(this, window, cx));
+                }
+            });
+        });
+    }
+
+    /// Puts the `text` sent in `tab` back in the message box: it failed.
+    /// Returns `false` when something else was typed since or another tab is
+    /// active.
+    pub(super) fn restore_message(
+        &mut self,
+        text: &str,
+        tab: &Entity<ChatTab>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let free = self.tabs.get(self.active) == Some(tab)
+            && self.message_input.read(cx).value().is_empty();
+        if free {
+            let text = text.to_string();
+            self.defer_in_window(cx, move |this, window, cx| {
+                this.append_to_message(&text, window, cx);
+                let input = this.message_input.clone();
+                this.tokenize_emotes(&input, window, cx);
+                this.changed(cx);
+            });
+        }
+        free
     }
 
     /// Adds `text` to the end of the message, after a space. The rest of the
@@ -188,10 +216,10 @@ impl App {
         self.clear_command_error(cx);
         // A `/command` is handled here (Twitch's IRC server no longer
         // accepts chat commands over PRIVMSG: it answers "Unrecognized
-        // command"). Moderation commands go through the Helix API; `/me` is
-        // still sent as a chat message.
+        // command").
         if let Some(command) = crate::command::parse_command(trimmed) {
-            return self.run_chat_command(command, tab, cx);
+            let info = crate::command::typed_command(trimmed);
+            return self.run_chat_command(command, info, trimmed, tab, cx);
         }
         send_to_chat(text, &tab, cx)
     }
@@ -202,97 +230,6 @@ impl App {
         if self.command_error.take().is_some() {
             self.changed(cx);
         }
-    }
-
-    /// Runs a `/command` typed in the message box. Moderation commands go
-    /// through the Helix API; `/me` is sent as an ordinary message; an unknown
-    /// or incomplete command is reported in the status bar. Returns whether it
-    /// was run.
-    fn run_chat_command(
-        &mut self,
-        command: crate::command::ChatCommand,
-        tab: Entity<ChatTab>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        use crate::command::ChatCommand;
-        let run = match command {
-            ChatCommand::Unknown(name) => {
-                self.command_error = Some(format!("Unrecognized command: {name}"));
-                false
-            }
-            ChatCommand::Usage(usage) => {
-                self.command_error = Some(format!("Usage: {usage}"));
-                false
-            }
-            // Twitch turns `/me` into a CTCP ACTION and echoes it back.
-            ChatCommand::Me(text) => return send_to_chat(&format!("/me {text}"), &tab, cx),
-            ChatCommand::Pasta { query } => {
-                self.open_pasta_popup(query, cx);
-                true
-            }
-            ChatCommand::PastaAdd => {
-                cx.open_url("https://ext.rte.net.ru/pasta/add");
-                true
-            }
-            ChatCommand::Delete { msg_id } => {
-                let helix = self.helix_or_notice("delete messages", &tab, cx);
-                let signed_in = helix.is_some();
-                if let Some(helix) = helix {
-                    let failure = "Failed to delete message".to_string();
-                    self.moderate(helix, &tab, failure, cx, async move |helix, channel, me| {
-                        helix.delete_chat_message(channel, me, &msg_id).await
-                    });
-                }
-                signed_in
-            }
-            ChatCommand::Ban { user, reason } => self.run_ban_command(&tab, user, None, reason, cx),
-            ChatCommand::Timeout {
-                user,
-                duration_secs,
-                reason,
-            } => {
-                let secs = duration_secs.unwrap_or(600);
-                self.run_ban_command(&tab, user, Some(secs), reason, cx)
-            }
-            ChatCommand::Unban { user } => {
-                let helix = self.helix_or_notice("unban users", &tab, cx);
-                let signed_in = helix.is_some();
-                if let Some(helix) = helix {
-                    let failure = format!("Failed to unban {user}");
-                    self.moderate(helix, &tab, failure, cx, async move |helix, channel, me| {
-                        let target = user_id_of(helix, &user).await?;
-                        helix.unban_chat_user(channel, me, &target).await
-                    });
-                }
-                signed_in
-            }
-        };
-        self.changed(cx);
-        run
-    }
-
-    /// Runs `/ban` (duration `None`) or `/timeout` (`Some(secs)`) for `user`
-    /// through the Helix bans API, reporting failures in the tab. Returns
-    /// `false` when nobody is signed in.
-    pub(super) fn run_ban_command(
-        &mut self,
-        tab: &Entity<ChatTab>,
-        user: String,
-        duration_secs: Option<u64>,
-        reason: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(helix) = self.helix_or_notice("moderate", tab, cx) else {
-            return false;
-        };
-        let failure = format!("Failed to moderate {user}");
-        self.moderate(helix, tab, failure, cx, async move |helix, channel, me| {
-            let target = user_id_of(helix, &user).await?;
-            helix
-                .ban_chat_user(channel, me, &target, duration_secs, reason.as_deref())
-                .await
-        });
-        true
     }
 
     /// The Helix client, or `None` with a notice in the tab that signing in is

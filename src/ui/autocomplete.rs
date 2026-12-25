@@ -1,8 +1,9 @@
 //! Autocomplete for the message input: typing `@` followed by the start of a
 //! nickname opens a popup listing matching names seen in the channel's chat
 //! messages; typing `:` followed by the start of an emote name lists matching
-//! emotes. Pressing Tab on a plain word being typed opens the emote popup for
-//! that word. Up/Down select, Enter or Tab completes, Esc closes.
+//! emotes; a `/` at the start of the message lists the chat commands. Pressing
+//! Tab on a plain word being typed opens the emote popup for that word. Up/Down
+//! select, Enter or Tab completes, Esc closes.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -12,7 +13,7 @@ use gpui_kit::base::input::{
     InlineToken, InlineTokenError, InputBaseState, InputMode, InputModeKind, TextareaMode,
 };
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
-use gpui_kit::component::{IndexPath, h_flex};
+use gpui_kit::component::{ActiveTheme as _, IndexPath, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::emote_image::EmoteImage;
@@ -29,6 +30,8 @@ pub enum TokenKind {
     Emote,
     /// A bare word, matched against emote names (popup opened with Tab).
     BareEmote,
+    /// `/command`, at the start of the message
+    Command,
 }
 
 /// The byte offset just after the last whitespace in `text`, which may be
@@ -129,8 +132,9 @@ pub fn mention_words(text: &str) -> Vec<(Range<usize>, &str)> {
 }
 
 /// Extracts the token being typed at the end of `text`: if the text ends with
-/// `@word` or `:word` (word not containing whitespace), returns the kind and
-/// the prefix — possibly empty for a lone `@` / `:`.
+/// `@word` or `:word` (word not containing whitespace), or is nothing but a
+/// `/word`, returns the kind and the prefix — possibly empty for a lone `@`,
+/// `:` or `/`.
 pub fn token_prefix(text: &str) -> Option<(TokenKind, &str)> {
     let trimmed = text.trim_end();
     let word = &trimmed[last_word_start(trimmed)..];
@@ -146,12 +150,19 @@ pub fn token_prefix(text: &str) -> Option<(TokenKind, &str)> {
         }
         return Some((TokenKind::Emote, rest));
     }
+    // `//text` is not a command, see `parse_command`.
+    if let Some(rest) = trimmed.trim_start().strip_prefix('/')
+        && rest.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Some((TokenKind::Command, rest));
+    }
     None
 }
 
 /// The byte range of the trailing token in `text` that `kind` would replace:
-/// the `@prefix` word for a mention, the `:prefix` word for an emote, or the
-/// bare word for a bare emote. `None` when the trailing word is not of that
+/// the `@prefix` word for a mention, the `:prefix` word for an emote, the
+/// bare word for a bare emote, or the `/prefix` that starts the message for a
+/// command. `None` when the trailing word is not of that
 /// kind.
 pub fn token_range(text: &str, kind: TokenKind) -> Option<Range<usize>> {
     let trimmed_len = text.trim_end().len();
@@ -163,6 +174,7 @@ pub fn token_range(text: &str, kind: TokenKind) -> Option<Range<usize>> {
             !word.is_empty() && !word.starts_with('@') && !word.starts_with(':')
         }
         TokenKind::Mention => word.starts_with('@'),
+        TokenKind::Command => word.starts_with('/') && text[..word_start].trim().is_empty(),
     };
     (ok && !word.is_empty()).then_some(word_start..trimmed_len)
 }
@@ -171,8 +183,8 @@ pub fn token_range(text: &str, kind: TokenKind) -> Option<Range<usize>> {
 /// inline token whose text is the emote name (drawn as the emote image);
 /// mention completions become an atomic token `@name` (drawn in the user's
 /// chat colour). A `:name:` emoji suggestion completes to its (toned) glyph
-/// as plain text — the same unicode a pick in the emote panel sends. Everything
-/// is followed by a space. Returns whether the input changed.
+/// as plain text — the same unicode a pick in the emote panel sends. A command
+/// completes to plain text too. Everything is followed by a space. Returns whether the input changed.
 pub fn apply_completion<M>(
     input: &Entity<InputBaseState<M>>,
     value: &str,
@@ -188,6 +200,13 @@ where
     let Some(range) = token_range(value, kind) else {
         return false;
     };
+    if kind == TokenKind::Command {
+        input.update(cx, |input, cx| {
+            input.input_set_selected_range(range, cx);
+            input.input_replace(format!("/{name} ").into(), window, cx);
+        });
+        return true;
+    }
     // Emoji shortcode suggestions (`:point_right:`) are text, not emote
     // tokens: replace them with the glyph so the message box's tokenizer
     // turns it into an emoji token (drawn as the emoji image).
@@ -206,7 +225,7 @@ where
         return true;
     }
     let token = match kind {
-        TokenKind::Emote | TokenKind::BareEmote => {
+        TokenKind::Emote | TokenKind::BareEmote | TokenKind::Command => {
             InlineToken::new(name.to_string(), name.to_string())
         }
         TokenKind::Mention => InlineToken::new(format!("mention:{name}"), format!("@{name}")),
@@ -237,6 +256,14 @@ where
 
 /// Supplies the autocomplete candidates for the active tab.
 pub type CandidatesFn = Rc<dyn Fn(&App) -> Vec<String>>;
+
+/// The names the popup completes, by kind.
+pub struct Candidates {
+    pub nicknames: CandidatesFn,
+    pub emotes: CandidatesFn,
+    /// Command names, without the slash.
+    pub commands: CandidatesFn,
+}
 
 /// A message mentioning the signed-in user, listed by the reply-to-mention
 /// autocomplete (opened with Cmd+R).
@@ -325,8 +352,7 @@ comp_input!(TextareaMode);
 
 pub struct NickDelegate<M: InputModeKind = InputMode> {
     input: Entity<InputBaseState<M>>,
-    nicknames: CandidatesFn,
-    emotes: CandidatesFn,
+    candidates: Candidates,
     emote_image: EmoteImageFn,
     user_color: UserColorFn,
     _mode: std::marker::PhantomData<fn() -> M>,
@@ -353,8 +379,7 @@ where
 {
     pub fn new(
         input: Entity<InputBaseState<M>>,
-        nicknames: CandidatesFn,
-        emotes: CandidatesFn,
+        candidates: Candidates,
         emote_image: EmoteImageFn,
         user_color: UserColorFn,
         mention_row: MentionRowFn,
@@ -362,8 +387,7 @@ where
     ) -> Self {
         Self {
             input,
-            nicknames,
-            emotes,
+            candidates,
             emote_image,
             user_color,
             _mode: std::marker::PhantomData,
@@ -429,7 +453,7 @@ where
         };
         self.bare_seed = Some(word.to_string());
         self.kind = Some(TokenKind::BareEmote);
-        self.items = emote_matches(&self.emotes, word, cx);
+        self.items = emote_matches(&self.candidates.emotes, word, cx);
         self.selected = None;
         !self.items.is_empty()
     }
@@ -545,17 +569,22 @@ where
         self.items = match token {
             Some((TokenKind::Mention, prefix)) => {
                 let prefix = prefix.to_lowercase();
-                (self.nicknames)(cx)
+                (self.candidates.nicknames)(cx)
                     .into_iter()
                     .filter(|name| name.to_lowercase().starts_with(&prefix))
                     .collect()
             }
-            Some((TokenKind::BareEmote, prefix)) => emote_matches(&self.emotes, &prefix, cx),
+            Some((TokenKind::BareEmote, prefix)) => {
+                emote_matches(&self.candidates.emotes, &prefix, cx)
+            }
             Some((TokenKind::Emote, prefix)) => {
-                let mut names = emote_matches(&self.emotes, &prefix, cx);
+                let mut names = emote_matches(&self.candidates.emotes, &prefix, cx);
                 names.extend(emoji_matches(&prefix));
                 names.truncate(50);
                 names
+            }
+            Some((TokenKind::Command, prefix)) => {
+                command_matches((self.candidates.commands)(cx), &prefix)
             }
             None => Vec::new(),
         };
@@ -625,6 +654,47 @@ where
                         .rounded(px(6.))
                         .px(px(6.))
                         .child(row.child(name)),
+                )
+            }
+            Some(TokenKind::Command) => {
+                let info = crate::command::command_info(&name)?;
+                let colors = &cx.theme().colors;
+                // Readable on the selected row, it is on the others too.
+                let muted = crate::app::contrast::readable_on(
+                    colors.muted_foreground,
+                    super::style::selected_row_bg(colors),
+                );
+                Some(
+                    ListItem::new(ix.row).rounded(px(6.)).px(px(6.)).child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .text_sm()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("/{name}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(muted)
+                                            .child(info.args),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(info.description),
+                            ),
+                    ),
                 )
             }
             _ => {
@@ -717,6 +787,19 @@ fn emote_matches(emotes: &CandidatesFn, prefix: &str, cx: &App) -> Vec<String> {
     names
 }
 
+/// The commands starting with `prefix`, the one called so first. None when that
+/// one takes no arguments: Enter is to run it, not to complete it to a longer
+/// one (`/shield` to `/shieldoff`).
+fn command_matches(mut names: Vec<String>, prefix: &str) -> Vec<String> {
+    let prefix = prefix.to_ascii_lowercase();
+    if crate::command::command_info(&prefix).is_some_and(|c| c.args.is_empty()) {
+        return Vec::new();
+    }
+    names.retain(|name| name.starts_with(&prefix));
+    names.sort_by_key(|name| *name != prefix);
+    names
+}
+
 /// Emoji shortcode suggestions for a `:prefix` query, as `:name:` strings.
 fn emoji_matches(prefix: &str) -> Vec<String> {
     let prefix = prefix.to_lowercase();
@@ -740,8 +823,8 @@ fn emoji_matches(prefix: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TokenKind, bare_word, emote_words, mention_words, token_prefix, token_range,
-        word_before_trailing_space,
+        TokenKind, bare_word, command_matches, emote_words, mention_words, token_prefix,
+        token_range, word_before_trailing_space,
     };
 
     #[test]
@@ -768,6 +851,37 @@ mod tests {
                 Some((start..start + 2, "bc"))
             );
         }
+    }
+
+    #[test]
+    fn a_command_is_completed_only_at_the_start() {
+        assert_eq!(token_prefix("/"), Some((TokenKind::Command, "")));
+        assert_eq!(token_prefix("/ti"), Some((TokenKind::Command, "ti")));
+        assert_eq!(token_prefix("  /ti"), Some((TokenKind::Command, "ti")));
+        for text in ["//", "//ti", "hi /ti", "/ban bob", "/ban /ti", "/a/b"] {
+            assert_eq!(token_prefix(text), None, "{text}");
+        }
+        assert_eq!(token_prefix("/ban @bo"), Some((TokenKind::Mention, "bo")));
+        assert_eq!(token_range("  /ti", TokenKind::Command), Some(2..5));
+        assert_eq!(token_range("hi /ti", TokenKind::Command), None);
+    }
+
+    #[test]
+    fn command_matches_by_prefix() {
+        let matches = |prefix: &str| {
+            let names = ["me", "slowoff", "slow", "shield", "shieldoff"].map(String::from);
+            command_matches(names.into(), prefix)
+        };
+        assert_eq!(
+            matches(""),
+            ["me", "slowoff", "slow", "shield", "shieldoff"]
+        );
+        assert_eq!(matches("SH"), ["shield", "shieldoff"]);
+        assert_eq!(matches("me"), ["me"]);
+        assert_eq!(matches("slow"), ["slow", "slowoff"]);
+        // Takes no arguments: Enter runs it.
+        assert!(matches("shield").is_empty());
+        assert!(matches("x").is_empty());
     }
 
     #[test]

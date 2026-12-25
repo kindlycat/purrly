@@ -24,8 +24,8 @@ use crate::twitch::irc::{ChatMessage, IrcClient, IrcEvent, UserNotice};
 use crate::twitch::{BadgeSet, EmoteRegistry};
 use emote_sets::{ThirdPartySets, TwitchEmoteSets, replace_third_party};
 use line::{
-    dim_message, dim_user, hidden_gift, is_deleted, live_notice, mentions, moderation_notice,
-    notice_shown, to_line,
+    dim_all, dim_message, dim_user, hidden_gift, is_deleted, live_notice, mentions,
+    moderation_notice, notice_shown, to_line,
 };
 
 /// Maximum number of chat lines kept per tab (older lines are dropped):
@@ -42,15 +42,43 @@ fn estimated_row_height() -> gpui_kit::Pixels {
     gpui_kit::px(settings.line_height() + 2.0 * settings.message_padding() + settings.message_gap())
 }
 
-/// Puts `name` first in `names`, which holds each name once and `max` at most.
-fn move_to_front(names: &mut Vec<String>, name: &str, max: usize) {
-    match names.iter().position(|n| n == name) {
-        Some(ix) => names[..=ix].rotate_right(1),
+/// Somebody who wrote in the channel.
+pub struct Sender {
+    pub display_name: String,
+    login: String,
+}
+
+/// Puts the sender called `display_name` first in `senders`, which holds each
+/// once and `max` at most.
+fn move_to_front(senders: &mut Vec<Sender>, display_name: &str, login: &str, max: usize) {
+    match senders.iter().position(|s| s.display_name == display_name) {
+        Some(ix) => senders[..=ix].rotate_right(1),
         None => {
-            names.insert(0, name.to_string());
-            names.truncate(max);
+            let (display_name, login) = (display_name.to_string(), login.to_string());
+            senders.insert(
+                0,
+                Sender {
+                    display_name,
+                    login,
+                },
+            );
+            senders.truncate(max);
         }
     }
+}
+
+/// The login of the sender with the localized display name `name` (such as a
+/// Japanese one), in any case. Other names are the login already.
+fn login_of<'a>(senders: &'a [Sender], name: &str) -> Option<&'a str> {
+    if name.is_ascii() {
+        return None;
+    }
+    let name = name.to_lowercase();
+    senders
+        .iter()
+        .find(|s| s.display_name.to_lowercase() == name)
+        .map(|s| s.login.as_str())
+        .filter(|login| !login.is_empty())
 }
 
 /// Adds a line inserted at `pos` to the positions of those inserted before it,
@@ -117,6 +145,8 @@ pub enum ChatTabEvent {
     /// The channel's Twitch user id (broadcaster id) became known after the
     /// channel was looked up.
     ChannelLoaded,
+    /// The chat connection is back after a drop.
+    Reconnected,
     /// Our moderator/broadcaster status in this channel became known (from
     /// USERSTATE or our own echoed message), or we became a moderator: AutoMod
     /// can be subscribed to.
@@ -127,6 +157,18 @@ pub enum ChatTabEvent {
 }
 
 impl EventEmitter<ChatTabEvent> for ChatTab {}
+
+/// The ids of the users the signed-in account blocked, whose messages no tab
+/// shows.
+#[derive(Default)]
+pub struct BlockedUsers(pub std::collections::HashSet<String>);
+
+impl Global for BlockedUsers {}
+
+fn is_blocked(user_id: &str, cx: &gpui_kit::App) -> bool {
+    cx.try_global::<BlockedUsers>()
+        .is_some_and(|blocked| blocked.0.contains(user_id))
+}
 
 /// State of the tab's chat connection, shown in the status bar.
 #[derive(Clone, Debug, PartialEq)]
@@ -178,8 +220,8 @@ pub struct ChatTab {
     /// alternating row background derived from it) fixed while the scrollback
     /// limit trims older lines.
     pub line_base: usize,
-    /// Display names seen in this channel's messages, most recent first.
-    pub nicknames: Vec<String>,
+    /// Who wrote in this channel, most recent first.
+    pub senders: Vec<Sender>,
     /// Chat colours of users seen in this channel (and our own), keyed by
     /// lowercase login or display name.
     pub user_colors: Rc<std::collections::HashMap<String, String>>,
@@ -284,7 +326,7 @@ impl ChatTab {
             reconnected_task: None,
             lines: Vec::new(),
             line_base: 0,
-            nicknames: Vec::new(),
+            senders: Vec::new(),
             user_colors: Default::default(),
             max_user_colors: MIN_USER_COLORS,
             registry: EmoteRegistry::default(),
@@ -332,8 +374,8 @@ impl ChatTab {
             irc.send(text.clone());
         }
         // Only real chat messages are remembered for the unique-chat nudge:
-        // a moderation command (`/ban`, `/timeout`, `/delete`) is not a chat
-        // message and must not become the one a later repeat is compared to.
+        // a moderation command (`/ban`, `/timeout`) is not a chat message and
+        // must not become the one a later repeat is compared to.
         if Self::is_chat_message(&text) {
             self.last_sent_message = Some(text);
         }
@@ -376,6 +418,11 @@ impl ChatTab {
         self.my_badges
             .iter()
             .any(|(set, _)| matches!(set.as_str(), "moderator" | "broadcaster" | "lead_moderator"))
+    }
+
+    /// Whether this is the signed-in user's own channel.
+    pub fn is_broadcaster(&self) -> bool {
+        self.my_badges.iter().any(|(set, _)| set == "broadcaster")
     }
 
     /// Whether our channel role (moderator / broadcaster or not) is known:
@@ -447,8 +494,13 @@ impl ChatTab {
             }
         }
         if !display_name.is_empty() {
-            move_to_front(&mut self.nicknames, display_name, 500);
+            move_to_front(&mut self.senders, display_name, login, 500);
         }
+    }
+
+    /// See [`login_of`].
+    pub fn login_of(&self, name: &str) -> Option<&str> {
+        login_of(&self.senders, name)
     }
 
     fn set_user_color(&mut self, name: String, color: &str) {
@@ -464,7 +516,7 @@ impl ChatTab {
     /// messages, nor among the names offered while typing.
     fn drop_unused_colors(&mut self) {
         let mut used: std::collections::HashSet<String> = self.me.iter().cloned().collect();
-        used.extend(self.nicknames.iter().map(|name| name.to_lowercase()));
+        used.extend(self.senders.iter().map(|s| s.display_name.to_lowercase()));
         for line in &self.lines {
             used.insert(line.source.login.to_lowercase());
             used.insert(line.source.display_name.to_lowercase());
@@ -631,6 +683,9 @@ impl ChatTab {
         let mut merged_ids = existing;
         for raw in raw_lines {
             match crate::twitch::irc::handle_line(raw) {
+                Some(IrcEvent::Message(msg)) if is_blocked(&msg.user_id, cx) => {}
+                Some(IrcEvent::Announcement(a)) if is_blocked(&a.user_id, cx) => {}
+                Some(IrcEvent::UserNotice(notice)) if is_blocked(&notice.message.user_id, cx) => {}
                 Some(IrcEvent::Message(msg)) => {
                     if !msg.id.is_empty()
                         && (merged_ids.contains(&msg.id)
@@ -669,6 +724,11 @@ impl ChatTab {
                     ts,
                 }) => {
                     if let Some(line) = self.clear_user(&login, &user_id, duration, ts) {
+                        insert_at(&mut self.lines, line);
+                    }
+                }
+                Some(IrcEvent::ClearAll { ts }) => {
+                    if let Some(line) = self.clear_all(ts) {
                         insert_at(&mut self.lines, line);
                     }
                 }
@@ -833,8 +893,39 @@ impl ChatTab {
         });
     }
 
+    /// Removes the messages of blocked users. Those held by AutoMod stay, for
+    /// moderators to decide on.
+    pub fn hide_blocked_users(&mut self, cx: &mut Context<Self>) {
+        let hidden: Vec<usize> = (0..self.lines.len())
+            .filter(|&ix| {
+                let line = &self.lines[ix];
+                line.automod.is_none() && is_blocked(&line.user_id, cx)
+            })
+            .collect();
+        if hidden.is_empty() {
+            return;
+        }
+        // Back to front, so that the positions stay right.
+        for &ix in hidden.iter().rev() {
+            self.lines.remove(ix);
+        }
+        self.scroller.update(cx, |scroller, cx| {
+            for &ix in hidden.iter().rev() {
+                // Lines that arrived while it was held back are not in it yet.
+                if ix < scroller.item_count() {
+                    scroller.splice(ix..ix + 1, 0, cx);
+                }
+            }
+        });
+        self.version = self.version.wrapping_add(1);
+        cx.notify();
+    }
+
     /// Appends a chat line and updates the virtual list accordingly.
     fn push_message(&mut self, msg: &ChatMessage, cx: &mut Context<Self>) {
+        if is_blocked(&msg.user_id, cx) {
+            return;
+        }
         self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
         let line = self.build_line(msg);
         self.notify_mention(&line, cx);
@@ -930,7 +1021,7 @@ impl ChatTab {
         ann: &crate::twitch::eventsub::ChatAnnouncement,
         cx: &mut Context<Self>,
     ) {
-        if self.announcement_seen(&ann.message_id) {
+        if self.announcement_seen(&ann.message_id) || is_blocked(&ann.user_id, cx) {
             return;
         }
         if !ann.message_id.is_empty() {
@@ -1005,6 +1096,14 @@ impl ChatTab {
         let name = dim_user(&mut self.lines, login, user_id, ts);
         let text = moderation_notice(&name, duration_secs);
         (!notice_shown(&self.lines, &text, ts)).then(|| self.system_line(text, ts))
+    }
+
+    /// Dims all messages after the chat was cleared and returns the notice line
+    /// to add; `None` when it is already shown.
+    fn clear_all(&mut self, ts: u64) -> Option<Line> {
+        dim_all(&mut self.lines, ts);
+        let text = "The chat was cleared by a moderator.";
+        (!notice_shown(&self.lines, text, ts)).then(|| self.system_line(text.into(), ts))
     }
 
     /// Appends a system notice line (e.g. the result of a chat command).
@@ -1274,7 +1373,7 @@ const RECENT_RETRY_DELAYS_SECS: [u64; 4] = [1, 2, 4, 8];
 
 #[cfg(test)]
 mod tests {
-    use super::{excess_lines, move_to_front, note_insertion, shown_runs};
+    use super::{excess_lines, login_of, move_to_front, note_insertion, shown_runs};
 
     #[test]
     fn inserted_lines_are_found_again() {
@@ -1300,9 +1399,20 @@ mod tests {
     fn who_wrote_last_is_first() {
         let mut names = Vec::new();
         for name in ["ann", "bob", "cid", "ann", "ann", "bob", "dan"] {
-            move_to_front(&mut names, name, 3);
+            move_to_front(&mut names, name, name, 3);
         }
+        let names: Vec<&str> = names.iter().map(|s| s.display_name.as_str()).collect();
         assert_eq!(names, ["dan", "bob", "ann"]);
+    }
+
+    #[test]
+    fn a_localized_name_leads_to_its_login() {
+        let mut senders = Vec::new();
+        move_to_front(&mut senders, "Ann", "ann", 3);
+        move_to_front(&mut senders, "太郎", "taro123", 3);
+        assert_eq!(login_of(&senders, "太郎"), Some("taro123"));
+        assert_eq!(login_of(&senders, "ann"), None);
+        assert_eq!(login_of(&senders, "花子"), None);
     }
 
     #[test]

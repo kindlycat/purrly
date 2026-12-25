@@ -4,8 +4,10 @@ mod account;
 mod action_handlers;
 mod archive;
 mod autocomplete;
+mod blocked_users;
 pub mod body;
 mod chat_view;
+mod commands;
 mod compose;
 mod composer_view;
 pub(crate) mod contrast;
@@ -296,6 +298,7 @@ impl App {
         // Load the signed-in account's Twitch emotes once; they are shared by
         // every tab (and re-applied to tabs already started above).
         app.reload_account_emotes(cx);
+        app.load_blocked_users(cx);
 
         // Silent check for a newer release; a notice pops up in the top-right
         // corner only when one is available and not ignored.

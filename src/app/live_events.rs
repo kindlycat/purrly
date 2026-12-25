@@ -99,7 +99,7 @@ impl App {
             self.clear_live(cx);
             return;
         };
-        if !oauth::has_required_scopes(&tokens.scopes) {
+        if !tokens.allow(oauth::EVENT_SCOPES) {
             return;
         }
         self.keep_checking_live(generation, cx);

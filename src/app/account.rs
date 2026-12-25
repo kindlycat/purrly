@@ -10,6 +10,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::App;
+use super::blocked_users::BlockedLoad;
 use super::follows::FollowsState;
 use super::status_bar::AuthNotice;
 use crate::config::Config;
@@ -43,6 +44,8 @@ pub(super) struct AuthState {
     sign_in_task: Option<Task<()>>,
     /// Whether a token that chat rejected is being replaced.
     pub(super) replacing_tokens: bool,
+    /// The block list being loaded; dropping it cancels that.
+    pub(super) blocked_load: Option<BlockedLoad>,
 }
 
 /// Refreshes the saved access token when it is (nearly) expired, persisting
@@ -292,6 +295,7 @@ impl App {
                             this.auth.notice = Some(AuthNotice::SessionExpired);
                             this.stop_eventsub(cx);
                             this.clear_account_emotes(cx);
+                            this.clear_blocked_users(cx);
                             this.reconnect_tabs(cx);
                         }
                         Err(_) => {}
@@ -341,6 +345,7 @@ impl App {
         self.popups.follows_open = false;
         self.stop_eventsub(cx);
         self.clear_account_emotes(cx);
+        self.clear_blocked_users(cx);
         self.reconnect_tabs(cx);
         self.changed(cx);
     }
@@ -396,8 +401,10 @@ impl App {
                                 // previous one: drop the old account's emotes
                                 // and load the new account's.
                                 this.clear_account_emotes(cx);
+                                this.clear_blocked_users(cx);
                                 this.reconnect_tabs(cx);
                                 this.reload_account_emotes(cx);
+                                this.load_blocked_users(cx);
                                 this.fetch_missing_login(cx);
                             }
                             Err(e) => this.auth.notice = Some(AuthNotice::Failed(e)),
@@ -430,12 +437,12 @@ impl App {
             .or_else(|| self.config.login.clone())
             .unwrap_or_default();
         // A token obtained before scopes were added lacks them until signing
-        // in again (moderation needs the extra scopes).
+        // in again (chat commands need the extra scopes).
         let needs_reauth = self
             .config
             .tokens
             .as_ref()
-            .is_some_and(|t| !oauth::has_required_scopes(&t.scopes));
+            .is_some_and(|t| !t.allow(oauth::SCOPES));
 
         let weak_open = cx.weak_entity();
         let weak_sign_in = cx.weak_entity();
@@ -453,7 +460,7 @@ impl App {
                     div()
                         .text_xs()
                         .text_color(colors.muted_foreground)
-                        .child("Sign in again to grant moderation permissions"),
+                        .child("Sign in again to allow all chat commands"),
                 )
             })
             .child(

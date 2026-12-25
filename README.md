@@ -11,7 +11,8 @@ Purrly is a desktop app for Twitch. Built with Rust and GPUI Kit. Purely vibecod
 - **Replies and mentions:** reply threads, highlighted mentions with an optional sound, and one list of mentions from all open channels.
 - **Previews:** images and Twitch clips shown right in the chat, and an image viewer with zoom and rotation.
 - **Live channels:** a list of the live channels you follow, and notifications when a channel in your tabs goes online or offline.
-- **Moderation:** delete messages, time out and ban from the chat or with commands, and review messages held by AutoMod.
+- **Commands:** Twitch's chat commands, such as `/announce`, `/slow` and `/raid`, suggested and explained as you type `/`.
+- **Moderation:** delete messages, time out and ban from the chat, and review messages held by AutoMod.
 - **Themes:** Latte, Rosé Pine Dawn, GitHub Light, Frappé, Macchiato and Mocha, following the system's light or dark mode if you want, with your own colors on top.
 - **Layout:** compact or edge-to-edge messages, separators, alternating rows, font and timestamp format.
 - **Presets and shortcuts:** save sets of settings and switch between them, and change the keyboard shortcuts.

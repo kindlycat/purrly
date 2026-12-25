@@ -157,6 +157,7 @@ impl App {
                 authorized,
                 uploads_in_flight: self.uploads.in_flight.len(),
                 upload_error: self.uploads.error.clone(),
+                command_error: self.command_error.clone(),
                 auth_notice: self.auth.notice.clone(),
                 http: self.http.clone(),
                 input_bounds: self.input_bounds.clone(),
@@ -179,6 +180,7 @@ pub(super) struct ChatRenderArgs {
     pub(super) authorized: bool,
     pub(super) uploads_in_flight: usize,
     pub(super) upload_error: Option<String>,
+    pub(super) command_error: Option<String>,
     pub(super) auth_notice: Option<AuthNotice>,
     /// For retrying the recent messages from the status bar.
     pub(super) http: Arc<dyn HttpClient>,

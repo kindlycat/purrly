@@ -2,6 +2,7 @@
 
 pub mod dock_icon;
 pub mod notification;
+pub mod scroll;
 pub mod window;
 pub mod window_place;
 

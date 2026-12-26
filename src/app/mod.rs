@@ -90,6 +90,12 @@ pub struct App {
     scroll_settle: Option<gpui_kit::Task<()>>,
     /// The latest scroll movements, for the speed.
     scroll_track: crate::ui::scrolling::ScrollTrack,
+    /// The glide that is being evened out, see [`Self::hold_glide_event`].
+    glide: Option<crate::ui::scrolling::Glide>,
+    /// Whether [`Self::next_glide_step`] will run in the next frame.
+    glide_scheduled: bool,
+    /// Whether the scroll event being handled is a step of the evened-out glide.
+    passing_glide_step: bool,
     follows: FollowsState,
     /// The title bar and tab strips: pointer state and measurements.
     titlebar: TitlebarState,
@@ -279,6 +285,9 @@ impl App {
             hovered_row: None,
             scroll_settle: None,
             scroll_track: Default::default(),
+            glide: None,
+            glide_scheduled: false,
+            passing_glide_step: false,
             follows: FollowsState::default(),
             titlebar: TitlebarState::new(),
             window: WindowState {
@@ -556,11 +565,18 @@ impl Render for App {
                         }
                     });
                     window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let Some(app) = weak_app.upgrade() else {
+                            return;
+                        };
+                        if app.update(cx, |this, cx| this.hold_glide_event(event, window, cx)) {
+                            cx.stop_propagation();
+                            return;
+                        }
                         let delta = event.delta.pixel_delta(window.line_height());
-                        if phase == DispatchPhase::Capture
-                            && !delta.y.is_zero()
-                            && let Some(app) = weak_app.upgrade()
-                        {
+                        if !delta.y.is_zero() {
                             app.update(cx, |this, cx| this.note_scroll(delta.y, cx));
                         }
                     });

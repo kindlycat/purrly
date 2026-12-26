@@ -16,6 +16,10 @@ fn preview_cache_dir() -> PathBuf {
 /// downloaded again when next shown.
 const PREVIEW_TTL_SECS: u64 = 24 * 60 * 60;
 
+/// How much disk space all preview files may take; beyond that the oldest are
+/// deleted.
+const PREVIEW_DISK_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
 const PREVIEW_PREFIX: &str = "preview_";
 
 /// Where the image at `url` is kept for previews and the viewer.
@@ -33,36 +37,75 @@ pub fn preview_is_stale(path: &std::path::Path) -> bool {
     file_is_stale(path, PREVIEW_TTL_SECS)
 }
 
-/// Writes the preview file for `url`.
+/// Writes the preview file for `url`, making room for it if needed.
 pub fn store_preview(url: &str, bytes: &[u8]) -> Result<PathBuf> {
     let path = preview_path(url);
     write_whole(&path, bytes)?;
+    forget(&prune_to_size(&preview_cache_dir(), PREVIEW_DISK_BYTES));
     Ok(path)
 }
 
-/// Deletes the preview files older than [`PREVIEW_TTL_SECS`].
+/// Deletes the preview files older than [`PREVIEW_TTL_SECS`], and the oldest ones
+/// over [`PREVIEW_DISK_BYTES`].
 pub fn prune_previews() {
     super::cache::prune_partial(&preview_cache_dir());
-    let removed = prune_dir(
+    forget(&prune_dir(
         &preview_cache_dir(),
         std::time::Duration::from_secs(PREVIEW_TTL_SECS),
-    );
+    ));
+    forget(&prune_to_size(&preview_cache_dir(), PREVIEW_DISK_BYTES));
+}
+
+fn forget(removed: &[PathBuf]) {
     if !removed.is_empty() {
-        crate::images::preview::forget(&removed);
+        crate::images::preview::forget(removed);
     }
+}
+
+fn is_preview_file(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(PREVIEW_PREFIX))
+}
+
+/// Deletes the oldest preview files in `dir` until the rest take no more than
+/// `max_bytes`. Returns the deleted paths.
+fn prune_to_size(dir: &std::path::Path, max_bytes: u64) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter(|entry| is_preview_file(&entry.path()))
+        .filter_map(|entry| {
+            let file = entry.metadata().ok().filter(|m| m.is_file())?;
+            Some((file.modified().ok()?, file.len(), entry.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
+    if total <= max_bytes {
+        return Vec::new();
+    }
+    files.sort();
+    let mut removed = Vec::new();
+    for (_, size, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= size;
+            removed.push(path);
+        }
+    }
+    removed
 }
 
 /// Deletes the preview files in `dir` older than `max_age`. Returns the
 /// deleted paths.
 fn prune_dir(dir: &std::path::Path, max_age: std::time::Duration) -> Vec<PathBuf> {
-    let is_preview = |path: &PathBuf| {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(PREVIEW_PREFIX))
-    };
     expired_files(dir, max_age)
         .into_iter()
-        .filter(is_preview)
+        .filter(|path| is_preview_file(path))
         .filter(|path| std::fs::remove_file(path).is_ok())
         .collect()
 }
@@ -95,7 +138,7 @@ pub fn load_image_bytes(
 
 #[cfg(test)]
 mod tests {
-    use super::prune_dir;
+    use super::{prune_dir, prune_to_size};
 
     #[test]
     fn prunes_expired_preview_files_only() {
@@ -116,6 +159,34 @@ mod tests {
         );
         assert!(dir.join("preview_new").exists() && dir.join("preview_mid").exists());
         assert!(dir.join("emote").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deletes_the_oldest_preview_files_over_the_size_limit() {
+        let dir = std::env::temp_dir().join(format!("purrly-prune-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = std::time::SystemTime::now();
+        // Not in the order of their names.
+        for (age, name) in [
+            (1, "preview_a"),
+            (3, "preview_b"),
+            (2, "preview_c"),
+            (4, "emote"),
+        ] {
+            std::fs::write(dir.join(name), [0; 10]).unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap();
+            file.set_modified(start - std::time::Duration::from_secs(age * 60))
+                .unwrap();
+        }
+        // The other file does not count.
+        assert!(prune_to_size(&dir, 30).is_empty());
+        assert_eq!(prune_to_size(&dir, 29), [dir.join("preview_b")]);
+        assert_eq!(prune_to_size(&dir, 10), [dir.join("preview_c")]);
+        assert!(dir.join("preview_a").exists() && dir.join("emote").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

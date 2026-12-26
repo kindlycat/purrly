@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, http};
 
 use super::decoded::{drop_changed, note_visible};
-use super::fetch::{FetchError, status_error};
+use super::fetch::{FetchError, no_response, status_error};
 use crate::bounded::BoundedMap;
 
 /// How long a cached image file is considered fresh before it is refreshed
@@ -392,6 +392,9 @@ fn refresh_after_download(cx: &mut gpui_kit::App) {
 /// refresh so the visible cells call `image_source` again).
 const DOWNLOAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The largest emote, badge or emoji file that is downloaded.
+const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+
 /// Upper bound for one image download (connection + body).
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -494,9 +497,10 @@ async fn download_to(
     let req = Request::builder()
         .method(http::Method::GET)
         .uri(url)
+        .extension(crate::net::http::MaxBodyBytes(MAX_FILE_BYTES))
         .body(AsyncBody::empty())
         .map_err(|_| FetchError::Permanent)?;
-    let resp = http.send(req).await.map_err(|_| FetchError::Transient)?;
+    let resp = http.send(req).await.map_err(no_response)?;
     if !resp.status().is_success() {
         return Err(status_error(resp.status()));
     }

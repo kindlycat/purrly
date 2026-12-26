@@ -317,6 +317,7 @@ impl App {
         self.auth.login_task = None;
         crate::images::preview::set_helix_auth(oauth::CLIENT_ID, None);
         self.set_account(None);
+        self.forget_messages(cx);
         self.config.save();
         self.cancel_sign_in();
         self.forget_follows();
@@ -376,7 +377,11 @@ impl App {
                                 this.auth.login_task = None;
                                 // Without an answer the account is not known:
                                 // it may not be the previous one.
+                                let previous = this.config.user_id.take();
                                 this.set_account(user);
+                                if previous.is_none() || this.config.user_id != previous {
+                                    this.forget_messages(cx);
+                                }
                                 this.config.save();
                                 this.auth.notice = None;
                                 // Reconnect open tabs with the new credentials

@@ -20,6 +20,7 @@ mod message_row;
 mod moderation;
 mod pasta_popup;
 pub mod presets;
+mod sent_history;
 mod side_panel;
 mod status_bar;
 mod system_notice;
@@ -200,7 +201,9 @@ impl App {
         );
 
         // Auto-growing chat box: one row when empty, growing with the text
-        // up to a cap; Enter sends, Shift+Enter starts a new line.
+        // up to a cap. Enter sends. Twitch messages have no line breaks, so
+        // Shift+Enter sends too (see `accept_on_enter`), and pasted text goes
+        // through `compose::single_line`.
         let message_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Send a message…")

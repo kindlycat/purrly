@@ -269,6 +269,19 @@ impl App {
                     let input = this.message_input.clone();
                     this.combine_effects(&input, cx);
                 });
+                // The tabs share the box.
+                for tab in &self.tabs {
+                    tab.update(cx, |tab, _| tab.sent_history.text_changed(&raw));
+                }
+                // The list would take the arrow keys that go through the sent
+                // messages.
+                let is_sent_message = self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|tab| tab.read(cx).sent_history.is_shown(&raw));
+                if is_sent_message {
+                    return;
+                }
                 let value = raw.trim().to_string();
                 let list = self.nick_list.clone();
                 cx.spawn_in(window, async move |_, cx| {

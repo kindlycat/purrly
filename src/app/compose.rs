@@ -35,6 +35,15 @@ pub(super) fn chars_left(typed: &str) -> Option<isize> {
     Some(MAX_MESSAGE_CHARS as isize - chars as isize)
 }
 
+/// `text` with its lines joined by spaces: a Twitch message has no line breaks.
+pub(super) fn single_line(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .split(['\r', '\n'])
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines.join(" ")
+}
+
 /// Sends `text` as a chat message in `tab`, as a reply when a reply target is
 /// set. Twitch echoes the message back over IRC (with its real id and tags),
 /// which is what adds it to the transcript. Returns `false` when nothing was
@@ -153,7 +162,7 @@ impl App {
     /// Runs `change` with the chat window: changing the message box needs it, and
     /// it can only be updated once this update of the app has finished. The
     /// settings and image viewer windows are left alone.
-    fn defer_in_window(
+    pub(super) fn defer_in_window(
         &self,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -200,6 +209,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let text = single_line(text);
         self.message_input.update(cx, |input, cx| {
             let value = input.value();
             let after_word = value.ends_with(|c: char| !c.is_whitespace());
@@ -214,13 +224,16 @@ impl App {
     }
 
     pub(super) fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.message_input.read(cx).value().to_string();
+        let text = single_line(&self.message_input.read(cx).value());
         // The status bar says when there is no connection.
         if text.trim().is_empty() || !self.can_write(cx) {
             return;
         }
         // A message that could not be sent stays in the box.
         if self.send_text(&text, cx) {
+            if let Some(tab) = self.tabs.get(self.active) {
+                tab.update(cx, |tab, _| tab.sent_history.push(&text));
+            }
             self.message_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -561,7 +574,14 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::chars_left;
+    use super::{chars_left, single_line};
+
+    #[test]
+    fn line_breaks_become_single_spaces() {
+        assert_eq!(single_line("one\ntwo\r\n\r\nthree\n"), "one two three");
+        assert_eq!(single_line("\r\n"), "");
+        assert_eq!(single_line(" as  is "), " as  is ");
+    }
 
     #[test]
     fn counts_the_characters_that_are_sent() {

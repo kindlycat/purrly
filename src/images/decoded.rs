@@ -716,13 +716,16 @@ pub(super) fn preview_fits(bytes: &[u8]) -> bool {
     sized_decoder(bytes).is_some_and(|(_, size)| fits(bytes, size, PREVIEW_LIMITS.still))
 }
 
+/// The decoded frames of an image; one if it is still.
+type Frames = smallvec::SmallVec<[image::Frame; 1]>;
+
 /// Decodes the image in `bytes` within `limits`. `finish` gets each frame, as
 /// BGRA, as soon as it is decoded. `None` when the image is broken or too large.
 pub(super) fn decode_within(
     bytes: &[u8],
     limits: &DecodeLimits,
     finish: impl Fn(image::RgbaImage) -> image::RgbaImage,
-) -> Option<gpui_kit::RenderImage> {
+) -> Option<Frames> {
     decode_if_room(bytes, limits, finish, |_| true)
 }
 
@@ -733,7 +736,7 @@ fn decode_if_room(
     limits: &DecodeLimits,
     finish: impl Fn(image::RgbaImage) -> image::RgbaImage,
     mut has_room: impl FnMut(usize) -> bool,
-) -> Option<gpui_kit::RenderImage> {
+) -> Option<Frames> {
     use image::ImageDecoder as _;
 
     // GPUI draws BGRA.
@@ -747,13 +750,13 @@ fn decode_if_room(
     if !fits(bytes, frame_bytes, limits.still) {
         return None;
     }
-    let mut frames: smallvec::SmallVec<[image::Frame; 1]> = smallvec::SmallVec::new();
+    let mut frames = Frames::new();
     let Some(animation) = animation_frames(bytes) else {
         let orientation = decoder.orientation().ok()?;
         let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
         image.apply_orientation(orientation);
         frames.push(image::Frame::new(finish(image.into_rgba8())));
-        return Some(gpui_kit::RenderImage::new(frames));
+        return Some(frames);
     };
     drop(decoder);
     let max_frames = if frame_bytes > limits.frame {
@@ -780,7 +783,7 @@ fn decode_if_room(
         }
         frames.push(image::Frame::from_parts(buffer, 0, 0, delay));
     }
-    (!frames.is_empty()).then(|| gpui_kit::RenderImage::new(frames))
+    (!frames.is_empty()).then_some(frames)
 }
 
 /// Whether nothing is to be seen in `pixels`, of 4 bytes with the alpha last.
@@ -1070,7 +1073,7 @@ fn decode_counted(
             fits
         },
     )
-    .map(std::sync::Arc::new);
+    .map(|frames| std::sync::Arc::new(gpui_kit::RenderImage::new(frames)));
     let mut memory = lock();
     memory.decoding -= reserved;
     if let Some(image) = &image {
@@ -1327,7 +1330,7 @@ mod tests {
             frame,
             animation,
         };
-        decode_within(bytes, &limits, |frame| frame)
+        decode_within(bytes, &limits, |frame| frame).map(gpui_kit::RenderImage::new)
     }
 
     const COLOURS: [[u8; 4]; 3] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
@@ -1356,7 +1359,8 @@ mod tests {
             frame: 24,
             animation: 12,
         };
-        let shrunk = decode_within(&gif(3, 2, &COLOURS), &limits, |_| RgbaImage::new(1, 1));
+        let shrunk = decode_within(&gif(3, 2, &COLOURS), &limits, |_| RgbaImage::new(1, 1))
+            .map(gpui_kit::RenderImage::new);
         assert_eq!(shrunk.unwrap().frame_count(), 3);
     }
 

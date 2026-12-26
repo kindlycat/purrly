@@ -493,6 +493,7 @@ impl SettingsWindow {
             [
                 s.shortcut_reply.clone(),
                 s.shortcut_mentions.clone(),
+                s.shortcut_sent.clone(),
                 s.shortcut_open_stream.clone(),
                 s.shortcut_resync.clone(),
                 s.shortcut_pin.clone(),

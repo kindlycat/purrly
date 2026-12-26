@@ -35,6 +35,30 @@ impl SentHistory {
         self.shown.as_deref() == Some(current)
     }
 
+    /// The sent messages, latest first, each once.
+    pub fn latest(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.messages
+            .iter()
+            .rev()
+            .filter(|message| seen.insert(message.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Goes to the sent message `text`, picked from a list. Returns `false` when
+    /// there is none.
+    pub fn pick(&mut self, text: &str, current: &str) -> bool {
+        let Some(index) = self.messages.iter().rposition(|message| message == text) else {
+            return false;
+        };
+        if !self.is_shown(current) {
+            self.draft = current.to_string();
+        }
+        self.index = index;
+        true
+    }
+
     /// What was typed before going back, while `current`, the text in the box,
     /// is a sent message.
     pub fn draft_behind(&self, current: &str) -> Option<&str> {
@@ -142,6 +166,21 @@ mod tests {
         assert_eq!(history.draft_behind("one!"), None);
         go(&mut history, Newer, "one");
         assert_eq!(history.draft_behind("draft"), None);
+    }
+
+    #[test]
+    fn a_picked_message_is_a_place_in_the_history() {
+        use Direction::{Newer, Older};
+        let mut history = history(&["one", "two", "one", "three"]);
+        assert_eq!(history.latest(), ["three", "one", "two"]);
+        assert!(!history.pick("four", "dra"));
+        assert!(history.pick("one", "dra"));
+        history.set_shown("one".to_string());
+        assert_eq!(history.draft_behind("one"), Some("dra"));
+        assert_eq!(go(&mut history, Older, "one").as_deref(), Some("two"));
+        assert!(history.pick("three", "two"));
+        history.set_shown("three".to_string());
+        assert_eq!(go(&mut history, Newer, "three").as_deref(), Some("dra"));
     }
 
     #[test]

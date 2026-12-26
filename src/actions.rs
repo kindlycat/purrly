@@ -14,6 +14,8 @@ actions!(
         IgnoreTab,
         ReplyMentions,
         ToggleMentions,
+        /// Open the list of sent messages above the message box, or close it.
+        ToggleSentMessages,
         TogglePin,
         /// Open the settings window, or bring it to the front.
         OpenSettings,

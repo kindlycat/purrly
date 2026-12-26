@@ -433,6 +433,14 @@ fn accept_or_open_on_tab(
     input: Entity<TextareaState>,
 ) -> impl Fn(&IndentInline, &mut Window, &mut gpui_kit::App) + 'static {
     move |_: &IndentInline, window, cx| {
+        if list.read(cx).delegate().shows_sent() {
+            list.update(cx, |list, cx| {
+                list.delegate_mut().confirm(false, window, cx);
+                cx.notify();
+            });
+            cx.stop_propagation();
+            return;
+        }
         let target = list.read(cx).delegate().target();
         if let Some((kind, name)) = target
             && list.read(cx).delegate().visible_count(cx) > 0

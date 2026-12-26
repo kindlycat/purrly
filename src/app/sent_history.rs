@@ -64,10 +64,74 @@ impl App {
         let Some(text) = text else {
             return false;
         };
-        self.set_message(text, window, cx);
-        let shown = input.read(cx).value().to_string();
-        tab.update(cx, |tab, _| tab.sent_history.set_shown(shown));
+        self.set_sent_message(text, &tab, window, cx);
         true
+    }
+
+    /// Puts a message from the history of `tab` into the message box.
+    fn set_sent_message(
+        &mut self,
+        text: String,
+        tab: &Entity<ChatTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_message(text, window, cx);
+        // Emoji may have been rewritten.
+        let shown = self.message_input.read(cx).value().to_string();
+        tab.update(cx, |tab, _| tab.sent_history.set_shown(shown));
+    }
+
+    /// The messages sent in the active tab, latest first.
+    pub(super) fn sent_messages(&self, cx: &gpui_kit::App) -> Vec<String> {
+        self.tabs
+            .get(self.active)
+            .map(|tab| tab.read(cx).sent_history.latest())
+            .unwrap_or_default()
+    }
+
+    /// Opens the list of sent messages that contain what is typed in the message
+    /// box, or closes it. Returns whether it is open now.
+    pub(super) fn toggle_sent_list(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_write(cx) {
+            return false;
+        }
+        let messages = self.sent_messages(cx);
+        let current = self.message_input.read(cx).value();
+        // A message that Up brought back is not something to search for.
+        let is_sent = self.tabs.get(self.active).is_some_and(|tab| {
+            let history = &tab.read(cx).sent_history;
+            history.draft_behind(&current).is_some()
+        });
+        let query = if is_sent { "" } else { current.trim() };
+        self.nick_list.update(cx, |list, cx| {
+            cx.notify();
+            let list = list.delegate_mut();
+            !list.end_sent() && list.begin_sent(&messages, query, cx)
+        })
+    }
+
+    /// Puts a message picked from the list into the message box.
+    pub(super) fn pick_sent_message(&mut self, text: String, cx: &mut Context<Self>) {
+        // The list is still being updated.
+        self.defer_in_window(cx, move |this, window, cx| {
+            let Some(tab) = this.tabs.get(this.active).cloned() else {
+                return;
+            };
+            let current = this.message_input.read(cx).value();
+            if tab.update(cx, |tab, _| tab.sent_history.pick(&text, &current)) {
+                this.set_sent_message(text, &tab, window, cx);
+            }
+        });
+    }
+
+    /// Closes the list of sent messages: it is about another tab.
+    pub(super) fn close_sent_list(&mut self, cx: &mut Context<Self>) {
+        self.nick_list.update(cx, |list, cx| {
+            if list.delegate_mut().end_sent() {
+                cx.notify();
+            }
+        });
     }
 
     /// Replaces the text in the message box, with the cursor at its end.

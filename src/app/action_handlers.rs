@@ -5,7 +5,9 @@ use gpui_kit::*;
 
 use super::App;
 use super::presets::{CHAT_APP, PresetOp, run_preset_op};
-use crate::actions::{OpenTabStream, ReplyMentions, ResyncEmotes, SelectTab, ToggleMentions};
+use crate::actions::{
+    OpenTabStream, ReplyMentions, ResyncEmotes, SelectTab, ToggleMentions, ToggleSentMessages,
+};
 
 /// Focuses the message box in every window, once the current update (which
 /// holds the window while an action is dispatched) has finished.
@@ -15,6 +17,30 @@ fn focus_message_input_in_all_windows(weak: WeakEntity<App>, cx: &mut gpui_kit::
             let _ = window.update(cx, |_, window, cx| {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| this.focus_message_input(window, cx));
+                }
+            });
+        }
+    });
+}
+
+/// Focuses the message box and selects the first row of its list, which was just
+/// filled, once the current update (which holds the window) has finished.
+fn show_opened_list(weak: WeakEntity<App>, cx: &mut gpui_kit::App) {
+    cx.defer(move |cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, cx| {
+                if let Some(app) = weak.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.focus_message_input(window, cx);
+                        // MoveDown only opens the popup (selecting the first
+                        // row): a row left selected from a previous open must
+                        // not be stepped past with the key that opened the list.
+                        this.nick_list.update(cx, |list, cx| {
+                            list.set_selected_index(None, window, cx);
+                            cx.notify();
+                        });
+                    });
+                    window.dispatch_action(Box::new(MoveDown), cx);
                 }
             });
         }
@@ -66,28 +92,19 @@ pub(super) fn register_actions(cx: &mut Context<App>) {
         if let Some(app) = weak_mentions.upgrade() {
             let opened = app.update(cx, |this, cx| this.open_mentions_popup(cx));
             if opened {
-                // Focus the message box and open its list popup once the
-                // current update (which holds the window) has finished.
-                // MoveDown only opens the popup (selecting the first row):
-                // a row left selected from a previous open must not be
-                // stepped past with the key that opened the list.
-                let weak = weak_mentions.clone();
-                cx.defer(move |cx| {
-                    for window in cx.windows() {
-                        let _ = window.update(cx, |_, window, cx| {
-                            if let Some(app) = weak.upgrade() {
-                                app.update(cx, |this, cx| {
-                                    this.focus_message_input(window, cx);
-                                    this.nick_list.update(cx, |list, cx| {
-                                        list.set_selected_index(None, window, cx);
-                                        cx.notify();
-                                    });
-                                });
-                                window.dispatch_action(Box::new(MoveDown), cx);
-                            }
-                        });
-                    }
-                });
+                show_opened_list(weak_mentions.clone(), cx);
+            }
+        }
+    });
+
+    // Cmd+H: open or close the list of sent messages; Enter puts the chosen one
+    // into the message box.
+    let weak_sent = cx.weak_entity();
+    gpui_kit::App::on_action(cx, move |_: &ToggleSentMessages, cx: &mut gpui_kit::App| {
+        if let Some(app) = weak_sent.upgrade() {
+            let opened = app.update(cx, |this, cx| this.toggle_sent_list(cx));
+            if opened {
+                show_opened_list(weak_sent.clone(), cx);
             }
         }
     });

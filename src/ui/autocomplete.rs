@@ -321,6 +321,8 @@ pub struct Candidates {
     pub emotes: CandidatesFn,
     /// Command names, without the slash.
     pub commands: CandidatesFn,
+    /// The messages sent in the active tab, latest first.
+    pub sent: CandidatesFn,
 }
 
 /// A message mentioning the signed-in user, listed by the reply-to-mention
@@ -334,6 +336,9 @@ pub struct MentionItem {
 
 /// Called when a mention is picked to reply to.
 pub type MentionPickedFn = Rc<dyn Fn(&mut App, MentionItem)>;
+
+/// Called with the sent message that was picked.
+pub type SentPickedFn = Rc<dyn Fn(&mut App, String)>;
 
 /// Renders a mention list row as a full styled message (badges, colours,
 /// emotes).
@@ -427,6 +432,7 @@ pub struct NickDelegate<M: InputModeKind = InputMode> {
     _mode: std::marker::PhantomData<fn() -> M>,
     mention_row: MentionRowFn,
     on_mention_picked: MentionPickedFn,
+    on_sent_picked: SentPickedFn,
     items: Vec<String>,
     /// The names shown for `items` while these are nicknames.
     nickname_labels: Vec<String>,
@@ -440,6 +446,9 @@ pub struct NickDelegate<M: InputModeKind = InputMode> {
     /// opened for; the word before the cursor keeps matching emote names while
     /// it is still that same word being edited.
     bare_seed: Option<String>,
+    /// `items` are sent messages (Cmd+H). They are searched for the whole text
+    /// of the input, until the list is closed.
+    sent_mode: bool,
     /// The reply-to-mention list is showing (Cmd+R).
     mentions_mode: bool,
     mention_items: Vec<MentionItem>,
@@ -459,6 +468,7 @@ where
         user_color: UserColorFn,
         mention_row: MentionRowFn,
         on_mention_picked: MentionPickedFn,
+        on_sent_picked: SentPickedFn,
     ) -> Self {
         Self {
             input,
@@ -468,6 +478,7 @@ where
             _mode: std::marker::PhantomData,
             mention_row,
             on_mention_picked,
+            on_sent_picked,
             items: Vec::new(),
             nickname_labels: Vec::new(),
             query: String::new(),
@@ -475,6 +486,7 @@ where
             kind: None,
             selected: None,
             bare_seed: None,
+            sent_mode: false,
             mentions_mode: false,
             mention_items: Vec::new(),
             mentions_open_value: String::new(),
@@ -496,6 +508,9 @@ where
     pub fn heading(&self) -> (&'static str, &'static str) {
         if self.mentions_mode {
             return ("Reply to a mention", "Enter to reply");
+        }
+        if self.sent_mode {
+            return ("Sent messages", "Tab or Enter to insert");
         }
         let title = match self.kind {
             Some(TokenKind::Emote | TokenKind::BareEmote) => "Emotes",
@@ -525,7 +540,7 @@ where
 
     /// Whether the popup has anything to offer at the input's cursor.
     pub fn is_active(&self, cx: &App) -> bool {
-        if self.mentions_mode {
+        if self.mentions_mode || self.sent_mode {
             return true;
         }
         let (value, cursor) = self.input_state(cx);
@@ -561,6 +576,7 @@ where
         let Some(word) = bare_word(before) else {
             return false;
         };
+        self.sent_mode = false;
         self.searched = (value.clone(), cursor);
         self.bare_seed = Some(word.to_string());
         self.kind = Some(TokenKind::BareEmote);
@@ -590,11 +606,46 @@ where
         self.mention_items = items;
         self.mentions_open_value = self.input.read(cx).input_value().to_string();
         self.mentions_mode = !self.mention_items.is_empty();
+        self.sent_mode = false;
         self.items.clear();
         self.kind = None;
         self.bare_seed = None;
         self.selected = None;
         self.mentions_mode
+    }
+
+    /// Opens the list of those sent `messages` that contain `query`. Returns
+    /// whether there is anything to show.
+    pub fn begin_sent(&mut self, messages: &[String], query: &str, cx: &App) -> bool {
+        self.clear_mentions();
+        self.searched = self.input_state(cx);
+        self.kind = None;
+        self.bare_seed = None;
+        self.selected = None;
+        self.search_sent(messages, query);
+        self.sent_mode = !self.items.is_empty();
+        self.sent_mode
+    }
+
+    /// Closes the list of sent messages. Returns whether it was open.
+    pub fn end_sent(&mut self) -> bool {
+        let shown = self.sent_mode && !self.items.is_empty();
+        if self.sent_mode {
+            self.sent_mode = false;
+            self.items.clear();
+            self.selected = None;
+        }
+        shown
+    }
+
+    /// Whether the list shows sent messages.
+    pub fn shows_sent(&self) -> bool {
+        self.sent_mode && !self.items.is_empty()
+    }
+
+    fn search_sent(&mut self, messages: &[String], query: &str) {
+        self.items = sent_matches(messages, query);
+        self.query = query.to_string();
     }
 
     fn clear_mentions(&mut self) {
@@ -611,6 +662,9 @@ where
                 return 0;
             }
             return self.mention_items.len();
+        }
+        if self.sent_mode {
+            return self.items.len();
         }
         // Hide the popup once the token is no longer being typed (e.g. "@ki "
         // / ":Kap " finished), or the cursor was moved away from it. After an
@@ -633,6 +687,26 @@ where
             .or(if self.items.is_empty() { None } else { Some(0) });
         ix.and_then(|i| self.items.get(i).cloned())
             .map(|name| (kind, name))
+    }
+}
+
+impl<M: InputModeKind> NickDelegate<M>
+where
+    InputBaseState<M>: CompInput,
+{
+    /// The list clears the selection right after `perform_search` returns (the
+    /// popup searches without highlighting). Highlights the first match
+    /// afterwards so arrow-down starts from it and Tab can complete.
+    fn select_first(&self, window: &mut Window, cx: &mut Context<ListState<Self>>) -> Task<()> {
+        let has_items = !self.items.is_empty();
+        cx.spawn_in(window, async move |list, cx| {
+            if !has_items {
+                return;
+            }
+            let _ = list.update_in(cx, |list, window, cx| {
+                list.set_selected_index(Some(IndexPath::default()), window, cx);
+            });
+        })
     }
 }
 
@@ -665,6 +739,14 @@ where
                 });
             }
             self.clear_mentions();
+        }
+        if self.sent_mode {
+            let messages = (self.candidates.sent)(cx);
+            self.searched = self.input_state(cx);
+            let query = self.searched.0.trim().to_string();
+            self.search_sent(&messages, &query);
+            cx.notify();
+            return self.select_first(window, cx);
         }
         // The query is the whole text, without the cursor.
         let (value, cursor) = self.input_state(cx);
@@ -717,19 +799,7 @@ where
             None => Vec::new(),
         };
         cx.notify();
-
-        // The list clears the selection right after perform_search returns
-        // (the popup searches without highlighting). Highlight the first
-        // match afterwards so arrow-down starts from it and Tab can complete.
-        let has_items = !self.items.is_empty();
-        cx.spawn_in(window, async move |list, cx| {
-            if !has_items {
-                return;
-            }
-            let _ = list.update_in(cx, |list, window, cx| {
-                list.set_selected_index(Some(IndexPath::default()), window, cx);
-            });
-        })
+        self.select_first(window, cx)
     }
 
     fn items_count(&self, _section: usize, cx: &App) -> usize {
@@ -754,6 +824,27 @@ where
             colors.muted_foreground,
             super::style::selected_row_bg(&colors),
         );
+        let matched = HighlightStyle {
+            color: Some(colors.foreground),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        if self.sent_mode {
+            let highlights = match_range(&name, &self.query).map(|range| (range, matched));
+            return Some(
+                row_item(ix, ROW_HEIGHT).child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(if self.query.is_empty() {
+                            colors.foreground
+                        } else {
+                            muted
+                        })
+                        .child(StyledText::new(name).with_highlights(highlights)),
+                ),
+            );
+        }
         let row = match self.kind {
             Some(TokenKind::Emote | TokenKind::BareEmote) => {
                 let preview = (self.emote_preview)(cx, &name);
@@ -769,11 +860,6 @@ where
                             let glyph = crate::emotes::emoji::resolve_glyph(emoji, tone);
                             div().text_lg().child(glyph).into_any_element()
                         }),
-                };
-                let matched = HighlightStyle {
-                    color: Some(colors.foreground),
-                    font_weight: Some(FontWeight::SEMIBOLD),
-                    ..Default::default()
                 };
                 let highlights = match_range(&name, &self.query).map(|range| (range, matched));
                 row_item(ix, ROW_HEIGHT).child(
@@ -889,6 +975,15 @@ where
             cx.notify();
             return;
         }
+        if self.sent_mode {
+            let row = self.selected.map_or(0, |ix| ix.row);
+            if let Some(text) = self.items.get(row).cloned() {
+                (self.on_sent_picked)(cx, text);
+            }
+            self.end_sent();
+            cx.notify();
+            return;
+        }
         let row = self.selected.map(|ix| ix.row);
         // A selected row should always exist; when the user presses Enter
         // without moving, fall back to the first match.
@@ -902,6 +997,7 @@ where
 
     fn cancel(&mut self, _window: &mut Window, cx: &mut Context<ListState<Self>>) {
         self.clear_mentions();
+        self.sent_mode = false;
         self.items.clear();
         self.selected = None;
         self.bare_seed = None;
@@ -942,6 +1038,16 @@ fn row_item(ix: IndexPath, height: f32) -> ListItem {
         .rounded(px(6.0))
         .px(px(6.0))
         .text_sm()
+}
+
+/// The `messages` that contain `query`, ignoring case.
+fn sent_matches(messages: &[String], query: &str) -> Vec<String> {
+    let query = query.to_lowercase();
+    messages
+        .iter()
+        .filter(|message| message.to_lowercase().contains(&query))
+        .cloned()
+        .collect()
 }
 
 /// Where `name` contains `query`, ignoring case.
@@ -1023,7 +1129,8 @@ mod tests {
     use super::{
         COMMAND_ROW_HEIGHT, Nickname, ROW_HEIGHT, TokenKind, bare_word, best_matches,
         command_matches, emote_words, is_inside_word, match_range, max_list_height, mention_words,
-        nickname_matches, text_before, token_prefix, token_range, word_before_trailing_space,
+        nickname_matches, sent_matches, text_before, token_prefix, token_range,
+        word_before_trailing_space,
     };
 
     #[test]
@@ -1118,6 +1225,14 @@ mod tests {
         assert_eq!(token_prefix(before), Some((TokenKind::Emote, "Kap")));
         assert_eq!(bare_word(text_before("Kap there", 3)), Some("Kap"));
         assert_eq!(text_before("hi", 9), "hi");
+    }
+
+    #[test]
+    fn sent_messages_match_anywhere() {
+        let messages = ["Hello there", "well", "bye"].map(String::from);
+        assert_eq!(sent_matches(&messages, "ELL"), ["Hello there", "well"]);
+        assert_eq!(sent_matches(&messages, "nope"), [""; 0]);
+        assert_eq!(sent_matches(&messages, ""), messages);
     }
 
     #[test]

@@ -34,30 +34,34 @@ pub(super) fn pad_fitted(
         };
         let size = image.size(index);
         let (w, h) = (size.width.0.max(0) as u32, size.height.0.max(0) as u32);
-        let scale = max.map_or(1.0, |(max_w, max_h)| {
-            (max_w as f32 / w as f32).min(max_h as f32 / h as f32)
-        });
-        let buffer = if scale < 1.0 {
-            // The resize averages pixels, so weigh each by its alpha: hidden
-            // colours must not reach the visible ones.
-            let mut data = bytes.to_vec();
-            premultiply(&mut data);
-            let full = image::RgbaImage::from_raw(w, h, data)
-                .expect("image frame buffer has the declared dimensions");
-            let w = ((w as f32 * scale).round() as u32).max(1);
-            let h = ((h as f32 * scale).round() as u32).max(1);
-            let mut data = image::imageops::thumbnail(&full, w, h).into_raw();
-            unpremultiply(&mut data);
-            pad_frame(&data, w, h)
-        } else {
-            pad_frame(bytes, w, h)
-        };
+        let buffer = fit_frame(bytes, w, h, max);
         frames.push(image::Frame::from_parts(buffer, 0, 0, image.delay(index)));
     }
     if frames.is_empty() {
         return image.clone();
     }
     std::sync::Arc::new(gpui_kit::RenderImage::new(frames))
+}
+
+/// [`pad_frame`], shrinking the frame to fit `max` pixels first.
+pub(super) fn fit_frame(bytes: &[u8], w: u32, h: u32, max: Option<(u32, u32)>) -> image::RgbaImage {
+    let scale = max.map_or(1.0, |(max_w, max_h)| {
+        (max_w as f32 / w as f32).min(max_h as f32 / h as f32)
+    });
+    if scale >= 1.0 {
+        return pad_frame(bytes, w, h);
+    }
+    // The resize averages pixels, so weigh each by its alpha: hidden
+    // colours must not reach the visible ones.
+    let mut data = bytes.to_vec();
+    premultiply(&mut data);
+    let full = image::RgbaImage::from_raw(w, h, data)
+        .expect("image frame buffer has the declared dimensions");
+    let w = ((w as f32 * scale).round() as u32).max(1);
+    let h = ((h as f32 * scale).round() as u32).max(1);
+    let mut data = image::imageops::thumbnail(&full, w, h).into_raw();
+    unpremultiply(&mut data);
+    pad_frame(&data, w, h)
 }
 
 /// One frame of `w` by `h` BGRA pixels with its border (see [`pad_frames`]).

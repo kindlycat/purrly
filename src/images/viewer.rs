@@ -34,6 +34,9 @@ const DOUBLE_CLICK_ZOOM: f32 = 2.0;
 /// How long the mouse rests before the floating buttons fade out.
 const CONTROLS_DELAY: Duration = Duration::from_millis(2500);
 const CONTROLS_FADE: Duration = Duration::from_millis(200);
+/// How much memory the decoded frames of an animation may take. Of a longer one
+/// only the start is played.
+const MAX_ANIMATION_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Opens the full-size viewer window for the image at `url`, centered on the
 /// display `origin` is on. The window opens at the image's pixel size, shrunk
@@ -76,12 +79,42 @@ pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
             show: true,
             ..Default::default()
         };
-        let image: ImageSource = std::sync::Arc::new(Image::from_bytes(gpui_format, bytes)).into();
+        // GPUI would decode every frame of an animation, however many there are.
+        let may_be_animated = matches!(gpui_format, ImageFormat::Gif | ImageFormat::Webp);
+        let load_image = move || {
+            let animation = may_be_animated
+                .then(|| {
+                    crate::images::decoded::decode_animation_within(
+                        &bytes,
+                        MAX_ANIMATION_BYTES,
+                        |frame| frame,
+                    )
+                })
+                .flatten();
+            match animation {
+                Some(animation) => Ok(std::sync::Arc::new(animation)),
+                // Left to GPUI, which has a limit for still images.
+                None => Err(std::sync::Arc::new(Image::from_bytes(gpui_format, bytes))),
+            }
+        };
         let result = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
+                let loaded = cx.background_executor().spawn(async move { load_image() });
+                cx.spawn(async move |this: WeakEntity<ImageViewer>, cx| {
+                    let image = match loaded.await {
+                        Ok(animation) => ImageSource::Render(animation),
+                        Err(image) => ImageSource::Image(image),
+                    };
+                    let _ = this.update(cx, |viewer, cx| {
+                        viewer.image = image;
+                        cx.notify();
+                    });
+                })
+                .detach();
                 let mut viewer = ImageViewer {
                     focus: cx.focus_handle(),
-                    image,
+                    // Nothing until it is loaded.
+                    image: ImageSource::Custom(std::sync::Arc::new(|_, _| None)),
                     titlebar_should_move: false,
                     image_size,
                     zoom: 1.0,

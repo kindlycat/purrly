@@ -16,6 +16,13 @@ fn preview_cache_dir() -> PathBuf {
 /// downloaded again when next shown.
 const PREVIEW_TTL_SECS: u64 = 24 * 60 * 60;
 
+/// The largest image file the viewer downloads. No lower than the highest limit
+/// for previews, so that every previewed image opens.
+const VIEWER_MAX_BYTES: usize = 100 * 1024 * 1024;
+
+/// How long a download for the viewer may take.
+const VIEWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 const PREVIEW_PREFIX: &str = "preview_";
 
 /// Where the image at `url` is kept for previews and the viewer.
@@ -104,11 +111,11 @@ pub fn fetch_image_bytes(
     }
 
     let http = cx.http_client();
-    let max_bytes = crate::config::settings().preview_max_bytes();
     cx.spawn(async move |cx| {
         let url_for_fetch = url_owned.clone();
         let fetch = cx.background_executor().spawn(async move {
-            let bytes = download_image(&http, &url_for_fetch, max_bytes).await?;
+            let bytes =
+                download_image(&http, &url_for_fetch, VIEWER_MAX_BYTES, VIEWER_TIMEOUT).await?;
             if image::guess_format(&bytes).is_ok() {
                 let _ = store_preview(&url_for_fetch, &bytes);
             }

@@ -859,7 +859,7 @@ fn preview_element(
             height,
         } => (path, width, height),
         Preview::TooLarge { size, max_bytes } => {
-            return Found::Ready(oversized_note(size, max_bytes, cx));
+            return Found::Ready(oversized_note(ix, url, size, max_bytes, cx));
         }
         Preview::Failed => return Found::Nothing,
     };
@@ -892,10 +892,32 @@ fn preview_element(
     )
 }
 
-/// Shown in place of a preview whose image is over the size limit.
-fn oversized_note(size: Option<u64>, max_bytes: usize, cx: &mut gpui_kit::App) -> AnyElement {
+/// Shown in place of a preview whose image is over the size limit. Clicking it
+/// opens the image in the viewer, which has a higher limit.
+fn oversized_note(
+    ix: usize,
+    url: String,
+    size: Option<u64>,
+    max_bytes: usize,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
     let text = oversized_text(size, max_bytes);
-    preview_note(Some(gpui_kit::assets::IconName::ImageOff), text, cx)
+    // Only the note itself takes the click, not the rest of the line.
+    h_flex()
+        .child(
+            div()
+                .id(("oversized-preview", ix))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    crate::images::viewer::open(&url, Some(window.window_handle()), cx);
+                })
+                .child(preview_note(
+                    Some(gpui_kit::assets::IconName::ImageOff),
+                    text,
+                    cx,
+                )),
+        )
+        .into_any_element()
 }
 
 /// A line of text in place of a preview.

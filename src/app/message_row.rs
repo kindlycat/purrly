@@ -434,7 +434,8 @@ struct RowStyle {
     fill: Option<Hsla>,
     /// Background of a card in the message.
     card_bg: Hsla,
-    announcement_color: Option<Hsla>,
+    /// The label above the message, and its colour.
+    label: Option<(&'static str, Hsla)>,
     link_color: Hsla,
 }
 
@@ -524,7 +525,9 @@ fn row_style(
         row_bg,
         fill,
         card_bg: card_bg(tint.is_some() || alternate, &colors),
-        announcement_color: announcement_color(row, &colors),
+        label: announcement_color(row, &colors)
+            .map(|color| ("Announcement", color))
+            .or(row.raid.then_some(("Raid", colors.blue))),
         link_color: styles.link,
     }
 }
@@ -661,23 +664,16 @@ fn automod_header(
     .into_any_element()
 }
 
-/// Announcement header: the coloured "Announcement" label above a `/announce`
-/// message.
-fn announcement_header(color: Hsla, row_bg: Hsla, muted_color: Hsla) -> AnyElement {
-    h_flex()
+/// The coloured label above a highlighted message, such as "Announcement" or
+/// "Raid".
+fn label_header(label: &'static str, color: Hsla, row_bg: Hsla) -> AnyElement {
+    div()
         .w_full()
         .min_w_0()
-        .gap_1()
-        .items_center()
         .pb(px(2.0))
         .text_xs()
-        .text_color(muted_color)
-        .child(
-            div()
-                .flex_none()
-                .text_color(readable_on(color, row_bg))
-                .child("Announcement"),
-        )
+        .text_color(readable_on(color, row_bg))
+        .child(label)
         .into_any_element()
 }
 
@@ -1123,8 +1119,8 @@ pub(super) fn render_line(
                 cx,
             ))
         })
-        .when_some(row_style.announcement_color, |el, color| {
-            el.child(announcement_header(color, row_style.row_bg, muted_color))
+        .when_some(row_style.label, |el, (label, color)| {
+            el.child(label_header(label, color, row_style.row_bg))
         })
         // Without a message the description is the row itself.
         .when_some(

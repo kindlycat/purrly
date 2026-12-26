@@ -15,8 +15,8 @@ use super::contrast::name_on;
 use super::message_row::line_items;
 use crate::chat;
 use crate::ui::autocomplete::{
-    Candidates, CandidatesFn, EmoteImageFn, MentionItem, MentionPickedFn, MentionRowFn,
-    NickDelegate, Nickname, NicknamesFn,
+    Candidates, CandidatesFn, EmotePreview, EmotePreviewFn, MentionItem, MentionPickedFn,
+    MentionRowFn, NickDelegate, Nickname, NicknamesFn,
 };
 use crate::ui::emote_image::{Animate, EmoteImage};
 
@@ -90,7 +90,7 @@ impl App {
                     .collect()
             })
         };
-        let emote_image: EmoteImageFn = {
+        let emote_preview: EmotePreviewFn = {
             let weak_app = weak_app.clone();
             // The popup is drawn with the App view. Notifying the list itself
             // would redraw the chat, which observes it.
@@ -106,28 +106,35 @@ impl App {
                 {
                     let settings = crate::config::settings();
                     let style = crate::emotes::emoji::Style::from_key(&settings.emoji_style);
-                    return crate::emotes::emoji::variant_image_url(
-                        emoji,
-                        settings.emoji_tone,
-                        style,
-                    )
-                    .map(|url| {
-                        EmoteImage::new(
-                            crate::images::cache::image_source(&url, cx),
-                            size(px(24.0), px(24.0)),
-                            animate,
-                        )
-                    });
+                    let image =
+                        crate::emotes::emoji::variant_image_url(emoji, settings.emoji_tone, style)
+                            .map(|url| {
+                                EmoteImage::new(
+                                    crate::images::cache::image_source(&url, cx),
+                                    size(px(24.0), px(24.0)),
+                                    animate,
+                                )
+                            });
+                    return EmotePreview {
+                        image,
+                        source: "Emoji",
+                    };
                 }
-                let entity = weak_app.upgrade()?;
-                let (url, dims) = {
+                let known = weak_app.upgrade().and_then(|entity| {
                     let this = entity.read(cx);
                     let tab = this.tabs.get(this.active)?.read(cx);
                     let known = tab.registry.get(name)?;
-                    (known.url().into_owned(), known.dims())
+                    Some((known.url().into_owned(), known.dims(), known.source))
+                });
+                let Some((url, dims, source)) = known else {
+                    return EmotePreview::default();
                 };
+                let label = source.label();
                 if url.is_empty() {
-                    return None;
+                    return EmotePreview {
+                        image: None,
+                        source: label,
+                    };
                 }
                 let source = crate::images::cache::image_source(&url, cx);
                 // Natural pixel height capped at 24px (keeping the aspect
@@ -141,7 +148,10 @@ impl App {
                     Some((w, h)) if w > 0 && h > 0 => px(height_px * w as f32 / h as f32),
                     _ => height,
                 };
-                Some(EmoteImage::new(source, size(width, height), animate))
+                EmotePreview {
+                    image: Some(EmoteImage::new(source, size(width, height), animate)),
+                    source: label,
+                }
             })
         };
         // Resolves a user's chat colour by login or display name. Readable on
@@ -221,7 +231,7 @@ impl App {
                         emotes,
                         commands,
                     },
-                    emote_image,
+                    emote_preview,
                     user_color,
                     mention_row,
                     on_mention_picked,

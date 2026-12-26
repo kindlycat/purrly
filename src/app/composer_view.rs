@@ -20,7 +20,7 @@ use super::compose::{MAX_MESSAGE_CHARS, chars_left};
 use super::contrast::readable_on;
 use super::input_tokens::render_input_token;
 use crate::chat::ReplyTarget;
-use crate::ui::autocomplete::NickDelegate;
+use crate::ui::autocomplete::{LIST_PADDING, NickDelegate};
 use crate::ui::style::{self, BLOCK_RADIUS};
 
 /// The border around the message box and the autocomplete list. It is opaque,
@@ -358,6 +358,9 @@ pub(super) fn render_autocomplete_popup(
     let list = nick_list.clone();
     let weak = cx.weak_entity();
     let colors = cx.theme().colors;
+    let delegate = nick_list.read(cx).delegate();
+    let (title, hint) = delegate.heading();
+    let max_height = delegate.max_height();
     // No shadow: it would fall on the message box.
     let panel = v_flex()
         .occlude()
@@ -384,13 +387,26 @@ pub(super) fn render_autocomplete_popup(
             }
         })
         .child(
+            h_flex()
+                .justify_between()
+                .gap_2()
+                // With the border it adds up to `BLOCK_PADDING`.
+                .px(px(style::BLOCK_PADDING - 1.0))
+                .pt(px(7.0))
+                .pb(px(2.0))
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().min_w_0().truncate().child(hint)),
+        )
+        .child(
             List::new(&nick_list)
                 .with_size(gpui_kit::component::Size::Medium)
-                .max_h(rems(20.))
+                .max_h(max_height)
                 // Inset the rows: the selected row's fill is rounded and must
                 // stay inside the panel's rounded corners. With the border and
                 // the rows' own padding it adds up to `BLOCK_PADDING`.
-                .p(px(3.0)),
+                .p(px(LIST_PADDING)),
         );
     deferred(
         gpui_kit::base::Positioner::side(bounds)

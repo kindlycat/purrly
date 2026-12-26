@@ -53,6 +53,20 @@ pub enum TokenKind {
     Command,
 }
 
+/// The part of `text` before the cursor. Words are completed there, whatever
+/// follows them.
+pub fn text_before(text: &str, cursor: usize) -> &str {
+    text.get(..cursor).unwrap_or(text)
+}
+
+/// Whether the cursor is in the middle of a word: `Kap|pa`.
+pub fn is_inside_word(text: &str, cursor: usize) -> bool {
+    let before = text_before(text, cursor);
+    let after = &text[before.len()..];
+    before.ends_with(|c: char| !c.is_whitespace())
+        && after.starts_with(|c: char| !c.is_whitespace())
+}
+
 /// The byte offset just after the last whitespace in `text`, which may be
 /// longer than one byte (a no-break or an ideographic space).
 fn last_word_start(text: &str) -> usize {
@@ -198,15 +212,16 @@ pub fn token_range(text: &str, kind: TokenKind) -> Option<Range<usize>> {
     (ok && !word.is_empty()).then_some(word_start..trimmed_len)
 }
 
-/// Applies a completion to the input. Emote completions become an atomic
-/// inline token whose text is the emote name (drawn as the emote image);
+/// Applies a completion to the word before the cursor. Emote completions become
+/// an atomic inline token whose text is the emote name (drawn as the emote
+/// image);
 /// mention completions become an atomic token `@name` (drawn in the user's
 /// chat colour). A `:name:` emoji suggestion completes to its (toned) glyph
 /// as plain text — the same unicode a pick in the emote panel sends. A command
-/// completes to plain text too. Everything is followed by a space. Returns whether the input changed.
+/// completes to plain text too. Everything is followed by a space, with the
+/// cursor after it. Returns whether the input changed.
 pub fn apply_completion<M>(
     input: &Entity<InputBaseState<M>>,
-    value: &str,
     kind: TokenKind,
     name: &str,
     window: &mut Window,
@@ -216,14 +231,27 @@ where
     M: InputModeKind,
     InputBaseState<M>: CompInput,
 {
-    let Some(range) = token_range(value, kind) else {
+    let state = input.read(cx);
+    let (value, cursor) = (state.input_value(), state.input_cursor());
+    let before = text_before(&value, cursor);
+    let Some(range) = token_range(before, kind) else {
         return false;
     };
-    if kind == TokenKind::Command {
+    // In the middle of a message there may be a space already.
+    let has_space = value[before.len()..].starts_with(' ');
+    let replace_with_text = |text: String, window: &mut Window, cx: &mut App| {
         input.update(cx, |input, cx| {
-            input.input_set_selected_range(range, cx);
-            input.input_replace(format!("/{name} ").into(), window, cx);
+            let end = range.start + text.len() + 1;
+            let text = if has_space { text } else { text + " " };
+            input.input_set_selected_range(range.clone(), cx);
+            input.input_replace(text.into(), window, cx);
+            if has_space {
+                input.input_set_selected_range(end..end, cx);
+            }
         });
+    };
+    if kind == TokenKind::Command {
+        replace_with_text(format!("/{name}"), window, cx);
         return true;
     }
     // Emoji shortcode suggestions (`:point_right:`) are text, not emote
@@ -237,10 +265,7 @@ where
     {
         let glyph =
             crate::emotes::emoji::resolve_glyph(emoji, crate::config::settings().emoji_tone);
-        input.update(cx, |input, cx| {
-            input.input_set_selected_range(range, cx);
-            input.input_replace(format!("{glyph} ").into(), window, cx);
-        });
+        replace_with_text(glyph.to_string(), window, cx);
         return true;
     }
     let token = match kind {
@@ -249,6 +274,7 @@ where
         }
         TokenKind::Mention => InlineToken::new(format!("mention:{name}"), format!("@{name}")),
     };
+    let token_end = range.start + token.text().len();
     let replaced = input.update(cx, |input, cx| {
         input
             .input_replace_range_with_token(range.clone(), token, window, cx)
@@ -256,20 +282,23 @@ where
     });
     if replaced {
         // A trailing space separates the token from the next word.
-        input.update(cx, |input, cx| input.input_insert(" ".into(), window, cx));
+        input.update(cx, |input, cx| {
+            if has_space {
+                input.input_set_selected_range(token_end + 1..token_end + 1, cx);
+            } else {
+                input.input_insert(" ".into(), window, cx);
+            }
+        });
         return true;
     }
-    // Fallback plain-text completion: replace only the trailing token, in
-    // place. `set_value` would drop the input's other inline tokens along
+    // Fallback plain-text completion: replace only the token, in place.
+    // `set_value` would drop the input's other inline tokens along
     // with their ranges.
     let replacement = match kind {
-        TokenKind::Mention => format!("@{name} "),
-        _ => format!("{name} "),
+        TokenKind::Mention => format!("@{name}"),
+        _ => name.to_string(),
     };
-    input.update(cx, |input, cx| {
-        input.input_set_selected_range(range, cx);
-        input.input_replace(replacement.into(), window, cx);
-    });
+    replace_with_text(replacement, window, cx);
     true
 }
 
@@ -330,6 +359,7 @@ pub type UserColorFn = Rc<dyn Fn(&App, &str) -> Option<Hsla>>;
 /// the message box.
 pub trait CompInput: Sized {
     fn input_value(&self) -> SharedString;
+    fn input_cursor(&self) -> usize;
     fn input_set_selected_range(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>);
     fn input_replace(&mut self, text: SharedString, window: &mut Window, cx: &mut Context<Self>);
     fn input_insert(&mut self, text: SharedString, window: &mut Window, cx: &mut Context<Self>);
@@ -347,6 +377,9 @@ macro_rules! comp_input {
         impl CompInput for InputBaseState<$mode> {
             fn input_value(&self) -> SharedString {
                 self.value()
+            }
+            fn input_cursor(&self) -> usize {
+                self.cursor()
             }
             fn input_set_selected_range(
                 &mut self,
@@ -399,11 +432,13 @@ pub struct NickDelegate<M: InputModeKind = InputMode> {
     nickname_labels: Vec<String>,
     /// What `items` were searched for, without the `@`, `:` or `/`.
     query: String,
+    /// The input's text and cursor that `items` were searched for.
+    searched: (SharedString, usize),
     kind: Option<TokenKind>,
     selected: Option<IndexPath>,
     /// The plain word (as it was when Tab was pressed) the emote popup was
-    /// opened for; the trailing word keeps matching emote names while it is
-    /// still that same word being edited.
+    /// opened for; the word before the cursor keeps matching emote names while
+    /// it is still that same word being edited.
     bare_seed: Option<String>,
     /// The reply-to-mention list is showing (Cmd+R).
     mentions_mode: bool,
@@ -436,6 +471,7 @@ where
             items: Vec::new(),
             nickname_labels: Vec::new(),
             query: String::new(),
+            searched: Default::default(),
             kind: None,
             selected: None,
             bare_seed: None,
@@ -445,16 +481,15 @@ where
         }
     }
 
-    /// Completes the input's trailing token with the delegate's item at `ix`
-    /// (or the first item).
+    /// Completes the token before the input's cursor with the delegate's item at
+    /// `ix` (or the first item).
     fn complete(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut App) {
         let Some(kind) = self.kind else { return };
         let ix = ix.or(if self.items.is_empty() { None } else { Some(0) });
         let Some(name) = ix.and_then(|i| self.items.get(i)).cloned() else {
             return;
         };
-        let value = self.input.read(cx).input_value().to_string();
-        apply_completion(&self.input, &value, kind, &name, window, cx);
+        apply_completion(&self.input, kind, &name, window, cx);
     }
 
     /// The popup's title, and what its keys do.
@@ -488,34 +523,45 @@ where
         self.items.len()
     }
 
-    /// Whether the popup has anything to offer for the input's current text.
-    pub fn is_active(&self, value: &str) -> bool {
+    /// Whether the popup has anything to offer at the input's cursor.
+    pub fn is_active(&self, cx: &App) -> bool {
         if self.mentions_mode {
             return true;
         }
-        if value.ends_with(char::is_whitespace) {
+        let (value, cursor) = self.input_state(cx);
+        let before = text_before(&value, cursor);
+        if before.ends_with(char::is_whitespace) {
             return false;
         }
-        if token_prefix(value).is_some() {
+        if token_prefix(before).is_some() {
             return true;
         }
-        self.bare_word_in(value).is_some()
+        self.bare_word_at(&value, cursor).is_some()
     }
 
-    /// The trailing plain word of `value`, when the bare-emote popup was
+    /// The plain word that ends at the cursor, when the bare-emote popup was
     /// opened for it (or for a word it is still being edited from).
-    fn bare_word_in<'a>(&self, value: &'a str) -> Option<&'a str> {
+    fn bare_word_at<'a>(&self, value: &'a str, cursor: usize) -> Option<&'a str> {
         let seed = self.bare_seed.as_deref()?;
-        let word = bare_word(value)?;
+        if is_inside_word(value, cursor) {
+            return None;
+        }
+        let word = bare_word(text_before(value, cursor))?;
         (word.starts_with(seed) || seed.starts_with(word)).then_some(word)
     }
 
-    /// Opens the emote autocomplete for the plain word at the end of `value`
+    /// Opens the emote autocomplete for the plain word that ends at the cursor
     /// (Tab pressed on a word being typed).
-    pub fn begin_bare_emote(&mut self, value: &str, cx: &App) -> bool {
-        let Some(word) = bare_word(value) else {
+    pub fn begin_bare_emote(&mut self, cx: &App) -> bool {
+        let (value, cursor) = self.input_state(cx);
+        let before = text_before(&value, cursor);
+        if self.mentions_mode || token_prefix(before).is_some() || is_inside_word(&value, cursor) {
+            return false;
+        }
+        let Some(word) = bare_word(before) else {
             return false;
         };
+        self.searched = (value.clone(), cursor);
         self.bare_seed = Some(word.to_string());
         self.kind = Some(TokenKind::BareEmote);
         self.query = word.to_string();
@@ -524,9 +570,17 @@ where
         !self.items.is_empty()
     }
 
-    /// Ends any bare-word emote completion (e.g. after it was accepted).
-    pub fn clear_bare(&mut self) {
+    /// The input's text and cursor.
+    fn input_state(&self, cx: &App) -> (SharedString, usize) {
+        let input = self.input.read(cx);
+        (input.input_value(), input.input_cursor())
+    }
+
+    /// Ends the completion after it was accepted.
+    pub fn clear_accepted(&mut self) {
         self.bare_seed = None;
+        self.items.clear();
+        self.selected = None;
     }
 
     /// Opens the reply-to-mention list with `items` (the latest messages
@@ -558,11 +612,12 @@ where
             }
             return self.mention_items.len();
         }
-        // The popup searches with the trimmed input text, so a trailing space
-        // is invisible to `perform_search`. Hide the popup once the token is
-        // no longer being typed (e.g. "@ki " / ":Kap " finished).
-        let value = self.input.read(cx).input_value();
-        if !self.is_active(&value) {
+        // Hide the popup once the token is no longer being typed (e.g. "@ki "
+        // / ":Kap " finished), or the cursor was moved away from it. After an
+        // edit the search is about to follow.
+        let (value, cursor) = self.input_state(cx);
+        let moved = value == self.searched.0 && cursor != self.searched.1;
+        if moved || !self.is_active(cx) {
             return 0;
         }
         self.items.len()
@@ -589,7 +644,7 @@ where
 
     fn perform_search(
         &mut self,
-        query: &str,
+        _query: &str,
         window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Task<()> {
@@ -611,15 +666,19 @@ where
             }
             self.clear_mentions();
         }
-        let raw = self.input.read(cx).input_value().to_string();
-        let token = match token_prefix(query) {
+        // The query is the whole text, without the cursor.
+        let (value, cursor) = self.input_state(cx);
+        let before = text_before(&value, cursor);
+        self.searched = (value.clone(), cursor);
+        let typed = token_prefix(before).filter(|_| !before.ends_with(char::is_whitespace));
+        let token = match typed {
             Some((kind, prefix)) => {
                 // A prefixed token takes over from a bare-word completion.
                 self.bare_seed = None;
                 self.kind = Some(kind);
                 Some((kind, prefix.to_string()))
             }
-            None => match self.bare_word_in(&raw) {
+            None => match self.bare_word_at(&value, cursor) {
                 Some(word) => {
                     self.kind = Some(TokenKind::BareEmote);
                     Some((TokenKind::BareEmote, word.to_string()))
@@ -963,8 +1022,8 @@ fn emoji_matches(prefix: &str) -> Vec<String> {
 mod tests {
     use super::{
         COMMAND_ROW_HEIGHT, Nickname, ROW_HEIGHT, TokenKind, bare_word, best_matches,
-        command_matches, emote_words, match_range, max_list_height, mention_words,
-        nickname_matches, token_prefix, token_range, word_before_trailing_space,
+        command_matches, emote_words, is_inside_word, match_range, max_list_height, mention_words,
+        nickname_matches, text_before, token_prefix, token_range, word_before_trailing_space,
     };
 
     #[test]
@@ -1047,6 +1106,25 @@ mod tests {
                 word_before_trailing_space(&format!("a{space}bc{space}")),
                 Some((start..start + 2, "bc"))
             );
+        }
+    }
+
+    #[test]
+    fn words_are_completed_before_the_cursor() {
+        let before = text_before("hi @al there", 6);
+        assert_eq!(token_prefix(before), Some((TokenKind::Mention, "al")));
+        assert_eq!(token_range(before, TokenKind::Mention), Some(3..6));
+        let before = text_before("hi :Kap there", 7);
+        assert_eq!(token_prefix(before), Some((TokenKind::Emote, "Kap")));
+        assert_eq!(bare_word(text_before("Kap there", 3)), Some("Kap"));
+        assert_eq!(text_before("hi", 9), "hi");
+    }
+
+    #[test]
+    fn the_cursor_inside_a_word() {
+        assert!(is_inside_word("hi Kappa", 6));
+        for cursor in [0, 2, 3, 8] {
+            assert!(!is_inside_word("hi Kappa", cursor), "{cursor}");
         }
     }
 

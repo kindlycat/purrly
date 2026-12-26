@@ -16,7 +16,7 @@ use super::message_row::line_items;
 use crate::chat;
 use crate::ui::autocomplete::{
     Candidates, CandidatesFn, EmotePreview, EmotePreviewFn, MentionItem, MentionPickedFn,
-    MentionRowFn, NickDelegate, Nickname, NicknamesFn,
+    MentionRowFn, NickDelegate, Nickname, NicknamesFn, text_before, word_before_trailing_space,
 };
 use crate::ui::emote_image::{Animate, EmoteImage};
 
@@ -301,10 +301,11 @@ impl App {
         }
     }
 
-    /// A word just finished with a space: if it names an emote,
-    /// make it an emote token (drawn as the emote image).
+    /// A word before the cursor just finished with a space: if it names an
+    /// emote, make it an emote token (drawn as the emote image).
     fn tokenize_finished_word(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((range, word)) = crate::ui::autocomplete::word_before_trailing_space(raw) {
+        let before = text_before(raw, self.message_input.read(cx).cursor());
+        if let Some((range, word)) = word_before_trailing_space(before) {
             let user_id = self.config.user_id.as_deref();
             let is_emote = self
                 .tabs

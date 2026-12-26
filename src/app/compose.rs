@@ -18,6 +18,23 @@ pub(super) struct Uploads {
     pub(super) error: Option<String>,
 }
 
+/// The longest message Twitch accepts, in characters.
+pub(super) const MAX_MESSAGE_CHARS: usize = 500;
+
+/// How many more characters fit into the message `typed` in the message box
+/// (negative: how many are too many), as [`App::send_text`] would send it.
+/// `None` for a command that sends no message.
+pub(super) fn chars_left(typed: &str) -> Option<isize> {
+    let sent =
+        crate::emotes::emoji::replace_shortcodes(typed, crate::config::settings().emoji_tone);
+    let chars = match crate::command::parse_command(sent.trim()) {
+        None => sent.trim().chars().count(),
+        Some(crate::command::ChatCommand::Me(text)) => text.chars().count(),
+        Some(_) => return None,
+    };
+    Some(MAX_MESSAGE_CHARS as isize - chars as isize)
+}
+
 /// Sends `text` as a chat message in `tab`, as a reply when a reply target is
 /// set. Twitch echoes the message back over IRC (with its real id and tags),
 /// which is what adds it to the transcript. Returns `false` when nothing was
@@ -46,6 +63,17 @@ impl App {
     pub(super) fn focus_message_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.message_input
             .update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Whether a message can be written: the user is signed in and the active
+    /// tab is connected. Otherwise the message box keeps its text, but takes no
+    /// changes.
+    pub(super) fn can_write(&self, cx: &gpui_kit::App) -> bool {
+        self.config.tokens.is_some()
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| tab.read(cx).is_connected())
     }
 
     /// Uploads an image file in the background and appends its public link to
@@ -187,7 +215,8 @@ impl App {
 
     pub(super) fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.message_input.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        // The status bar says when there is no connection.
+        if text.trim().is_empty() || !self.can_write(cx) {
             return;
         }
         // A message that could not be sent stays in the box.
@@ -214,6 +243,16 @@ impl App {
             return true;
         };
         self.clear_command_error(cx);
+        // Twitch would drop it.
+        if let Some(over) = chars_left(trimmed).filter(|left| *left < 0) {
+            let over = over.unsigned_abs();
+            let plural = if over == 1 { "" } else { "s" };
+            self.command_error = Some(format!(
+                "Message is too long by {over} character{plural} (the limit is {MAX_MESSAGE_CHARS})"
+            ));
+            self.changed(cx);
+            return false;
+        }
         // A `/command` is handled here (Twitch's IRC server no longer
         // accepts chat commands over PRIVMSG: it answers "Unrecognized
         // command").
@@ -341,7 +380,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if name.is_empty() {
+        if name.is_empty() || !self.can_write(cx) {
             return;
         }
         let mention = format!("@{name} ");
@@ -463,5 +502,21 @@ impl App {
         if changed {
             input.update(cx, |input, cx| input.set_selected_range(new_selection, cx));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chars_left;
+
+    #[test]
+    fn counts_the_characters_that_are_sent() {
+        assert_eq!(chars_left(""), Some(500));
+        assert_eq!(chars_left(" hi \n"), Some(498));
+        assert_eq!(chars_left(&"é".repeat(501)), Some(-1));
+        assert_eq!(chars_left("/me waves"), Some(495));
+        assert_eq!(chars_left("/ban bob"), None);
+        crate::emotes::emoji::ensure_test_catalogue();
+        assert_eq!(chars_left(":point_right:"), Some(499));
     }
 }

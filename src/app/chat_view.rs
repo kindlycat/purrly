@@ -72,6 +72,68 @@ impl App {
         }
     }
 
+    /// Keeps an event of a glide from the lists, which get even steps from
+    /// [`Self::next_glide_step`] instead. Any other scrolling ends the glide.
+    pub(super) fn hold_glide_event(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.passing_glide_step {
+            return false;
+        }
+        let ScrollDelta::Pixels(step) = event.delta else {
+            self.glide = None;
+            return false;
+        };
+        let Some(time) = crate::platform::scroll::glide_event_time() else {
+            self.glide = None;
+            return false;
+        };
+        self.glide
+            .get_or_insert_default()
+            .add([f32::from(step.x), f32::from(step.y)], time);
+        self.schedule_glide_step(window, cx);
+        true
+    }
+
+    fn schedule_glide_step(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.glide_scheduled, true) {
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |window, cx| {
+                if let Some(app) = weak.upgrade() {
+                    Self::next_glide_step(&app, window, cx);
+                }
+            });
+        }
+    }
+
+    /// Scrolls whatever is under the pointer by the glide's step for this frame.
+    fn next_glide_step(app: &Entity<Self>, window: &mut Window, cx: &mut gpui_kit::App) {
+        let step = app.update(cx, |this, cx| {
+            this.glide_scheduled = false;
+            let glide = this.glide.as_mut()?;
+            let step = glide.step(crate::platform::scroll::now(), window.scale_factor());
+            if !glide.caught_up() {
+                this.schedule_glide_step(window, cx);
+            }
+            (step != [0.0; 2]).then_some(step)
+        });
+        let Some([x, y]) = step else {
+            return;
+        };
+        let event = ScrollEvent {
+            position: window.mouse_position(),
+            delta: ScrollDelta::Pixels(point(px(x), px(y))),
+            modifiers: window.modifiers(),
+            ..Default::default()
+        };
+        app.update(cx, |this, _| this.passing_glide_step = true);
+        window.dispatch_event(PlatformInput::Scroll(event), cx);
+        app.update(cx, |this, _| this.passing_glide_step = false);
+    }
+
     /// How the chat is scrolling, in a window of `height`.
     fn chat_scrolling(&self, height: Pixels) -> Scrolling {
         if self.scroll_settle.is_none() {

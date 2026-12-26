@@ -1,4 +1,5 @@
-//! How fast a list of emotes scrolls, which decides how much of them is loaded.
+//! How fast a list of emotes scrolls, which decides how much of them is loaded,
+//! and even steps for a glide.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -96,9 +97,72 @@ impl ScrollTrack {
     }
 }
 
+/// Evens out a glide, the scrolling after the fingers have left the trackpad.
+///
+/// macOS sometimes joins two steps of it into one, and a list that follows them
+/// stands still in every other frame. This follows the glide [`Self::DELAY`]
+/// late instead, when the next event is usually known, and shows in each frame
+/// the position between the events around that time.
+#[derive(Default)]
+pub struct Glide {
+    /// When the glide was at which distance from its start, the oldest first.
+    /// At most one is older than the last frame.
+    known: VecDeque<(f64, [f32; 2])>,
+    /// The distance passed on so far.
+    shown: [f32; 2],
+}
+
+impl Glide {
+    /// About a frame of a 120 Hz display, the time between two events.
+    const DELAY: f64 = 1.0 / 120.0;
+
+    /// Adds a step that macOS made at `time`, in seconds.
+    pub fn add(&mut self, step: [f32; 2], time: f64) {
+        let (last, from) = match self.known.back() {
+            Some(&last) => last,
+            None => {
+                self.known.push_back((time - Self::DELAY, self.shown));
+                (time - Self::DELAY, self.shown)
+            }
+        };
+        let to = [from[0] + step[0], from[1] + step[1]];
+        if time > last {
+            self.known.push_back((time, to));
+        } else if let Some(last) = self.known.back_mut() {
+            last.1 = to;
+        }
+    }
+
+    /// The step to scroll by in the frame at `now`, in whole pixels of a display
+    /// with that `scale`.
+    pub fn step(&mut self, now: f64, scale: f32) -> [f32; 2] {
+        let at = now - Self::DELAY;
+        while self.known.get(1).is_some_and(|&(time, _)| time <= at) {
+            self.known.pop_front();
+        }
+        let Some(&(from, start)) = self.known.front() else {
+            return [0.0; 2];
+        };
+        let part = self.known.get(1).map_or(0.0, |&(to, _)| {
+            ((at - from) / (to - from)).clamp(0.0, 1.0) as f32
+        });
+        let end = self.known.get(1).map_or(start, |&(_, end)| end);
+        std::array::from_fn(|i| {
+            let position = start[i] + (end[i] - start[i]) * part;
+            let position = (position * scale).round() / scale;
+            position - std::mem::replace(&mut self.shown[i], position)
+        })
+    }
+
+    /// Whether all steps added so far have been passed on.
+    pub fn caught_up(&self) -> bool {
+        self.known.len() < 2
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ScrollTrack, Scrolling};
+    use super::{Glide, ScrollTrack, Scrolling};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -148,6 +212,54 @@ mod tests {
             "{}",
             track.speed()
         );
+    }
+
+    /// The steps shown in frames 1/120 s apart, for events of `(time in frames,
+    /// step)`, each handled in the first frame after it.
+    fn glide(events: &[(f64, f32)], frames: usize) -> (Glide, Vec<f32>) {
+        let mut glide = Glide::default();
+        let mut events = events.iter().peekable();
+        let shown = (0..frames)
+            .map(|frame| {
+                while let Some((time, step)) = events.next_if(|(time, _)| *time <= frame as f64) {
+                    glide.add([0.0, *step], time / 120.0);
+                }
+                glide.step(frame as f64 / 120.0, 2.0)[1]
+            })
+            .collect();
+        (glide, shown)
+    }
+
+    #[test]
+    fn joined_steps_of_a_glide_are_spread_out() {
+        // Every second event is joined with the one before it.
+        let events: Vec<_> = (0..10)
+            .map(|i| (i as f64 * 2.0 + 0.9, if i == 0 { 18.0 } else { 36.0 }))
+            .collect();
+        let (glide, shown) = glide(&events, 24);
+        assert!(glide.caught_up());
+        assert_eq!(shown.iter().sum::<f32>(), 18.0 + 9.0 * 36.0);
+        // No frame stands still, and none takes both steps at once.
+        for step in &shown[2..19] {
+            assert!((9.0..=27.0).contains(step), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn an_even_glide_stays_even() {
+        let events: Vec<_> = (0..20).map(|i| (i as f64 + 0.5, -10.0)).collect();
+        let (glide, shown) = glide(&events, 24);
+        assert!(glide.caught_up());
+        assert_eq!(shown.iter().sum::<f32>(), -200.0);
+        assert!(shown[2..20].iter().all(|&step| step == -10.0), "{shown:?}");
+    }
+
+    #[test]
+    fn a_glide_scrolls_by_whole_pixels() {
+        let events: Vec<_> = (0..9).map(|i| (i as f64 + 0.3, 1.0)).collect();
+        let (_, shown) = glide(&events, 12);
+        assert_eq!(shown.iter().sum::<f32>(), 9.0);
+        assert!(shown.iter().all(|step| (step * 2.0).fract() == 0.0));
     }
 
     #[test]

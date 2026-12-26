@@ -94,6 +94,8 @@ pub struct Settings {
     /// Show @mentions in the mentioned user's chat colour (otherwise in the
     /// ordinary message colour).
     pub mention_username_colors: bool,
+    /// Which names of a user are shown; see `chat::NameStyle`.
+    pub name_style: String,
     /// Timestamp format shown before each message (`off` hides it); see
     /// `chat::TimestampFormat.
     pub timestamp_format: String,
@@ -315,6 +317,7 @@ impl Default for Settings {
             shortcut_tab: "secondary".to_string(),
             pause_scroll_modifier: "option".to_string(),
             mention_username_colors: true,
+            name_style: "both".to_string(),
             timestamp_format: "hh_mm".to_string(),
             mention_sound: true,
             mention_sound_volume: 1.0,

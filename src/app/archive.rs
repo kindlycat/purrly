@@ -116,7 +116,9 @@ fn render_archive_rows(
             let items = line_items(row, base_bg, &user_colors, link_color, cx);
             let target = ReplyTarget {
                 id: row.id.clone(),
-                display_name: row.display_name.clone(),
+                display_name: crate::chat::NameStyle::current()
+                    .short(&row.display_name, &row.login)
+                    .to_string(),
                 body: row.text.clone(),
             };
             let channel_click = channel.clone();

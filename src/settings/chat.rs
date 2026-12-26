@@ -107,6 +107,33 @@ impl SettingsWindow {
         .detach();
     }
 
+    fn render_name_style(&self, cx: &mut Context<Self>) -> Row {
+        let current = crate::chat::NameStyle::current();
+        let weak = cx.weak_entity();
+        let style = dropdown_button("name-style", current.label(), cx).dropdown_menu(
+            move |mut menu, _window, _cx| {
+                for style in crate::chat::NameStyle::ALL {
+                    let weak = weak.clone();
+                    menu =
+                        menu.item(PopupMenuItem::new(style.label()).on_click(move |_, _, cx| {
+                            if let Some(app) = weak.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    this.update_settings(cx, |s| {
+                                        s.name_style = style.key().to_string()
+                                    });
+                                });
+                            }
+                        }));
+                }
+                menu
+            },
+        );
+        Row::new("Usernames", style)
+            .description("For users whose display name differs from their login")
+            .keywords("nicknames localized international display name login")
+            .reset(reset_button("name-style", |s| &mut s.name_style, cx))
+    }
+
     fn render_timestamp_format(&self, cx: &mut Context<Self>) -> Row {
         let settings = config::settings();
         let current = crate::chat::TimestampFormat::from_key(&settings.timestamp_format);
@@ -207,6 +234,7 @@ impl SettingsWindow {
                 )
                 .description("Show @mentions in the mentioned user's chat color"),
             )
+            .row(self.render_name_style(cx))
             .row(self.render_timestamp_format(cx))
             .row(
                 Row::new("Scrollback", number(&self.controls.scrollback_input))

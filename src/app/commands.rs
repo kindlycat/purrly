@@ -267,7 +267,7 @@ async fn run(command: ChatCommand, helix: &Helix, channel: &str, me: &str) -> Re
         ChatCommand::Whisper { user, message } => {
             let user = user_named(helix, &user).await?;
             helix.whisper(me, &user.id, &message).await?;
-            format!("Whisper to {}: {message}", user.display_name)
+            format!("Whisper to {}: {message}", user.shown_name())
         }
         ChatCommand::Block { user } => return block(helix, &user, true).await,
         ChatCommand::Unblock { user } => return block(helix, &user, false).await,
@@ -278,7 +278,7 @@ async fn run(command: ChatCommand, helix: &Helix, channel: &str, me: &str) -> Re
         ChatCommand::Warn { user, reason } => {
             let user = user_named(helix, &user).await?;
             helix.warn(channel, me, &user.id, &reason).await?;
-            format!("{} was warned: {reason}", user.display_name)
+            format!("{} was warned: {reason}", user.shown_name())
         }
         ChatCommand::Clear => {
             helix.clear_chat(channel, me).await?;
@@ -305,14 +305,14 @@ async fn run(command: ChatCommand, helix: &Helix, channel: &str, me: &str) -> Re
         ChatCommand::Shoutout { user } => {
             let user = user_named(helix, &user).await?;
             helix.shoutout(channel, me, &user.id).await?;
-            format!("Gave {} a shoutout.", user.display_name)
+            format!("Gave {} a shoutout.", user.shown_name())
         }
         ChatCommand::Raid { user } => {
             let user = user_named(helix, &user).await?;
             helix.start_raid(me, &user.id).await?;
             format!(
                 "Raiding {} in 90 seconds. Use /unraid to cancel.",
-                user.display_name
+                user.shown_name()
             )
         }
         ChatCommand::Unraid => {
@@ -359,7 +359,7 @@ async fn run(command: ChatCommand, helix: &Helix, channel: &str, me: &str) -> Re
                 }
             };
             let state = if grant { "now" } else { "no longer" };
-            format!("{} is {state} {role}.", user.display_name)
+            format!("{} is {state} {role}.", user.shown_name())
         }
         ChatCommand::ListRole(Role::Moderator) => {
             role_list("moderators", helix.moderators(me).await?)
@@ -373,7 +373,7 @@ async fn run(command: ChatCommand, helix: &Helix, channel: &str, me: &str) -> Re
                 None => (None, "no longer monitored or restricted"),
             };
             helix.set_suspicious(channel, me, &user.id, status).await?;
-            format!("{} is {state}.", user.display_name)
+            format!("{} is {state}.", user.shown_name())
         }
         // Not requests: `run_chat_command` handles them.
         ChatCommand::Ban { .. }
@@ -392,8 +392,8 @@ async fn block(helix: &Helix, login: &str, blocked: bool) -> Result<Outcome> {
     let user = user_named(helix, login).await?;
     helix.set_blocked(&user.id, blocked).await?;
     Ok(Outcome::Blocked {
+        name: user.shown_name(),
         id: user.id,
-        name: user.display_name,
         blocked,
     })
 }

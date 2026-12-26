@@ -231,13 +231,20 @@ impl App {
     }
 }
 
-/// Why a request failed: Twitch's own words, when it gave any.
-fn reason(error: &anyhow::Error) -> String {
+/// Why a request failed: Twitch's own words, when it gave any that the user can
+/// follow.
+pub(super) fn reason(error: &anyhow::Error) -> String {
     error
         .downcast_ref::<StatusError>()
         .and_then(|e| serde_json::from_str::<serde_json::Value>(&e.body).ok())
         .and_then(|body| Some(body["message"].as_str()?.to_string()))
         .filter(|message| !message.is_empty())
+        .map(|message| match message.as_str() {
+            "the sender does not have a verified phone number" => {
+                "you need a verified phone number in your Twitch settings".to_string()
+            }
+            _ => message,
+        })
         .unwrap_or_else(|| error.to_string())
 }
 
@@ -481,6 +488,10 @@ mod tests {
         assert_eq!(
             error(r#"{"status":400,"message":"user is a mod"}"#),
             "user is a mod"
+        );
+        assert_eq!(
+            error(r#"{"message":"the sender does not have a verified phone number"}"#),
+            "you need a verified phone number in your Twitch settings"
         );
         assert!(error("oops").contains("oops"));
     }

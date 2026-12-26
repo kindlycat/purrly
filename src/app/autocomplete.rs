@@ -14,6 +14,7 @@ use super::chat_view::LineRow;
 use super::contrast::name_on;
 use super::message_row::line_items;
 use crate::chat;
+use crate::twitch::EmoteRegistry;
 use crate::ui::autocomplete::{
     Candidates, CandidatesFn, EmotePreview, EmotePreviewFn, MentionItem, MentionPickedFn,
     MentionRowFn, NickDelegate, Nickname, NicknamesFn, SentPickedFn, text_before,
@@ -21,7 +22,127 @@ use crate::ui::autocomplete::{
 };
 use crate::ui::emote_image::{Animate, EmoteImage};
 
+/// The names of the emotes that can be written in `input`.
+fn emote_names(input: &Entity<TextareaState>, weak_app: &WeakEntity<App>) -> CandidatesFn {
+    let (input, weak_app) = (input.clone(), weak_app.clone());
+    Rc::new(move |cx: &gpui_kit::App| {
+        let Some(entity) = weak_app.upgrade() else {
+            return Vec::new();
+        };
+        let this = entity.read(cx);
+        let Some(registry) = this.emotes_in(&input, cx) else {
+            return Vec::new();
+        };
+        let user_id = this.config.user_id.as_deref();
+        registry.names_for(user_id).cloned().collect()
+    })
+}
+
+/// The images of the emotes that can be written in `input`.
+fn emote_previews(input: &Entity<TextareaState>, weak_app: &WeakEntity<App>) -> EmotePreviewFn {
+    let (input, weak_app) = (input.clone(), weak_app.clone());
+    // The popup is drawn with the App view. Notifying the list itself
+    // would redraw the chat, which observes it.
+    let animate = Animate::View(weak_app.entity_id());
+    Rc::new(move |cx: &mut gpui_kit::App, name: &str| {
+        // An emoji suggestion (`:name:`): its image from the selected
+        // set, or none for the native style (the row shows the
+        // glyph text instead).
+        if let Some(emoji) = name
+            .strip_prefix(':')
+            .and_then(|n| n.strip_suffix(':'))
+            .and_then(crate::emotes::emoji::shortcode)
+        {
+            let settings = crate::config::settings();
+            let style = crate::emotes::emoji::Style::from_key(&settings.emoji_style);
+            let image = crate::emotes::emoji::variant_image_url(emoji, settings.emoji_tone, style)
+                .map(|url| {
+                    EmoteImage::new(
+                        crate::images::cache::image_source(&url, cx),
+                        size(px(24.0), px(24.0)),
+                        animate,
+                    )
+                });
+            return EmotePreview {
+                image,
+                source: "Emoji",
+            };
+        }
+        let known = weak_app.upgrade().and_then(|entity| {
+            let this = entity.read(cx);
+            let known = this.emotes_in(&input, cx)?.get(name)?;
+            Some((known.url().into_owned(), known.dims(), known.source))
+        });
+        let Some((url, dims, source)) = known else {
+            return EmotePreview::default();
+        };
+        let label = source.label();
+        if url.is_empty() {
+            return EmotePreview {
+                image: None,
+                source: label,
+            };
+        }
+        let source = crate::images::cache::image_source(&url, cx);
+        // Natural pixel height capped at 24px (keeping the aspect
+        // ratio), like the input and chat renderers.
+        let height_px = match dims {
+            Some((_, h)) if h > 0 => (h as f32).min(24.0),
+            _ => 24.0,
+        };
+        let height = px(height_px);
+        let width = match dims {
+            Some((w, h)) if w > 0 && h > 0 => px(height_px * w as f32 / h as f32),
+            _ => height,
+        };
+        EmotePreview {
+            image: Some(EmoteImage::new(source, size(width, height), animate)),
+            source: label,
+        }
+    })
+}
+
+/// The autocomplete list for the answer to a whisper: only emotes, few at a
+/// time.
+pub(super) fn build_emote_list(
+    input: &Entity<TextareaState>,
+    weak_app: &WeakEntity<App>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> Entity<ListState<NickDelegate<TextareaMode>>> {
+    let delegate = NickDelegate::new(
+        input.clone(),
+        Candidates {
+            nicknames: Rc::new(|_| Vec::new()),
+            emotes: emote_names(input, weak_app),
+            commands: Rc::new(|_| Vec::new()),
+            sent: Rc::new(|_| Vec::new()),
+        },
+        emote_previews(input, weak_app),
+        Rc::new(|_, _| None),
+        Rc::new(|_, _| div().into_any_element()),
+        Rc::new(|_, _| {}),
+        Rc::new(|_, _| {}),
+    )
+    .visible_rows(5);
+    cx.new(|cx| ListState::new(delegate, window, cx))
+}
+
 impl App {
+    /// The emotes that can be written in `input`: those of the active tab in the
+    /// message box, and those that work everywhere in the answer to a whisper.
+    pub(super) fn emotes_in<'a>(
+        &'a self,
+        input: &Entity<TextareaState>,
+        cx: &'a gpui_kit::App,
+    ) -> Option<&'a EmoteRegistry> {
+        if *input != self.message_input {
+            return Some(&self.whisper_emotes.registry);
+        }
+        let tab = self.tabs.get(self.active)?;
+        Some(&tab.read(cx).registry)
+    }
+
     /// The nickname, emote, command and mention autocomplete list of the message input.
     /// Nickname candidates are the users seen in the active tab's messages.
     pub(super) fn build_nick_list(
@@ -50,20 +171,6 @@ impl App {
                             .collect()
                     })
                     .unwrap_or_default()
-            })
-        };
-        let emotes: CandidatesFn = {
-            let weak_app = weak_app.clone();
-            Rc::new(move |cx: &gpui_kit::App| {
-                let Some(entity) = weak_app.upgrade() else {
-                    return Vec::new();
-                };
-                let this = entity.read(cx);
-                let Some(tab) = this.tabs.get(this.active) else {
-                    return Vec::new();
-                };
-                let user_id = this.config.user_id.as_deref();
-                tab.read(cx).registry.names_for(user_id).cloned().collect()
             })
         };
         // Only the commands that the user can use in the channel.
@@ -105,70 +212,6 @@ impl App {
             Rc::new(move |cx: &mut gpui_kit::App, text: String| {
                 if let Some(app) = weak_app.upgrade() {
                     app.update(cx, |this, cx| this.pick_sent_message(text, cx));
-                }
-            })
-        };
-        let emote_preview: EmotePreviewFn = {
-            let weak_app = weak_app.clone();
-            // The popup is drawn with the App view. Notifying the list itself
-            // would redraw the chat, which observes it.
-            let animate = Animate::View(weak_app.entity_id());
-            Rc::new(move |cx: &mut gpui_kit::App, name: &str| {
-                // An emoji suggestion (`:name:`): its image from the selected
-                // set, or none for the native style (the row shows the
-                // glyph text instead).
-                if let Some(emoji) = name
-                    .strip_prefix(':')
-                    .and_then(|n| n.strip_suffix(':'))
-                    .and_then(crate::emotes::emoji::shortcode)
-                {
-                    let settings = crate::config::settings();
-                    let style = crate::emotes::emoji::Style::from_key(&settings.emoji_style);
-                    let image =
-                        crate::emotes::emoji::variant_image_url(emoji, settings.emoji_tone, style)
-                            .map(|url| {
-                                EmoteImage::new(
-                                    crate::images::cache::image_source(&url, cx),
-                                    size(px(24.0), px(24.0)),
-                                    animate,
-                                )
-                            });
-                    return EmotePreview {
-                        image,
-                        source: "Emoji",
-                    };
-                }
-                let known = weak_app.upgrade().and_then(|entity| {
-                    let this = entity.read(cx);
-                    let tab = this.tabs.get(this.active)?.read(cx);
-                    let known = tab.registry.get(name)?;
-                    Some((known.url().into_owned(), known.dims(), known.source))
-                });
-                let Some((url, dims, source)) = known else {
-                    return EmotePreview::default();
-                };
-                let label = source.label();
-                if url.is_empty() {
-                    return EmotePreview {
-                        image: None,
-                        source: label,
-                    };
-                }
-                let source = crate::images::cache::image_source(&url, cx);
-                // Natural pixel height capped at 24px (keeping the aspect
-                // ratio), like the input and chat renderers.
-                let height_px = match dims {
-                    Some((_, h)) if h > 0 => (h as f32).min(24.0),
-                    _ => 24.0,
-                };
-                let height = px(height_px);
-                let width = match dims {
-                    Some((w, h)) if w > 0 && h > 0 => px(height_px * w as f32 / h as f32),
-                    _ => height,
-                };
-                EmotePreview {
-                    image: Some(EmoteImage::new(source, size(width, height), animate)),
-                    source: label,
                 }
             })
         };
@@ -246,11 +289,11 @@ impl App {
                     message_input.clone(),
                     Candidates {
                         nicknames,
-                        emotes,
+                        emotes: emote_names(message_input, &weak_app),
                         commands,
                         sent,
                     },
-                    emote_preview,
+                    emote_previews(message_input, &weak_app),
                     user_color,
                     mention_row,
                     on_mention_picked,
@@ -262,7 +305,35 @@ impl App {
         })
     }
 
-    /// Follows the message text.
+    /// Follows the text of the message box.
+    pub(super) fn on_message_event(
+        &mut self,
+        input: &Entity<TextareaState>,
+        ev: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let InputEvent::Change = ev {
+            self.clear_command_error(cx);
+        }
+        let list = self.nick_list.clone();
+        self.complete_typed(input, &list, ev, window, cx);
+    }
+
+    /// Tells the tabs, which share the message box, that its text is now `raw`.
+    /// Returns whether that is a sent message: the list would take the arrow
+    /// keys that go through these.
+    fn follow_sent_message(&self, raw: &str, cx: &mut Context<Self>) -> bool {
+        for tab in &self.tabs {
+            tab.update(cx, |tab, _| tab.sent_history.text_changed(raw));
+        }
+        self.tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.read(cx).sent_history.is_shown(raw))
+    }
+
+    /// Follows the text of `input`: draws its emotes, and lists in `list` what
+    /// completes it.
     ///
     /// The autocomplete popup is rendered by the app (not by the input's
     /// own list popup, which animates in): search the list as the
@@ -271,39 +342,29 @@ impl App {
     /// The search runs in a task, not in the change listener: the
     /// delegate's candidate lookups read the app entity, and the app
     /// entity is still leased while its own listener runs.
-    pub(super) fn on_message_event(
+    pub(super) fn complete_typed(
         &mut self,
-        _: &Entity<TextareaState>,
+        input: &Entity<TextareaState>,
+        list: &Entity<ListState<NickDelegate<TextareaMode>>>,
         ev: &InputEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match ev {
             InputEvent::Change => {
-                self.clear_command_error(cx);
-                let raw = self.message_input.read(cx).value().to_string();
-                self.tokenize_finished_word(&raw, window, cx);
-                self.tokenize_typed_emoji(&raw, window, cx);
+                let raw = input.read(cx).value().to_string();
+                self.tokenize_finished_word(input, &raw, window, cx);
+                self.tokenize_typed_emoji(input, &raw, window, cx);
                 // Once the input is done with the change.
-                cx.defer_in(window, |this, _, cx| {
-                    let input = this.message_input.clone();
-                    this.combine_effects(&input, cx);
+                let changed = input.clone();
+                cx.defer_in(window, move |this, _, cx| {
+                    this.combine_effects(&changed, cx);
                 });
-                // The tabs share the box.
-                for tab in &self.tabs {
-                    tab.update(cx, |tab, _| tab.sent_history.text_changed(&raw));
-                }
-                // The list would take the arrow keys that go through the sent
-                // messages.
-                let is_sent_message = self
-                    .tabs
-                    .get(self.active)
-                    .is_some_and(|tab| tab.read(cx).sent_history.is_shown(&raw));
-                if is_sent_message {
+                if *input == self.message_input && self.follow_sent_message(&raw, cx) {
                     return;
                 }
                 let value = raw.trim().to_string();
-                let list = self.nick_list.clone();
+                let list = list.clone();
                 cx.spawn_in(window, async move |_, cx| {
                     _ = cx.update(|window, cx| {
                         list.update(cx, |list, cx| {
@@ -319,7 +380,7 @@ impl App {
             InputEvent::Blur => {
                 // Losing focus hides the popup (clearing the rows also
                 // keeps them from coming back on refocus).
-                let list = self.nick_list.clone();
+                let list = list.clone();
                 cx.spawn_in(window, async move |_, cx| {
                     _ = cx.update(|window, cx| {
                         list.update(cx, |list, cx| {
@@ -336,24 +397,28 @@ impl App {
 
     /// A word before the cursor just finished with a space: if it names an
     /// emote, make it an emote token (drawn as the emote image).
-    fn tokenize_finished_word(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let before = text_before(raw, self.message_input.read(cx).cursor());
+    fn tokenize_finished_word(
+        &mut self,
+        input: &Entity<TextareaState>,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = text_before(raw, input.read(cx).cursor());
         if let Some((range, word)) = word_before_trailing_space(before) {
             let user_id = self.config.user_id.as_deref();
             let is_emote = self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| tab.read(cx).registry.get_for(word, user_id).is_some());
+                .emotes_in(input, cx)
+                .is_some_and(|registry| registry.get_for(word, user_id).is_some());
             // Skip when the word is already an emote token, or part of one with
             // effects.
-            let already_token = self
-                .message_input
+            let already_token = input
                 .read(cx)
                 .tokens()
                 .iter()
                 .any(|span| span.range().start <= range.start && range.end <= span.range().end);
             if is_emote && !already_token {
-                let input = self.message_input.clone();
+                let input = input.clone();
                 let name = word.to_string();
                 // The input is mid-update while it emits Change:
                 // replace the word once the event has returned.
@@ -383,11 +448,17 @@ impl App {
     /// emoji token (rendered as the emoji image/glyph). Done
     /// after the change event returns, since the input is
     /// mid-update here.
-    fn tokenize_typed_emoji(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn tokenize_typed_emoji(
+        &mut self,
+        input: &Entity<TextareaState>,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let has_emoji = !crate::emotes::emoji::find_shortcodes(raw).is_empty()
             || !crate::emotes::emoji::find_raw(raw).is_empty();
         if has_emoji {
-            let input = self.message_input.clone();
+            let input = input.clone();
             let weak = cx.weak_entity();
             cx.spawn_in(window, async move |_, cx| {
                 _ = cx.update(|window, cx| {
@@ -421,6 +492,7 @@ impl App {
                             for tab in &this.tabs {
                                 tab.update(cx, |tab, cx| tab.emoji_loaded(cx));
                             }
+                            this.show_whisper_emotes(cx);
                         }
                         cx.windows()
                     });

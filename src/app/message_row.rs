@@ -231,6 +231,30 @@ pub(super) fn line_items(
     items
 }
 
+/// Builds the inline items of a text outside the chat, in `color` on `bg`.
+pub(super) fn fragment_items(
+    fragments: &[Fragment],
+    color: Hsla,
+    bg: Hsla,
+    cx: &mut gpui_kit::App,
+) -> Vec<crate::ui::chatline::LineItem> {
+    let link_color = readable_on(cx.theme().colors.link, bg);
+    let user_colors = Default::default();
+    let mut items = Vec::new();
+    push_fragments(
+        &mut items,
+        fragments,
+        color,
+        link_color,
+        &user_colors,
+        bg,
+        &[],
+        None,
+        cx,
+    );
+    items
+}
+
 /// Splits `text` into runs of plain text and the occurrences of any of
 /// `terms` (case-insensitive), marking the matched runs `true`.
 fn split_highlighted(text: &str, terms: &[String]) -> Vec<(String, bool)> {

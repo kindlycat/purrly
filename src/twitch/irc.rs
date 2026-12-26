@@ -21,7 +21,7 @@ pub struct ReplyInfo {
     pub parent_body: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatMessage {
     /// Twitch message id (for de-duplicating against recent messages).
     pub id: String,
@@ -75,6 +75,9 @@ pub enum IrcEvent {
     Message(ChatMessage),
     UserNotice(UserNotice),
     Announcement(Announcement),
+    /// A whisper to our own user, which every tab gets, more than once. Only
+    /// good for its emotes: EventSub sends the whispers.
+    Whisper(ChatMessage),
     /// A single message was deleted (`CLEARMSG`): the id of the deleted
     /// message (`target-msg-id`).
     ClearMsg {
@@ -899,6 +902,8 @@ pub fn handle_line(raw: &str) -> Option<IrcEvent> {
 
     match command {
         "PRIVMSG" => private_message(prefix, &tags, rest).map(IrcEvent::Message),
+        // `WHISPER <our login> :<text>`
+        "WHISPER" => private_message(prefix, &tags, rest).map(IrcEvent::Whisper),
         "CLEARMSG" => {
             let msg_id = tags.get("target-msg-id").copied().unwrap_or("").to_string();
             if msg_id.is_empty() {
@@ -1164,6 +1169,21 @@ fn parse_emotes(s: &str) -> Vec<(String, Vec<(usize, usize)>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whisper_tells_its_emotes() {
+        let raw = "@badges=;color=#FF0000;display-name=Bob;emotes=emotesv2_ab:3-7,9-13;message-id=4;thread-id=5_7;user-id=7 :bob!bob@bob.tmi.twitch.tv WHISPER me :hi catHi catHi";
+        assert_eq!(channel_of(raw), None);
+        match handle_line(raw) {
+            Some(IrcEvent::Whisper(whisper)) => {
+                assert_eq!(whisper.user_id, "7");
+                assert_eq!(whisper.text, "hi catHi catHi");
+                let places = vec![(3, 7), (9, 13)];
+                assert_eq!(whisper.emotes, [("emotesv2_ab".to_string(), places)]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 
     #[test]
     fn parses_ctcp_action() {

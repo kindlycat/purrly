@@ -23,6 +23,9 @@ use crate::ui::style;
 pub(super) struct AuthState {
     /// Sign-in progress or trouble, shown in the status bar.
     pub(super) notice: Option<AuthNotice>,
+    /// The user closed the request to sign in again for new permissions. It is
+    /// back after a restart.
+    pub(super) reauth_dismissed: bool,
     pub(super) pending: Option<PendingAuth>,
     /// The signed-in account's Twitch emotes (global + every emote usable
     /// across all channels), loaded once per login and shared by every tab.
@@ -182,6 +185,14 @@ impl App {
                 tab.apply_account_emotes(account.as_deref(), cx)
             });
         }
+        self.apply_account_emotes_to_whispers(cx);
+    }
+
+    /// Whether the user has to sign in again to allow everything: tokens from
+    /// before scopes were added lack them.
+    pub(super) fn needs_reauth(&self) -> bool {
+        let tokens = self.config.tokens.as_ref();
+        tokens.is_some_and(|tokens| !tokens.allow(oauth::SCOPES))
     }
 
     /// The current tokens when they need a refresh before use.
@@ -321,6 +332,7 @@ impl App {
         self.config.save();
         self.cancel_sign_in();
         self.forget_follows();
+        self.forget_whispers();
         self.stop_eventsub(cx);
         self.clear_account_emotes(cx);
         self.clear_blocked_users(cx);
@@ -394,6 +406,7 @@ impl App {
                                 this.clear_account_emotes(cx);
                                 this.clear_blocked_users(cx);
                                 this.forget_follows();
+                                this.forget_whispers();
                                 this.reconnect_tabs(cx);
                                 this.reload_account_emotes(cx);
                                 this.load_blocked_users(cx);
@@ -428,13 +441,7 @@ impl App {
             .clone()
             .or_else(|| self.config.login.clone())
             .unwrap_or_default();
-        // A token obtained before scopes were added lacks them until signing
-        // in again (chat commands need the extra scopes).
-        let needs_reauth = self
-            .config
-            .tokens
-            .as_ref()
-            .is_some_and(|t| !t.allow(oauth::SCOPES));
+        let needs_reauth = self.needs_reauth();
 
         let weak_open = cx.weak_entity();
         let weak_sign_in = cx.weak_entity();
@@ -452,7 +459,7 @@ impl App {
                     div()
                         .text_xs()
                         .text_color(colors.muted_foreground)
-                        .child("Sign in again to allow all chat commands"),
+                        .child("Sign in again to allow everything"),
                 )
             })
             .child(

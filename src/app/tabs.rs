@@ -318,6 +318,10 @@ impl App {
                 }
                 return;
             }
+            if let ChatTabEvent::Whisper(whisper) = event {
+                this.note_whisper_emotes(whisper, cx);
+                return;
+            }
             let tab_active = this.tabs.get(this.active) == Some(&tab);
             if tab_active {
                 tab.update(cx, |tab, cx| {

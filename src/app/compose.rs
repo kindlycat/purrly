@@ -420,7 +420,7 @@ impl App {
     }
 
     /// Replaces every emote-named word and every `@name` mention in the
-    /// message box with inline tokens, so pasted text renders its emote names
+    /// `input` with inline tokens, so pasted text renders its emote names
     /// as images and its mentions in the user's chat colour. Existing tokens
     /// (and words overlapping them) are left alone.
     pub(super) fn tokenize_emotes(
@@ -436,8 +436,7 @@ impl App {
         // text, so ranges are applied back-to-front (later replacements can
         // change the length of the text before them).
         let mut tokens: Vec<(std::ops::Range<usize>, InlineToken)> = Vec::new();
-        if let Some(tab) = self.tabs.get(self.active) {
-            let registry = &tab.read(cx).registry;
+        if let Some(registry) = self.emotes_in(input, cx) {
             let user_id = self.config.user_id.as_deref();
             let is_emote = |word: &str| registry.get_for(word, user_id).is_some();
             for (range, word) in crate::ui::autocomplete::emote_words(&text, &is_emote) {
@@ -526,7 +525,7 @@ impl App {
     /// text stays the same.
     pub(super) fn combine_effects(&self, input: &Entity<TextareaState>, cx: &mut Context<Self>) {
         use gpui_kit::component::input::{InlineToken, InputContent};
-        let Some(tab) = self.tabs.get(self.active) else {
+        let Some(registry) = self.emotes_in(input, cx) else {
             return;
         };
         let state = input.read(cx);
@@ -539,7 +538,6 @@ impl App {
             .map(|span| span.range())
             .collect();
         let user_id = self.config.user_id.as_deref().unwrap_or_default();
-        let registry = &tab.read(cx).registry;
         let mut combined = chat::emotes_with_codes(&text, &words, user_id, registry);
         combined.retain(|range| !words.contains(range));
         if combined.is_empty() {

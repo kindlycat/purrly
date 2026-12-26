@@ -1,4 +1,4 @@
-//! The EventSub session (AutoMod holds) and the live state of the channels.
+//! The EventSub session (AutoMod holds and whispers) and the live state of the channels.
 
 use std::time::Duration;
 
@@ -25,8 +25,9 @@ pub(super) struct LiveEvents {
     /// The generation of the running listener (bumped to stop it on sign-out /
     /// re-sign-in).
     pub(super) generation: u64,
-    /// Channels (broadcaster ids) and event types subscribed to in the current
-    /// EventSub session, and whether Twitch has answered.
+    /// Channels (broadcaster ids; the user's own id for whispers) and event
+    /// types subscribed to in the current EventSub session, and whether Twitch
+    /// has answered.
     pub(super) subscribed: std::collections::HashMap<(String, Topic), bool>,
     /// How many live checks were started.
     live_checks: u64,
@@ -163,7 +164,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         use crate::chat::AutoModStatus;
-        use crate::twitch::eventsub::{Event, MODERATOR_TOPICS};
+        use crate::twitch::eventsub::{Event, MODERATOR_TOPICS, WHISPER_TOPIC};
         match event {
             Event::Session(session_id) => {
                 self.live_events.session = Some(session_id.clone());
@@ -191,6 +192,7 @@ impl App {
                             };
                             let is_ours = MODERATOR_TOPICS
                                 .iter()
+                                .chain([&WHISPER_TOPIC])
                                 .any(|(topic, _)| sub["type"] == *topic);
                             if is_ours && sub["status"] != "enabled" {
                                 let _ = helix.delete_eventsub_subscription(id).await;
@@ -201,6 +203,15 @@ impl App {
                 }
                 for tab in self.tabs.clone() {
                     self.subscribe(&tab, cx);
+                }
+                // A sign-in from before the app asked for it lacks the scope.
+                let allowed = self
+                    .config
+                    .tokens
+                    .as_ref()
+                    .is_some_and(|tokens| tokens.allow("user:manage:whispers"));
+                if allowed && let Some(me) = self.live_events.user_id.clone() {
+                    self.request_subscription(WHISPER_TOPIC, me, &session_id, cx);
                 }
             }
             Event::Moved(session_id) => {
@@ -235,6 +246,7 @@ impl App {
                     tab.set_automod_status(&update.message_id, status, cx)
                 });
             }
+            Event::Whisper(whisper) => self.note_whisper(whisper, cx),
         }
     }
 
@@ -384,10 +396,7 @@ impl App {
             return;
         };
         let (name, version) = topic;
-        let condition = serde_json::json!({
-            "broadcaster_user_id": broadcaster_id,
-            "moderator_user_id": user_id,
-        });
+        let condition = crate::twitch::eventsub::condition(topic, &broadcaster_id, &user_id);
         let subscription = (broadcaster_id, topic);
         self.live_events
             .subscribed

@@ -28,6 +28,7 @@ mod tab_bar;
 mod tabs;
 mod thread;
 mod update_notice;
+mod whisper_notice;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -64,6 +65,7 @@ pub use system_notice::{
 use tab_bar::{TitlebarState, popup_right};
 use thread::{THREAD_ROW_OFFSET, ThreadPopup, ThreadView, render_thread_overlay};
 use update_notice::UpdateNotice;
+use whisper_notice::{WhisperEmotes, WhisperNotice};
 
 type OnCloseFn = Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>;
 
@@ -108,6 +110,10 @@ pub struct App {
     announced_update: Option<crate::updater::Release>,
     /// The channels in the notice about streams that started.
     live_notices: Vec<LiveNotice>,
+    /// The notices about whispers, until the user closes them.
+    whisper_notices: Vec<WhisperNotice>,
+    /// The emotes in these.
+    whisper_emotes: WhisperEmotes,
     /// Signing in, token refreshes and the account's emotes.
     auth: AuthState,
     /// The cached view holding the whole window content (title bar, chat list,
@@ -299,6 +305,8 @@ impl App {
             update_notice: None,
             announced_update: None,
             live_notices: Vec::new(),
+            whisper_notices: Vec::new(),
+            whisper_emotes: WhisperEmotes::default(),
             auth: AuthState::default(),
             body: None,
             emote_overlay: None,
@@ -594,7 +602,8 @@ impl App {
         let styles = ChatRowStyles::new(colors);
         let mut popups: Vec<AnyElement> = Vec::new();
         // These need no open tab. The side panels open over the notices.
-        popups.extend(self.render_notices(cx));
+        popups.extend(self.render_notices(window, cx));
+        popups.extend(self.render_whisper_autocomplete(window, cx));
         popups.extend(self.render_follows_overlay(cx));
         let Some(tab_entity) = self.tabs.get(self.active).cloned() else {
             return popups;
@@ -604,6 +613,7 @@ impl App {
             popups.push(render_autocomplete_popup(
                 self.nick_list.clone(),
                 self.input_bounds.clone(),
+                gpui_kit::base::Placement::Top,
                 cx,
             ));
         }
@@ -673,12 +683,13 @@ impl App {
         popups
     }
 
-    /// The notices about an update and started streams, one below the other
+    /// The notices about an update, whispers and started streams, one below the other
     /// where the side panels open.
-    fn render_notices(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_notices(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let update = self.render_update_notice(cx);
+        let whispers = self.render_whisper_notices(window, cx);
         let live = self.render_live_notice(cx);
-        if update.is_none() && live.is_none() {
+        if update.is_none() && whispers.is_none() && live.is_none() {
             return None;
         }
         Some(
@@ -690,6 +701,7 @@ impl App {
                 .max_h(relative(0.7))
                 .gap(px(8.0))
                 .children(update)
+                .children(whispers)
                 .children(live)
                 .into_any_element(),
         )

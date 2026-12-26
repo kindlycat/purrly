@@ -12,7 +12,11 @@ use smol::net::{TcpListener, TcpStream};
 // (see `build.rs`). Never commit the real value.
 pub const CLIENT_ID: &str = env!("PURRLY_CLIENT_ID");
 pub const REDIRECT_URI: &str = "http://localhost:3000";
-pub const SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows user:read:emotes channel:moderate moderator:manage:banned_users moderator:manage:chat_messages moderator:manage:automod moderator:manage:announcements moderator:manage:chat_settings moderator:manage:shield_mode moderator:manage:shoutouts moderator:manage:suspicious_users moderator:manage:warnings channel:edit:commercial channel:manage:broadcast channel:manage:moderators channel:manage:raids channel:manage:vips user:manage:blocked_users user:manage:chat_color user:manage:whispers";
+/// What the user is asked to allow.
+///
+/// `whispers:read` is for whispers over IRC, the only ones that tell their
+/// emotes. Twitch no longer documents either, so nothing may depend on it.
+pub const SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows user:read:emotes channel:moderate moderator:manage:banned_users moderator:manage:chat_messages moderator:manage:automod moderator:manage:announcements moderator:manage:chat_settings moderator:manage:shield_mode moderator:manage:shoutouts moderator:manage:suspicious_users moderator:manage:warnings channel:edit:commercial channel:manage:broadcast channel:manage:moderators channel:manage:raids channel:manage:vips user:manage:blocked_users user:manage:chat_color user:manage:whispers whispers:read";
 
 /// Those of [`SCOPES`] that receiving events from Twitch takes. Separate, so
 /// that these keep coming to who has yet to allow the others.

@@ -2,7 +2,7 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::input::InlineTokenSpan;
+use gpui_kit::component::input::{InlineTokenSpan, TextareaState};
 use gpui_kit::*;
 
 use super::App;
@@ -10,15 +10,15 @@ use super::contrast::name_on;
 use crate::chat::Fragment;
 use crate::emotes::effects::Effects;
 use crate::twitch::{EmoteRegistry, KnownEmote};
-use crate::ui::chatline::EmoteLayer;
 use crate::ui::emote_image::{Animate, EmoteImage};
 
 /// The tooltip for a message-box token: an emoji token's shortcode and
-/// category, or an emote token's name and source (from the active tab's
-/// registry). Mentions and other tokens have none.
+/// category, or an emote token's name and source (from the emotes of
+/// `input`). Mentions and other tokens have none.
 fn token_tip(
     id: &str,
     text: &str,
+    input: &Entity<TextareaState>,
     weak: &WeakEntity<App>,
     cx: &mut gpui_kit::App,
 ) -> Option<crate::ui::emote_tip::EmoteTip> {
@@ -39,9 +39,9 @@ fn token_tip(
     // on it.
     let app = weak.upgrade()?;
     let this = app.read(cx);
-    let tab = this.tabs.get(this.active)?.read(cx);
+    let registry = this.emotes_in(input, cx)?;
     let user_id = this.config.user_id.as_deref().unwrap_or_default();
-    let (known, effects) = token_emote(text, user_id, &tab.registry)?;
+    let (known, effects) = token_emote(text, user_id, registry)?;
     let (source, scope) = (known.source, known.scope.clone());
     let name = text.trim().to_string();
     let tip = crate::ui::emote_tip::EmoteTip::emote_scoped(name, source, scope, &known.url());
@@ -85,7 +85,8 @@ fn token_tip_area(tip: Option<crate::ui::emote_tip::EmoteTip>) -> impl IntoEleme
     .inset_0()
 }
 
-/// Draws an inline token in the message box: an emote token (id/text is the
+/// Draws an inline token of `input`, the message box or the answer to a whisper,
+/// whose images `animate` moves: an emote token (id/text is the
 /// emote name, with the codes of its effects) draws the emote image with these
 /// effects at the input's line height; a mention
 /// token (id `mention:<name>`, text `@name`) draws the text in the user's
@@ -93,6 +94,8 @@ fn token_tip_area(tip: Option<crate::ui::emote_tip::EmoteTip>) -> impl IntoEleme
 /// look.
 pub(super) fn render_input_token(
     ctx: &gpui_kit::component::input::InlineTokenContext,
+    input: &Entity<TextareaState>,
+    animate: Animate,
     weak: &WeakEntity<App>,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
@@ -101,17 +104,17 @@ pub(super) fn render_input_token(
     if let Some(name) = ctx.token().id().strip_prefix("mention:") {
         return render_mention_token(ctx, name, weak, cx);
     }
-    let tip = token_tip(ctx.token().id(), ctx.token().text(), weak, cx);
+    let tip = token_tip(ctx.token().id(), ctx.token().text(), input, weak, cx);
     // An emoji token (`emoji:<code>` or `emoji:<code>:<tone>`): drawn as its
     // set image (or its glyph in the native style), one line tall.
     if let Some(rest) = ctx.token().id().strip_prefix("emoji:") {
-        return render_emoji_token(ctx, rest, tip, cx);
+        return render_emoji_token(ctx, rest, tip, animate, cx);
     }
     let Some(EmoteToken {
         base,
         overlays,
         overlay_only,
-    }) = EmoteToken::new(ctx, weak, cx)
+    }) = EmoteToken::new(ctx, input, weak, cx)
     else {
         return InputToken::new(ctx).into_any_element();
     };
@@ -144,7 +147,7 @@ pub(super) fn render_input_token(
                 .absolute()
                 .top(px((f32::from(line_height) - base.height).max(0.0)))
                 .left(lx(base.width))
-                .child(emote_img(&base, cx)),
+                .child(emote_img(&base, animate, cx)),
         )
         .child(token_tip_area(tip))
         .children(overlays.iter().map(|overlay| {
@@ -152,7 +155,7 @@ pub(super) fn render_input_token(
                 .absolute()
                 .top(px((f32::from(line_height) - overlay.height).max(0.0)))
                 .left(lx(overlay.width))
-                .child(emote_img(overlay, cx).on_top())
+                .child(emote_img(overlay, animate, cx).on_top())
         }))
         .into_any_element()
 }
@@ -201,6 +204,7 @@ fn render_emoji_token(
     ctx: &gpui_kit::component::input::InlineTokenContext,
     rest: &str,
     tip: Option<crate::ui::emote_tip::EmoteTip>,
+    animate: Animate,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
     let line_height = ctx.line_height();
@@ -220,7 +224,7 @@ fn render_emoji_token(
         Some(url) => EmoteImage::new(
             crate::images::cache::image_source(&url, cx),
             gpui_kit::size(px(size), px(size)),
-            Animate::Layer(EmoteLayer::Body),
+            animate,
         )
         .into_any_element(),
         None => div().text_size(px(size)).child(glyph).into_any_element(),
@@ -260,16 +264,16 @@ struct EmoteToken {
 }
 
 impl EmoteToken {
-    /// `None` when the token names no emote of the active tab.
+    /// `None` when the token names no emote that can be written in `input`.
     fn new(
         ctx: &gpui_kit::component::input::InlineTokenContext,
+        input: &Entity<TextareaState>,
         weak: &WeakEntity<App>,
         cx: &gpui_kit::App,
     ) -> Option<Self> {
         let app = weak.upgrade()?;
         let this = app.read(cx);
-        let tab = this.tabs.get(this.active)?.read(cx);
-        let registry = &tab.registry;
+        let registry = this.emotes_in(input, cx)?;
         let line_height_f = f32::from(ctx.line_height());
         let user_id = this.config.user_id.as_deref().unwrap_or_default();
         let emote_image = |known: &KnownEmote, effects: Effects| -> Option<TokenImage> {
@@ -301,7 +305,7 @@ impl EmoteToken {
         let (known, effects) = token_emote(ctx.token().text(), user_id, registry)?;
         let mut current = emote_image(known, effects)?;
 
-        let input = this.message_input.read(cx);
+        let input = input.read(cx);
         let spans = input.tokens();
         let text = input.value().to_string();
         let range = ctx.range();
@@ -371,12 +375,12 @@ impl EmoteToken {
 }
 
 /// The image fills its box, which is at most a line tall and has the emote's
-/// aspect ratio. The emote overlay animates it, like the emotes in chat.
-fn emote_img(image: &TokenImage, cx: &mut gpui_kit::App) -> EmoteImage {
+/// aspect ratio.
+fn emote_img(image: &TokenImage, animate: Animate, cx: &mut gpui_kit::App) -> EmoteImage {
     let source = crate::images::cache::image_source(&image.url, cx);
     EmoteImage::new(
         crate::images::effects::with_effects(source, image.effects),
         size(px(image.width), px(image.height)),
-        Animate::Layer(EmoteLayer::Body),
+        animate,
     )
 }

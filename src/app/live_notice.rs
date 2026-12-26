@@ -1,6 +1,6 @@
 //! The notice that a stream started in one of the open channels.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme as _;
@@ -203,7 +203,7 @@ impl App {
             .items_start()
             .gap(px(12.0))
             .p(px(12.0))
-            .child(render_avatar(notice, cx))
+            .child(render_avatar(notice.avatar.as_deref(), login, cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -239,10 +239,10 @@ impl App {
     }
 }
 
-/// The avatar in a circle, or the first letter of the name without one.
-fn render_avatar(notice: &LiveNotice, cx: &mut Context<App>) -> AnyElement {
-    if let Some(file) = &notice.avatar {
-        let resource = Resource::Path(file.as_path().into());
+/// The avatar in `file` in a circle, or the first letter of `login` without one.
+pub(super) fn render_avatar(file: Option<&Path>, login: &str, cx: &mut Context<App>) -> AnyElement {
+    if let Some(file) = file {
+        let resource = Resource::Path(file.into());
         decoded::note_visible(&resource);
         return gpui::img(ImageSource::Resource(resource))
             .flex_none()
@@ -252,7 +252,7 @@ fn render_avatar(notice: &LiveNotice, cx: &mut Context<App>) -> AnyElement {
             .into_any_element();
     }
     let colors = cx.theme().colors;
-    let letter: String = notice.login.chars().take(1).collect();
+    let letter: String = login.chars().take(1).collect();
     h_flex()
         .flex_none()
         .items_center()

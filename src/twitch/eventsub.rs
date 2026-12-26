@@ -1,9 +1,10 @@
 //! Twitch EventSub over WebSocket, for AutoMod-held messages: Twitch tells
-//! moderators about them only here, not over IRC.
+//! moderators about them only here, not over IRC. Whispers come from here too.
 //!
 //! The connection announces its session id (`Event::Session`) so the app can
 //! create the `automod.message.hold` / `automod.message.update` subscriptions
-//! through Helix for each open channel that the user moderates.
+//! through Helix for each open channel that the user moderates, and
+//! the one for whispers.
 
 use std::time::Duration;
 
@@ -23,6 +24,49 @@ pub const MODERATOR_TOPICS: &[Topic] = &[
     ("automod.message.hold", "2"),
     ("automod.message.update", "2"),
 ];
+
+/// The whispers the signed-in user receives (user:manage:whispers).
+pub const WHISPER_TOPIC: Topic = ("user.whisper.message", "1");
+
+/// The condition of a subscription to `topic` for the user with the id
+/// `user_id`, in the channel `broadcaster_id` if it is about a channel.
+pub fn condition(topic: Topic, broadcaster_id: &str, user_id: &str) -> serde_json::Value {
+    if topic == WHISPER_TOPIC {
+        return serde_json::json!({ "user_id": user_id });
+    }
+    serde_json::json!({
+        "broadcaster_user_id": broadcaster_id,
+        "moderator_user_id": user_id,
+    })
+}
+
+/// A whisper sent to the signed-in user.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Whisper {
+    pub id: String,
+    /// Who sent it.
+    pub user_id: String,
+    pub login: String,
+    pub name: String,
+    pub text: String,
+}
+
+impl Whisper {
+    fn parse(event: &serde_json::Value) -> Option<Self> {
+        let text = |value: &serde_json::Value| {
+            let text = value.as_str().filter(|text| !text.is_empty());
+            text.map(str::to_string)
+        };
+        let login = text(&event["from_user_login"])?;
+        Some(Self {
+            id: text(&event["whisper_id"])?,
+            user_id: text(&event["from_user_id"])?,
+            name: text(&event["from_user_name"]).unwrap_or_else(|| login.clone()),
+            login,
+            text: text(&event["whisper"]["text"])?,
+        })
+    }
+}
 
 /// A message held by AutoMod for review.
 #[derive(Debug, Clone)]
@@ -62,6 +106,8 @@ pub enum Event {
     AutoModHold(AutoModHold),
     /// A held message was approved or denied, or nobody reviewed it in time.
     AutoModUpdate(AutoModUpdate),
+    /// The user received a whisper.
+    Whisper(Whisper),
 }
 
 /// Connects to EventSub in the background and returns the receiver of its
@@ -279,6 +325,13 @@ async fn listen(ws: &mut ws::Connection, tx: &async_channel::Sender<Event>) -> S
                             return SessionOutcome::Closed;
                         }
                     }
+                    "user.whisper.message" => {
+                        if let Some(whisper) = Whisper::parse(event)
+                            && tx.send(Event::Whisper(whisper)).await.is_err()
+                        {
+                            return SessionOutcome::Closed;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -364,6 +417,23 @@ mod tests {
                 "over the new one"
             ]
         );
+    }
+
+    #[test]
+    fn a_whisper_names_its_sender() {
+        let event = |name: &str, text: &str| {
+            json!({
+                "from_user_id": "1", "from_user_login": "bob", "from_user_name": name,
+                "to_user_id": "2", "to_user_login": "amy", "to_user_name": "Amy",
+                "whisper_id": "w", "whisper": { "text": text },
+            })
+        };
+        let whisper = Whisper::parse(&event("Bob", "a secret")).unwrap();
+        assert_eq!((&*whisper.id, &*whisper.user_id), ("w", "1"));
+        assert_eq!((&*whisper.login, &*whisper.name), ("bob", "Bob"));
+        assert_eq!(whisper.text, "a secret");
+        assert_eq!(Whisper::parse(&event("", "hi")).unwrap().name, "bob");
+        assert_eq!(Whisper::parse(&event("Bob", "")), None);
     }
 
     #[test]

@@ -146,6 +146,8 @@ pub struct Settings {
     pub system_notifications: bool,
     /// Notify when a stream starts in an open channel.
     pub notify_live: bool,
+    /// Notify when somebody whispers to the user.
+    pub notify_whispers: bool,
     /// Look for updates and notify when there is one.
     pub notify_updates: bool,
     /// Which emoji image set is used: "native", "twitter", "google",
@@ -343,6 +345,7 @@ impl Default for Settings {
             beta_updates: true,
             system_notifications: false,
             notify_live: true,
+            notify_whispers: true,
             notify_updates: true,
             emoji_style: "twitter".to_string(),
             emoji_tone: 0,
@@ -476,6 +479,7 @@ impl Settings {
         self.beta_updates = current.beta_updates;
         self.system_notifications = current.system_notifications;
         self.notify_live = current.notify_live;
+        self.notify_whispers = current.notify_whispers;
         self.notify_updates = current.notify_updates;
         self
     }
@@ -1517,11 +1521,13 @@ mod tests {
         config.settings.proxy_enabled = true;
         config.settings.beta_updates = false;
         config.settings.notify_live = false;
+        config.settings.notify_whispers = false;
         config.switch_preset(0);
         assert_eq!(config.settings.shortcut_next_preset, "f6");
         assert!(config.settings.proxy_enabled);
         assert!(!config.settings.beta_updates);
         assert!(!config.settings.notify_live);
+        assert!(!config.settings.notify_whispers);
     }
 
     #[test]

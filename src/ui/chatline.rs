@@ -429,6 +429,43 @@ fn tabular_figures() -> FontFeatures {
     FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }
 
+/// The font a text item is drawn with.
+fn item_font(base: &Font, bold: bool, tabular: bool) -> Font {
+    let mut font = base.clone();
+    if bold {
+        font.weight = FontWeight::BOLD;
+    }
+    if tabular {
+        font.features = tabular_figures();
+    }
+    font
+}
+
+/// Adds `text` to the line wrapper's input. The wrapper measures all text in
+/// one font, so `extra_width` says how much wider each character is in the
+/// font it is drawn with. Elements of zero length add that width without
+/// changing the text, so lines still break in the same places.
+fn push_text_fragments<'a>(
+    fragments: &mut Vec<LineFragment<'a>>,
+    text: &'a str,
+    extra_width: impl Fn(char) -> Pixels,
+) {
+    let mut start = 0;
+    for (ix, c) in text.char_indices() {
+        let extra = extra_width(c);
+        if extra != Pixels::ZERO {
+            if start < ix {
+                fragments.push(LineFragment::text(&text[start..ix]));
+            }
+            fragments.push(LineFragment::element(extra, 0));
+            start = ix;
+        }
+    }
+    if start < text.len() {
+        fragments.push(LineFragment::text(&text[start..]));
+    }
+}
+
 impl ChatLineElement {
     pub fn layout(
         items: &[LineItem],
@@ -476,22 +513,38 @@ impl ChatLineElement {
             }
         }
 
-        let fragments: Vec<LineFragment> = items
-            .iter()
-            .enumerate()
-            .map(|(ix, item)| match item {
-                LineItem::Text { text, .. } => LineFragment::text(text.as_str()),
-                LineItem::Atom { overlay, .. } => {
-                    if *overlay {
-                        LineFragment::element(px(0.0), ATOM_LEN)
+        let base_font = text_style.font();
+        let text_system = window.text_system();
+        let base_font_id = text_system.resolve_font(&base_font);
+        let mut fragments: Vec<LineFragment> = Vec::with_capacity(items.len());
+        for (ix, item) in items.iter().enumerate() {
+            match item {
+                LineItem::Text {
+                    text,
+                    bold,
+                    tabular,
+                    ..
+                } => {
+                    let font_id = text_system.resolve_font(&item_font(&base_font, *bold, *tabular));
+                    if font_id == base_font_id {
+                        fragments.push(LineFragment::text(text.as_str()));
                     } else {
-                        LineFragment::element(slot_widths[ix] + ATOM_GAP, ATOM_LEN)
+                        push_text_fragments(&mut fragments, text, |c| {
+                            text_system.layout_width(font_id, font_size, c)
+                                - text_system.layout_width(base_font_id, font_size, c)
+                        });
                     }
                 }
-            })
-            .collect();
+                LineItem::Atom { overlay: true, .. } => {
+                    fragments.push(LineFragment::element(px(0.0), ATOM_LEN));
+                }
+                LineItem::Atom { .. } => {
+                    fragments.push(LineFragment::element(slot_widths[ix] + ATOM_GAP, ATOM_LEN));
+                }
+            }
+        }
 
-        let mut wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+        let mut wrapper = cx.text_system().line_wrapper(base_font.clone(), font_size);
         let mut boundaries: Vec<usize> = wrapper
             .wrap_line(&fragments, wrap_width, IndentAdjustment::SameIndent)
             .map(|b| b.ix)
@@ -563,12 +616,7 @@ impl ChatLineElement {
                         }
                         let mut run = text_style.to_run(seg.len());
                         run.color = *color;
-                        if *bold {
-                            run.font.weight = FontWeight::BOLD;
-                        }
-                        if *tabular {
-                            run.font.features = tabular_figures();
-                        }
+                        run.font = item_font(&base_font, *bold, *tabular);
                         if link.is_some() {
                             run.underline = Some(UnderlineStyle {
                                 thickness: px(1.0),
@@ -1923,6 +1971,29 @@ mod tests {
         for frame in [0, 2, 3, 4] {
             assert!(shown.contains(&frame), "{frame}");
         }
+    }
+
+    #[test]
+    fn wider_characters_add_their_width_but_no_text() {
+        use gpui_kit::LineFragment;
+        let mut fragments = Vec::new();
+        super::push_text_fragments(&mut fragments, "a éb", |c| match c {
+            'é' => px(2.),
+            'b' => px(1.),
+            _ => px(0.),
+        });
+        let (mut text, mut extra) = (String::new(), Vec::new());
+        for fragment in fragments {
+            match fragment {
+                LineFragment::Text { text: part } => text.push_str(part),
+                LineFragment::Element { width, len_utf8 } => {
+                    assert_eq!(len_utf8, 0);
+                    extra.push((text.len(), width));
+                }
+            }
+        }
+        assert_eq!(text, "a éb");
+        assert_eq!(extra, [(2, px(2.)), (4, px(1.))]);
     }
 
     #[test]

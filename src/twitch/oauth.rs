@@ -216,23 +216,13 @@ async fn answer_browser(mut stream: TcpStream, state: &str) -> Option<Result<Str
     .await?;
     let request = String::from_utf8_lossy(&request);
     let result = sign_in_result(request.lines().next().unwrap_or(""), state);
-    let (status, message) = match &result {
-        Some(_) => ("200 OK", "You can close this tab and return to the app."),
-        None => (
-            "404 Not Found",
-            "This sign-in is no longer active. Start it again in the app.",
-        ),
+    let status = match &result {
+        Some(_) => "200 OK",
+        None => "404 Not Found",
     };
-    let script = if result.is_some() {
-        "<script> window.close();</script>"
-    } else {
-        ""
-    };
-    let body = format!(
-        "<html><body style=\"font-family:sans-serif;padding:2rem\"><h2>Purrly</h2><p>{message}</p>{script}</body></html>"
-    );
+    let body = result_page(result.as_ref());
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
     );
     // Not longer than for the request: the result matters more.
@@ -247,6 +237,36 @@ async fn answer_browser(mut stream: TcpStream, state: &str) -> Option<Result<Str
     )
     .await;
     result
+}
+
+/// The page the browser shows for what [`sign_in_result`] returned.
+fn result_page(result: Option<&Result<String, String>>) -> String {
+    let (class, title, message) = match result {
+        Some(Ok(_)) => (
+            "done",
+            "Sign-in completed",
+            "You can close this page now and return to the app.",
+        ),
+        Some(Err(_)) => (
+            "failed",
+            "Sign-in not completed",
+            "Purrly was not given access to your Twitch account.<br>You can try again in the app.",
+        ),
+        None => (
+            "failed",
+            "This sign-in is no longer active",
+            "Start it again in the app.",
+        ),
+    };
+    let icon = format!(
+        "data:image/svg+xml;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(include_bytes!("../../assets/icon.svg"))
+    );
+    include_str!("../../assets/sign-in.html")
+        .replace("{icon}", &icon)
+        .replace("{class}", class)
+        .replace("{title}", title)
+        .replace("{message}", message)
 }
 
 /// The authorization code, or why there is none, from the first line of a
@@ -515,6 +535,21 @@ mod tests {
             "GET /?code=abc HTTP/1.1",
         ] {
             assert_eq!(result(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn page_tells_how_the_sign_in_went() {
+        let done = result_page(Some(&Ok("abc".into())));
+        let denied = result_page(Some(&Err("access_denied".into())));
+        let stale = result_page(None);
+        assert!(done.contains("Sign-in completed"));
+        assert!(denied.contains("Sign-in not completed"));
+        assert!(stale.contains("no longer active"));
+        for page in [done, denied, stale] {
+            for name in ["icon", "class", "title", "message"] {
+                assert!(!page.contains(&format!("{{{name}}}")), "{name}");
+            }
         }
     }
 

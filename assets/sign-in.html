@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{title} · Purrly</title>
+<link rel="icon" type="image/svg+xml" href="{icon}">
+<style>
+  :root { --base: #eff1f5; --text: #4c4f69; --subtext: #5c5f77; --glow: #8839ef26; }
+  @media (prefers-color-scheme: dark) {
+    :root { --base: #303446; --text: #c6d0f5; --subtext: #a5adce; --glow: #ca9ee633; }
+  }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    background: radial-gradient(circle at 50% 40%, var(--glow), transparent 26rem) var(--base);
+    color: var(--text);
+    font: 1.0625rem/1.5 system-ui, sans-serif;
+    text-align: center;
+  }
+  main { max-width: 32rem; padding: 2rem; animation: appear .4s ease-out; }
+  img { width: 10rem; height: 10rem; }
+  h1 { margin: 1rem 0 .5rem; font-size: 1.75rem; line-height: 1.2; text-wrap: balance; }
+  p { margin: 0; color: var(--subtext); text-wrap: balance; }
+  .failed img { filter: grayscale(.85); }
+  @keyframes appear { from { opacity: 0; transform: translateY(.75rem); } }
+  @media (prefers-reduced-motion: reduce) { main { animation: none; } }
+</style>
+</head>
+<body class="{class}">
+<main>
+  <img src="{icon}" alt="">
+  <h1>{title}</h1>
+  <p>{message}</p>
+</main>
+</body>
+</html>

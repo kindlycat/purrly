@@ -8,6 +8,9 @@
 //! The image has the whole window. The buttons for zooming and rotating and the
 //! window's own buttons float over it, and fade out while the mouse rests.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
@@ -15,6 +18,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex};
 use gpui_kit::*;
 
+use crate::images::decoded::{DecodeLimits, MAX_FRAME_BYTES, MAX_STILL_BYTES, decode_within};
+use crate::images::fetch::FetchError;
+use crate::images::padding::shrink;
 use crate::platform::window::{
     HEADER_HEIGHT, WindowCaptionButtons, set_traffic_lights_visible, traffic_light_position,
     window_drag_area,
@@ -34,85 +40,141 @@ const DOUBLE_CLICK_ZOOM: f32 = 2.0;
 /// How long the mouse rests before the floating buttons fade out.
 const CONTROLS_DELAY: Duration = Duration::from_millis(2500);
 const CONTROLS_FADE: Duration = Duration::from_millis(200);
+/// How much memory the decoded image may take.
+const LIMITS: DecodeLimits = DecodeLimits {
+    still: MAX_STILL_BYTES,
+    frame: MAX_FRAME_BYTES,
+    animation: 1024 * 1024 * 1024,
+};
+
+/// The longest side of an image the GPU can draw. Larger ones are shrunk.
+const MAX_SIDE: u32 = 16384;
+
+const UNREADABLE: &str = "This image is broken or too large to show";
+
+thread_local! {
+    /// The viewers by the URL of their image; `None` until the window is there.
+    static VIEWERS: RefCell<HashMap<String, Option<AnyWindowHandle>>> = RefCell::default();
+}
+
+/// Brings the viewer for `url` to the front. False when there is none; one that is
+/// about to open counts.
+fn show_open_viewer(url: &str, cx: &mut App) -> bool {
+    match VIEWERS.with_borrow(|viewers| viewers.get(url).copied()) {
+        Some(Some(viewer)) => viewer
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok(),
+        Some(None) => true,
+        None => false,
+    }
+}
 
 /// Opens the full-size viewer window for the image at `url`, centered on the
-/// display `origin` is on. The window opens at the image's pixel size, shrunk
-/// to fit the display and never smaller than [`MIN_WINDOW_SIZE`].
+/// display `origin` is on, or shows the one that is open already. The window opens
+/// at the image's pixel size, shrunk to fit the display and never smaller than
+/// [`MIN_WINDOW_SIZE`].
 pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
-    crate::images::preview_files::fetch_image_bytes(url, cx, move |bytes, cx| {
-        // Only decodable images open; the format is detected from the bytes.
-        let format = match image::guess_format(&bytes) {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-        let gpui_format = match image_format_to_gpui(format) {
-            Some(f) => f,
-            None => return,
-        };
-        let display = origin.and_then(|w| {
-            w.update(cx, |_, window, cx| window.display(cx))
-                .ok()
-                .flatten()
-        });
-        let display = display.or_else(|| cx.primary_display());
-        let image_size =
-            crate::images::fetch::image_dimensions(&bytes).map(|(w, h)| (w as f32, h as f32));
-        let window_bounds = Bounds::centered(
-            display.as_ref().map(|d| d.id()),
-            viewer_window_size(image_size, display.as_deref()),
-            cx,
-        );
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(window_bounds)),
-            // No title bar: the traffic lights float over the image.
-            titlebar: Some(TitlebarOptions {
-                title: Some("Image".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(traffic_light_position(HEADER_HEIGHT)),
-            }),
-            app_owns_titlebar_drag: true,
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            show: true,
-            ..Default::default()
-        };
-        let image: ImageSource = std::sync::Arc::new(Image::from_bytes(gpui_format, bytes)).into();
-        let result = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| {
-                let mut viewer = ImageViewer {
-                    focus: cx.focus_handle(),
-                    image,
-                    titlebar_should_move: false,
-                    image_size,
-                    zoom: 1.0,
-                    pan: Point::default(),
-                    drag_from: None,
-                    controls_shown: true,
-                    hide_controls: None,
-                };
-                viewer.show_controls(window, cx);
-                // GPUI keeps the decoded image otherwise, for as long as the
-                // app runs.
-                cx.on_release(|viewer: &mut ImageViewer, cx| viewer.image.remove_asset(cx))
-                    .detach();
-                viewer
-            })
-        });
-        cx.spawn(async move |cx| {
-            if let Ok((window, _)) = result.await {
-                cx.update(|cx| {
-                    let on_top = crate::config::settings().always_on_top;
-                    let _ = window.update(cx, |_, window, _| {
-                        if on_top {
-                            crate::platform::window::set_window_always_on_top(window, true);
-                        }
-                        window.activate_window();
-                    });
-                });
-            }
-        })
-        .detach();
+    if show_open_viewer(url, cx) {
+        return;
+    }
+    let url = url.to_string();
+    VIEWERS.with_borrow_mut(|viewers| viewers.insert(url.clone(), None));
+    let loading = crate::images::preview_files::load_image_bytes(&url, cx);
+    cx.spawn(async move |cx| {
+        let loaded = loading.await;
+        cx.update(|cx| open_window(url, loaded, origin, cx));
+    })
+    .detach();
+}
+
+fn open_window(
+    url: String,
+    loaded: Result<Vec<u8>, FetchError>,
+    origin: Option<AnyWindowHandle>,
+    cx: &mut App,
+) {
+    let (bytes, problem) = match loaded {
+        Ok(bytes) => (bytes, None),
+        Err(FetchError::TooLarge(_)) => (
+            Vec::new(),
+            Some("This image is over the size limit in the settings"),
+        ),
+        Err(_) => (Vec::new(), Some("This image could not be downloaded")),
+    };
+    let display = origin.and_then(|w| {
+        w.update(cx, |_, window, cx| window.display(cx))
+            .ok()
+            .flatten()
     });
+    let display = display.or_else(|| cx.primary_display());
+    let image_size =
+        crate::images::fetch::image_dimensions(&bytes).map(|(w, h)| (w as f32, h as f32));
+    let window_bounds = Bounds::centered(
+        display.as_ref().map(|d| d.id()),
+        viewer_window_size(image_size, display.as_deref()),
+        cx,
+    );
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(window_bounds)),
+        // No title bar: the traffic lights float over the image.
+        titlebar: Some(TitlebarOptions {
+            title: Some("Image".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(traffic_light_position(HEADER_HEIGHT)),
+        }),
+        app_owns_titlebar_drag: true,
+        window_decorations: Some(WindowDecorations::Client),
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+    let released_url = url.clone();
+    let result = gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| {
+            if problem.is_none() {
+                ImageViewer::decode(bytes, cx);
+            }
+            cx.on_release(move |_, _| {
+                VIEWERS.with_borrow_mut(|viewers| viewers.remove(&released_url));
+            })
+            .detach();
+            let mut viewer = ImageViewer {
+                focus: cx.focus_handle(),
+                image: None,
+                problem,
+                titlebar_should_move: false,
+                image_size,
+                zoom: 1.0,
+                pan: Point::default(),
+                drag_from: None,
+                controls_shown: true,
+                hide_controls: None,
+            };
+            viewer.show_controls(window, cx);
+            viewer
+        })
+    });
+    cx.spawn(async move |cx| {
+        let window = result.await.ok().map(|(window, _)| window);
+        VIEWERS.with_borrow_mut(|viewers| match (window, viewers.get_mut(&url)) {
+            (Some(_), Some(viewer)) => *viewer = window,
+            _ => {
+                viewers.remove(&url);
+            }
+        });
+        if let Some(window) = window {
+            cx.update(|cx| {
+                let on_top = crate::config::settings().always_on_top;
+                let _ = window.update(cx, |_, window, _| {
+                    if on_top {
+                        crate::platform::window::set_window_always_on_top(window, true);
+                    }
+                    window.activate_window();
+                });
+            });
+        }
+    })
+    .detach();
 }
 
 /// The window size for an image: its size in pixels, fit within
@@ -232,7 +294,10 @@ fn from_center(position: Point<Pixels>, viewport: Size<Pixels>) -> Point<Pixels>
 
 struct ImageViewer {
     focus: FocusHandle,
-    image: ImageSource,
+    /// `None` until it is decoded.
+    image: Option<Arc<RenderImage>>,
+    /// Why there is no image to show.
+    problem: Option<&'static str>,
     titlebar_should_move: bool,
     image_size: Option<(f32, f32)>,
     /// Relative to fit: 1.0 is the whole image.
@@ -248,6 +313,23 @@ struct ImageViewer {
 }
 
 impl ImageViewer {
+    /// Decodes the image in the background and shows it.
+    fn decode(bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let decoded = cx.background_executor().spawn(async move {
+            let fit = |frame| shrink(frame, (MAX_SIDE, MAX_SIDE));
+            decode_within(&bytes, &LIMITS, fit).map(Arc::new)
+        });
+        cx.spawn(async move |this, cx| {
+            let image = decoded.await;
+            let _ = this.update(cx, |viewer, cx| {
+                viewer.problem = image.is_none().then_some(UNREADABLE);
+                viewer.image = image;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Shows the floating buttons until the mouse rests again.
     fn show_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_controls_shown(true, window, cx);
@@ -317,22 +399,14 @@ impl ImageViewer {
 
     /// Turns the image by 90 degrees and returns to fit.
     fn rotate(&mut self, clockwise: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let current = match &self.image {
-            ImageSource::Image(image) => image.clone().get_render_image(window, cx),
-            ImageSource::Render(image) => Some(image.clone()),
-            _ => None,
-        };
         // Nothing to turn until the image is decoded.
-        let Some(current) = current else {
+        let Some(current) = self.image.take() else {
             return;
         };
-        let rotated = std::sync::Arc::new(rotate(&current, clockwise));
+        let rotated = Arc::new(rotate(&current, clockwise));
         // Free the unrotated pixels.
-        if let ImageSource::Image(image) = &self.image {
-            image.clone().remove_asset(cx);
-        }
         let _ = window.drop_image(current);
-        self.image = ImageSource::Render(rotated);
+        self.image = Some(rotated);
         self.image_size = self.image_size.map(|(w, h)| (h, w));
         self.reset_zoom(cx);
     }
@@ -540,18 +614,18 @@ impl ImageViewer {
                     cx.notify();
                 }),
             )
-            .child(
+            .children(self.image.clone().map(|image| {
                 // A keyed `img` (with an id) keeps its per-element animation
                 // state across frames, so animated GIF/WebP images play.
-                img(self.image.clone())
+                img(image)
                     .id("image-viewer-image")
                     .absolute()
                     .left((viewport.width - width) / 2.0 + self.pan.x)
                     .top((viewport.height - height) / 2.0 + self.pan.y)
                     .w(width)
                     .h(height)
-                    .object_fit(ObjectFit::Contain),
-            )
+                    .object_fit(ObjectFit::Contain)
+            }))
     }
 }
 
@@ -584,24 +658,18 @@ impl Render for ImageViewer {
             .size_full()
             .bg(style::crust(&cx.theme().colors))
             .child(image_area)
+            .when_some(self.problem, |el, problem| {
+                el.child(
+                    h_flex()
+                        .absolute()
+                        .inset_0()
+                        .justify_center()
+                        .text_color(cx.theme().colors.foreground)
+                        .child(problem),
+                )
+            })
             .child(controls)
     }
-}
-
-/// Maps an `image` crate format to GPUI's.
-fn image_format_to_gpui(format: image::ImageFormat) -> Option<ImageFormat> {
-    use image::ImageFormat as F;
-    Some(match format {
-        F::Png => ImageFormat::Png,
-        F::Jpeg => ImageFormat::Jpeg,
-        F::Gif => ImageFormat::Gif,
-        F::WebP => ImageFormat::Webp,
-        F::Bmp => ImageFormat::Bmp,
-        F::Tiff => ImageFormat::Tiff,
-        F::Ico => ImageFormat::Ico,
-        F::Pnm => ImageFormat::Pnm,
-        _ => return None,
-    })
 }
 
 #[cfg(test)]

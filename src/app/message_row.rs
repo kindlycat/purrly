@@ -883,7 +883,11 @@ fn preview_element(
             height,
         } => (path, width, height),
         Preview::TooLarge { size, max_bytes } => {
-            return Found::Ready(oversized_note(size, max_bytes, cx));
+            return Found::Ready(no_image_note(oversized_text(size, max_bytes), cx));
+        }
+        Preview::TooManyPixels { width, height } => {
+            let text = format!("Image not previewed: {width}×{height} pixels is too large");
+            return Found::Ready(no_image_note(text, cx));
         }
         Preview::Failed => return Found::Nothing,
     };
@@ -891,7 +895,8 @@ fn preview_element(
     // The line takes the image's final size at once, and paints it when it
     // is decoded, so it is resized only once.
     if crate::images::decoded::preview_decoded(&resource, cx) == Some(false) {
-        return Found::Nothing;
+        let text = "Image not previewed: the file is broken".to_string();
+        return Found::Ready(no_image_note(text, cx));
     }
     let atom = crate::ui::chatline::LineItem::Atom {
         source: gpui_kit::ImageSource::Resource(resource),
@@ -916,9 +921,8 @@ fn preview_element(
     )
 }
 
-/// Shown in place of a preview whose image is over the size limit.
-fn oversized_note(size: Option<u64>, max_bytes: usize, cx: &mut gpui_kit::App) -> AnyElement {
-    let text = oversized_text(size, max_bytes);
+/// Shown in place of the preview of an image that is too large or broken.
+fn no_image_note(text: String, cx: &mut gpui_kit::App) -> AnyElement {
     preview_note(Some(gpui_kit::assets::IconName::ImageOff), text, cx)
 }
 

@@ -46,7 +46,7 @@ pub fn layout_state() -> LayoutState {
 }
 
 /// Redraws the windows to show a finished lookup.
-fn finished(cx: &mut gpui_kit::App) {
+pub(super) fn finished(cx: &mut gpui_kit::App) {
     GENERATION.fetch_add(1, Ordering::Relaxed);
     cx.refresh_windows();
 }
@@ -324,6 +324,8 @@ struct ImageFile {
     path: PathBuf,
     width: u32,
     height: u32,
+    /// Whether it is small enough to decode.
+    fits: bool,
 }
 
 /// What became of a preview download.
@@ -479,6 +481,11 @@ pub enum Preview {
         size: Option<u64>,
         max_bytes: usize,
     },
+    /// Decoding it would take too much memory.
+    TooManyPixels {
+        width: u32,
+        height: u32,
+    },
     Failed,
 }
 
@@ -491,6 +498,10 @@ pub fn preview(url: &str, cx: &mut gpui_kit::App) -> Preview {
         && let Some(known) = files.get(&file_key).and_then(|l| l.current(Instant::now()))
     {
         return match known {
+            Some(Download::Ready(file)) if !file.fits => Preview::TooManyPixels {
+                width: file.width,
+                height: file.height,
+            },
             Some(Download::Ready(file)) => {
                 let (width, height) = fit((file.width, file.height));
                 Preview::Ready {
@@ -556,6 +567,7 @@ async fn load_file(
             path: path.clone(),
             width,
             height,
+            fits: crate::images::decoded::preview_fits(&bytes),
         })
     };
     let cached = read(&path);
@@ -573,6 +585,7 @@ async fn load_file(
             path,
             width,
             height,
+            fits: crate::images::decoded::preview_fits(&bytes),
         })
     }
     .await;

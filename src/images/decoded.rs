@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::cache::{cached_image_path, image_cache_dir, is_cached};
 use super::effects::{self, EffectLoader};
-use super::padding::{pad_fitted, pad_frame, pad_frames};
+use super::padding::{fit_frame, pad_fitted, pad_frame, pad_frames};
 use super::preview_files::is_preview;
 
 // ── decoded-image visibility tracking ─────────────────────────────────────
@@ -175,7 +175,8 @@ impl SeenImages {
 
     /// Forgets and returns the images to drop: emotes off screen that do not
     /// fit in `budget` bytes, the least recently seen first, and other images
-    /// off screen for [`IMAGE_KEEP_ALIVE`].
+    /// off screen for [`IMAGE_KEEP_ALIVE`]. Previews off screen go at once, the
+    /// least recently seen first, when a new one might not fit otherwise.
     fn take_expired(
         &mut self,
         now: u64,
@@ -183,8 +184,14 @@ impl SeenImages {
         is_emote: impl Fn(&gpui_kit::Resource) -> bool,
     ) -> Vec<gpui_kit::Resource> {
         let mut emotes = Vec::new();
+        let mut previews = Vec::new();
+        let mut preview_bytes = 0;
         let mut expired = Vec::new();
         for (resource, seen) in &self.images {
+            let is_preview = is_preview(resource);
+            if is_preview {
+                preview_bytes += seen.bytes;
+            }
             if self.on_screen(seen) {
                 continue;
             }
@@ -192,7 +199,20 @@ impl SeenImages {
                 emotes.push((seen.at, seen.bytes, resource));
             } else if now.saturating_sub(seen.at) > IMAGE_KEEP_ALIVE.as_millis() as u64 {
                 expired.push(resource.clone());
+                if is_preview {
+                    preview_bytes -= seen.bytes;
+                }
+            } else if is_preview {
+                previews.push((seen.at, seen.bytes, resource));
             }
+        }
+        previews.sort_unstable_by_key(|(at, ..)| *at);
+        for (_, bytes, resource) in previews {
+            if preview_bytes + PREVIEW_LIMITS.animation <= ALL_PREVIEWS_BYTES {
+                break;
+            }
+            preview_bytes -= bytes;
+            expired.push(resource.clone());
         }
         emotes.sort_unstable_by_key(|(at, ..)| std::cmp::Reverse(*at));
         let mut kept = 0;
@@ -574,27 +594,12 @@ fn decode_animation(
     path: &std::path::Path,
     length: std::time::Duration,
 ) -> Option<(gpui_kit::RenderImage, bool)> {
-    use image::AnimationDecoder as _;
-    use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
-    use std::io::Cursor;
-
     let file = std::fs::metadata(path).ok()?;
     if !file.is_file() || file.len() > MAX_IMAGE_FILE_BYTES {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    let frames = match image::guess_format(&bytes).ok()? {
-        image::ImageFormat::Gif => GifDecoder::new(Cursor::new(&bytes)).ok()?.into_frames(),
-        image::ImageFormat::WebP => {
-            let mut decoder = WebPDecoder::new(Cursor::new(&bytes)).ok()?;
-            if !decoder.has_animation() {
-                return None;
-            }
-            let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
-            decoder.into_frames()
-        }
-        _ => return None,
-    };
+    let frames = animation_frames(&bytes)?;
     let mut padded: smallvec::SmallVec<[image::Frame; 1]> = smallvec::SmallVec::new();
     let mut empty = Vec::new();
     let mut decoded = std::time::Duration::ZERO;
@@ -622,6 +627,160 @@ fn decode_animation(
     }
     padded.insert_many(0, empty);
     (!padded.is_empty()).then(|| (gpui_kit::RenderImage::new(padded), true))
+}
+
+/// The frames of an animated GIF or WebP, in RGBA. `None` for any other image.
+fn animation_frames(bytes: &[u8]) -> Option<image::Frames<'_>> {
+    use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
+    use image::{AnimationDecoder as _, ImageDecoder as _};
+    use std::io::Cursor;
+
+    Some(match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Gif => {
+            let mut decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
+            // A frame can be larger than the canvas, and the decoder has no
+            // limit of its own. It holds a frame and up to two canvases.
+            let (w, h) = decoder.dimensions();
+            let canvas = u64::from(w) * u64::from(h) * 4;
+            let mut limits = image::Limits::no_limits();
+            limits.max_alloc = Some(canvas * 2 + canvas.max(MAX_FRAME_BYTES));
+            decoder.set_limits(limits).ok()?;
+            decoder.into_frames()
+        }
+        image::ImageFormat::WebP => {
+            let mut decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            if !decoder.has_animation() {
+                return None;
+            }
+            let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
+            decoder.into_frames()
+        }
+        _ => return None,
+    })
+}
+
+/// The largest frame of an animation, decoded.
+pub(super) const MAX_FRAME_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The largest still image, decoded: as large as the largest GPU texture.
+pub(super) const MAX_STILL_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// How much memory a decoded image may take. GPUI's own loaders have no limits.
+pub(super) struct DecodeLimits {
+    /// The largest still image. An animation counts with the copies that its
+    /// decoder makes of a frame.
+    pub still: u64,
+    /// Of an animation with larger frames only the first is shown.
+    pub frame: u64,
+    /// All frames of an animation, after they are finished. Of a longer one only
+    /// the start is played.
+    pub animation: usize,
+}
+
+type Decoder<'a> = Box<dyn image::ImageDecoder + 'a>;
+
+/// The decoder for the image in `bytes`, and how many bytes the image (or one
+/// frame of it) takes decoded.
+fn sized_decoder(bytes: &[u8]) -> Option<(Decoder<'_>, u64)> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (w, h) = decoder.dimensions();
+    // It is drawn as RGBA; the image itself can have deeper colours.
+    let rgba = (u64::from(w) * u64::from(h)).saturating_mul(4);
+    let size = decoder.total_bytes().max(rgba);
+    // Some decoders count the image itself towards their limit, which would keep
+    // large ones from being decoded.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = limits.max_alloc.map(|max| max.saturating_add(size));
+    decoder.set_limits(limits).ok()?;
+    Some((Box::new(decoder), size))
+}
+
+/// Whether an image that takes `size` bytes decoded may be decoded with a limit of
+/// `still`. The decoder of an animation holds up to two more copies of a frame.
+fn fits(bytes: &[u8], size: u64, still: u64) -> bool {
+    let copies = if animation_frames(bytes).is_some() {
+        3
+    } else {
+        1
+    };
+    size.saturating_mul(copies) <= still
+}
+
+/// Whether the image in `bytes` is small enough, decoded, for a chat preview.
+pub(super) fn preview_fits(bytes: &[u8]) -> bool {
+    sized_decoder(bytes).is_some_and(|(_, size)| fits(bytes, size, PREVIEW_LIMITS.still))
+}
+
+/// Decodes the image in `bytes` within `limits`. `finish` gets each frame, as
+/// BGRA, as soon as it is decoded. `None` when the image is broken or too large.
+pub(super) fn decode_within(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    finish: impl Fn(image::RgbaImage) -> image::RgbaImage,
+) -> Option<gpui_kit::RenderImage> {
+    decode_if_room(bytes, limits, finish, |_| true)
+}
+
+/// [`decode_within`], asking `has_room` for the bytes of each frame of an
+/// animation. When there is none, only the first frame is kept.
+fn decode_if_room(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    finish: impl Fn(image::RgbaImage) -> image::RgbaImage,
+    mut has_room: impl FnMut(usize) -> bool,
+) -> Option<gpui_kit::RenderImage> {
+    use image::ImageDecoder as _;
+
+    // GPUI draws BGRA.
+    let finish = |mut buffer: image::RgbaImage| {
+        for px in buffer.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        finish(buffer)
+    };
+    let (mut decoder, frame_bytes) = sized_decoder(bytes)?;
+    if !fits(bytes, frame_bytes, limits.still) {
+        return None;
+    }
+    let mut frames: smallvec::SmallVec<[image::Frame; 1]> = smallvec::SmallVec::new();
+    let Some(animation) = animation_frames(bytes) else {
+        let orientation = decoder.orientation().ok()?;
+        let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+        image.apply_orientation(orientation);
+        frames.push(image::Frame::new(finish(image.into_rgba8())));
+        return Some(gpui_kit::RenderImage::new(frames));
+    };
+    drop(decoder);
+    let max_frames = if frame_bytes > limits.frame {
+        1
+    } else {
+        usize::MAX
+    };
+    let mut used = 0;
+    // A broken frame ends it, as in `decode_animation`.
+    for frame in animation.map_while(Result::ok).take(max_frames) {
+        let delay = frame.delay();
+        let buffer = finish(frame.into_buffer());
+        let size = buffer.as_raw().len();
+        used += size;
+        let fits = has_room(size);
+        if !frames.is_empty() {
+            if used > limits.animation {
+                break;
+            }
+            if !fits {
+                frames.truncate(1);
+                break;
+            }
+        }
+        frames.push(image::Frame::from_parts(buffer, 0, 0, delay));
+    }
+    (!frames.is_empty()).then(|| gpui_kit::RenderImage::new(frames))
 }
 
 /// Whether nothing is to be seen in `pixels`, of 4 bytes with the alpha last.
@@ -848,6 +1007,107 @@ fn set_loading(resource: &gpui_kit::Resource, loading: bool) {
 /// stays sharp on a 2x display.
 pub(super) const PREVIEW_PIXELS: (u32, u32) = (600, 500);
 
+/// How much memory one chat preview may take.
+const PREVIEW_LIMITS: DecodeLimits = DecodeLimits {
+    still: MAX_STILL_BYTES,
+    frame: MAX_FRAME_BYTES,
+    animation: 256 * 1024 * 1024,
+};
+
+/// How much memory all decoded previews may take together. Of an animation that
+/// does not fit only the first frame is shown.
+const ALL_PREVIEWS_BYTES: usize = 512 * 1024 * 1024;
+
+static PREVIEW_MEMORY: std::sync::Mutex<PreviewMemory> =
+    std::sync::Mutex::new(PreviewMemory::new(ALL_PREVIEWS_BYTES));
+
+/// Counts the memory of the decoded previews.
+struct PreviewMemory {
+    limit: usize,
+    /// The frames of the animations that are being decoded.
+    decoding: usize,
+    /// The finished ones, with their size. They count until they are dropped.
+    decoded: Vec<(std::sync::Weak<gpui_kit::RenderImage>, usize)>,
+}
+
+impl PreviewMemory {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            decoding: 0,
+            decoded: Vec::new(),
+        }
+    }
+
+    /// Takes `bytes` for another frame, if there is room.
+    fn reserve(&mut self, bytes: usize) -> bool {
+        self.decoded.retain(|(image, _)| image.strong_count() > 0);
+        let decoded: usize = self.decoded.iter().map(|(_, bytes)| bytes).sum();
+        let fits = decoded + self.decoding + bytes <= self.limit;
+        if fits {
+            self.decoding += bytes;
+        }
+        fits
+    }
+}
+
+/// Decodes a preview, with as many frames as there is room for in `memory`.
+fn decode_counted(
+    bytes: &[u8],
+    memory: &std::sync::Mutex<PreviewMemory>,
+) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+    let lock = || memory.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reserved = 0;
+    let image = decode_if_room(
+        bytes,
+        &PREVIEW_LIMITS,
+        |frame| fit_frame(frame, PREVIEW_PIXELS),
+        |size| {
+            let fits = lock().reserve(size);
+            if fits {
+                reserved += size;
+            }
+            fits
+        },
+    )
+    .map(std::sync::Arc::new);
+    let mut memory = lock();
+    memory.decoding -= reserved;
+    if let Some(image) = &image {
+        let size = decoded_bytes(image);
+        memory
+            .decoded
+            .push((std::sync::Arc::downgrade(image), size));
+    }
+    image
+}
+
+/// Previews that take more than this at full size are decoded one at a time.
+const LARGE_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Waits until no other large preview is being decoded, if this one takes more than
+/// [`LARGE_PREVIEW_BYTES`]. The turn lasts until the result is dropped.
+async fn wait_for_turn(size: u64) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    static LARGE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    if size <= LARGE_PREVIEW_BYTES {
+        return None;
+    }
+    LARGE.acquire().await.ok()
+}
+
+/// Decodes the preview file at `path`. Each frame is shrunk as it comes, so that
+/// an animation is never in memory at full size.
+async fn decode_preview(path: &std::path::Path) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+    let file = std::fs::metadata(path).ok()?;
+    if !file.is_file() || file.len() > MAX_IMAGE_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let size = sized_decoder(&bytes)?.1;
+    let _turn = wait_for_turn(size).await;
+    decode_counted(&bytes, &PREVIEW_MEMORY)
+}
+
 /// [`PaddedLoader`] for chat previews: every frame is also shrunk to fit
 /// [`PREVIEW_PIXELS`], so a large photo does not stay decoded at full size.
 pub enum PreviewLoader {}
@@ -862,23 +1122,37 @@ impl gpui_kit::Asset for PreviewLoader {
     ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
         // The chat leaves the preview blank until this asset is ready, so it
         // has to be redrawn then. A dropped sender (eviction) also wakes it.
-        let (done, wait) = futures::channel::oneshot::channel::<()>();
-        cx.spawn(async move |cx| {
-            if wait.await.is_ok() {
-                cx.update(|cx| cx.refresh_windows());
-            }
+        let (done, wait) = futures::channel::oneshot::channel::<bool>();
+        cx.spawn(async move |cx| match wait.await {
+            Ok(true) => cx.update(|cx| cx.refresh_windows()),
+            // A note of another height takes its place.
+            Ok(false) => cx.update(super::preview::finished),
+            Err(_) => {}
         })
         .detach();
         let executor = cx.background_executor().clone();
+        let file = match &source {
+            gpui_kit::Resource::Path(path) => Some(path.clone()),
+            _ => None,
+        };
+        // Does nothing until it is awaited.
         let decoded = <gpui_kit::ImgResourceLoader as gpui_kit::Asset>::load(source, cx);
         async move {
             let result = executor
                 .spawn(async move {
+                    if let Some(path) = file {
+                        return match decode_preview(&path).await {
+                            Some(image) => Ok(image),
+                            None => Err(gpui_kit::ImageCacheError::Asset(
+                                "the image is broken or too large to decode".into(),
+                            )),
+                        };
+                    }
                     let data = decoded.await?;
                     Ok(pad_fitted(&data, Some(PREVIEW_PIXELS)))
                 })
                 .await;
-            let _ = done.send(());
+            let _ = done.send(result.is_ok());
             result
         }
     }
@@ -894,7 +1168,10 @@ pub fn preview_decoded(resource: &gpui_kit::Resource, cx: &mut gpui_kit::App) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{SeenImages, decode_animation, decode_first, pad_frame};
+    use super::{
+        DecodeLimits, LARGE_PREVIEW_BYTES, SeenImages, decode_animation, decode_first,
+        decode_preview, decode_within, pad_frame, wait_for_turn,
+    };
     use crate::emotes::effects::Effects;
     use image::{Delay, Frame, RgbaImage};
     use std::time::Duration;
@@ -1018,6 +1295,185 @@ mod tests {
         assert_eq!(whole, (vec![20, 40, 60, 80], true, 2));
         assert_eq!(nothing, (vec![20, 40], true, 0));
     }
+
+    /// A GIF with one frame of each colour, shown for 20 ms, 40 ms and so on.
+    fn gif(w: u32, h: u32, colours: &[[u8; 4]]) -> Vec<u8> {
+        let mut file = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut file);
+        for (i, &colour) in colours.iter().enumerate() {
+            let delay = Delay::from_numer_denom_ms(20 * (i as u32 + 1), 1);
+            let buffer = RgbaImage::from_pixel(w, h, image::Rgba(colour));
+            encoder
+                .encode_frame(Frame::from_parts(buffer, 0, 0, delay))
+                .unwrap();
+        }
+        drop(encoder);
+        file
+    }
+
+    fn encoded(image: impl Into<image::DynamicImage>, format: image::ImageFormat) -> Vec<u8> {
+        let mut file = std::io::Cursor::new(Vec::new());
+        image.into().write_to(&mut file, format).unwrap();
+        file.into_inner()
+    }
+
+    /// Decodes without changing the frames.
+    fn decode(
+        bytes: &[u8],
+        (still, frame, animation): (u64, u64, usize),
+    ) -> Option<gpui_kit::RenderImage> {
+        let limits = DecodeLimits {
+            still,
+            frame,
+            animation,
+        };
+        decode_within(bytes, &limits, |frame| frame)
+    }
+
+    const COLOURS: [[u8; 4]; 3] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+
+    #[test]
+    fn only_the_start_of_an_animation_over_the_limit_is_kept() {
+        // Each frame takes 24 bytes.
+        let file = gif(3, 2, &COLOURS);
+        let frames = |animation| decode(&file, (72, 24, animation)).unwrap().frame_count();
+        assert_eq!((frames(72), frames(71), frames(48)), (3, 2, 2));
+        // There is always something to see.
+        assert_eq!(frames(0), 1);
+
+        let whole = decode(&file, (72, 24, 72)).unwrap();
+        for (i, [r, g, b, a]) in COLOURS.into_iter().enumerate() {
+            assert_eq!(whole.as_bytes(i).unwrap(), [b, g, r, a].repeat(6));
+            let ms = Duration::from(whole.delay(i)).as_millis();
+            assert_eq!(ms, 20 * (i as u128 + 1));
+        }
+    }
+
+    #[test]
+    fn the_limit_applies_to_finished_frames() {
+        let limits = DecodeLimits {
+            still: 72,
+            frame: 24,
+            animation: 12,
+        };
+        let shrunk = decode_within(&gif(3, 2, &COLOURS), &limits, |_| RgbaImage::new(1, 1));
+        assert_eq!(shrunk.unwrap().frame_count(), 3);
+    }
+
+    #[test]
+    fn an_animation_with_large_frames_is_its_first_frame() {
+        let file = gif(3, 2, &COLOURS);
+        let first = decode(&file, (72, 23, usize::MAX)).unwrap();
+        assert_eq!(first.frame_count(), 1);
+        assert_eq!(first.as_bytes(0).unwrap(), [0, 0, 255, 255].repeat(6));
+        // The copies of the decoder count too.
+        assert!(decode(&file, (71, 23, usize::MAX)).is_none());
+        // One frame is no animation.
+        let still = gif(3, 2, &COLOURS[..1]);
+        assert!(decode(&still, (72, 23, usize::MAX)).is_some());
+    }
+
+    #[test]
+    fn still_images_over_the_limit_are_refused() {
+        let pixels = RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]));
+        for format in [image::ImageFormat::Png, image::ImageFormat::WebP] {
+            let file = encoded(pixels.clone(), format);
+            let image = decode(&file, (24, 0, 0)).unwrap();
+            assert_eq!(image.frame_count(), 1);
+            assert_eq!(image.as_bytes(0).unwrap(), [30, 20, 10, 255].repeat(6));
+            assert!(decode(&file, (23, u64::MAX, usize::MAX)).is_none());
+        }
+        // It takes 4 bytes per pixel to draw, however few the file has.
+        let grey = encoded(image::GrayImage::new(3, 2), image::ImageFormat::Png);
+        assert!(decode(&grey, (24, 0, 0)).is_some() && decode(&grey, (23, 0, 0)).is_none());
+        // 16 bits per channel take 8.
+        let deep = image::ImageBuffer::<image::Rgba<u16>, _>::new(3, 2);
+        let deep = encoded(deep, image::ImageFormat::Png);
+        assert!(decode(&deep, (48, 0, 0)).is_some() && decode(&deep, (47, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn broken_images_are_refused() {
+        let all = (u64::MAX, u64::MAX, usize::MAX);
+        let png = encoded(RgbaImage::new(64, 64), image::ImageFormat::Png);
+        assert!(decode(&png, all).is_some());
+        // The size can still be read, but not the pixels.
+        let cut = &png[..45];
+        assert_eq!(
+            super::sized_decoder(cut).map(|(_, size)| size),
+            Some(64 * 64 * 4)
+        );
+        assert!(decode(cut, all).is_none());
+        assert!(decode(b"not an image", all).is_none());
+        // What comes before a broken frame is kept.
+        let file = gif(3, 2, &COLOURS);
+        let cut = decode(&file[..file.len() - 4], all).unwrap();
+        assert_eq!(cut.frame_count(), 2);
+    }
+
+    #[test]
+    fn previews_that_do_not_fit_together_are_still() {
+        use super::{PreviewMemory, decode_counted};
+        let frame = pad_frame(&[0; 24], 3, 2).as_raw().len();
+        let file = gif(3, 2, &COLOURS);
+        let memory = std::sync::Mutex::new(PreviewMemory::new(5 * frame));
+        let first = decode_counted(&file, &memory).unwrap();
+        let second = decode_counted(&file, &memory).unwrap();
+        assert_eq!((first.frame_count(), second.frame_count()), (3, 1));
+        // What the second one could not use is free again.
+        assert_eq!(memory.lock().unwrap().decoding, 0);
+        drop(first);
+        assert_eq!(decode_counted(&file, &memory).unwrap().frame_count(), 3);
+        assert!(decode_counted(b"not an image", &memory).is_none());
+    }
+
+    #[test]
+    fn large_previews_are_decoded_one_at_a_time() {
+        smol::block_on(async {
+            use futures_lite::future::poll_once;
+            let large = LARGE_PREVIEW_BYTES + 1;
+            let first = wait_for_turn(large).await;
+            assert!(first.is_some());
+            let mut second = Box::pin(wait_for_turn(large));
+            assert!(poll_once(&mut second).await.is_none());
+            // Others do not wait.
+            let small = poll_once(wait_for_turn(LARGE_PREVIEW_BYTES)).await;
+            assert!(small.is_some_and(|turn| turn.is_none()));
+            drop(first);
+            assert!(
+                poll_once(&mut second)
+                    .await
+                    .is_some_and(|turn| turn.is_some())
+            );
+        });
+    }
+
+    #[test]
+    fn previews_are_shrunk() {
+        let path = std::env::temp_dir().join(format!("purrly-preview-{}", std::process::id()));
+        let preview = |file: &[u8]| {
+            std::fs::write(&path, file).unwrap();
+            smol::block_on(decode_preview(&path))
+        };
+        let animation = preview(&gif(1200, 800, &COLOURS));
+        let still = preview(&encoded(
+            image::RgbImage::new(1200, 800),
+            image::ImageFormat::Png,
+        ));
+        let broken = preview(b"not an image");
+        std::fs::remove_file(&path).unwrap();
+        let missing = smol::block_on(decode_preview(&path));
+
+        let pad = 2 * crate::images::padding::IMAGE_PAD as i32;
+        for (image, frames) in [(animation.unwrap(), 3), (still.unwrap(), 1)] {
+            assert_eq!(image.frame_count(), frames);
+            for i in 0..frames {
+                let size = image.size(i);
+                assert_eq!((size.width.0, size.height.0), (600 + pad, 400 + pad));
+            }
+        }
+        assert!(broken.is_none() && missing.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -1131,6 +1587,24 @@ mod eviction_tests {
         // What is decoded of them is still kept within the budget.
         assert_eq!(expired(&mut seen, 3, usize::MAX), []);
         assert_eq!(expired(&mut seen, 3, 0).len(), 4);
+    }
+
+    #[test]
+    fn previews_off_screen_make_room_for_new_ones() {
+        let dropped = |seen: &mut SeenImages| seen.take_expired(4, 0, |_| false);
+        let mut seen = SeenImages::default();
+        draw_body(&mut seen, 1, &["preview_a", "avatar"]);
+        draw_body(&mut seen, 2, &["preview_b"]);
+        draw_body(&mut seen, 3, &["preview_shown"]);
+        assert_eq!(dropped(&mut seen), []);
+        // One of them has to go, so that another large one fits.
+        let room = super::ALL_PREVIEWS_BYTES - super::PREVIEW_LIMITS.animation;
+        seen.images.get_mut(&image("preview_shown")).unwrap().bytes = room - 10;
+        assert_eq!(dropped(&mut seen), [image("preview_a")]);
+        // Visible ones always stay.
+        seen.images.get_mut(&image("preview_shown")).unwrap().bytes = 2 * room;
+        assert_eq!(dropped(&mut seen), [image("preview_b")]);
+        assert!(seen.images.contains_key(&image("preview_shown")));
     }
 
     #[test]

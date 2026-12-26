@@ -67,65 +67,30 @@ fn prune_dir(dir: &std::path::Path, max_age: std::time::Duration) -> Vec<PathBuf
         .collect()
 }
 
-/// Fetches the image at `url` and calls `loaded` with its raw bytes on the
-/// foreground thread (not called when the download fails). Concurrent requests
-/// for the same URL share one download. Bytes are not retained after delivery
-/// (they are moved into the viewer), so repeated opens re-read the URL rather
-/// than pinning every viewed image in memory for the session.
-pub fn fetch_image_bytes(
+/// Reads the image at `url` from its file, or downloads it again when that is
+/// gone.
+pub fn load_image_bytes(
     url: &str,
     cx: &mut gpui_kit::App,
-    loaded: impl FnOnce(Vec<u8>, &mut gpui_kit::App) + 'static,
-) {
-    type LoadedFn = Box<dyn FnOnce(Vec<u8>, &mut gpui_kit::App)>;
-    thread_local! {
-        /// The callbacks waiting for each URL being downloaded.
-        static WAITERS: std::cell::RefCell<std::collections::HashMap<String, Vec<LoadedFn>>> =
-            std::cell::RefCell::default();
-    }
-
+) -> gpui_kit::Task<Result<Vec<u8>, FetchError>> {
     let on_disk = resolved_images()
         .lock()
         .ok()
         .and_then(|m| m.get(url).cloned())
         .unwrap_or_else(|| preview_path(url));
-    if let Ok(bytes) = std::fs::read(&on_disk) {
-        loaded(bytes, cx);
-        return;
-    }
-    let url_owned = url.to_string();
-    let waiting = WAITERS.with_borrow_mut(|waiters| {
-        let list = waiters.entry(url_owned.clone()).or_default();
-        list.push(Box::new(loaded));
-        list.len()
-    });
-    if waiting > 1 {
-        return;
-    }
-
+    let url = url.to_string();
     let http = cx.http_client();
     let max_bytes = crate::config::settings().preview_max_bytes();
-    cx.spawn(async move |cx| {
-        let url_for_fetch = url_owned.clone();
-        let fetch = cx.background_executor().spawn(async move {
-            let bytes = download_image(&http, &url_for_fetch, max_bytes).await?;
-            if image::guess_format(&bytes).is_ok() {
-                let _ = store_preview(&url_for_fetch, &bytes);
-            }
-            Ok::<Vec<u8>, FetchError>(bytes)
-        });
-        let result = fetch.await;
-        let queued = WAITERS.with_borrow_mut(|waiters| waiters.remove(&url_owned));
-        if let Ok(bytes) = result {
-            let all = queued.unwrap_or_default();
-            cx.update(|cx| {
-                for f in all {
-                    f(bytes.clone(), cx);
-                }
-            });
+    cx.background_executor().spawn(async move {
+        if let Ok(bytes) = std::fs::read(&on_disk) {
+            return Ok(bytes);
         }
+        let bytes = download_image(&http, &url, max_bytes).await?;
+        if image::guess_format(&bytes).is_ok() {
+            let _ = store_preview(&url, &bytes);
+        }
+        Ok(bytes)
     })
-    .detach();
 }
 
 #[cfg(test)]

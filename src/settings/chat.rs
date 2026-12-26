@@ -234,6 +234,16 @@ impl SettingsWindow {
                 )
                 .description("Show @mentions in the mentioned user's chat color"),
             )
+            .row(
+                switch_row(
+                    "adjust-nickname-colors",
+                    "Adjust nickname colors",
+                    |s| &mut s.adjust_nickname_colors,
+                    cx,
+                )
+                .keywords("username contrast readable")
+                .description("Change colors that are hard to see on the chat background"),
+            )
             .row(self.render_name_style(cx))
             .row(self.render_timestamp_format(cx))
             .row(

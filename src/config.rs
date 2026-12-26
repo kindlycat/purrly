@@ -94,6 +94,9 @@ pub struct Settings {
     /// Show @mentions in the mentioned user's chat colour (otherwise in the
     /// ordinary message colour).
     pub mention_username_colors: bool,
+    /// Adjust the colours of nicknames that are hard to see on the chat
+    /// background (otherwise they are shown exactly as chosen).
+    pub adjust_nickname_colors: bool,
     /// Which names of a user are shown; see `chat::NameStyle`.
     pub name_style: String,
     /// Timestamp format shown before each message (`off` hides it); see
@@ -317,6 +320,7 @@ impl Default for Settings {
             shortcut_tab: "secondary".to_string(),
             pause_scroll_modifier: "option".to_string(),
             mention_username_colors: true,
+            adjust_nickname_colors: true,
             name_style: "both".to_string(),
             timestamp_format: "hh_mm".to_string(),
             mention_sound: true,

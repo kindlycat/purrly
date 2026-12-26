@@ -11,7 +11,7 @@ use gpui_kit::*;
 
 use super::App;
 use super::chat_view::LineRow;
-use super::contrast::readable_on;
+use super::contrast::name_on;
 use super::message_row::line_items;
 use crate::chat;
 use crate::ui::autocomplete::{
@@ -153,9 +153,11 @@ impl App {
                 let tab = this.tabs.get(this.active)?.read(cx);
                 let hex = tab.user_colors.get(&name.to_lowercase())?;
                 let color = crate::chat::parse_color(hex)?;
-                Some(readable_on(
+                let colors = cx.theme().colors;
+                Some(name_on(
                     color,
-                    crate::ui::style::selected_row_bg(&cx.theme().colors),
+                    crate::ui::style::content_bg(&colors),
+                    crate::ui::style::selected_row_bg(&colors),
                 ))
             })
         };

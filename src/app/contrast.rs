@@ -5,6 +5,14 @@ use gpui_kit::*;
 /// Minimum contrast ratio (WCAG AA for normal text) of text on its background.
 pub(crate) const MIN_CONTRAST: f32 = 4.5;
 
+/// Minimum contrast ratio of a user's name on the plain chat background. Names
+/// are bold and known by their colour, so they are changed less than text.
+const MIN_NAME_CONTRAST: f32 = 3.0;
+
+/// Minimum contrast ratio of a user's name on the row it is really on, such as
+/// a highlighted one. Low, so that a name has one colour in all usual rows.
+const MIN_NAME_ROW_CONTRAST: f32 = 1.8;
+
 /// WCAG relative luminance of a colour (sRGB, 0..1 range, alpha ignored).
 fn luminance(c: Hsla) -> f32 {
     let rgb = c.to_rgb();
@@ -31,19 +39,43 @@ pub(crate) fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
 /// hue, saturation and alpha. The alpha is the user's choice, so it does not
 /// count towards the contrast.
 pub(crate) fn readable_on(color: Hsla, bg: Hsla) -> Hsla {
+    with_contrast(color, bg, MIN_CONTRAST)
+}
+
+/// Returns the colour to show a user's name in: the one they chose, adjusted
+/// by [`adjust_name`] unless the `adjust_nickname_colors` setting is off.
+pub(crate) fn name_on(color: Hsla, chat_bg: Hsla, row_bg: Hsla) -> Hsla {
+    if crate::config::settings().adjust_nickname_colors {
+        adjust_name(color, chat_bg, row_bg)
+    } else {
+        color
+    }
+}
+
+/// Returns a colour for a user's name, close to the one they chose. It is
+/// adjusted to the plain chat background, `chat_bg`, to look the same in every
+/// row, and to `row_bg` only where it would hardly be seen.
+pub(crate) fn adjust_name(color: Hsla, chat_bg: Hsla, row_bg: Hsla) -> Hsla {
+    let color = with_contrast(color, chat_bg, MIN_NAME_CONTRAST);
+    with_contrast(color, row_bg, MIN_NAME_ROW_CONTRAST)
+}
+
+/// [`readable_on`] with a minimum contrast ratio of `min`.
+fn with_contrast(color: Hsla, bg: Hsla, min: f32) -> Hsla {
     // Memoised: this runs for every visible row on every frame.
     fn bits(c: Hsla) -> [u32; 4] {
         [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()]
     }
-    type ReadableCache = std::cell::RefCell<std::collections::HashMap<([u32; 4], [u32; 4]), Hsla>>;
-    let key = (bits(color), bits(bg));
+    type ReadableCache =
+        std::cell::RefCell<std::collections::HashMap<([u32; 4], [u32; 4], u32), Hsla>>;
+    let key = (bits(color), bits(bg), min.to_bits());
     thread_local! {
         static CACHE: ReadableCache = std::cell::RefCell::new(std::collections::HashMap::new());
     }
     if let Some(cached) = CACHE.with(|c| c.borrow().get(&key).copied()) {
         return cached;
     }
-    let result = readable_on_uncached(color, bg);
+    let result = with_contrast_uncached(color, bg, min);
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         if cache.len() > 4096 {
@@ -54,8 +86,8 @@ pub(crate) fn readable_on(color: Hsla, bg: Hsla) -> Hsla {
     result
 }
 
-fn readable_on_uncached(color: Hsla, bg: Hsla) -> Hsla {
-    if contrast_ratio(color, bg) >= MIN_CONTRAST {
+fn with_contrast_uncached(color: Hsla, bg: Hsla, min: f32) -> Hsla {
+    if contrast_ratio(color, bg) >= min {
         return color;
     }
     // Luminance at which white and black give the same contrast against `bg`.
@@ -70,7 +102,7 @@ fn readable_on_uncached(color: Hsla, bg: Hsla) -> Hsla {
                 ..color
             },
             bg,
-        ) >= MIN_CONTRAST;
+        ) >= min;
         if passes == lighten {
             hi = mid;
         } else {

@@ -5,7 +5,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
 use super::App;
-use super::contrast::readable_on;
+use super::contrast::name_on;
 use crate::ui::chatline::EmoteLayer;
 use crate::ui::emote_image::{Animate, EmoteImage};
 
@@ -169,9 +169,11 @@ fn render_mention_token(
         let tab = this.tabs.get(this.active)?.read(cx);
         let hex = tab.user_colors.get(&name)?;
         let color = crate::chat::parse_color(hex)?;
-        Some(readable_on(
+        let colors = cx.theme().colors;
+        Some(name_on(
             color,
-            crate::ui::style::raised_bg(&cx.theme().colors),
+            crate::ui::style::content_bg(&colors),
+            crate::ui::style::raised_bg(&colors),
         ))
     });
     let selected = ctx.is_selected();

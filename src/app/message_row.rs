@@ -9,7 +9,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::chat_view::{AutoModActionFn, ChatHandlers, ChatRowStyles, LineRow, OnThreadFn};
-use super::contrast::readable_on;
+use super::contrast::{name_on, readable_on};
 use super::live_events::AutoModAction;
 use super::moderation::ModTarget;
 use crate::chat::{self, Fragment, ReplyTarget};
@@ -116,11 +116,13 @@ pub(super) fn line_items(
     // Theme settings), kept readable on the row background.
     let text_color = readable_on(cx.theme().colors.foreground, row_bg);
     let link_color = readable_on(link_color, row_bg);
-    let name_color = readable_on(
+    let chat_bg = style::content_bg(&cx.theme().colors);
+    let name_color = name_on(
         row.color
             .as_deref()
             .and_then(chat::parse_color)
             .unwrap_or(gpui::hsla(0.0, 0.0, 0.7, 1.0)),
+        chat_bg,
         row_bg,
     );
 
@@ -304,6 +306,7 @@ fn push_fragments(
             });
         }
     };
+    let chat_bg = style::content_bg(&cx.theme().colors);
     for frag in fragments {
         match frag {
             Fragment::Text(t) => push_text(items, t, message_color, None),
@@ -319,7 +322,7 @@ fn push_fragments(
                     user_colors
                         .get(login)
                         .and_then(|c| chat::parse_color(c))
-                        .map(|c| readable_on(c, row_bg))
+                        .map(|c| name_on(c, chat_bg, row_bg))
                         .unwrap_or(message_color)
                 } else {
                     message_color
@@ -1203,7 +1206,7 @@ pub(super) fn render_line(
 #[cfg(test)]
 mod tests {
     use super::super::chat_view::ChatRowStyles;
-    use super::super::contrast::{MIN_CONTRAST, contrast_ratio, readable_on};
+    use super::super::contrast::{MIN_CONTRAST, adjust_name, contrast_ratio, readable_on};
     use super::{card_bg, highlight_tint, split_highlighted};
     use crate::chat::{AutoModInfo, AutoModStatus, Line, plain_line};
     use crate::ui::style;
@@ -1296,6 +1299,42 @@ mod tests {
                 for text in [colors.foreground, colors.muted_foreground] {
                     let ratio = contrast_ratio(readable_on(text, card), card);
                     assert!(ratio >= MIN_CONTRAST - 0.01, "{} {what}", flavor.label());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_has_one_colour_in_own_messages_and_mentions() {
+        let settings = crate::config::Settings {
+            highlight_own: true,
+            highlight_mentions: true,
+            ..Default::default()
+        };
+        let mut own = plain_line("1", "User", "text");
+        own.own = true;
+        let mut mention = plain_line("1", "User", "text");
+        mention.mentions_me = true;
+        for flavor in Flavor::ALL {
+            let colors = crate::ui::theme::tests::colors(flavor);
+            let chat = style::content_bg(&colors);
+            // Twitch's default name colours.
+            for hex in [
+                "#ff0000", "#0000ff", "#008000", "#b22222", "#ff7f50", "#9acd32", "#ff4500",
+                "#2e8b57", "#daa520", "#d2691e", "#5f9ea0", "#1e90ff", "#ff69b4", "#8a2be2",
+                "#00ff7f",
+            ] {
+                let color = crate::chat::parse_color(hex).unwrap();
+                let plain = adjust_name(color, chat, chat);
+                for line in [&own, &mention] {
+                    let row = chat.blend(highlight_tint(line, &settings, &colors).unwrap());
+                    let ratio = contrast_ratio(plain, row);
+                    let label = flavor.label();
+                    assert_eq!(
+                        adjust_name(color, chat, row),
+                        plain,
+                        "{label} {hex}: {ratio}"
+                    );
                 }
             }
         }

@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::ElementExt as _;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::Sizable as _;
@@ -15,6 +16,7 @@ use gpui_kit::*;
 
 use super::App;
 use super::chat_view::ChatRenderArgs;
+use super::compose::{MAX_MESSAGE_CHARS, chars_left};
 use super::contrast::readable_on;
 use super::input_tokens::{input_token_hover, render_input_token};
 use crate::chat::ReplyTarget;
@@ -60,6 +62,9 @@ pub(super) fn render_composer(
                         return;
                     }
                     app.update(cx, |this, cx| {
+                        if !this.can_write(cx) {
+                            return;
+                        }
                         for path in files {
                             this.upload_image_file(path, cx);
                         }
@@ -153,22 +158,27 @@ fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl Into
         // top and bottom, and wraps every line another 10pt short of its right
         // edge. The rest of the column of the emote button is this padding.
         .pr(px(16.0))
-        .capture_action(accept_or_open_on_tab(
-            nick_list.clone(),
-            message_input.clone(),
-        ))
-        .capture_action(select_next_on_down(
-            nick_list.clone(),
-            message_input.clone(),
-        ))
-        .capture_action(select_previous_on_up(nick_list.clone()))
-        .capture_action(accept_on_enter(nick_list.clone()))
-        .capture_action(close_on_escape(nick_list.clone()))
+        // The list is hidden while nothing can be written.
+        .when(args.can_write, |el| {
+            el.capture_action(accept_or_open_on_tab(
+                nick_list.clone(),
+                message_input.clone(),
+            ))
+            .capture_action(select_next_on_down(
+                nick_list.clone(),
+                message_input.clone(),
+            ))
+            .capture_action(select_previous_on_up(nick_list.clone()))
+            .capture_action(accept_on_enter(nick_list.clone()))
+            .capture_action(close_on_escape(nick_list.clone()))
+        })
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(render_textarea(message_input, args.authorized, cx)),
+                // Signed out, the text box dims itself.
+                .when(args.authorized && !args.can_write, |el| el.opacity(0.5))
+                .child(render_textarea(args, cx)),
         )
         .child(
             // Centered on the first text line, which is 20pt tall and starts
@@ -180,6 +190,8 @@ fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl Into
                     cx,
                 )
                 .size(px(28.0))
+                // An open panel can still be closed.
+                .disabled(!args.can_write && !args.emote_panel_open)
                 .tooltip("Emotes")
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.emote_picker.open {
@@ -194,15 +206,50 @@ fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl Into
                 })),
             ),
         )
+        .children(render_chars_left(message_input, cx))
 }
 
-fn render_textarea(
+/// From how many characters left they are counted down.
+const COUNT_FROM: isize = 100;
+
+/// How many characters the message may still have, below the emote button: such
+/// a long message takes several lines. `None` while it is short.
+fn render_chars_left(
     message_input: &Entity<TextareaState>,
-    authorized: bool,
     cx: &mut Context<App>,
-) -> impl IntoElement {
+) -> Option<impl IntoElement> {
+    let typed = message_input.read(cx).value();
+    // Emoji may be typed as longer names, never as shorter ones.
+    if (typed.len() as isize) < MAX_MESSAGE_CHARS as isize - COUNT_FROM {
+        return None;
+    }
+    let left = chars_left(&typed).filter(|left| *left <= COUNT_FROM)?;
+    let colors = cx.theme().colors;
+    let color = if left < 0 {
+        readable_on(colors.danger, style::raised_bg(&colors))
+    } else {
+        colors.muted_foreground
+    };
+    Some(
+        div()
+            .absolute()
+            .right(px(5.0))
+            .bottom(px(6.0))
+            .w(px(28.0))
+            .text_center()
+            .text_xs()
+            .text_color(color)
+            .child(left.to_string()),
+    )
+}
+
+fn render_textarea(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl IntoElement {
+    let message_input = &args.message_input;
     Textarea::new(message_input)
-        .disabled(!authorized)
+        .disabled(!args.authorized)
+        // Without a connection. Unlike a disabled box it keeps the focus, so
+        // typing can go on once the connection is back.
+        .readonly(!args.can_write)
         // The wrapper owns the border and background; the text sits flush
         // inside it, with no inner padding.
         .appearance(false)
@@ -243,6 +290,9 @@ fn handle_message_paste(
     let Some(app) = weak.upgrade() else {
         return false;
     };
+    if !app.read(cx).can_write(cx) {
+        return true;
+    }
     for entry in &item.entries {
         match entry {
             ClipboardEntry::Image(img) => {

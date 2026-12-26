@@ -575,7 +575,7 @@ impl Render for App {
 
 impl App {
     fn autocomplete_visible(&self, window: &Window, cx: &gpui_kit::App) -> bool {
-        self.config.tokens.is_some()
+        self.can_write(cx)
             && self.message_input.focus_handle(cx).is_focused(window)
             && self.nick_list.read(cx).delegate().visible_count(cx) > 0
     }

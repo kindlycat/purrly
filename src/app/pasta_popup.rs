@@ -77,6 +77,9 @@ impl App {
     /// Puts a picked copypasta into the message box (replacing a still-typed
     /// `/pasta ...` command, if any) and closes the popup.
     fn paste_pasta(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_write(cx) {
+            return;
+        }
         let current = self.message_input.read(cx).value();
         // The command may still be in the box (Esc closes the popup, the text
         // is cleared on Enter): drop it.

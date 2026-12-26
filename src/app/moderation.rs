@@ -61,6 +61,8 @@ pub(super) struct ModPopup {
     can_moderate: bool,
     /// The message was sent by the signed-in user: only deletion is offered.
     own: bool,
+    /// The typed timeout is no duration.
+    bad_timeout: bool,
 }
 
 /// A moderation action picked in the popup.
@@ -104,14 +106,19 @@ impl App {
             position,
             can_moderate,
             own: target.own,
+            bad_timeout: false,
         });
         // The custom-timeout field: Enter applies the typed duration.
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Custom"));
-        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                this.mod_custom_timeout(window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.mod_custom_timeout(window, cx),
+                InputEvent::Change => this.set_bad_timeout(false, cx),
+                _ => {}
+            },
+        )
         .detach();
         self.popups.timeout_input = Some(input);
         self.changed(cx);
@@ -124,11 +131,26 @@ impl App {
             return;
         };
         let raw = input.read(cx).value().to_string();
-        let Some(secs) = crate::command::parse_duration(raw.trim()) else {
+        if raw.trim().is_empty() {
+            return;
+        }
+        let secs = crate::command::parse_duration(raw.trim()).filter(|secs| *secs > 0);
+        let Some(secs) = secs else {
+            self.set_bad_timeout(true, cx);
             return;
         };
         self.mod_action(ModAction::Timeout(secs), cx);
         self.focus_message_input(window, cx);
+    }
+
+    /// Shows or hides the note that the typed timeout is no duration.
+    fn set_bad_timeout(&mut self, bad: bool, cx: &mut Context<Self>) {
+        if let Some(popup) = &mut self.popups.moderation
+            && popup.bad_timeout != bad
+        {
+            popup.bad_timeout = bad;
+            self.changed(cx);
+        }
     }
 
     pub(super) fn close_mod_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -157,12 +179,6 @@ impl App {
         // message came without one.
         if !matches!(action, ModAction::DeleteMessage) && popup.user_id.is_empty() {
             self.run_ban_command(&tab, popup.login, secs, None, None, cx);
-            self.changed(cx);
-            return;
-        }
-        // A message not yet confirmed by Twitch (local echo, no real id) can't
-        // be moderated.
-        if popup.msg_id.starts_with("local-") {
             self.changed(cx);
             return;
         }
@@ -270,6 +286,15 @@ fn render_mod_popup(
                         el.child(div().flex_1().min_w_0().child(Input::new(input).xsmall()))
                     }),
             )
+            .when(popup.bad_timeout, |el| {
+                el.child(
+                    div()
+                        .px(px(4.0))
+                        .text_xs()
+                        .text_color(colors.danger)
+                        .child("Not a duration. Type seconds, or like 10m or 1h30m."),
+                )
+            })
             .child(timeouts)
             .child(div().mt_1().child({
                 let on_action = on_action.clone();

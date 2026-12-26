@@ -111,6 +111,8 @@ impl App {
                 message_input: self.message_input.clone(),
                 nick_list: self.nick_list.clone(),
                 authorized,
+                can_write: self.can_write(cx),
+                emote_panel_open: self.emote_picker.open,
                 uploads_in_flight: self.uploads.in_flight.len(),
                 upload_error: self.uploads.error.clone(),
                 command_error: self.command_error.clone(),
@@ -133,6 +135,9 @@ pub(super) struct ChatRenderArgs {
     pub(super) message_input: Entity<TextareaState>,
     pub(super) nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
     pub(super) authorized: bool,
+    /// Whether the message box takes changes, see [`App::can_write`].
+    pub(super) can_write: bool,
+    pub(super) emote_panel_open: bool,
     pub(super) uploads_in_flight: usize,
     pub(super) upload_error: Option<String>,
     pub(super) command_error: Option<String>,

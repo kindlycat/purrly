@@ -393,7 +393,7 @@ impl App {
     /// Inserts an emote name or emoji into the message box at the cursor (as
     /// an emote token when it names a channel emote), then refocuses it.
     fn pick_emote(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if text.is_empty() {
+        if text.is_empty() || !self.can_write(cx) {
             return;
         }
         let is_emote = self

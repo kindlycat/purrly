@@ -639,26 +639,61 @@ fn animation_frames(bytes: &[u8]) -> Option<image::Frames<'_>> {
     })
 }
 
-/// The largest frame of an animation, decoded, as in GPUI's own loader.
+/// The largest frame of an animation, decoded.
 const MAX_FRAME_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The largest still image, decoded.
+const MAX_STILL_BYTES: u64 = 512 * 1024 * 1024;
+
+/// What [`decode_within`] made of an image.
+pub(super) enum Bounded {
+    Animation(gpui_kit::RenderImage),
+    /// Not animated, and small enough for GPUI to decode. GPUI has no limits of
+    /// its own, so nothing else may be left to it.
+    Still,
+    /// Too large, or broken.
+    Refused,
+}
+
+/// How many bytes the image takes decoded, or one frame of it.
+fn decoded_frame_bytes(bytes: &[u8]) -> Option<u64> {
+    use image::ImageDecoder as _;
+    let decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (w, h) = decoder.dimensions();
+    // GPUI makes an RGBA copy; the image itself can have deeper colours.
+    let rgba = (u64::from(w) * u64::from(h)).saturating_mul(4);
+    Some(decoder.total_bytes().max(rgba))
+}
 
 /// Decodes the animated GIF or WebP in `bytes`: as many frames as fit in
 /// `max_bytes` after `finish`, which gets each as BGRA as soon as it is decoded.
-/// `None` for any other image, and for one that cannot be decoded or has frames
-/// over [`MAX_FRAME_BYTES`].
-pub(super) fn decode_animation_within(
+/// Other images are only checked for their size.
+pub(super) fn decode_within(
     bytes: &[u8],
     max_bytes: usize,
     finish: impl Fn(image::RgbaImage) -> image::RgbaImage,
-) -> Option<gpui_kit::RenderImage> {
-    let (w, h) = super::fetch::image_dimensions(bytes)?;
-    if u64::from(w) * u64::from(h) * 4 > MAX_FRAME_BYTES {
-        return None;
+) -> Bounded {
+    let Some(frame_bytes) = decoded_frame_bytes(bytes) else {
+        return Bounded::Refused;
+    };
+    let Some(decoder_frames) = animation_frames(bytes) else {
+        return if frame_bytes <= MAX_STILL_BYTES {
+            Bounded::Still
+        } else {
+            Bounded::Refused
+        };
+    };
+    if frame_bytes > MAX_FRAME_BYTES {
+        return Bounded::Refused;
     }
     let mut frames: smallvec::SmallVec<[image::Frame; 1]> = smallvec::SmallVec::new();
     let mut used = 0;
     // A broken frame ends it, as in `decode_animation`.
-    for frame in animation_frames(bytes)?.map_while(Result::ok) {
+    for frame in decoder_frames.map_while(Result::ok) {
         let delay = frame.delay();
         let mut buffer = frame.into_buffer();
         // GPUI draws BGRA.
@@ -672,7 +707,10 @@ pub(super) fn decode_animation_within(
         }
         frames.push(image::Frame::from_parts(buffer, 0, 0, delay));
     }
-    (!frames.is_empty()).then(|| gpui_kit::RenderImage::new(frames))
+    if frames.is_empty() {
+        return Bounded::Refused;
+    }
+    Bounded::Animation(gpui_kit::RenderImage::new(frames))
 }
 
 /// Whether nothing is to be seen in `pixels`, of 4 bytes with the alpha last.
@@ -903,18 +941,18 @@ pub(super) const PREVIEW_PIXELS: (u32, u32) = (600, 500);
 /// longer one only the start is played.
 const MAX_PREVIEW_BYTES: usize = 256 * 1024 * 1024;
 
-/// Decodes the animated preview file at `path`. Each frame is shrunk as it
+/// Decodes the preview file at `path` if it is animated. Each frame is shrunk as it
 /// comes, so that the animation is never in memory at full size.
-fn decode_preview_animation(path: &std::path::Path) -> Option<gpui_kit::RenderImage> {
-    let file = std::fs::metadata(path).ok()?;
+fn decode_preview(path: &std::path::Path) -> std::io::Result<Bounded> {
+    let file = std::fs::metadata(path)?;
     if !file.is_file() || file.len() > MAX_IMAGE_FILE_BYTES {
-        return None;
+        return Ok(Bounded::Refused);
     }
-    let bytes = std::fs::read(path).ok()?;
-    decode_animation_within(&bytes, MAX_PREVIEW_BYTES, |frame| {
+    let bytes = std::fs::read(path)?;
+    Ok(decode_within(&bytes, MAX_PREVIEW_BYTES, |frame| {
         let (w, h) = frame.dimensions();
         fit_frame(&frame, w, h, Some(PREVIEW_PIXELS))
-    })
+    }))
 }
 
 /// [`PaddedLoader`] for chat previews: every frame is also shrunk to fit
@@ -948,9 +986,16 @@ impl gpui_kit::Asset for PreviewLoader {
         async move {
             let result = executor
                 .spawn(async move {
-                    let animation = file.and_then(|path| decode_preview_animation(&path));
-                    if let Some(animation) = animation {
-                        return Ok(std::sync::Arc::new(animation));
+                    if let Some(path) = file {
+                        match decode_preview(&path)? {
+                            Bounded::Animation(image) => return Ok(std::sync::Arc::new(image)),
+                            Bounded::Still => {}
+                            Bounded::Refused => {
+                                return Err(gpui_kit::ImageCacheError::Asset(
+                                    "the image is broken or too large to decode".into(),
+                                ));
+                            }
+                        }
                     }
                     let data = decoded.await?;
                     Ok(pad_fitted(&data, Some(PREVIEW_PIXELS)))

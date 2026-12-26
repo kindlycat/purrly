@@ -79,34 +79,28 @@ pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
             show: true,
             ..Default::default()
         };
-        // GPUI would decode every frame of an animation, however many there are.
-        let may_be_animated = matches!(gpui_format, ImageFormat::Gif | ImageFormat::Webp);
         let load_image = move || {
-            let animation = may_be_animated
-                .then(|| {
-                    crate::images::decoded::decode_animation_within(
-                        &bytes,
-                        MAX_ANIMATION_BYTES,
-                        |frame| frame,
-                    )
-                })
-                .flatten();
-            match animation {
-                Some(animation) => Ok(std::sync::Arc::new(animation)),
-                // Left to GPUI, which has a limit for still images.
-                None => Err(std::sync::Arc::new(Image::from_bytes(gpui_format, bytes))),
+            use crate::images::decoded::{Bounded, decode_within};
+            match decode_within(&bytes, MAX_ANIMATION_BYTES, |frame| frame) {
+                Bounded::Animation(image) => Some(Ok(std::sync::Arc::new(image))),
+                Bounded::Still => Some(Err(std::sync::Arc::new(Image::from_bytes(
+                    gpui_format,
+                    bytes,
+                )))),
+                Bounded::Refused => None,
             }
         };
         let result = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
                 let loaded = cx.background_executor().spawn(async move { load_image() });
                 cx.spawn(async move |this: WeakEntity<ImageViewer>, cx| {
-                    let image = match loaded.await {
-                        Ok(animation) => ImageSource::Render(animation),
-                        Err(image) => ImageSource::Image(image),
-                    };
+                    let loaded = loaded.await;
                     let _ = this.update(cx, |viewer, cx| {
-                        viewer.image = image;
+                        match loaded {
+                            Some(Ok(animation)) => viewer.image = ImageSource::Render(animation),
+                            Some(Err(still)) => viewer.image = ImageSource::Image(still),
+                            None => viewer.refused = true,
+                        }
                         cx.notify();
                     });
                 })
@@ -115,6 +109,7 @@ pub fn open(url: &str, origin: Option<AnyWindowHandle>, cx: &mut App) {
                     focus: cx.focus_handle(),
                     // Nothing until it is loaded.
                     image: ImageSource::Custom(std::sync::Arc::new(|_, _| None)),
+                    refused: false,
                     titlebar_should_move: false,
                     image_size,
                     zoom: 1.0,
@@ -266,6 +261,8 @@ fn from_center(position: Point<Pixels>, viewport: Size<Pixels>) -> Point<Pixels>
 struct ImageViewer {
     focus: FocusHandle,
     image: ImageSource,
+    /// Whether the image is broken or too large to decode.
+    refused: bool,
     titlebar_should_move: bool,
     image_size: Option<(f32, f32)>,
     /// Relative to fit: 1.0 is the whole image.
@@ -617,6 +614,16 @@ impl Render for ImageViewer {
             .size_full()
             .bg(style::crust(&cx.theme().colors))
             .child(image_area)
+            .when(self.refused, |el| {
+                el.child(
+                    h_flex()
+                        .absolute()
+                        .inset_0()
+                        .justify_center()
+                        .text_color(cx.theme().colors.foreground)
+                        .child("This image is broken or too large to show"),
+                )
+            })
             .child(controls)
     }
 }

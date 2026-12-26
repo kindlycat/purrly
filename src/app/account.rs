@@ -48,24 +48,6 @@ pub(super) struct AuthState {
     pub(super) blocked_load: Option<BlockedLoad>,
 }
 
-/// Refreshes the saved access token when it is (nearly) expired, persisting
-/// the new tokens to the config file. Runs on a background thread (the Helix
-/// 401 refresher), so it goes through the config file rather than `Config` on
-/// the app. Returns the token to use now; `None` when signed out or the
-/// refresh failed.
-pub(super) fn refresh_saved_tokens() -> Option<String> {
-    let client_id = oauth::CLIENT_ID;
-    if client_id.is_empty() {
-        return None;
-    }
-    let tokens = Config::read_file().tokens?;
-    // `force_fresh` serializes with other refreshers, re-reads the saved
-    // refresh token under the lock, persists the new tokens and returns
-    // `None` on failure (so a 401 is not retried with the same token).
-    let fresh = oauth::force_fresh(client_id, tokens)?;
-    Some(fresh.access_token)
-}
-
 /// The signed-in user's id: `saved` with the account, or else asked for.
 pub(super) async fn account_id(
     helix: &crate::twitch::Helix,
@@ -125,14 +107,13 @@ impl App {
     /// token's ~1 hour lifetime still work. `None` when signed out.
     pub(super) fn helix_authed(&mut self) -> Option<crate::twitch::Helix> {
         let tokens = self.sync_tokens()?;
-        let refresher: crate::twitch::TokenRefresher = Arc::new(refresh_saved_tokens);
         Some(
             crate::twitch::Helix::new(
                 oauth::CLIENT_ID,
                 tokens.access_token.clone(),
                 self.http.clone(),
             )
-            .with_refresher(refresher),
+            .with_refresher(oauth::refresher()),
         )
     }
 
@@ -269,8 +250,10 @@ impl App {
         self.auth.replacing_tokens = true;
         cx.spawn(async move |weak, cx| {
             let access_token = rejected.access_token.clone();
-            let result =
-                smol::unblock(move || oauth::replace_rejected(oauth::CLIENT_ID, &rejected)).await;
+            let result = smol::unblock(move || {
+                oauth::replace_rejected(oauth::CLIENT_ID, &rejected.access_token)
+            })
+            .await;
             cx.update(|cx| {
                 let Some(app) = weak.upgrade() else {
                     return;
@@ -309,15 +292,13 @@ impl App {
     /// Picks up tokens refreshed on a background thread (a Helix 401 retry)
     /// into the in-memory config, so later actions and the account menu see
     /// the new access token instead of the stale one. Only a strictly newer
-    /// pair of the same sign-in on disk wins, so an in-memory sign-out or
+    /// saved pair of the same sign-in wins, so an in-memory sign-out or
     /// account switch is not undone. Returns the current tokens, or `None` when
     /// signed out.
     pub(super) fn sync_tokens(&mut self) -> Option<crate::twitch::oauth::Tokens> {
         let sign_in = self.config.tokens.as_ref().map(|t| t.sign_in);
-        let on_disk = Config::read_file()
-            .tokens
-            .filter(|t| Some(t.sign_in) == sign_in);
-        let newer = Config::newer_tokens(self.config.tokens.as_ref(), on_disk.as_ref());
+        let saved = crate::config::saved_tokens().filter(|t| Some(t.sign_in) == sign_in);
+        let newer = Config::newer_tokens(self.config.tokens.as_ref(), saved.as_ref());
         if newer.as_ref().map(|t| t.expires_at) > self.config.tokens.as_ref().map(|t| t.expires_at)
         {
             crate::images::preview::set_helix_auth(
@@ -338,16 +319,21 @@ impl App {
         self.set_account(None);
         self.config.save();
         self.cancel_sign_in();
-        self.follows = FollowsState {
-            generation: self.follows.generation + 1,
-            ..Default::default()
-        };
-        self.popups.follows_open = false;
+        self.forget_follows();
         self.stop_eventsub(cx);
         self.clear_account_emotes(cx);
         self.clear_blocked_users(cx);
         self.reconnect_tabs(cx);
         self.changed(cx);
+    }
+
+    /// Drops the followed channels: they are those of another account.
+    fn forget_follows(&mut self) {
+        self.follows = FollowsState {
+            generation: self.follows.generation + 1,
+            ..Default::default()
+        };
+        self.popups.follows_open = false;
     }
 
     pub(super) fn start_auth(&mut self, cx: &mut Context<Self>) {
@@ -402,6 +388,7 @@ impl App {
                                 // and load the new account's.
                                 this.clear_account_emotes(cx);
                                 this.clear_blocked_users(cx);
+                                this.forget_follows();
                                 this.reconnect_tabs(cx);
                                 this.reload_account_emotes(cx);
                                 this.load_blocked_users(cx);

@@ -117,7 +117,8 @@ pub struct AutoModInfo {
 
 pub fn parse_color(c: &str) -> Option<Hsla> {
     let hex = c.trim_start_matches('#');
-    if hex.len() != 6 {
+    // Only then can it be cut anywhere.
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -327,6 +328,32 @@ fn format_duration(total_secs: u64) -> String {
     out
 }
 
+/// Whether the message was sent by the signed-in account `me`, and whether it
+/// mentions that account. Our own messages are the ones Twitch echoed back,
+/// sent from this app or from another device.
+pub(super) fn own_or_mention(msg: &ChatMessage, me: Option<&str>) -> (bool, bool) {
+    let Some(me) = me else {
+        return (false, false);
+    };
+    let own = msg.login.eq_ignore_ascii_case(me);
+    (own, !own && mentions(&msg.text, me))
+}
+
+/// Marks the messages of and mentions of `me`, who has just signed in, instead
+/// of those of the account before.
+pub(super) fn mark_lines_for(lines: &mut [Rc<Line>], me: Option<&str>) {
+    for line in lines {
+        if line.system || line.automod.is_some() {
+            continue;
+        }
+        let marks = own_or_mention(&line.source, me);
+        if marks != (line.own, line.mentions_me) {
+            let line = Rc::make_mut(line);
+            (line.own, line.mentions_me) = marks;
+        }
+    }
+}
+
 /// Whether `text` mentions `login` (case-insensitive): `login` appears as a
 /// word, optionally prefixed with `@` (so `@kindlycat`, `kindlycat` match but
 /// `kindlycats` doesn't).
@@ -336,7 +363,6 @@ pub fn mentions(text: &str, login: &str) -> bool {
     }
     let lower = text.to_lowercase();
     let me = login.to_lowercase();
-    let bytes = lower.as_bytes();
     let mut start = 0usize;
     for (i, c) in lower.char_indices() {
         let is_boundary = !(c.is_alphanumeric() || c == '_');
@@ -347,7 +373,6 @@ pub fn mentions(text: &str, login: &str) -> bool {
             start = i + c.len_utf8();
         }
     }
-    let _ = bytes;
     lower[start..] == me
 }
 
@@ -363,6 +388,14 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_colour_is_none() {
+        assert!(super::parse_color("#1e90ff").is_some());
+        for malformed in ["", "#fff", "#éaaaa", "#aéaaa", "€€", "#gggggg"] {
+            assert!(super::parse_color(malformed).is_none(), "{malformed}");
+        }
+    }
+
+    #[test]
     fn a_held_message_is_settled_by_any_known_status() {
         use super::AutoModStatus;
         for (status, expected) in [
@@ -373,6 +406,27 @@ mod tests {
         ] {
             assert_eq!(AutoModStatus::from_update(status), expected);
         }
+    }
+
+    #[test]
+    fn another_account_gets_its_own_highlights() {
+        let mut lines: Vec<std::rc::Rc<super::Line>> = [("Ann", "hi @bob"), ("Bob", "hi ann")]
+            .map(|(name, text)| super::plain_line("", name, text).into())
+            .into();
+        lines.push({
+            let mut notice = super::plain_line("", "", "bob is now live.");
+            notice.system = true;
+            notice.into()
+        });
+        let mut marks = |me| {
+            super::mark_lines_for(&mut lines, me);
+            let marks = lines.iter().map(|l| (l.own, l.mentions_me));
+            marks.collect::<Vec<_>>()
+        };
+        let none = (false, false);
+        assert_eq!(marks(Some("ann")), [(true, false), (false, true), none]);
+        assert_eq!(marks(Some("bob")), [(false, true), (true, false), none]);
+        assert_eq!(marks(None), [none; 3]);
     }
 
     #[test]

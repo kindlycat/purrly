@@ -72,7 +72,7 @@ impl KnownEmote {
 
     /// The pixel size of the source image, for its aspect ratio. When the set
     /// does not tell it, it is read (once) from the cached image file; `None`
-    /// while the image has not been downloaded yet.
+    /// until then.
     pub fn dims(&self) -> Option<(u32, u32)> {
         self.dims
             .or_else(|| crate::images::cache::image_dims(&self.url()))

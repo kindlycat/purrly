@@ -24,9 +24,6 @@ pub struct Emoji {
     pub names: &'static [&'static str],
     /// Category name, e.g. `people-body`.
     pub category: &'static str,
-    /// Which image sets have a picture for this emoji (bitmask: google=8,
-    /// blob=4, twitter=2, open=1).
-    pub caps: u8,
     /// Skin-tone variants (empty for emoji without tones).
     pub variants: &'static [Variant],
 }
@@ -98,12 +95,6 @@ impl Style {
         }
     }
 }
-
-/// Capability bits of an emoji's image availability (from FFZ's data).
-const CAP_TWITTER: u8 = 1 << 1;
-const CAP_GOOGLE: u8 = 1 << 3;
-const CAP_BLOB: u8 = 1 << 2;
-const CAP_OPEN: u8 = 1 << 0;
 
 /// Where the emoji data comes from (FrankerFaceZ's emoji catalogue). The
 /// `/script/emoji/v3.2.json` URL redirects here; requesting the static file
@@ -208,7 +199,6 @@ fn parse(raw: &serde_json::Value) -> &'static Catalogue {
             continue;
         };
         let code: &'static str = code.to_lowercase().leak();
-        let caps = entry[6].as_u64().unwrap_or(0) as u8;
         // Variant: [unified, [x, y], caps, tone, flag, name]; tone is an int
         // 1..=5 for normal skin tones, or a list for two-tone combos (kept
         // out of the picker, tone 0).
@@ -230,7 +220,6 @@ fn parse(raw: &serde_json::Value) -> &'static Catalogue {
             code,
             names,
             category: cat_name(cat),
-            caps,
             variants,
         });
         for name in names {
@@ -263,24 +252,26 @@ fn parse(raw: &serde_json::Value) -> &'static Catalogue {
 /// Installs a parsed catalogue (replacing any previous one).
 fn install(raw: &serde_json::Value) {
     let cat = parse(raw);
+    let mut first = false;
     if let Ok(mut cell) = catalogue_cell().write() {
-        *cell = Some(cat);
+        first = cell.replace(cat).is_none();
     }
     VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut list) = loaded_listeners().lock() {
-        list.retain(|tx| tx.try_send(()).is_ok());
+        list.retain(|tx| tx.try_send(first).is_ok());
     }
 }
 
-fn loaded_listeners() -> &'static std::sync::Mutex<Vec<async_channel::Sender<()>>> {
-    static LISTENERS: std::sync::OnceLock<std::sync::Mutex<Vec<async_channel::Sender<()>>>> =
+fn loaded_listeners() -> &'static std::sync::Mutex<Vec<async_channel::Sender<bool>>> {
+    static LISTENERS: std::sync::OnceLock<std::sync::Mutex<Vec<async_channel::Sender<bool>>>> =
         std::sync::OnceLock::new();
     LISTENERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 /// Subscribes to notifications fired whenever a catalogue is installed (so
-/// text typed before the catalogue loaded can be re-tokenized).
-pub fn on_catalogue_loaded() -> async_channel::Receiver<()> {
+/// text typed before the catalogue loaded can be re-tokenized). They tell
+/// whether it is the first one, so that there were no emoji before.
+pub fn on_catalogue_loaded() -> async_channel::Receiver<bool> {
     let (tx, rx) = async_channel::unbounded();
     if let Ok(mut list) = loaded_listeners().lock() {
         list.push(tx);
@@ -296,43 +287,59 @@ pub fn version() -> u64 {
 
 static VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Loads the emoji catalogue: the on-disk cache immediately (when present),
-/// then refreshes it from the network in the background when the cache is
-/// missing or stale (or on the first run), repainting windows when it lands.
+/// Loads the emoji catalogue in the background: from the on-disk cache when
+/// present, then from the network when the cache is missing or stale. Repaints
+/// the windows each time.
 pub fn init(cx: &mut gpui_kit::App) {
-    let path = cache_path();
-    let mut fresh = false;
-    if let Ok(bytes) = std::fs::read(&path)
-        && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
-    {
-        install(&raw);
-        fresh = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age.as_secs() < CACHE_TTL_SECS);
-    }
-    if fresh {
-        return;
-    }
     let http = cx.http_client();
     cx.spawn(async move |cx| {
+        let cached = smol::unblock(install_cached).await;
+        if cached != Cached::Missing {
+            cx.update(|cx| cx.refresh_windows());
+        }
+        if cached == Cached::Fresh {
+            return;
+        }
         let load = || crate::emotes::get_json::<serde_json::Value>(&http, DATA_URL);
         let Some(raw) = crate::net::retry::retry(load, || true).await else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(bytes) = serde_json::to_vec(&raw) {
-            let _ = std::fs::write(&path, bytes);
-        }
-        cx.update(|cx| {
+        smol::unblock(move || {
             install(&raw);
-            cx.refresh_windows();
-        });
+            if let Ok(bytes) = serde_json::to_vec(&raw) {
+                let _ = crate::images::cache::write_whole(&cache_path(), &bytes);
+            }
+        })
+        .await;
+        cx.update(|cx| cx.refresh_windows());
     })
     .detach();
+}
+
+/// What the on-disk emoji cache held.
+#[derive(Clone, Copy, PartialEq)]
+enum Cached {
+    Fresh,
+    Stale,
+    Missing,
+}
+
+/// Installs the catalogue of the on-disk cache.
+fn install_cached() -> Cached {
+    let path = cache_path();
+    let raw = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let Some(raw) = raw else {
+        return Cached::Missing;
+    };
+    install(&raw);
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < CACHE_TTL_SECS);
+    if fresh { Cached::Fresh } else { Cached::Stale }
 }
 
 /// The fixed list of FFZ category names, used to intern them as `'static`.
@@ -394,34 +401,13 @@ pub fn parse_raw(text: &str) -> Option<(&'static Emoji, u8, usize)> {
 /// The image URL of a skin-tone variant in `style`.
 pub fn variant_image_url(emoji: &Emoji, tone: u8, style: Style) -> Option<String> {
     let path = style.path()?;
-    let code = resolve_code(emoji, tone);
-    let code = if uses_style(emoji, style) {
-        style_code(style, code)
-    } else {
-        style_code(Style::Twitter, code)
-    };
+    // FFZ has every emoji in every style, named by its code in lower case. Some
+    // of these codes lack the `-fe0f` at the end of the file's name: the CDN
+    // serves them under both.
+    let code = resolve_code(emoji, tone).to_lowercase();
     Some(format!(
         "https://cdn2.frankerfacez.com/static/emoji/images/{path}/{code}.png"
     ))
-}
-
-/// Whether the style (or Twitter, which has all) has an image for `emoji`.
-fn uses_style(emoji: &Emoji, style: Style) -> bool {
-    let cap = match style {
-        Style::Native => return true,
-        Style::Twitter => CAP_TWITTER,
-        Style::Google => CAP_GOOGLE,
-        Style::OpenMoji => CAP_OPEN,
-        Style::Blob => CAP_BLOB,
-    };
-    emoji.caps & cap != 0
-}
-
-/// FFZ's image file name is the lower-case unified code; some codes lack the
-/// `-fe0f` suffix that the image file has — the CDN serves both names for
-/// those, so the plain code is used.
-fn style_code(_style: Style, code: &str) -> String {
-    code.to_lowercase()
 }
 
 /// The unified code of `emoji` with `tone` applied (the base code when the

@@ -138,6 +138,13 @@ pub fn cached_set(file_name: &str) -> Vec<Emote> {
         .unwrap_or_default()
 }
 
+/// Held while a cached set is changed, so that no change is lost to another one
+/// made at the same time.
+fn cache_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn write_cache(path: &std::path::Path, emotes: &[Emote]) {
     let file = CacheFile {
         fetched_at: crate::time::now_secs(),
@@ -152,19 +159,24 @@ fn write_cache(path: &std::path::Path, emotes: &[Emote]) {
 /// `7tv_global.json`): reads the cached set, lets `f` mutate its emote list
 /// and writes it back. Does nothing when the set is not cached.
 pub fn update_cached_set(file_name: &str, f: impl FnOnce(&mut Vec<Emote>)) {
-    let path = cache_dir().join(file_name);
-    let Some(mut cache) = read_cache(&path) else {
+    update_set_at(&cache_dir().join(file_name), f);
+}
+
+fn update_set_at(path: &PathBuf, f: impl FnOnce(&mut Vec<Emote>)) {
+    let _guard = cache_lock();
+    let Some(mut cache) = read_cache(path) else {
         return;
     };
     f(&mut cache.emotes);
     if let Ok(bytes) = serde_json::to_vec(&cache) {
-        let _ = crate::images::cache::write_whole(&path, &bytes);
+        let _ = crate::images::cache::write_whole(path, &bytes);
     }
 }
 
 /// Saves a newly loaded emote set, telling the tabs if it changed.
 pub fn replace_cached_set(file_name: &str, emotes: Vec<Emote>) {
     let path = cache_dir().join(file_name);
+    let _guard = cache_lock();
     let changed = read_cache(&path).is_none_or(|old| old.emotes != emotes);
     write_cache(&path, &emotes);
     if changed {
@@ -330,12 +342,14 @@ where
         return Ok(cache.emotes.clone());
     }
     let emotes = fetch().await?;
+    let _guard = cache_lock();
     write_cache(&cache_path, &emotes);
     Ok(emotes)
 }
 
 /// GETs `url` and parses the JSON response.
-pub async fn get_json<T: serde::de::DeserializeOwned>(
+/// The answer is parsed on a background thread.
+pub async fn get_json<T: serde::de::DeserializeOwned + Send + 'static>(
     http: &Arc<dyn HttpClient>,
     url: &str,
 ) -> Result<T> {
@@ -355,7 +369,9 @@ pub async fn get_json<T: serde::de::DeserializeOwned>(
         let body = format!("{text} ({url})");
         return Err(crate::net::retry::StatusError { status, body }.into());
     }
-    serde_json::from_slice(&bytes).with_context(|| format!("bad json from {url}"))
+    smol::unblock(move || serde_json::from_slice(&bytes))
+        .await
+        .with_context(|| format!("bad json from {url}"))
 }
 
 #[cfg(test)]

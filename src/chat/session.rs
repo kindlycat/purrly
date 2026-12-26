@@ -10,6 +10,7 @@ use super::emote_sets::{
 };
 use super::line::or_now;
 use super::{ChatTab, ChatTabEvent, ConnectionState, is_blocked};
+use crate::emotes::seventv::Topic;
 use crate::net::retry::{Retryable as _, StatusError, or_nothing, retry};
 use crate::twitch::Helix;
 use crate::twitch::irc::{IrcClient, IrcEvent};
@@ -52,11 +53,8 @@ pub fn start(
             && !client_id.is_empty()
         {
             // Loading may go on for longer than the token lasts.
-            let refresher: crate::twitch::TokenRefresher = Arc::new(|| {
-                let fresh = oauth::refresh_expired(oauth::CLIENT_ID).ok()?;
-                Some(fresh.access_token)
-            });
-            let helix = Helix::new(client_id, token, http.clone()).with_refresher(refresher);
+            let helix =
+                Helix::new(client_id, token, http.clone()).with_refresher(oauth::refresher());
             tab.load_channel(helix, http, cx);
         } else {
             tab.load_third_party(http, cx);
@@ -208,7 +206,7 @@ impl ChatTab {
                     if still_missing < missing.replace(still_missing) {
                         let _ = weak.update(&mut cx.clone(), |tab, cx| {
                             tab.reload_sets(cx);
-                            tab.watch_seventv(found.seven_sets, cx);
+                            tab.watch_seventv(found.seven_topics, cx);
                         });
                     }
                     all_there(still_missing)
@@ -224,7 +222,7 @@ impl ChatTab {
         let ChannelData {
             broadcaster_id,
             twitch_emotes,
-            seven_sets,
+            seven_topics,
             missing: _,
         } = data;
         if let Some(emotes) = twitch_emotes {
@@ -237,30 +235,33 @@ impl ChatTab {
         if changed {
             // Persist the remembered id (so the next start
             // can load the channel's cached sets offline).
-            let mut config = crate::config::Config::read_file();
-            config
-                .channel_ids
-                .insert(self.login.clone(), broadcaster_id.clone());
-            config.save();
+            let login = self.login.clone();
+            smol::unblock(move || {
+                let path = crate::config::config_path();
+                let _ = crate::config::Config::update_file(&path, |config| {
+                    config.channel_ids.insert(login, broadcaster_id);
+                });
+            })
+            .detach();
         }
         self.reload_sets(cx);
         cx.emit(ChatTabEvent::ChannelLoaded);
-        self.watch_seventv(seven_sets, cx);
+        self.watch_seventv(seven_topics, cx);
     }
 
-    /// Applies live updates of the 7TV `found` sets, unless already following
-    /// them. A set followed so far is only given up for another one.
-    fn watch_seventv(&mut self, found: Vec<(String, String)>, cx: &mut Context<Self>) {
-        let mut seven_sets = found;
-        for set in &self.seven_sets {
-            if !seven_sets.iter().any(|(_, file)| *file == set.1) {
-                seven_sets.push(set.clone());
+    /// Applies live updates of what was `found` on 7TV, unless already following
+    /// it. A set followed so far is only given up for another one.
+    fn watch_seventv(&mut self, found: Vec<(Topic, String)>, cx: &mut Context<Self>) {
+        let mut seven_topics = found;
+        for set in &self.seven_topics {
+            if !seven_topics.iter().any(|(_, file)| *file == set.1) {
+                seven_topics.push(set.clone());
             }
         }
-        seven_sets.sort();
-        if self.seven_sets != seven_sets {
-            self.seven_sets = seven_sets.clone();
-            let watch = crate::emotes::seventv::watch_sets(&cx.http_client(), seven_sets);
+        seven_topics.sort();
+        if self.seven_topics != seven_topics {
+            self.seven_topics = seven_topics.clone();
+            let watch = crate::emotes::seventv::watch(&cx.http_client(), seven_topics);
             self.seventv_task = Some(cx.spawn(async move |weak, cx| {
                 while let Ok(update) = watch.updates.recv().await {
                     cx.update(|cx| {
@@ -331,17 +332,12 @@ impl ChatTab {
                 self.connection = ConnectionState::Disconnected(reason);
                 cx.notify();
             }
-            IrcEvent::Message(msg) => {
-                if !msg.id.is_empty() && self.announcement_ids.contains_key(&msg.id) {
-                    // Already rendered from EventSub.
-                    return;
-                }
-                self.push_message(&msg, cx);
-            }
-            IrcEvent::Announcement(a) if is_blocked(&a.user_id, cx) => {}
+            IrcEvent::Message(msg) => self.push_message(&msg, cx),
+            IrcEvent::Announcement(a) if is_blocked(&a.message.user_id, cx) => {}
             IrcEvent::UserNotice(notice) if is_blocked(&notice.message.user_id, cx) => {}
             IrcEvent::Announcement(a) => {
-                if let Some(line) = self.irc_announcement_line(&a) {
+                if let Some(line) = self.announcement_line(&a) {
+                    self.notify_mention(&line, cx);
                     self.push_line(line, cx);
                 }
             }
@@ -405,9 +401,9 @@ struct ChannelData {
     broadcaster_id: String,
     /// `None` when they could not be loaded.
     twitch_emotes: Option<TwitchEmoteSets>,
-    /// 7TV emote set ids to subscribe to for live updates, each with its
-    /// emote-set cache file (for persisting live updates).
-    seven_sets: Vec<(String, String)>,
+    /// What to follow on 7TV for live updates, each with the cache file of its
+    /// emotes (for persisting live updates).
+    seven_topics: Vec<(Topic, String)>,
     /// How many of all these sets, those on disk included, failed to load for a
     /// reason that may pass.
     missing: usize,
@@ -429,8 +425,8 @@ fn all_there(missing: usize) -> anyhow::Result<()> {
 /// What was loaded for the third-party emotes besides the sets themselves,
 /// which are saved on disk.
 struct ThirdParty {
-    /// See [`ChannelData::seven_sets`].
-    seven_sets: Vec<(String, String)>,
+    /// See [`ChannelData::seven_topics`].
+    seven_topics: Vec<(Topic, String)>,
     /// See [`ChannelData::missing`].
     missing: usize,
 }
@@ -440,50 +436,50 @@ impl ThirdParty {
     async fn fetch(http: &Arc<dyn HttpClient>, broadcaster_id: Option<&str>) -> Self {
         use crate::emotes::{bttv, ffz, seventv};
         let global = async {
-            let (ffz, bttv, seventv, set_id) = futures::join!(
+            let (ffz, bttv, seventv, followed) = futures::join!(
                 ffz::global_emotes(http),
                 bttv::global_emotes(http),
                 seventv::global_emotes(http),
-                seventv::global_set_id(http),
+                seventv::global_topics(http),
             );
             let sets = [ffz, bttv, seventv];
-            Self::found(sets, set_id, "7tv_global.json".to_string())
+            Self::found(sets, followed, "7tv_global.json".to_string())
         };
         let channel = async {
             let Some(id) = broadcaster_id else {
                 return Self {
-                    seven_sets: Vec::new(),
+                    seven_topics: Vec::new(),
                     missing: 0,
                 };
             };
-            let (ffz, bttv, seventv, set_id) = futures::join!(
+            let (ffz, bttv, seventv, followed) = futures::join!(
                 ffz::channel_emotes(http, id),
                 bttv::channel_emotes(http, id),
                 seventv::channel_emotes(http, id),
-                seventv::channel_set_id(http, id),
+                seventv::channel_topics(http, id),
             );
             let sets = [ffz, bttv, seventv];
-            Self::found(sets, set_id, format!("7tv_user_{id}.json"))
+            Self::found(sets, followed, seventv::channel_file(id))
         };
         // All at the same time. Sets that are fresh on disk return at once.
         let (mut all, channel) = futures::join!(global, channel);
-        all.seven_sets.extend(channel.seven_sets);
+        all.seven_topics.extend(channel.seven_topics);
         all.missing += channel.missing;
         all
     }
 
     fn found(
         sets: [anyhow::Result<Vec<crate::emotes::Emote>>; 3],
-        seven_set_id: anyhow::Result<String>,
+        followed: anyhow::Result<Vec<Topic>>,
         seven_file: String,
     ) -> Self {
         let missing = sets.iter().filter(|set| may_come(set)).count();
         Self {
-            missing: missing + may_come(&seven_set_id) as usize,
-            seven_sets: seven_set_id
-                .ok()
-                .map(|id| (id, seven_file))
+            missing: missing + may_come(&followed) as usize,
+            seven_topics: followed
+                .unwrap_or_default()
                 .into_iter()
+                .map(|topic| (topic, seven_file.clone()))
                 .collect(),
         }
     }
@@ -531,7 +527,7 @@ impl ChannelData {
         Self {
             broadcaster_id,
             twitch_emotes,
-            seven_sets: third_party.seven_sets,
+            seven_topics: third_party.seven_topics,
             missing: missing + third_party.missing,
         }
     }

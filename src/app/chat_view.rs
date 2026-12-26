@@ -115,6 +115,12 @@ impl App {
     ) -> AnyElement {
         let authorized = self.config.tokens.is_some();
         let tab_entity = tab_entity.clone();
+        if self.scroll_settle.is_some() {
+            // Between two swipes there is little to draw, and the CPU slows down.
+            // The first frame of the next swipe then takes several times as long
+            // and is late. Drawing on until the scroll has settled avoids that.
+            window.request_animation_frame();
+        }
         let hovered_row = self.shown_hovered_row(tab_entity.entity_id());
         render_chat(
             ChatRenderArgs {

@@ -760,7 +760,12 @@ impl App {
             )
             .child(
                 toolbar_button("mentions-archive", IconName::Archive, cx)
-                    .tooltip("Recent mentions")
+                    .disabled(!signed_in)
+                    .tooltip(if signed_in {
+                        "Recent mentions"
+                    } else {
+                        "Sign in to see recent mentions"
+                    })
                     .on_click(cx.listener(|this, event, window, cx| {
                         this.click_side_panel_button(SidePanel::Mentions, event, window, cx);
                     })),

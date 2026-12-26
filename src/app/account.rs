@@ -284,6 +284,7 @@ impl App {
                             if current.access_token == access_token =>
                         {
                             this.config.tokens = None;
+                            this.popups.archive = None;
                             this.config.save();
                             crate::images::preview::set_helix_auth(oauth::CLIENT_ID, None);
                             this.auth.notice = Some(AuthNotice::SessionExpired);
@@ -325,6 +326,7 @@ impl App {
     /// tabs without credentials (read-only).
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.config.tokens = None;
+        self.popups.archive = None;
         self.auth.login_task = None;
         crate::images::preview::set_helix_auth(oauth::CLIENT_ID, None);
         self.set_account(None);

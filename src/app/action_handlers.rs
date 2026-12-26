@@ -114,9 +114,8 @@ pub(super) fn register_actions(cx: &mut Context<App>) {
     gpui_kit::App::on_action(cx, move |_: &ToggleMentions, cx: &mut gpui_kit::App| {
         if let Some(app) = weak_archive.upgrade() {
             let opened = app.update(cx, |this, cx| {
-                let was_open = this.popups.archive.is_some();
                 this.toggle_archive(cx);
-                !was_open
+                this.popups.archive.is_some()
             });
             if opened {
                 // Focus the message box so Esc closes the panel and

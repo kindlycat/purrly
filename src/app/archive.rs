@@ -55,8 +55,12 @@ impl App {
         self.tabs.iter().map(version).collect()
     }
 
-    /// Opens or closes the mentions archive panel.
+    /// Opens or closes the mentions archive panel. Signed out there is no one to
+    /// mention, so it does nothing.
     pub(super) fn toggle_archive(&mut self, cx: &mut Context<Self>) {
+        if self.config.tokens.is_none() {
+            return;
+        }
         let open = self.popups.archive.is_none();
         self.close_side_panels(cx);
         if open {

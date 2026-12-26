@@ -34,23 +34,13 @@ pub(super) fn pad_fitted(
         };
         let size = image.size(index);
         let (w, h) = (size.width.0.max(0) as u32, size.height.0.max(0) as u32);
-        let scale = max.map_or(1.0, |(max_w, max_h)| {
-            (max_w as f32 / w as f32).min(max_h as f32 / h as f32)
-        });
-        let buffer = if scale < 1.0 {
-            // The resize averages pixels, so weigh each by its alpha: hidden
-            // colours must not reach the visible ones.
-            let mut data = bytes.to_vec();
-            premultiply(&mut data);
-            let full = image::RgbaImage::from_raw(w, h, data)
-                .expect("image frame buffer has the declared dimensions");
-            let w = ((w as f32 * scale).round() as u32).max(1);
-            let h = ((h as f32 * scale).round() as u32).max(1);
-            let mut data = image::imageops::thumbnail(&full, w, h).into_raw();
-            unpremultiply(&mut data);
-            pad_frame(&data, w, h)
-        } else {
-            pad_frame(bytes, w, h)
+        let buffer = match max {
+            Some(max) => {
+                let full = image::RgbaImage::from_raw(w, h, bytes.to_vec())
+                    .expect("image frame buffer has the declared dimensions");
+                fit_frame(full, max)
+            }
+            None => pad_frame(bytes, w, h),
         };
         frames.push(image::Frame::from_parts(buffer, 0, 0, image.delay(index)));
     }
@@ -58,6 +48,29 @@ pub(super) fn pad_fitted(
         return image.clone();
     }
     std::sync::Arc::new(gpui_kit::RenderImage::new(frames))
+}
+
+/// [`pad_frame`], shrinking the frame to fit `max` pixels first.
+pub(super) fn fit_frame(full: image::RgbaImage, max: (u32, u32)) -> image::RgbaImage {
+    let fitted = shrink(full, max);
+    pad_frame(&fitted, fitted.width(), fitted.height())
+}
+
+/// Shrinks a frame to fit `max` pixels; a smaller one stays as it is.
+pub(super) fn shrink(mut full: image::RgbaImage, max: (u32, u32)) -> image::RgbaImage {
+    let (w, h) = full.dimensions();
+    let scale = (max.0 as f32 / w as f32).min(max.1 as f32 / h as f32);
+    if scale >= 1.0 {
+        return full;
+    }
+    // The resize averages pixels, so weigh each by its alpha: hidden
+    // colours must not reach the visible ones.
+    premultiply(&mut full);
+    let w = ((w as f32 * scale).round() as u32).clamp(1, max.0);
+    let h = ((h as f32 * scale).round() as u32).clamp(1, max.1);
+    let mut shrunk = image::imageops::thumbnail(&full, w, h);
+    unpremultiply(&mut shrunk);
+    shrunk
 }
 
 /// One frame of `w` by `h` BGRA pixels with its border (see [`pad_frames`]).
@@ -178,7 +191,7 @@ pub fn padded_bounds(
 
 #[cfg(test)]
 mod tests {
-    use super::{pad_fitted, pad_frames};
+    use super::{pad_fitted, pad_frames, shrink};
     use crate::images::decoded::PREVIEW_PIXELS;
 
     /// A 1x1 BGRA frame with `(b, g, r, a)`.
@@ -207,6 +220,17 @@ mod tests {
     fn centre(image: &std::sync::Arc<gpui_kit::RenderImage>, x: usize, y: usize) -> [u8; 4] {
         let pad = super::IMAGE_PAD as usize;
         pixel(image, 0, x + pad, y + pad)
+    }
+
+    #[test]
+    fn shrinks_only_what_is_too_large() {
+        let size = |w, h| shrink(image::RgbaImage::new(w, h), (100, 50)).dimensions();
+        assert_eq!(size(100, 50), (100, 50));
+        assert_eq!(size(30, 20), (30, 20));
+        assert_eq!(size(200, 50), (100, 25));
+        assert_eq!(size(60, 100), (30, 50));
+        // A thin one keeps something to see.
+        assert_eq!(size(1000, 1), (100, 1));
     }
 
     #[test]

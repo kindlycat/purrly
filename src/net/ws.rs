@@ -87,8 +87,8 @@ impl Connection {
         self.deadline = Instant::now() + limit;
     }
 
-    /// Waits for a message and parses it as JSON; `None` when the connection is
-    /// lost. No message is lost when the wait is cancelled.
+    /// Waits for a message and parses it as JSON, skipping any that is not;
+    /// `None` when the connection is lost. No message is lost when the wait is cancelled.
     pub async fn read_json(&mut self) -> Option<serde_json::Value> {
         enum Wake {
             Readable(std::io::Result<()>),
@@ -99,11 +99,15 @@ impl Connection {
             match self.ws.read() {
                 Ok(message) => {
                     self.deadline = Instant::now() + self.silence_limit;
-                    match message {
-                        Message::Text(text) => return serde_json::from_str(&text).ok(),
-                        Message::Binary(bytes) => return serde_json::from_slice(&bytes).ok(),
+                    let parsed = match message {
+                        Message::Text(text) => serde_json::from_str(&text),
+                        Message::Binary(bytes) => serde_json::from_slice(&bytes),
                         Message::Close(_) => return None,
                         Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+                    };
+                    match parsed {
+                        Ok(value) => return Some(value),
+                        Err(_) => continue,
                     }
                 }
                 Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -272,6 +276,23 @@ mod tests {
                 assert!(ws.send_json(&value).await);
                 assert_eq!(ws.read_json().await, Some(value));
             }
+        });
+    }
+
+    #[test]
+    fn a_malformed_message_does_not_end_the_connection() {
+        finishes(async {
+            let mut ws = connected(CONNECT_TIMEOUT, |mut server| {
+                server.send(Message::text("{\"cut\": ")).unwrap();
+                server.send(Message::binary(vec![0xff, 0x00])).unwrap();
+                server.send(Message::text("{\"n\": 1}")).unwrap();
+                let _ = server.close(None);
+                while server.read().is_ok() {}
+            })
+            .await;
+            assert_eq!(ws.read_json().await, Some(serde_json::json!({ "n": 1 })));
+            // A real end is still noticed.
+            assert_eq!(ws.read_json().await, None);
         });
     }
 

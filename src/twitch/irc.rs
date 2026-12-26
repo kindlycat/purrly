@@ -42,21 +42,13 @@ pub struct ChatMessage {
     pub action: bool,
 }
 
-/// An announcement: a `USERNOTICE` with `msg-id=announcement`.
+/// An announcement sent with `/announce` (`USERNOTICE` with
+/// `msg-id=announcement`), in this channel or in one it shares its chat with.
 #[derive(Debug, Clone)]
 pub struct Announcement {
-    pub id: String,
-    pub ts: u64,
-    pub login: String,
-    pub user_id: String,
-    pub display_name: String,
-    pub color: Option<String>,
-    pub badges: Vec<(String, String)>,
-    pub emotes: Vec<(String, Vec<(usize, usize)>)>,
-    /// The announcement text.
-    pub text: String,
+    pub message: ChatMessage,
     /// `PRIMARY`, `BLUE`, `GREEN`, `ORANGE` or `PURPLE`.
-    pub announcement_color: String,
+    pub color: String,
 }
 
 /// A channel event shown in chat: a `USERNOTICE` for a subscription, gift,
@@ -81,6 +73,7 @@ pub enum IrcEvent {
     Connected,
     Message(ChatMessage),
     UserNotice(UserNotice),
+    Announcement(Announcement),
     /// A single message was deleted (`CLEARMSG`): the id of the deleted
     /// message (`target-msg-id`).
     ClearMsg {
@@ -111,9 +104,6 @@ pub enum IrcEvent {
     /// `emote_sets` lists the emote sets our account can use (the emote set
     /// ids of every channel we are subscribed to, our own channel's, and the
     /// global/legacy Twitch sets); `None` when the tag is absent.
-    /// An announcement sent with `/announce` (`USERNOTICE` with
-    /// `msg-id=announcement`).
-    Announcement(Announcement),
     SelfState {
         color: Option<String>,
         badges: Option<Vec<(String, String)>>,
@@ -435,7 +425,7 @@ async fn connection_loop(
     loop {
         channels.reset();
         let end = if account.is_some_and(|(tokens, _)| tokens.expired()) {
-            Ok(SessionEnd::TokenRejected)
+            SessionEnd::TokenRejected
         } else {
             let connected = smol::future::or(async { Some(connect(account).await) }, async {
                 let _ = changes.recv().await;
@@ -446,7 +436,10 @@ async fn connection_loop(
                     let interval = PING_INTERVAL;
                     run_session(read, write, &mut channels, &commands, &changes, interval).await
                 }
-                Some(Err(e)) => Err(e),
+                Some(Err(e)) => SessionEnd::Lost {
+                    reason: e.to_string(),
+                    had_data: false,
+                },
                 // Started on the old network: start again.
                 None => {
                     attempt = 0;
@@ -455,10 +448,9 @@ async fn connection_loop(
             }
         };
         let (reason, had_data, rejected) = match end {
-            Ok(SessionEnd::Closed) => return,
-            Ok(SessionEnd::Lost { reason, had_data }) => (reason, had_data, false),
-            Ok(SessionEnd::TokenRejected) => ("refreshing credentials".into(), false, true),
-            Err(e) => (e.to_string(), false, false),
+            SessionEnd::Closed => return,
+            SessionEnd::Lost { reason, had_data } => (reason, had_data, false),
+            SessionEnd::TokenRejected => ("refreshing credentials".into(), false, true),
         };
         // Tabs opened while connecting have to hear about the failure too.
         while let Ok(command) = commands.try_recv() {
@@ -647,7 +639,37 @@ async fn run_session<S>(
     commands: &async_channel::Receiver<IrcCommand>,
     changes: &async_channel::Receiver<()>,
     ping_interval: Duration,
-) -> anyhow::Result<SessionEnd>
+) -> SessionEnd
+where
+    S: futures_lite::io::AsyncRead + futures_lite::io::AsyncWrite + Unpin,
+{
+    let mut had_data = false;
+    let streams = (read_stream, write_stream);
+    serve(
+        streams,
+        channels,
+        commands,
+        changes,
+        ping_interval,
+        &mut had_data,
+    )
+    .await
+    .unwrap_or_else(|e| SessionEnd::Lost {
+        reason: e.to_string(),
+        had_data,
+    })
+}
+
+/// The work of [`run_session`]; fails when something cannot be sent. Sets
+/// `had_data` once the server sent anything.
+async fn serve<S>(
+    (read_stream, write_stream): (S, S),
+    channels: &mut Channels,
+    commands: &async_channel::Receiver<IrcCommand>,
+    changes: &async_channel::Receiver<()>,
+    ping_interval: Duration,
+    had_data: &mut bool,
+) -> std::io::Result<SessionEnd>
 where
     S: futures_lite::io::AsyncRead + futures_lite::io::AsyncWrite + Unpin,
 {
@@ -664,7 +686,6 @@ where
     let mut write_heartbeat = Heartbeat::default();
     // A fixed time, so that other events do not put the check off.
     let mut next_tick = Instant::now() + ping_interval;
-    let mut had_data = false;
     loop {
         let now = Instant::now();
         while let Some(subscription) = channels.next_join(now) {
@@ -731,12 +752,12 @@ where
             Race::Read(Ok(0)) => {
                 return Ok(SessionEnd::Lost {
                     reason: "connection closed".into(),
-                    had_data,
+                    had_data: *had_data,
                 });
             }
             Race::Read(Ok(_)) => {
                 read_heartbeat.received = true;
-                had_data = true;
+                *had_data = true;
                 let raw = take_line(&mut read_buf);
                 if is_login_refusal(&raw) {
                     return Ok(SessionEnd::TokenRejected);
@@ -746,13 +767,13 @@ where
             Race::Read(Err(e)) => {
                 return Ok(SessionEnd::Lost {
                     reason: e.to_string(),
-                    had_data,
+                    had_data: *had_data,
                 });
             }
             Race::WriteRead(Ok(0)) => {
                 return Ok(SessionEnd::Lost {
                     reason: "write connection closed".into(),
-                    had_data,
+                    had_data: *had_data,
                 });
             }
             Race::WriteRead(Ok(_)) => {
@@ -766,7 +787,7 @@ where
             Race::WriteRead(Err(e)) => {
                 return Ok(SessionEnd::Lost {
                     reason: e.to_string(),
-                    had_data,
+                    had_data: *had_data,
                 });
             }
             Race::Cmd(Ok(IrcCommand::Join(subscription))) => channels.add(subscription),
@@ -783,7 +804,7 @@ where
                 let line = format!("{tags}PRIVMSG #{channel} :{}", sanitize(&text));
                 if let Err(e) = write_line(&mut write_half, &line).await {
                     channels.not_sent(&channel, text);
-                    return Err(e.into());
+                    return Err(e);
                 }
             }
             // Already connected: nothing to skip.
@@ -815,7 +836,7 @@ where
                     Pulse::Dead => {
                         return Ok(SessionEnd::Lost {
                             reason: "connection timed out".into(),
-                            had_data,
+                            had_data: *had_data,
                         });
                     }
                 }
@@ -825,7 +846,7 @@ where
                     Pulse::Dead => {
                         return Ok(SessionEnd::Lost {
                             reason: "write connection timed out".into(),
-                            had_data,
+                            had_data: *had_data,
                         });
                     }
                 }
@@ -914,42 +935,15 @@ pub fn handle_line(raw: &str) -> Option<IrcEvent> {
         }
         "USERNOTICE" => {
             let msg_id = tags.get("msg-id").copied().unwrap_or("");
-            if msg_id != "announcement" {
+            let shared =
+                msg_id == "sharedchatnotice" && tags.get("source-msg-id") == Some(&"announcement");
+            if msg_id != "announcement" && !shared {
                 return user_notice(msg_id, prefix, &tags, rest).map(IrcEvent::UserNotice);
             }
-            // `USERNOTICE <channel> [:][text]`
-            let (_chan, after) = rest.split_once(' ').unwrap_or((rest, ""));
-            let text = after.strip_prefix(':').unwrap_or(after).to_string();
-            let nick = prefix.split('!').next().unwrap_or("").to_string();
-            let display_name = tags
-                .get("display-name")
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| nick.clone());
-            let id = tags.get("id").copied().unwrap_or("").to_string();
-            let login = tags
-                .get("login")
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| nick.to_lowercase());
+            let color = tags.get("msg-param-color").filter(|c| !c.is_empty());
             Some(IrcEvent::Announcement(Announcement {
-                id,
-                ts: event_ts(&tags),
-                login,
-                user_id: tags.get("user-id").copied().unwrap_or("").to_string(),
-                display_name,
-                color: tags
-                    .get("color")
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string()),
-                badges: parse_badges(tags.get("badges").copied().unwrap_or("")),
-                emotes: parse_emotes(tags.get("emotes").copied().unwrap_or("")),
-                text,
-                announcement_color: tags
-                    .get("msg-param-color")
-                    .filter(|c| !c.is_empty())
-                    .unwrap_or(&"PRIMARY")
-                    .to_string(),
+                message: notice_message(prefix, &tags, rest)?,
+                color: color.unwrap_or(&"PRIMARY").to_string(),
             }))
         }
         "NOTICE" => {
@@ -1030,6 +1024,21 @@ fn private_message(prefix: &str, tags: &HashMap<&str, &str>, rest: &str) -> Opti
     })
 }
 
+/// The message of a `USERNOTICE <channel> [:][text]`.
+fn notice_message(prefix: &str, tags: &HashMap<&str, &str>, rest: &str) -> Option<ChatMessage> {
+    let tag = |key: &str| tags.get(key).copied().filter(|v| !v.is_empty());
+    // Without text there is no space.
+    let mut message = if rest.contains(' ') {
+        private_message(prefix, tags, rest)?
+    } else {
+        private_message(prefix, tags, &format!("{rest} "))?
+    };
+    // The prefix is the server; the user is in the tags.
+    message.login = tag("login").unwrap_or_default().to_string();
+    message.display_name = tag("display-name").map_or_else(|| message.login.clone(), unescape_tag);
+    Some(message)
+}
+
 /// Parses the `USERNOTICE` kinds shown in chat (announcements aside).
 fn user_notice(
     msg_id: &str,
@@ -1060,17 +1069,8 @@ fn user_notice(
     if system_msg.is_empty() {
         return None;
     }
-    // `USERNOTICE <channel> [:][text]`: without text there is no space.
-    let mut message = if rest.contains(' ') {
-        private_message(prefix, tags, rest)?
-    } else {
-        private_message(prefix, tags, &format!("{rest} "))?
-    };
-    // The prefix is the server; the user is in the tags.
-    message.login = tag("login").unwrap_or_default().to_string();
-    message.display_name = tag("display-name").map_or_else(|| message.login.clone(), unescape_tag);
     Some(UserNotice {
-        message,
+        message: notice_message(prefix, tags, rest)?,
         system_msg,
         msg_id: msg_id.to_string(),
         community_gift_id: tag("msg-param-community-gift-id").map(str::to_string),
@@ -1224,14 +1224,15 @@ mod tests {
         let raw = "@msg-id=announcement;msg-param-color=BLUE;id=abc-1;display-name=KindlyCat;login=kindlycat;user-id=77;tmi-sent-ts=5;color=#B0FFA8 :tmi.twitch.tv USERNOTICE #kindly_kitten :hello all";
         match handle_line(raw) {
             Some(IrcEvent::Announcement(a)) => {
-                assert_eq!(a.id, "abc-1");
-                assert_eq!(a.ts, 5);
-                assert_eq!(a.login, "kindlycat");
-                assert_eq!(a.user_id, "77");
-                assert_eq!(a.display_name, "KindlyCat");
-                assert_eq!(a.color.as_deref(), Some("#B0FFA8"));
-                assert_eq!(a.announcement_color, "BLUE");
-                assert_eq!(a.text, "hello all");
+                assert_eq!(a.color, "BLUE");
+                let message = a.message;
+                assert_eq!(message.id, "abc-1");
+                assert_eq!(message.ts, 5);
+                assert_eq!(message.login, "kindlycat");
+                assert_eq!(message.user_id, "77");
+                assert_eq!(message.display_name, "KindlyCat");
+                assert_eq!(message.color.as_deref(), Some("#B0FFA8"));
+                assert_eq!(message.text, "hello all");
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -1242,11 +1243,22 @@ mod tests {
         let raw = "@msg-id=announcement;id=abc-2 :tmi.twitch.tv USERNOTICE #kindly_kitten ";
         match handle_line(raw) {
             Some(IrcEvent::Announcement(a)) => {
-                assert_eq!(a.announcement_color, "PRIMARY");
-                assert_eq!(a.text, "");
+                assert_eq!(a.color, "PRIMARY");
+                assert_eq!(a.message.text, "");
             }
             other => panic!("unexpected: {other:?}"),
         }
+        // From a channel that this one shares its chat with.
+        let raw = "@msg-id=sharedchatnotice;source-msg-id=announcement;msg-param-color=GREEN;id=abc-3;login=bob :tmi.twitch.tv USERNOTICE #kindly_kitten :hello both";
+        match handle_line(raw) {
+            Some(IrcEvent::Announcement(a)) => {
+                assert_eq!(a.color, "GREEN");
+                assert_eq!(a.message.text, "hello both");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let raw = "@msg-id=sharedchatnotice;source-msg-id=raid;system-msg=x :tmi.twitch.tv USERNOTICE #kindly_kitten";
+        assert!(handle_line(raw).is_none());
     }
 
     #[test]
@@ -1520,7 +1532,7 @@ mod connection_tests {
 
             // The last tab is gone.
             drop(tx);
-            assert!(matches!(session.await, Ok(SessionEnd::Closed)));
+            assert!(matches!(session.await, SessionEnd::Closed));
         });
     }
 
@@ -1541,7 +1553,7 @@ mod connection_tests {
     async fn session_while_typing(
         read: smol::net::TcpStream,
         write: smol::net::TcpStream,
-    ) -> Option<anyhow::Result<SessionEnd>> {
+    ) -> Option<SessionEnd> {
         const INTERVAL: Duration = Duration::from_millis(200);
         let (tx, commands) = async_channel::unbounded();
         let mut channels = Channels::default();
@@ -1598,7 +1610,7 @@ mod connection_tests {
                 let end = session_while_typing(read, write).await;
                 match (&end, expected) {
                     (None, None) => {}
-                    (Some(Ok(SessionEnd::Lost { reason, .. })), Some(expected)) => {
+                    (Some(SessionEnd::Lost { reason, .. }), Some(expected)) => {
                         assert_eq!(reason, expected)
                     }
                     _ => panic!("expected {expected:?}, got {end:?}"),
@@ -1641,6 +1653,65 @@ mod connection_tests {
         });
     }
 
+    /// Receives a line, but cannot send any.
+    struct OnlyReads(&'static [u8]);
+
+    impl futures_lite::io::AsyncRead for OnlyReads {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.0.is_empty() {
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(std::io::Read::read(&mut self.0, buf))
+        }
+    }
+
+    impl futures_lite::io::AsyncWrite for OnlyReads {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn a_failed_write_does_not_hide_that_the_server_answered() {
+        for (received, answered) in [(&b":tmi.twitch.tv 001 a :hi\r\n"[..], true), (b"", false)] {
+            let (_tx, commands) = async_channel::unbounded();
+            let end = smol::block_on(run_session(
+                OnlyReads(received),
+                OnlyReads(b""),
+                &mut Channels::default(),
+                &commands,
+                &online::changes(),
+                Duration::from_millis(50),
+            ));
+            assert!(
+                matches!(end, SessionEnd::Lost { had_data, .. } if had_data == answered),
+                "{end:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_refused_login_ends_the_session_without_a_chat_line() {
         smol::block_on(async {
@@ -1669,7 +1740,7 @@ mod connection_tests {
                     PING_INTERVAL,
                 )
                 .await;
-                assert!(matches!(end, Ok(SessionEnd::TokenRejected)), "{end:?}");
+                assert!(matches!(end, SessionEnd::TokenRejected), "{end:?}");
                 while let Ok(event) = events.try_recv() {
                     assert!(!matches!(event, IrcEvent::Notice(_)), "{event:?}");
                 }

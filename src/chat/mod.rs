@@ -3,6 +3,7 @@
 mod emote_sets;
 mod fragments;
 mod line;
+mod recent;
 mod session;
 mod timestamp;
 
@@ -20,13 +21,14 @@ use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
 use crate::bounded::BoundedMap;
-use crate::twitch::irc::{ChatMessage, IrcClient, IrcEvent, UserNotice};
+use crate::twitch::irc::{Announcement, ChatMessage, IrcClient, IrcEvent, UserNotice};
 use crate::twitch::{BadgeSet, EmoteRegistry};
 use emote_sets::{ThirdPartySets, TwitchEmoteSets, replace_third_party};
 use line::{
-    dim_all, dim_message, dim_user, hidden_gift, is_deleted, live_notice, mentions,
-    moderation_notice, notice_shown, to_line,
+    dim_all, dim_message, dim_user, hidden_gift, is_deleted, live_notice, mark_lines_for,
+    moderation_notice, notice_shown, own_or_mention, to_line,
 };
+use recent::RecentMessages;
 
 /// Maximum number of chat lines kept per tab (older lines are dropped):
 /// the configured scrollback length.
@@ -180,6 +182,12 @@ pub enum ConnectionState {
     Disconnected(String),
 }
 
+impl ConnectionState {
+    fn is_up(&self) -> bool {
+        matches!(self, Self::Connected | Self::Reconnected)
+    }
+}
+
 /// The recent-messages fetch, as far as the status bar cares.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RecentFetch {
@@ -190,7 +198,7 @@ pub enum RecentFetch {
     Failed,
 }
 
-/// How many ids of announcements and mass gifts are remembered.
+/// How many ids of mass gifts are remembered.
 const MAX_REMEMBERED_IDS: usize = 500;
 
 /// How many user colours are kept at least.
@@ -213,7 +221,7 @@ pub struct ChatTab {
     pub recent: RecentFetch,
     /// Clears the "Reconnected" state; dropping it cancels the timer.
     reconnected_task: Option<Task<()>>,
-    /// Shared with the render snapshots; changed through `Rc::make_mut`.
+    /// Shared with what is being drawn; changed through `Rc::make_mut`.
     pub lines: Vec<Rc<Line>>,
     /// Stream index of `lines[0]`: how many lines have been dropped from the
     /// front of the transcript so far. Keeps a line's position (and so the
@@ -227,16 +235,13 @@ pub struct ChatTab {
     pub user_colors: Rc<std::collections::HashMap<String, String>>,
     /// The number of colours at which those no longer needed are dropped.
     max_user_colors: usize,
-    pub registry: EmoteRegistry,
+    pub registry: Arc<EmoteRegistry>,
     /// The third-party emote sets were loaded, from disk or fresh.
     sets_loaded: bool,
     /// Task reading those sets from disk; replacing it reads them again.
     sets_task: Option<Task<()>>,
     /// The account's Twitch emotes, shared by the tabs.
     account_emotes: AccountEmotesHandle,
-    /// Message ids of announcements EventSub already rendered, so the IRC
-    /// PRIVMSG for the same message is skipped (and vice versa).
-    announcement_ids: BoundedMap<String, ()>,
     /// Mass gifts whose summary is shown, to leave out their single gifts.
     gift_batches: BoundedMap<String, ()>,
     /// The signed-in user's login (lowercase), used to detect mentions.
@@ -260,8 +265,8 @@ pub struct ChatTab {
     load_task: Option<Task<()>>,
     /// Task forwarding live 7TV emote-set updates into the tab.
     seventv_task: Option<gpui_kit::Task<()>>,
-    /// The sets it follows.
-    seven_sets: Vec<(String, String)>,
+    /// What it follows, each with the file of its emotes.
+    seven_topics: Vec<(crate::emotes::seventv::Topic, String)>,
     /// Task applying background emote/badge cache refreshes to the tab.
     refresh_task: Option<gpui_kit::Task<()>>,
     /// The recent-messages fetch of the current connection; replacing or
@@ -329,11 +334,10 @@ impl ChatTab {
             senders: Vec::new(),
             user_colors: Default::default(),
             max_user_colors: MIN_USER_COLORS,
-            registry: EmoteRegistry::default(),
+            registry: Arc::default(),
             sets_loaded: false,
             sets_task: None,
             account_emotes: Default::default(),
-            announcement_ids: BoundedMap::new(MAX_REMEMBERED_IDS),
             gift_batches: BoundedMap::new(MAX_REMEMBERED_IDS),
             me: None,
             my_color: None,
@@ -344,7 +348,7 @@ impl ChatTab {
             events_task: None,
             load_task: None,
             seventv_task: None,
-            seven_sets: Vec::new(),
+            seven_topics: Vec::new(),
             refresh_task: None,
             recent_task: None,
             recent_catch_up: false,
@@ -364,9 +368,14 @@ impl ChatTab {
         }
     }
 
-    /// Returns whether the message was sent; see [`Self::refuse_while_dropped`].
+    /// Whether messages can be sent now: the channel's connection is up.
+    pub fn is_connected(&self) -> bool {
+        self.irc.is_some() && self.connection.is_up()
+    }
+
+    /// Returns whether the message was sent; see [`Self::refuse_unless_connected`].
     pub fn send(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        if self.refuse_while_dropped(cx) {
+        if self.refuse_unless_connected(cx) {
             return false;
         }
         let text = self.prepare_outgoing(text);
@@ -382,14 +391,15 @@ impl ChatTab {
         true
     }
 
-    /// The IRC client drops messages sent while it waits to reconnect, so
-    /// after a drop they are refused, and the status bar says so.
-    fn refuse_while_dropped(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.dropped {
+    /// Without a connection a message would be lost, so it is refused, and the
+    /// status bar says so.
+    fn refuse_unless_connected(&mut self, cx: &mut Context<Self>) -> bool {
+        let refused = !self.is_connected();
+        if refused {
             self.unsent = true;
             cx.notify();
         }
-        self.dropped
+        refused
     }
 
     /// Nudges an immediate repeat of the last sent message so Twitch's
@@ -470,7 +480,7 @@ impl ChatTab {
 
     /// Sends `text` as a reply to the message with id `reply_to`.
     pub fn send_reply(&mut self, text: &str, reply_to: &str, cx: &mut Context<Self>) -> bool {
-        if self.refuse_while_dropped(cx) {
+        if self.refuse_unless_connected(cx) {
             return false;
         }
         let text = self.prepare_outgoing(text);
@@ -516,7 +526,10 @@ impl ChatTab {
     /// messages, nor among the names offered while typing.
     fn drop_unused_colors(&mut self) {
         let mut used: std::collections::HashSet<String> = self.me.iter().cloned().collect();
-        used.extend(self.senders.iter().map(|s| s.display_name.to_lowercase()));
+        for sender in &self.senders {
+            used.insert(sender.login.to_lowercase());
+            used.insert(sender.display_name.to_lowercase());
+        }
         for line in &self.lines {
             used.insert(line.source.login.to_lowercase());
             used.insert(line.source.display_name.to_lowercase());
@@ -529,14 +542,7 @@ impl ChatTab {
     /// Builds a display line for a message, with own/mention flags set.
     fn build_line(&mut self, msg: &ChatMessage) -> Line {
         let mut line = to_line(msg, &self.registry);
-        // Our own messages are the ones Twitch echoed back for our account
-        // (messages sent from this app or from another device).
-        line.own = self
-            .me
-            .as_deref()
-            .is_some_and(|me| msg.login.eq_ignore_ascii_case(me));
-        line.mentions_me =
-            !line.own && self.me.as_deref().is_some_and(|me| mentions(&msg.text, me));
+        (line.own, line.mentions_me) = own_or_mention(msg, self.me.as_deref());
         line
     }
 
@@ -545,9 +551,19 @@ impl ChatTab {
     fn registry_changed(&mut self, before: &EmoteRegistry, cx: &mut Context<Self>) {
         self.registry_version = self.registry_version.wrapping_add(1);
         let changes = self.registry.changes_since(before);
+        self.render_again(|line| changes.affect(&line.source), cx);
+    }
+
+    /// Renders all messages again, after the emoji list was loaded: those built
+    /// before it show emoji as plain text.
+    pub fn emoji_loaded(&mut self, cx: &mut Context<Self>) {
+        self.render_again(|line| !line.system, cx);
+    }
+
+    fn render_again(&mut self, changed: impl Fn(&Line) -> bool, cx: &mut Context<Self>) {
         let mut rendered_any = false;
         for line in &mut self.lines {
-            if !changes.affect(&line.source) {
+            if !changed(line) {
                 continue;
             }
             let line = Rc::make_mut(line);
@@ -572,8 +588,9 @@ impl ChatTab {
         cx: &mut Context<Self>,
     ) {
         let before = self.registry.clone();
-        replace_third_party(&mut self.registry, sets);
-        self.registry.insert_badges(badges);
+        let registry = Arc::make_mut(&mut self.registry);
+        replace_third_party(registry, sets);
+        registry.insert_badges(badges);
         self.sets_loaded = true;
         let account = self.account_emotes.borrow().clone();
         self.replace_twitch_emotes(account.as_deref());
@@ -596,13 +613,14 @@ impl ChatTab {
 
     fn replace_twitch_emotes(&mut self, account: Option<&AccountEmotes>) {
         use crate::twitch::TwitchEmoteScope;
-        self.registry.remove_twitch_emotes();
-        self.registry.insert_emotes_scoped(
+        let registry = Arc::make_mut(&mut self.registry);
+        registry.remove_twitch_emotes();
+        registry.insert_emotes_scoped(
             self.twitch_emotes.channel.clone(),
             TwitchEmoteScope::Channel(self.login.clone()),
         );
         if let Some(account) = account {
-            account.apply_to(&mut self.registry);
+            account.apply_to(registry);
         }
     }
 
@@ -615,15 +633,16 @@ impl ChatTab {
     ) {
         use crate::emotes::seventv::SetChange;
         let before = self.registry.clone();
+        let registry = Arc::make_mut(&mut self.registry);
         let mut notices = Vec::new();
         for change in &update.changes {
             match change {
                 SetChange::Added(emote) => {
-                    self.registry.upsert_third_party(emote.clone());
+                    registry.upsert_third_party(emote.clone());
                     notices.push(format!("Emote \"{}\" added", emote.name));
                 }
                 SetChange::Removed { id, name } => {
-                    self.registry.remove_third_party_emote(id, name);
+                    registry.remove_third_party_emote(id, name);
                     notices.push(format!("Emote \"{name}\" removed"));
                 }
                 SetChange::Updated {
@@ -631,12 +650,13 @@ impl ChatTab {
                     old_name,
                     emote,
                 } => {
-                    self.registry.remove_third_party_emote(id, old_name);
-                    self.registry.upsert_third_party(emote.clone());
-                    notices.push(format!(
-                        "Emote \"{old_name}\" renamed to \"{}\"",
-                        emote.name
-                    ));
+                    registry.remove_third_party_emote(id, old_name);
+                    registry.upsert_third_party(emote.clone());
+                    notices.push(if *old_name == emote.name {
+                        format!("Emote \"{old_name}\" changed")
+                    } else {
+                        format!("Emote \"{old_name}\" renamed to \"{}\"", emote.name)
+                    });
                 }
             }
         }
@@ -661,7 +681,8 @@ impl ChatTab {
     /// in timestamp order. Lines are parsed with the same parser as live
     /// IRC, so `CLEARCHAT`/`CLEARMSG` in the recent history dim messages
     /// and add the same notices.
-    pub fn merge_recent(&mut self, raw_lines: &[String], cx: &mut Context<Self>) {
+    fn merge_recent(&mut self, recent: RecentMessages, cx: &mut Context<Self>) {
+        let current = recent.is_current(&self.registry);
         let existing: std::collections::HashSet<String> = self
             .lines
             .iter()
@@ -681,53 +702,53 @@ impl ChatTab {
             note_insertion(&mut inserted, pos);
         };
         let mut merged_ids = existing;
-        for raw in raw_lines {
-            match crate::twitch::irc::handle_line(raw) {
-                Some(IrcEvent::Message(msg)) if is_blocked(&msg.user_id, cx) => {}
-                Some(IrcEvent::Announcement(a)) if is_blocked(&a.user_id, cx) => {}
-                Some(IrcEvent::UserNotice(notice)) if is_blocked(&notice.message.user_id, cx) => {}
-                Some(IrcEvent::Message(msg)) => {
-                    if !msg.id.is_empty()
-                        && (merged_ids.contains(&msg.id)
-                            || self.announcement_ids.contains_key(&msg.id))
-                    {
+        for (event, prepared) in recent.events {
+            match event {
+                IrcEvent::Message(msg) if is_blocked(&msg.user_id, cx) => {}
+                IrcEvent::Announcement(a) if is_blocked(&a.message.user_id, cx) => {}
+                IrcEvent::UserNotice(notice) if is_blocked(&notice.message.user_id, cx) => {}
+                IrcEvent::Message(msg) => {
+                    if !msg.id.is_empty() && merged_ids.contains(&msg.id) {
                         continue;
                     }
                     if !msg.id.is_empty() {
                         merged_ids.insert(msg.id.clone());
                     }
                     self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
-                    let line = self.build_line(&msg);
+                    let mut line = prepared
+                        .filter(|_| current)
+                        .unwrap_or_else(|| to_line(&msg, &self.registry));
+                    (line.own, line.mentions_me) = own_or_mention(&msg, self.me.as_deref());
                     insert_at(&mut self.lines, line);
                 }
-                Some(IrcEvent::Announcement(a)) => {
-                    if let Some(line) = self.irc_announcement_line(&a) {
-                        merged_ids.insert(a.id);
+                IrcEvent::Announcement(a) => {
+                    if let Some(line) = self.announcement_line(&a) {
+                        merged_ids.insert(a.message.id);
                         insert_at(&mut self.lines, line);
                     }
                 }
-                Some(IrcEvent::UserNotice(notice)) => {
+                IrcEvent::UserNotice(notice) => {
                     if let Some(line) = self.user_notice_line(&notice) {
                         merged_ids.insert(line.id.clone());
                         insert_at(&mut self.lines, line);
                     }
                 }
-                Some(IrcEvent::ClearMsg { msg_id, ts }) => {
+                IrcEvent::ClearMsg { msg_id, ts } => {
                     if let Some(line) = self.clear_message(&msg_id, ts) {
                         insert_at(&mut self.lines, line);
                     }
                 }
-                Some(IrcEvent::ClearChat {
+                IrcEvent::ClearChat {
                     login,
                     user_id,
                     duration,
                     ts,
-                }) => {
+                } => {
                     if let Some(line) = self.clear_user(&login, &user_id, duration, ts) {
                         insert_at(&mut self.lines, line);
                     }
                 }
-                Some(IrcEvent::ClearAll { ts }) => {
+                IrcEvent::ClearAll { ts } => {
                     if let Some(line) = self.clear_all(ts) {
                         insert_at(&mut self.lines, line);
                     }
@@ -971,80 +992,6 @@ impl ChatTab {
         Some(line)
     }
 
-    /// Builds a highlighted announcement line from an IRC `USERNOTICE`
-    /// (`msg-id=announcement`) or EventSub `channel.chat.notification`.
-    fn announcement_line(&mut self, msg: &ChatMessage, announcement_color: &str) -> Line {
-        let mut line = self.build_line(msg);
-        line.announcement = Some(announcement_color.to_string());
-        line
-    }
-
-    /// The `ChatMessage` for an announcement, before it is turned into a line.
-    fn announcement_message(
-        id: &str,
-        ts: u64,
-        login: &str,
-        user_id: &str,
-        display_name: &str,
-        color: Option<String>,
-        badges: Vec<(String, String)>,
-    ) -> ChatMessage {
-        ChatMessage {
-            id: id.to_string(),
-            ts,
-            login: login.to_string(),
-            user_id: user_id.to_string(),
-            display_name: display_name.to_string(),
-            color,
-            text: String::new(),
-            badges,
-            emotes: Vec::new(),
-            reply: None,
-            first_msg: false,
-            action: false,
-        }
-    }
-
-    /// Whether this announcement id was already shown (EventSub +
-    /// recent-messages/history both carry the same message id).
-    fn announcement_seen(&self, id: &str) -> bool {
-        !id.is_empty()
-            && (self.announcement_ids.contains_key(id) || self.lines.iter().any(|l| l.id == id))
-    }
-
-    /// Renders an announcement delivered by EventSub
-    /// (`channel.chat.notification`): a highlighted line with the
-    /// announcement's text and colour. The IRC copy of the same message (if
-    /// it arrives) is skipped, and a duplicate event is ignored.
-    pub fn push_announcement(
-        &mut self,
-        ann: &crate::twitch::eventsub::ChatAnnouncement,
-        cx: &mut Context<Self>,
-    ) {
-        if self.announcement_seen(&ann.message_id) || is_blocked(&ann.user_id, cx) {
-            return;
-        }
-        if !ann.message_id.is_empty() {
-            self.announcement_ids.insert(ann.message_id.clone(), ());
-        }
-        let color = self
-            .user_colors
-            .get(&ann.user_login.to_lowercase())
-            .cloned();
-        let mut msg = Self::announcement_message(
-            &ann.message_id,
-            ann.ts,
-            &ann.user_login,
-            &ann.user_id,
-            &ann.user_name,
-            color,
-            Vec::new(),
-        );
-        msg.text = ann.text.clone();
-        let line = self.announcement_line(&msg, &ann.color);
-        self.push_line(line, cx);
-    }
-
     /// Appends a built line, trimming the history and updating the scroller.
     fn push_line(&mut self, line: Line, cx: &mut Context<Self>) {
         self.lines.push(Rc::new(line));
@@ -1053,28 +1000,17 @@ impl ChatTab {
         cx.notify();
     }
 
-    /// The line for an announcement received over IRC, live or from the recent
-    /// messages; `None` when it is already shown.
-    fn irc_announcement_line(&mut self, a: &crate::twitch::irc::Announcement) -> Option<Line> {
-        if self.announcement_seen(&a.id) {
+    /// The line for an announcement, live or from the recent messages; `None`
+    /// when it is already shown.
+    fn announcement_line(&mut self, announcement: &Announcement) -> Option<Line> {
+        let msg = &announcement.message;
+        if !msg.id.is_empty() && self.lines.iter().any(|l| l.id == msg.id) {
             return None;
         }
-        if !a.id.is_empty() {
-            self.announcement_ids.insert(a.id.clone(), ());
-        }
-        self.record_sender(&a.login, &a.display_name, a.color.as_deref());
-        let mut msg = Self::announcement_message(
-            &a.id,
-            a.ts,
-            &a.login,
-            &a.user_id,
-            &a.display_name,
-            a.color.clone(),
-            a.badges.clone(),
-        );
-        msg.text = a.text.clone();
-        msg.emotes = a.emotes.clone();
-        Some(self.announcement_line(&msg, &a.announcement_color))
+        self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
+        let mut line = self.build_line(msg);
+        line.announcement = Some(announcement.color.clone());
+        Some(line)
     }
 
     /// Dims a deleted message and returns the notice line to add; `None` when
@@ -1294,6 +1230,14 @@ impl ChatTab {
             // The role was that of the previous account.
             self.my_badges.clear();
             self.role_known = false;
+            self.my_color = None;
+            self.subscribed = None;
+            self.my_emote_sets.clear();
+            self.registry_version = self.registry_version.wrapping_add(1);
+            self.unread_mentions = false;
+            mark_lines_for(&mut self.lines, me.as_deref());
+            self.version = self.version.wrapping_add(1);
+            cx.notify();
         }
         self.me = me;
         if self.recent_task.is_none() && self.recent_newest.is_none() {
@@ -1311,28 +1255,32 @@ impl ChatTab {
         self.recent_task = Some(cx.spawn(async move |weak_tab, cx| {
             // Right after a reconnect the network may not be fully back, so
             // retry failures.
-            let mut delays = RECENT_RETRY_DELAYS_SECS.iter();
-            let lines = loop {
-                match crate::twitch::recent::fetch(&http, &channel, newest).await {
-                    Ok(lines) => break Some(lines),
-                    Err(_) => {
-                        let Some(&secs) = delays.next() else {
-                            break None;
-                        };
-                        smol::Timer::after(std::time::Duration::from_secs(secs)).await;
-                    }
+            let lines = try_a_few_times(
+                || crate::twitch::recent::fetch(&http, &channel, newest),
+                &RECENT_RETRY_DELAYS,
+            )
+            .await;
+            let registry = cx.update(|cx| {
+                let tab = weak_tab.upgrade()?;
+                Some(tab.read(cx).registry.clone())
+            });
+            let Some(registry) = registry else { return };
+            let recent = match lines {
+                Some(lines) => {
+                    let prepare = move || RecentMessages::prepare(&lines, registry);
+                    Some(smol::unblock(prepare).await)
                 }
+                None => None,
             };
             cx.update(|cx| {
                 if let Some(tab) = weak_tab.upgrade() {
                     tab.update(cx, |tab, cx| {
                         tab.recent_task = None;
-                        match lines {
-                            Some(lines) => {
+                        match recent {
+                            Some(recent) => {
                                 tab.recent = RecentFetch::Idle;
-                                tab.recent_newest = crate::twitch::recent::newest_time(&lines)
-                                    .max(tab.recent_newest);
-                                tab.merge_recent(&lines, cx);
+                                tab.recent_newest = recent.newest.max(tab.recent_newest);
+                                tab.merge_recent(recent, cx);
                             }
                             None => tab.recent = RecentFetch::Failed,
                         }
@@ -1362,18 +1310,80 @@ impl ChatTab {
         self.load_task = None;
         self.sets_task = None;
         self.seventv_task = None;
-        self.seven_sets.clear();
+        self.seven_topics.clear();
         self.irc = None;
         self.events_task = None;
     }
 }
 
 /// Waits between attempts to fetch recent messages after a failure.
-const RECENT_RETRY_DELAYS_SECS: [u64; 4] = [1, 2, 4, 8];
+const RECENT_RETRY_DELAYS: [std::time::Duration; 4] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(8),
+];
+
+/// Runs `attempt` until it succeeds, again after each of `delays`. `None` when
+/// all attempts failed, or as soon as one failed in a way that would repeat.
+async fn try_a_few_times<T, Fut>(
+    mut attempt: impl FnMut() -> Fut,
+    delays: &[std::time::Duration],
+) -> Option<T>
+where
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    use crate::net::retry::Retryable as _;
+    let mut delays = delays.iter();
+    loop {
+        match attempt().await {
+            Ok(value) => return Some(value),
+            Err(e) if !e.may_pass() => return None,
+            Err(_) => smol::Timer::after(*delays.next()?).await,
+        };
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{excess_lines, login_of, move_to_front, note_insertion, shown_runs};
+    use super::{
+        excess_lines, login_of, move_to_front, note_insertion, shown_runs, try_a_few_times,
+    };
+
+    #[test]
+    fn messages_are_only_sent_over_a_connection_that_is_up() {
+        use super::ConnectionState::*;
+        assert!(Connected.is_up() && Reconnected.is_up());
+        assert!(!Connecting.is_up() && !Disconnected("lost".into()).is_up());
+    }
+
+    #[test]
+    fn only_errors_that_may_pass_are_tried_again() {
+        use gpui_kit::http_client::http::StatusCode;
+        let attempts = |error: fn() -> anyhow::Error, failures: usize| {
+            let mut attempts = 0;
+            let result = smol::block_on(try_a_few_times(
+                || {
+                    attempts += 1;
+                    let failed = attempts <= failures;
+                    std::future::ready(if failed { Err(error()) } else { Ok(()) })
+                },
+                &[std::time::Duration::ZERO; 4],
+            ));
+            (result, attempts)
+        };
+        let offline = || anyhow::anyhow!("no route to host");
+        let missing = || {
+            anyhow::Error::from(crate::net::retry::StatusError {
+                status: StatusCode::NOT_FOUND,
+                body: String::new(),
+            })
+        };
+        assert_eq!(attempts(offline, 0), (Some(()), 1));
+        assert_eq!(attempts(offline, 2), (Some(()), 3));
+        assert_eq!(attempts(offline, 9), (None, 5));
+        assert_eq!(attempts(missing, 9), (None, 1));
+    }
 
     #[test]
     fn inserted_lines_are_found_again() {

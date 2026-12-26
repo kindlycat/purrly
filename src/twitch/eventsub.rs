@@ -1,12 +1,9 @@
-//! Twitch EventSub over WebSocket, for AutoMod-held messages (Twitch only
-//! tells moderators about held messages through EventSub, not IRC) and for
-//! announcements (`channel.chat.notification` carries the announcement
-//! notice type and its colour).
+//! Twitch EventSub over WebSocket, for AutoMod-held messages: Twitch tells
+//! moderators about them only here, not over IRC.
 //!
 //! The connection announces its session id (`Event::Session`) so the app can
-//! create the `automod.message.hold` / `automod.message.update` and
-//! `channel.chat.notification` subscriptions through Helix for each open
-//! channel.
+//! create the `automod.message.hold` / `automod.message.update` subscriptions
+//! through Helix for each open channel that the user moderates.
 
 use std::time::Duration;
 
@@ -17,31 +14,15 @@ const EVENTS_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
 /// An event type to subscribe to, with its version.
 pub type Topic = (&'static str, &'static str);
 
-/// What the app listens to in every open channel.
-pub const CHANNEL_TOPICS: &[Topic] = &[
-    // Announcements, with their colour.
-    ("channel.chat.notification", "1"),
-    // Not `stream.online`/`stream.offline`: in channels that have not
-    // authorised the app they cost 1 each, out of 10 for all subscriptions.
-];
-
 /// What the app listens to in the channels the user moderates (Twitch answers
 /// 403 elsewhere). Version 2 carries the reason of a hold.
+///
+/// Not `stream.online`/`stream.offline`: in channels that have not authorised
+/// the app they cost 1 each, out of 10 for all subscriptions.
 pub const MODERATOR_TOPICS: &[Topic] = &[
     ("automod.message.hold", "2"),
     ("automod.message.update", "2"),
 ];
-
-/// The condition of a subscription to `topic` in a channel, for `user_id`.
-pub fn condition(topic: &str, broadcaster_id: &str, user_id: &str) -> serde_json::Value {
-    let mut condition = serde_json::json!({ "broadcaster_user_id": broadcaster_id });
-    if topic.starts_with("automod.") {
-        condition["moderator_user_id"] = user_id.into();
-    } else if topic == "channel.chat.notification" {
-        condition["user_id"] = user_id.into();
-    }
-    condition
-}
 
 /// A message held by AutoMod for review.
 #[derive(Debug, Clone)]
@@ -68,23 +49,6 @@ pub struct AutoModUpdate {
     pub status: String,
 }
 
-/// An announcement shown in chat (`channel.chat.notification` with
-/// `notice_type` `announcement` / `shared_chat_announcement`).
-#[derive(Debug, Clone)]
-pub struct ChatAnnouncement {
-    pub broadcaster_login: String,
-    pub message_id: String,
-    pub user_id: String,
-    pub user_login: String,
-    pub user_name: String,
-    /// The announcement text (`message.text`).
-    pub text: String,
-    /// Unix ms from the event's `message` / receive time when absent.
-    pub ts: u64,
-    /// `PRIMARY`, `BLUE`, `GREEN`, `ORANGE` or `PURPLE`.
-    pub color: String,
-}
-
 /// What the EventSub connection reports to the app.
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -98,8 +62,6 @@ pub enum Event {
     AutoModHold(AutoModHold),
     /// A held message was approved or denied, or nobody reviewed it in time.
     AutoModUpdate(AutoModUpdate),
-    /// An announcement was shown in chat (carries its colour).
-    Announcement(ChatAnnouncement),
 }
 
 /// Connects to EventSub in the background and returns the receiver of its
@@ -239,12 +201,6 @@ fn blocked_terms(event: &serde_json::Value) -> Vec<String> {
     out
 }
 
-/// Parses an RFC3339 timestamp (like `2026-01-02T03:04:05.678Z`) to unix ms.
-fn parse_rfc3339_ms(s: &str) -> Option<u64> {
-    let time: jiff::Timestamp = s.parse().ok()?;
-    time.as_millisecond().try_into().ok()
-}
-
 /// Connects and waits for the welcome. Returns the connection and the session's
 /// id.
 async fn open(url: &str) -> Option<(ws::Connection, String)> {
@@ -324,42 +280,6 @@ async fn listen(ws: &mut ws::Connection, tx: &async_channel::Sender<Event>) -> S
                         }
                     }
                     _ => {}
-                }
-                if sub_type == "channel.chat.notification" {
-                    let notice_type = event["notice_type"].as_str().unwrap_or("");
-                    if matches!(notice_type, "announcement" | "shared_chat_announcement") {
-                        let color = event["announcement"]["color"]
-                            .as_str()
-                            .filter(|c| !c.is_empty())
-                            .unwrap_or("PRIMARY");
-                        let ann = ChatAnnouncement {
-                            broadcaster_login: event["broadcaster_user_login"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_string(),
-                            message_id: event["message_id"].as_str().unwrap_or("").to_string(),
-                            user_id: event["chatter_user_id"].as_str().unwrap_or("").to_string(),
-                            user_login: event["chatter_user_login"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_string(),
-                            user_name: event["chatter_user_name"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_string(),
-                            text: event["message"]["text"].as_str().unwrap_or("").to_string(),
-                            ts: event["message"]["sent_at"]
-                                .as_str()
-                                .and_then(parse_rfc3339_ms)
-                                .unwrap_or_else(crate::time::now_ms),
-                            color: color.to_string(),
-                        };
-                        if !ann.message_id.is_empty()
-                            && tx.send(Event::Announcement(ann)).await.is_err()
-                        {
-                            return SessionOutcome::Closed;
-                        }
-                    }
                 }
             }
             _ => {}
@@ -484,27 +404,5 @@ mod tests {
 
         let unknown = json!({ "reason": "unknown", "message": { "text": "x" } });
         assert_eq!(describe_hold_reason(&unknown), "unknown");
-    }
-
-    #[test]
-    fn parses_event_times() {
-        assert_eq!(parse_rfc3339_ms("1970-01-02T00:00:01Z"), Some(86_401_000));
-        assert_eq!(
-            parse_rfc3339_ms("1970-01-01T00:00:01.678912345Z"),
-            Some(1_678)
-        );
-        assert_eq!(parse_rfc3339_ms("yesterday"), None);
-    }
-
-    #[test]
-    fn conditions_carry_only_what_the_topic_takes() {
-        assert_eq!(
-            condition("channel.chat.notification", "1", "2"),
-            serde_json::json!({ "broadcaster_user_id": "1", "user_id": "2" })
-        );
-        assert_eq!(
-            condition("automod.message.hold", "1", "2"),
-            serde_json::json!({ "broadcaster_user_id": "1", "moderator_user_id": "2" })
-        );
     }
 }

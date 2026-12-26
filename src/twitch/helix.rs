@@ -195,11 +195,27 @@ pub struct Clip {
     pub thumbnail_url: String,
 }
 
-/// Refreshes the user's access token (blocking; called on a 401) and returns
-/// the new token, or `None` when there is no refresh token / the refresh
+/// Replaces the access token it is called with (blocking; called on a 401) and
+/// returns the new one, or `None` when there is no refresh token / the refresh
 /// failed. Set on [`Helix`] so a request made after the access token's ~1
 /// hour lifetime refreshes and retries once instead of failing with 401.
-pub type TokenRefresher = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type TokenRefresher = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Whether the `body` of a 401 says that the token was not granted a scope: a
+/// refreshed one would not have it either.
+fn lacks_scope(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("scope")
+}
+
+async fn read_response(resp: http::Response<AsyncBody>) -> Result<(http::StatusCode, Vec<u8>)> {
+    use futures_lite::io::AsyncReadExt as _;
+    let status = resp.status();
+    let mut bytes = Vec::new();
+    resp.into_body().read_to_end(&mut bytes).await?;
+    Ok((status, bytes))
+}
 
 #[derive(Clone)]
 pub struct Helix {
@@ -231,11 +247,16 @@ impl Helix {
         self
     }
 
-    /// The token to use for a retry after a 401: the refreshed one from
-    /// `refresher`, or `None` when no refresh is possible.
-    async fn refreshed_token(&self) -> Option<String> {
+    /// The token to retry with after the answer `status` with `body`: a new one
+    /// from `refresher` when Twitch rejected ours. `None` when that failed, or
+    /// would not help.
+    async fn token_for_retry(&self, status: http::StatusCode, body: &[u8]) -> Option<String> {
+        if status != http::StatusCode::UNAUTHORIZED || lacks_scope(body) {
+            return None;
+        }
         let refresher = self.refresher.clone()?;
-        smol::unblock(move || refresher()).await
+        let rejected = self.token.clone();
+        smol::unblock(move || refresher(&rejected)).await
     }
 
     async fn send_get(&self, url: &str, token: &str) -> Result<http::Response<AsyncBody>> {
@@ -248,28 +269,29 @@ impl Helix {
         self.http.send(req).await
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
-        use futures_lite::io::AsyncReadExt as _;
-        let mut resp = self.send_get(url, &self.token).await?;
-        if resp.status() == http::StatusCode::UNAUTHORIZED
-            && let Some(token) = self.refreshed_token().await
-        {
-            resp = self.send_get(url, &token).await?;
+    /// The answer is parsed on a background thread: the account's emotes are
+    /// up to 50 long ones.
+    async fn get_json<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        url: &str,
+    ) -> Result<T> {
+        let (mut status, mut bytes) = read_response(self.send_get(url, &self.token).await?).await?;
+        if let Some(token) = self.token_for_retry(status, &bytes).await {
+            (status, bytes) = read_response(self.send_get(url, &token).await?).await?;
         }
-        let status = resp.status();
-        let mut body = resp.into_body();
-        let mut bytes = Vec::new();
-        body.read_to_end(&mut bytes).await?;
         if !status.is_success() {
             let body = String::from_utf8_lossy(&bytes).into_owned();
             return Err(StatusError { status, body }.into());
         }
-        serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "bad json: {}",
-                String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
-            )
+        smol::unblock(move || {
+            serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "bad json: {}",
+                    String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
+                )
+            })
         })
+        .await
     }
 
     async fn send_authorized_once(
@@ -320,21 +342,16 @@ impl Helix {
         url: &str,
         json_body: Option<serde_json::Value>,
     ) -> Result<Vec<u8>> {
-        use futures_lite::io::AsyncReadExt as _;
-        let mut resp = self
+        let resp = self
             .send_authorized_once(&method, url, &self.token, json_body.as_ref())
             .await?;
-        if resp.status() == http::StatusCode::UNAUTHORIZED
-            && let Some(token) = self.refreshed_token().await
-        {
-            resp = self
+        let (mut status, mut bytes) = read_response(resp).await?;
+        if let Some(token) = self.token_for_retry(status, &bytes).await {
+            let resp = self
                 .send_authorized_once(&method, url, &token, json_body.as_ref())
                 .await?;
+            (status, bytes) = read_response(resp).await?;
         }
-        let status = resp.status();
-        let mut body = resp.into_body();
-        let mut bytes = Vec::new();
-        body.read_to_end(&mut bytes).await?;
         if !status.is_success() {
             let body = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
             return Err(StatusError { status, body }.into());
@@ -667,5 +684,67 @@ impl Helix {
             ))
             .await?;
         Ok(data.data)
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Accepts only the token `fresh`; refuses others with this body.
+    struct FakeTwitch(&'static str);
+
+    impl HttpClient for FakeTwitch {
+        fn user_agent(&self) -> Option<&http::HeaderValue> {
+            None
+        }
+
+        fn proxy(&self) -> Option<&gpui_kit::http_client::Url> {
+            None
+        }
+
+        fn send(
+            &self,
+            req: http::Request<AsyncBody>,
+        ) -> futures::future::BoxFuture<'static, Result<http::Response<AsyncBody>>> {
+            let (status, body) = match req.headers()["Authorization"].to_str() {
+                Ok("Bearer fresh") => (200, r#"{"data":[]}"#),
+                _ => (401, self.0),
+            };
+            Box::pin(async move {
+                Ok(http::Response::builder()
+                    .status(status)
+                    .body(AsyncBody::from(body.to_string()))?)
+            })
+        }
+    }
+
+    /// Whether a request with the token `old` succeeds when it is refused with
+    /// `body`, and which tokens were to be replaced.
+    fn request(body: &'static str) -> (bool, Vec<String>) {
+        let replaced = Arc::new(Mutex::new(Vec::new()));
+        let seen = replaced.clone();
+        let helix = Helix::new("id", "old", Arc::new(FakeTwitch(body))).with_refresher(Arc::new(
+            move |rejected: &str| {
+                seen.lock().unwrap().push(rejected.to_string());
+                Some("fresh".into())
+            },
+        ));
+        let ok = smol::block_on(helix.current_user()).is_ok();
+        (ok, replaced.lock().unwrap().clone())
+    }
+
+    #[test]
+    fn a_rejected_token_is_replaced() {
+        assert_eq!(
+            request(r#"{"status":401,"message":"Invalid OAuth token"}"#),
+            (true, vec!["old".to_string()])
+        );
+        // A new token would lack the scope too.
+        assert_eq!(
+            request(r#"{"status":401,"message":"Missing scope: user:read:emotes"}"#),
+            (false, vec![])
+        );
     }
 }

@@ -1,13 +1,11 @@
-//! The EventSub session (AutoMod holds and announcements) and the live state
-//! of the channels.
+//! The EventSub session (AutoMod holds) and the live state of the channels.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::*;
 
 use super::App;
-use super::account::{account_id, refresh_saved_tokens};
+use super::account::account_id;
 use crate::chat::ChatTab;
 use crate::config;
 use crate::net::retry::retry;
@@ -17,8 +15,7 @@ use crate::twitch::oauth;
 /// How often the live state of the channels is checked.
 const LIVE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
-/// EventSub subsystem state (one WebSocket session for all topics: AutoMod
-/// review, chat notifications).
+/// EventSub subsystem state (one WebSocket session for all channels).
 #[derive(Default)]
 pub(super) struct LiveEvents {
     /// The signed-in user's id.
@@ -63,7 +60,7 @@ impl App {
     /// Starts the EventSub listener (when signed in with a token that has
     /// the needed scopes): resolves the user id and connects to EventSub;
     /// the listener stops when superseded (`LiveEvents::generation` changes) or the
-    /// app is dropped. Covers all EventSub topics for the open tabs.
+    /// app is dropped.
     pub(super) fn start_eventsub(&mut self, cx: &mut Context<Self>) {
         self.live_events.generation = self.live_events.generation.wrapping_add(1);
         let generation = self.live_events.generation;
@@ -159,15 +156,14 @@ impl App {
         .detach();
     }
 
-    /// Handles any EventSub event (AutoMod holds/updates, chat notifications)
-    /// on the app's context.
+    /// Handles an EventSub event on the app's context.
     fn handle_eventsub_event(
         &mut self,
         event: crate::twitch::eventsub::Event,
         cx: &mut Context<Self>,
     ) {
         use crate::chat::AutoModStatus;
-        use crate::twitch::eventsub::{CHANNEL_TOPICS, Event, MODERATOR_TOPICS};
+        use crate::twitch::eventsub::{Event, MODERATOR_TOPICS};
         match event {
             Event::Session(session_id) => {
                 self.live_events.session = Some(session_id.clone());
@@ -185,7 +181,7 @@ impl App {
                             tokens.access_token.clone(),
                             http,
                         )
-                        .with_refresher(Arc::new(refresh_saved_tokens));
+                        .with_refresher(oauth::refresher());
                         let Ok(subs) = helix.eventsub_subscriptions().await else {
                             return;
                         };
@@ -193,9 +189,8 @@ impl App {
                             let Some(id) = sub["id"].as_str() else {
                                 continue;
                             };
-                            let is_ours = CHANNEL_TOPICS
+                            let is_ours = MODERATOR_TOPICS
                                 .iter()
-                                .chain(MODERATOR_TOPICS)
                                 .any(|(topic, _)| sub["type"] == *topic);
                             if is_ours && sub["status"] != "enabled" {
                                 let _ = helix.delete_eventsub_subscription(id).await;
@@ -204,20 +199,9 @@ impl App {
                     })
                     .detach();
                 }
-                let all: Vec<String> = self
-                    .tabs
-                    .iter()
-                    .filter_map(|t| t.read(cx).broadcaster_id.clone())
-                    .collect();
-                self.subscribe(CHANNEL_TOPICS, &all, &session_id, cx);
-                // AutoMod only for channels we may moderate (role known).
-                let ids: Vec<String> = self
-                    .tabs
-                    .iter()
-                    .filter(|t| t.read(cx).role_known() && t.read(cx).can_moderate())
-                    .filter_map(|t| t.read(cx).broadcaster_id.clone())
-                    .collect();
-                self.subscribe(MODERATOR_TOPICS, &ids, &session_id, cx);
+                for tab in self.tabs.clone() {
+                    self.subscribe(&tab, cx);
+                }
             }
             Event::Moved(session_id) => {
                 self.live_events.session = Some(session_id.clone());
@@ -250,12 +234,6 @@ impl App {
                 tab.update(cx, |tab, cx| {
                     tab.set_automod_status(&update.message_id, status, cx)
                 });
-            }
-            Event::Announcement(ann) => {
-                let Some(tab) = self.tab_by_login(&ann.broadcaster_login, cx) else {
-                    return;
-                };
-                tab.update(cx, |tab, cx| tab.push_announcement(&ann, cx));
             }
         }
     }
@@ -371,22 +349,24 @@ impl App {
         })
     }
 
-    /// Creates the EventSub subscriptions to `topics` in the channels
-    /// `broadcaster_ids` (once per session), trying again after a failure that
-    /// may pass.
-    pub(super) fn subscribe(
-        &mut self,
-        topics: &[Topic],
-        broadcaster_ids: &[String],
-        session_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        for broadcaster_id in broadcaster_ids {
-            for &topic in topics {
-                let subscription = (broadcaster_id.clone(), topic);
-                if !self.live_events.subscribed.contains_key(&subscription) {
-                    self.request_subscription(topic, subscription.0, session_id, cx);
-                }
+    /// Creates the EventSub subscriptions for the channel of `tab` (once per
+    /// session), trying again after a failure that may pass. Only where the user
+    /// may moderate, so that Twitch never gets one it would reject with 403: call
+    /// it again once the session, the channel's id or the user's role is known.
+    pub(super) fn subscribe(&mut self, tab: &Entity<ChatTab>, cx: &mut Context<Self>) {
+        let tab = tab.read(cx);
+        let (true, true, Some(broadcaster_id), Some(session_id)) = (
+            tab.role_known(),
+            tab.can_moderate(),
+            tab.broadcaster_id.clone(),
+            self.live_events.session.clone(),
+        ) else {
+            return;
+        };
+        for &topic in crate::twitch::eventsub::MODERATOR_TOPICS {
+            let subscription = (broadcaster_id.clone(), topic);
+            if !self.live_events.subscribed.contains_key(&subscription) {
+                self.request_subscription(topic, subscription.0, &session_id, cx);
             }
         }
     }
@@ -404,7 +384,10 @@ impl App {
             return;
         };
         let (name, version) = topic;
-        let condition = crate::twitch::eventsub::condition(name, &broadcaster_id, &user_id);
+        let condition = serde_json::json!({
+            "broadcaster_user_id": broadcaster_id,
+            "moderator_user_id": user_id,
+        });
         let subscription = (broadcaster_id, topic);
         self.live_events
             .subscribed

@@ -85,43 +85,46 @@ fn split_text_emotes(text: &str, registry: &EmoteRegistry, out: &mut Vec<Fragmen
                 });
                 continue;
             }
-            if has_shortcode(token) {
-                split_shortcodes(token, &mut plain, out);
-                continue;
-            }
-            if has_raw_emoji(token) {
-                split_raw_emoji(token, &mut plain, out);
-                continue;
-            }
-            if let Some((text, login, rest)) = split_mention(token) {
-                if !plain.is_empty() {
-                    out.push(Fragment::Text(std::mem::take(&mut plain)));
-                }
-                out.push(Fragment::Mention {
-                    text: text.to_string(),
-                    login: login.to_lowercase(),
-                });
-                plain.push_str(rest);
-                continue;
-            }
-            if let Some((start, end)) = find_url(token) {
-                plain.push_str(&token[..start]);
-                if !plain.is_empty() {
-                    out.push(Fragment::Text(std::mem::take(&mut plain)));
-                }
-                let url = &token[start..end];
-                out.push(Fragment::Link {
-                    url: url.to_string(),
-                    text: url.to_string(),
-                });
-                plain.push_str(&token[end..]);
-                continue;
-            }
+            split_word(token, &mut plain, out);
+            continue;
         }
         plain.push_str(token);
     }
     if !plain.is_empty() {
         out.push(Fragment::Text(plain));
+    }
+}
+
+/// Splits a word that is no emote into links, emoji, mentions and plain text.
+fn split_word(word: &str, plain: &mut String, out: &mut Vec<Fragment>) {
+    let (shortcode, raw_emoji) = (has_shortcode(word), has_raw_emoji(word));
+    let mention = split_mention(word).filter(|_| !shortcode && !raw_emoji);
+    if let Some((text, login, rest)) = mention {
+        if !plain.is_empty() {
+            out.push(Fragment::Text(std::mem::take(plain)));
+        }
+        out.push(Fragment::Mention {
+            text: text.to_string(),
+            login: login.to_lowercase(),
+        });
+        plain.push_str(rest);
+    } else if let Some((start, end)) = find_url(word) {
+        split_word(&word[..start], plain, out);
+        if !plain.is_empty() {
+            out.push(Fragment::Text(std::mem::take(plain)));
+        }
+        let url = &word[start..end];
+        out.push(Fragment::Link {
+            url: url.to_string(),
+            text: url.to_string(),
+        });
+        split_word(&word[end..], plain, out);
+    } else if shortcode {
+        split_shortcodes(word, plain, out);
+    } else if raw_emoji {
+        split_raw_emoji(word, plain, out);
+    } else {
+        plain.push_str(word);
     }
 }
 
@@ -158,14 +161,15 @@ fn split_shortcodes(token: &str, plain: &mut String, out: &mut Vec<Fragment>) {
 
 /// Whether `token` contains a raw unicode emoji.
 fn has_raw_emoji(token: &str) -> bool {
-    let mut rest = token;
-    while let Some(c) = rest.chars().next() {
-        if crate::emotes::emoji::parse_raw(rest).is_some() {
-            return true;
-        }
-        rest = &rest[c.len_utf8()..];
-    }
-    false
+    raw_emoji_start(token).is_some()
+}
+
+/// Where the first raw unicode emoji of `token` starts.
+fn raw_emoji_start(token: &str) -> Option<usize> {
+    token
+        .char_indices()
+        .map(|(i, _)| i)
+        .find(|&i| crate::emotes::emoji::parse_raw(&token[i..]).is_some())
 }
 
 /// Splits `token` into plain text and emoji fragments, recognising raw
@@ -222,31 +226,24 @@ fn split_mention(token: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Removes the whitespace separating a zero-width emote from the emote before
-/// it, returning whether there was a preceding emote at all.
+/// it. Returns whether there is one: with anything else between them, the
+/// zero-width emote has nothing to be drawn over.
 fn strip_space_before_emote(out: &mut Vec<Fragment>) -> bool {
     let len = out.len();
     let before_is_emote = len >= 2 && matches!(out.get(len - 2), Some(Fragment::Emote { .. }));
-    match out.last_mut() {
+    match out.last() {
         Some(Fragment::Emote { .. }) => true,
-        Some(Fragment::Text(text)) if before_is_emote => {
-            let trimmed_len = text.trim_end().len();
-            if trimmed_len < text.len() {
-                text.truncate(trimmed_len);
-                if text.is_empty() {
-                    out.pop();
-                }
-                true
-            } else {
-                false
-            }
+        Some(Fragment::Text(text)) if before_is_emote && text.trim().is_empty() => {
+            out.pop();
+            true
         }
         _ => false,
     }
 }
 
 /// Finds a URL (`http://` or `https://`) inside a whitespace-delimited token,
-/// returning its byte range: trailing punctuation is not part of the URL, nor
-/// is a closing bracket whose opening one is not in the URL.
+/// returning its byte range: it ends at an emoji, and trailing punctuation is not
+/// part of it, nor is a closing bracket whose opening one is not in the URL.
 fn find_url(token: &str) -> Option<(usize, usize)> {
     for scheme in ["https://", "http://"] {
         let mut from = 0;
@@ -257,7 +254,7 @@ fn find_url(token: &str) -> Option<(usize, usize)> {
                 .last()
                 .is_some_and(|c| c.is_alphanumeric());
             if !after_word_char {
-                let mut end = token.len();
+                let mut end = raw_emoji_start(&token[start..]).map_or(token.len(), |i| start + i);
                 while let Some(c) = token[start..end].chars().last() {
                     let unopened = |open: char| {
                         let count = |of: char| token[start..end].matches(of).count();
@@ -324,7 +321,7 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
     for (id, ranges) in &msg.emotes {
         for (s, e) in ranges {
-            if *s >= skip {
+            if skip <= *s && s <= e {
                 spans.push((*s - skip, *e - skip, id.clone()));
             }
         }
@@ -424,6 +421,78 @@ mod tests {
         assert_eq!(url("https://"), None);
     }
 
+    /// What `text` is split into, one short string per fragment.
+    fn parts_of(text: &str, registry: &EmoteRegistry) -> Vec<String> {
+        crate::emotes::emoji::ensure_test_catalogue();
+        let mut out = Vec::new();
+        split_text_emotes(text, registry, &mut out);
+        out.into_iter()
+            .map(|f| match f {
+                Fragment::Text(text) => text,
+                Fragment::Link { url, .. } => format!("link {url}"),
+                Fragment::Mention { login, .. } => format!("mention {login}"),
+                Fragment::Emoji { code, .. } => format!("emoji {code}"),
+                Fragment::Emote {
+                    name, zero_width, ..
+                } if zero_width => format!("over {name}"),
+                Fragment::Emote { name, .. } => format!("emote {name}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn links_touching_an_emoji_are_links() {
+        let parts = |text: &str| parts_of(text, &EmoteRegistry::default());
+        assert_eq!(
+            parts("👉https://x.y/a"),
+            ["emoji 1f449", "link https://x.y/a"]
+        );
+        assert_eq!(
+            parts("https://x.y/a👉"),
+            ["link https://x.y/a", "emoji 1f449"]
+        );
+        assert_eq!(
+            parts("a:wave:https://x.y/a, b"),
+            ["a", "emoji 1f44b", "link https://x.y/a", ", b"]
+        );
+        assert_eq!(
+            parts("http://x.y👉https://x.y/a"),
+            ["link http://x.y", "emoji 1f449", "link https://x.y/a"]
+        );
+        // A shortcode in a link is part of it.
+        assert_eq!(parts("https://x.y/:wave:/a"), ["link https://x.y/:wave:/a"]);
+        assert_eq!(parts("https://👉"), ["https://", "emoji 1f449"]);
+        // Mentions stay as they were.
+        assert_eq!(parts("@bob👋"), ["@bob", "emoji 1f44b"]);
+        assert_eq!(parts("@bob,https://x.y"), ["mention bob", ",https://x.y"]);
+    }
+
+    #[test]
+    fn a_zero_width_emote_covers_only_the_emote_right_before_it() {
+        use crate::emotes::{Emote, EmoteSource};
+        let emote = |name: &str, zero_width| Emote {
+            id: name.into(),
+            name: name.into(),
+            url: format!("https://cdn.7tv.app/emote/{name}/2x.webp"),
+            width: 0,
+            height: 0,
+            zero_width,
+            source: Some(EmoteSource::SevenTv),
+        };
+        let mut registry = EmoteRegistry::default();
+        registry.insert_third_party(vec![emote("Base", false), emote("Rain", true)]);
+        let parts = |text: &str| parts_of(text, &registry);
+        assert_eq!(
+            parts("Base Rain Rain"),
+            ["emote Base", "over Rain", "over Rain"]
+        );
+        assert_eq!(
+            parts("Base hello Rain"),
+            ["emote Base", " hello ", "emote Rain"]
+        );
+        assert_eq!(parts("hello Rain"), ["hello ", "emote Rain"]);
+    }
+
     fn text_of(text: &str) -> String {
         crate::emotes::emoji::ensure_test_catalogue();
         let mut out = Vec::new();
@@ -456,6 +525,29 @@ mod tests {
         assert_eq!(text_of("👋🏻 waving"), "👋🏻 waving");
         assert_eq!(text_of(":wave:👋"), "👋👋");
         assert_eq!(text_of("🇺🇸 flag"), "🇺🇸 flag");
+    }
+
+    #[test]
+    fn malformed_emote_ranges_are_ignored() {
+        let line = "@reply-parent-display-name=bob;reply-parent-msg-id=1 \
+                    :ann!ann@ann PRIVMSG #chan :@bob Kappa hi";
+        let Some(crate::twitch::irc::IrcEvent::Message(message)) =
+            crate::twitch::irc::handle_line(line)
+        else {
+            panic!("not a message");
+        };
+        let emotes = |ranges| {
+            let mut message = message.clone();
+            message.emotes = vec![("25".into(), ranges)];
+            let fragments = super::build_fragments(&message, &EmoteRegistry::default());
+            let emotes = fragments.iter();
+            emotes
+                .filter(|f| matches!(f, Fragment::Emote { .. }))
+                .count()
+        };
+        assert_eq!(emotes(vec![(5, 9)]), 1);
+        // Backwards, ending in the removed mention, and past the end.
+        assert_eq!(emotes(vec![(9, 5), (6, 2), (5, 99), (0, 3)]), 0);
     }
 
     #[test]

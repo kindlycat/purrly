@@ -55,9 +55,7 @@ impl App {
                 let Some(tab) = this.tabs.get(this.active) else {
                     return Vec::new();
                 };
-                let mut names: Vec<String> = tab.read(cx).registry.names().cloned().collect();
-                names.sort_unstable();
-                names
+                tab.read(cx).registry.names().cloned().collect()
             })
         };
         // Only the commands that the user can use in the channel.
@@ -164,7 +162,7 @@ impl App {
             })
         };
         // Renders a reply-to-mention row as the full styled message (badges,
-        // name colour, mentions, links, emotes) from the chat snapshot.
+        // name colour, mentions, links, emotes).
         let mention_row: MentionRowFn = {
             let weak_app = weak_app.clone();
             Rc::new(
@@ -172,17 +170,13 @@ impl App {
                     let Some(entity) = weak_app.upgrade() else {
                         return div().into_any_element();
                     };
-                    // Read the message's render data out of the snapshot (the
-                    // snapshot is rebuilt when the tab's lines change).
                     let found = {
                         let this = entity.read(cx);
-                        let tab_id = this.tabs.get(this.active).map(|t| t.entity_id());
-                        this.snapshot.as_ref().and_then(|(id, snap)| {
-                            if Some(*id) != tab_id {
-                                return None;
-                            }
-                            let row = snap.rows.iter().find(|r| r.id == item.id).cloned()?;
-                            Some((row, snap.user_colors.clone()))
+                        this.tabs.get(this.active).and_then(|tab| {
+                            let tab = tab.read(cx);
+                            // Mentions are among the latest messages.
+                            let line = tab.lines.iter().rev().find(|l| l.id == item.id)?;
+                            Some((LineRow::from(line.clone()), tab.user_colors.clone()))
                         })
                     };
                     let base_bg = crate::ui::style::selected_row_bg(&cx.theme().colors);
@@ -358,11 +352,16 @@ impl App {
         let input = message_input.clone();
         let loaded = crate::emotes::emoji::on_catalogue_loaded();
         cx.spawn(async move |_, cx| {
-            while loaded.recv().await.is_ok() {
+            while let Ok(first) = loaded.recv().await {
                 cx.update(|cx| {
                     let Some(app) = weak.upgrade() else { return };
                     let windows = app.update(cx, |this, cx| {
                         this.emote_picker.items_key = None;
+                        if first {
+                            for tab in &this.tabs {
+                                tab.update(cx, |tab, cx| tab.emoji_loaded(cx));
+                            }
+                        }
                         cx.windows()
                     });
                     for window in windows {

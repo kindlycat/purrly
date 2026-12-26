@@ -153,6 +153,7 @@ impl App {
         self.close_live_notice(&login, cx);
         if self.tabs.is_empty() {
             self.active = 0;
+            self.popups.thread = None;
             self.config.last_channel = None;
             config::remember_last_channel(None);
             self.config.save();
@@ -291,14 +292,7 @@ impl App {
         // tab it is seen immediately, so it leaves no unread dot.
         cx.subscribe(&tab, |this, tab, event: &ChatTabEvent, cx| {
             if matches!(event, ChatTabEvent::ChannelLoaded) {
-                // The channel id is known now: subscribe to its chat
-                // notifications (announcements) when the EventSub session is
-                // up, and check whether it is live right away.
-                if let Some(session) = this.live_events.session.clone()
-                    && let Some(id) = tab.read(cx).broadcaster_id.clone()
-                {
-                    this.subscribe(crate::twitch::eventsub::CHANNEL_TOPICS, &[id], &session, cx);
-                }
+                this.subscribe(&tab, cx);
                 this.check_live(cx);
                 return;
             }
@@ -308,21 +302,7 @@ impl App {
                 return;
             }
             if matches!(event, ChatTabEvent::RoleKnown) {
-                // Our channel role is known now: subscribe to the channel's
-                // AutoMod events only when we may moderate it (moderator or
-                // broadcaster), so Twitch never gets a subscription it
-                // would reject with 403.
-                if tab.read(cx).can_moderate()
-                    && let Some(session) = this.live_events.session.clone()
-                    && let Some(id) = tab.read(cx).broadcaster_id.clone()
-                {
-                    this.subscribe(
-                        crate::twitch::eventsub::MODERATOR_TOPICS,
-                        &[id],
-                        &session,
-                        cx,
-                    );
-                }
+                this.subscribe(&tab, cx);
                 return;
             }
             if let ChatTabEvent::AuthFailed(token) = event {

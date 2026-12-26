@@ -771,20 +771,28 @@ where
 /// with the prefix rank above ones that only contain it, then alphabetically;
 /// capped so a short query stays cheap.
 fn emote_matches(emotes: &CandidatesFn, prefix: &str, cx: &App) -> Vec<String> {
+    best_matches(emotes(cx), prefix, 50)
+}
+
+/// The first `max` of [`emote_matches`].
+fn best_matches(names: Vec<String>, prefix: &str, max: usize) -> Vec<String> {
     let prefix = prefix.to_lowercase();
-    let mut names: Vec<String> = emotes(cx)
+    // Thousands of names are searched at every key press, so each is lowercased
+    // once, and only those returned are sorted.
+    let mut matches: Vec<(bool, String, String)> = names
         .into_iter()
-        .filter(|name| name.to_lowercase().contains(&prefix))
+        .filter_map(|name| {
+            let lower = name.to_lowercase();
+            let contains = lower.contains(&prefix);
+            contains.then(|| (!lower.starts_with(&prefix), lower, name))
+        })
         .collect();
-    names.sort_by(|a, b| {
-        let a_prefix = a.to_lowercase().starts_with(&prefix);
-        let b_prefix = b.to_lowercase().starts_with(&prefix);
-        b_prefix
-            .cmp(&a_prefix)
-            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
-    });
-    names.truncate(50);
-    names
+    if matches.len() > max {
+        matches.select_nth_unstable(max);
+        matches.truncate(max);
+    }
+    matches.sort_unstable();
+    matches.into_iter().map(|(_, _, name)| name).collect()
 }
 
 /// The commands starting with `prefix`, the one called so first. None when that
@@ -823,9 +831,24 @@ fn emoji_matches(prefix: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TokenKind, bare_word, command_matches, emote_words, mention_words, token_prefix,
-        token_range, word_before_trailing_space,
+        TokenKind, bare_word, best_matches, command_matches, emote_words, mention_words,
+        token_prefix, token_range, word_before_trailing_space,
     };
+
+    #[test]
+    fn emotes_starting_with_the_prefix_come_first() {
+        let matches = |prefix: &str, max| {
+            let names = ["sadKap", "kappa", "Kappa", "KAPOW", "Kap", "other"];
+            best_matches(names.map(String::from).into(), prefix, max)
+        };
+        assert_eq!(
+            matches("kap", 50),
+            ["Kap", "KAPOW", "Kappa", "kappa", "sadKap"]
+        );
+        assert_eq!(matches("Kap", 3), ["Kap", "KAPOW", "Kappa"]);
+        assert_eq!(matches("kap", 5).len(), 5);
+        assert!(matches("x", 50).is_empty());
+    }
 
     #[test]
     fn words_after_a_multi_byte_space() {

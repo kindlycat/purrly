@@ -64,7 +64,11 @@ impl Helix {
     }
 
     /// Everything a list of the signed-in user's channel holds.
-    async fn all_pages<T: DeserializeOwned>(&self, path: &str, me: &str) -> Result<Vec<T>> {
+    async fn all_pages<T: DeserializeOwned + Send + 'static>(
+        &self,
+        path: &str,
+        me: &str,
+    ) -> Result<Vec<T>> {
         let first = url(path, &[("broadcaster_id", me), ("first", "100")]);
         let mut items = Vec::new();
         let mut cursor: Option<String> = None;

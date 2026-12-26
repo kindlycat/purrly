@@ -16,8 +16,7 @@ pub const SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows u
 
 /// Those of [`SCOPES`] that receiving events from Twitch takes. Separate, so
 /// that these keep coming to who has yet to allow the others.
-pub const EVENT_SCOPES: &str =
-    "user:read:chat user:read:follows channel:moderate moderator:manage:automod";
+pub const EVENT_SCOPES: &str = "user:read:follows channel:moderate moderator:manage:automod";
 
 /// Tokens obtained from Twitch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -367,9 +366,8 @@ fn refresh_lock() -> &'static std::sync::Mutex<()> {
 }
 
 /// Usable tokens: `tokens` as they are when not expired, refreshed ones
-/// otherwise; `None` when the refresh failed (so a caller reacting to a 401
-/// knows not to retry the request with the same token). Blocks on the network:
-/// call it on a background thread.
+/// otherwise; `None` when the refresh failed. Blocks on the network: call it on
+/// a background thread.
 pub fn force_fresh(client_id: &str, tokens: Tokens) -> Option<Tokens> {
     if !tokens.expired() {
         return Some(tokens);
@@ -384,10 +382,20 @@ pub fn refresh_expired(client_id: &str) -> Result<Tokens, TokenError> {
 }
 
 /// Replaces tokens Twitch refused to accept, whatever their expiry says.
-/// Blocks on the network: call it on a background thread.
-pub fn replace_rejected(client_id: &str, rejected: &Tokens) -> Result<Tokens, TokenError> {
+/// `rejected` is the access token. Blocks on the network: call it on a
+/// background thread.
+pub fn replace_rejected(client_id: &str, rejected: &str) -> Result<Tokens, TokenError> {
     refresh_saved_unless(client_id, |saved| {
-        saved.access_token != rejected.access_token
+        saved.access_token != rejected && !saved.expired()
+    })
+}
+
+/// Replaces the access token a [`Helix`](crate::twitch::Helix) client uses once
+/// Twitch rejects it.
+pub fn refresher() -> crate::twitch::TokenRefresher {
+    std::sync::Arc::new(|rejected| {
+        let fresh = replace_rejected(CLIENT_ID, rejected).ok()?;
+        Some(fresh.access_token)
     })
 }
 
@@ -404,6 +412,8 @@ fn refresh_saved_unless(
         return Err(TokenError::Failed("no client id".into()));
     }
     let _guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
+    // A sign-in or sign-out may still be on its way to the file.
+    crate::config::finish_saving();
     let saved = crate::config::Config::read_file()
         .tokens
         .ok_or_else(changed)?;
@@ -429,17 +439,19 @@ fn refresh_saved_unless(
 /// tokens are no longer the ones it replaces: the user signed out or switched
 /// accounts during the request. Returns whether `fresh` is still wanted.
 fn store_refreshed(path: &std::path::Path, used: &str, fresh: &Tokens) -> bool {
-    let mut wanted = false;
+    let mut wanted = None;
     let _ = crate::config::Config::update_file(path, |config| {
-        wanted = config
+        let refreshed = config
             .tokens
-            .as_ref()
-            .is_some_and(|t| t.refresh_token.as_deref() == Some(used));
-        if wanted {
-            config.tokens = Some(fresh.clone());
+            .as_mut()
+            .filter(|t| t.refresh_token.as_deref() == Some(used));
+        wanted = Some(refreshed.is_some());
+        if let Some(tokens) = refreshed {
+            *tokens = fresh.clone();
         }
     });
-    wanted
+    // Unknown when the file could not be read.
+    wanted.unwrap_or_else(|| crate::config::Config::keep_refreshed(path, used, fresh))
 }
 
 fn refresh(client_id: &str, refresh_token: &str) -> Result<Tokens, TokenError> {

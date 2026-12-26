@@ -40,15 +40,14 @@ fn switch_hint(settings: &Settings) -> String {
 
 impl SettingsWindow {
     pub(super) fn render_presets(&self) -> Vec<Card> {
-        let config = config::Config::read_file();
-        let only_one = config.presets.len() <= 1;
+        let only_one = self.controls.preset_inputs.len() <= 1;
         let rows = self
             .controls
             .preset_inputs
             .iter()
             .enumerate()
             .map(|(index, input)| {
-                let active = index == config.active_preset;
+                let active = index == self.controls.active_preset;
                 h_flex()
                     .w_full()
                     .gap_2()

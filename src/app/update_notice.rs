@@ -49,13 +49,13 @@ impl App {
         }
         cx.spawn(async move |weak, cx| {
             loop {
-                let last = config::Config::read_file().last_update_check;
+                let last = smol::unblock(|| config::Config::read_file().last_update_check).await;
                 let due = config::settings().notify_updates
                     && crate::updater::check_due(crate::time::now_secs(), last);
                 let result = if due {
                     let include_beta = config::settings().beta_updates;
-                    let ignored = config::Config::read_file().ignored_update;
                     smol::unblock(move || {
+                        let ignored = config::Config::read_file().ignored_update;
                         crate::updater::check_excluding(include_beta, ignored.as_deref())
                     })
                     .await
@@ -288,7 +288,5 @@ fn release_page_button(label: &'static str, release: &Release) -> Button {
 /// Remembers `version` as ignored so the notice is not shown for it again.
 fn ignore_update_version(version: &str) {
     let version = version.trim().trim_start_matches(['v', 'V']).to_string();
-    let _ = config::Config::update_file(&config::config_path(), |config| {
-        config.ignored_update = Some(version);
-    });
+    config::update_later(|config| config.ignored_update = Some(version));
 }

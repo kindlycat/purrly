@@ -3,7 +3,7 @@
 use gpui_kit::*;
 
 use super::App;
-use crate::config::{self, Config};
+use crate::config;
 use crate::platform::window::set_window_always_on_top;
 
 impl App {
@@ -13,7 +13,7 @@ impl App {
         self.window.always_on_top = !self.window.always_on_top;
         set_window_always_on_top(window, self.window.always_on_top);
         config::update_settings(|s| s.always_on_top = self.window.always_on_top);
-        cx.notify();
+        self.changed(cx);
     }
 
     /// Changes the presets and applies the resulting settings and window
@@ -36,22 +36,17 @@ impl App {
         }
         if let Some(geometry) = geometry {
             self.config.window = Some(geometry);
-            self.config.save();
         }
 
         let previous_window = self.config.window.clone();
         let grouped = config::settings().group_online_tabs;
-        let saved = Config::update_presets(|config| match op {
+        self.config.update_presets(|config| match op {
             PresetOp::Add => config.add_preset(),
             PresetOp::Select(index) => config.switch_preset(index),
             PresetOp::Next => config.next_preset(),
             PresetOp::Previous => config.previous_preset(),
             PresetOp::Delete(index) => config.delete_preset(index),
         });
-        self.config.settings = saved.settings;
-        self.config.window = saved.window;
-        self.config.presets = saved.presets;
-        self.config.active_preset = saved.active_preset;
 
         self.window.always_on_top = self.config.settings.always_on_top;
         set_window_always_on_top(window, self.window.always_on_top);
@@ -106,6 +101,7 @@ pub(crate) fn group_online_tabs(cx: &mut gpui_kit::App) {
 /// an open settings window up to date.
 pub(crate) fn run_preset_op(cx: &mut gpui_kit::App, op: PresetOp) {
     cx.defer(move |cx| {
+        crate::settings::apply_typed(cx);
         let Some(app) = CHAT_APP.with(|app| app.borrow().as_ref().and_then(|a| a.upgrade())) else {
             return;
         };

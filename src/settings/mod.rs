@@ -104,6 +104,8 @@ pub struct SettingsWindow {
     notifications_refused: bool,
     /// Which shortcut (if any) is waiting for a key combination to be pressed.
     capturing: Option<Shortcut>,
+    /// The keys just pressed for it, which are needed for editing text.
+    refused_keys: Option<String>,
     /// Set on a header-bar press until the pointer moves: dragging the
     /// custom title bar moves the window.
     titlebar_should_move: bool,
@@ -128,6 +130,8 @@ struct Controls {
     theme_pickers: Vec<(&'static str, &'static str, Entity<ColorPickerState>)>,
     /// One name field per preset.
     preset_inputs: Vec<Entity<InputState>>,
+    /// Index of the preset in use.
+    active_preset: usize,
 }
 
 thread_local! {
@@ -136,6 +140,8 @@ thread_local! {
     /// second one.
     static SETTINGS_WINDOW: std::cell::RefCell<Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>> =
         const { std::cell::RefCell::new(None) };
+    /// Whether that window is about to appear.
+    static OPENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Opens the settings window, or focuses the one that is already open.
@@ -147,6 +153,9 @@ pub fn open(cx: &mut App) {
             .update(cx, |_, window, _| window.activate_window())
             .is_ok()
     {
+        return;
+    }
+    if OPENING.replace(true) {
         return;
     }
     let options = WindowOptions {
@@ -188,6 +197,7 @@ pub fn open(cx: &mut App) {
             });
             SETTINGS_WINDOW.with(|w| *w.borrow_mut() = Some((handle, view.downgrade())));
         }
+        OPENING.set(false);
     })
     .detach();
 }
@@ -207,6 +217,15 @@ pub fn reload_controls(cx: &mut App) {
             this.rebuild_controls(window, cx);
         });
     });
+}
+
+/// Applies what was just typed into an open settings window: another preset is
+/// about to replace the settings it belongs to.
+pub fn apply_typed(cx: &mut App) {
+    let view = SETTINGS_WINDOW.with(|w| w.borrow().as_ref().and_then(|(_, view)| view.upgrade()));
+    if let Some(view) = view {
+        view.update(cx, |this, cx| this.apply_typed(cx));
+    }
 }
 
 /// How long after the last key a typed proxy address or scrollback limit is
@@ -351,8 +370,8 @@ impl Controls {
             })
             .collect();
 
-        let preset_inputs = config::Config::read_file()
-            .presets
+        let (presets, active_preset) = config::presets();
+        let preset_inputs = presets
             .into_iter()
             .enumerate()
             .map(|(index, preset)| {
@@ -364,7 +383,7 @@ impl Controls {
                     move |_, input, event: &InputEvent, _, cx| {
                         if let InputEvent::Change = event {
                             let name = input.read(cx).value().to_string();
-                            config::Config::update_presets(|c| c.rename_preset(index, &name));
+                            config::rename_preset(index, &name);
                         }
                     },
                 )
@@ -384,6 +403,7 @@ impl Controls {
             proxy_task: None,
             theme_pickers,
             preset_inputs,
+            active_preset,
         }
     }
 }
@@ -431,6 +451,7 @@ impl SettingsWindow {
             sound_error: None,
             notifications_refused: false,
             capturing: None,
+            refused_keys: None,
             titlebar_should_move: false,
             update: crate::updater::UpdateState::Idle,
         }
@@ -439,11 +460,22 @@ impl SettingsWindow {
     /// Makes the stateful widgets show settings that were not changed through
     /// them.
     fn rebuild_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_typed(cx);
         self.controls = Controls::new(window, cx);
         self.sound_error = None;
         // The focused field may be one that was just replaced.
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Applies what was typed in the last moment without waiting any longer.
+    fn apply_typed(&mut self, cx: &App) {
+        if self.controls.proxy_task.take().is_some() {
+            self.apply_proxy_address(cx);
+        }
+        if self.controls.scrollback_task.take().is_some() {
+            self.apply_scrollback(cx);
+        }
     }
 
     /// Uses the proxy address in the text field from now on.
@@ -583,6 +615,8 @@ impl SettingsWindow {
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.section = section;
+                    // The field that was recording a shortcut is gone.
+                    this.capturing = None;
                     this.search
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     cx.notify();

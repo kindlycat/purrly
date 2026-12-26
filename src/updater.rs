@@ -251,7 +251,6 @@ pub fn check_excluding(
             return Ok(None);
         };
         let checksum_url = format!("{}.sha256", asset.browser_download_url);
-        let _ = (&asset.name, &release.tag_name);
         Ok(Some(Release {
             version,
             asset_url: asset.browser_download_url.clone(),
@@ -354,11 +353,58 @@ pub fn after_install_note(restart: bool) -> &'static str {
 /// 0..=1 while downloading. Returns `Ok(restart)` where `restart` tells the
 /// caller whether the helper relaunches the app (macOS).
 fn install(release: &Release, progress: impl Fn(f32) + Send + 'static) -> Result<bool, String> {
+    let tmp = std::env::temp_dir().join(format!("{DOWNLOAD_PREFIX}{}", release.version));
+    let _ = std::fs::create_dir_all(&tmp);
+    let result = install_from(&tmp, release, progress);
+    // On Windows the installer is still running from there then: a later start
+    // deletes it.
+    if result.is_err() || cfg!(target_os = "macos") {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    result
+}
+
+/// How the folders with a downloaded installer are called.
+const DOWNLOAD_PREFIX: &str = "purrly-update-";
+
+/// Deletes the installers downloaded for earlier updates.
+pub fn delete_old_downloads() {
+    let max_age = std::time::Duration::from_secs(60 * 60);
+    delete_downloads_in(&std::env::temp_dir(), max_age);
+}
+
+/// Deletes the download folders in `dir` last changed at least `max_age` ago:
+/// a newer one may be in use.
+fn delete_downloads_in(dir: &Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(DOWNLOAD_PREFIX));
+        // Of the entry itself: a link is not followed.
+        let old = entry.metadata().is_ok_and(|m| {
+            m.is_dir()
+                && m.modified()
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= max_age))
+        });
+        if ours && old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// [`install`] with the installer downloaded into `dir`.
+fn install_from(
+    dir: &Path,
+    release: &Release,
+    progress: impl Fn(f32) + Send + 'static,
+) -> Result<bool, String> {
     let label = platform_label();
     let ext = asset_ext();
-    let tmp = std::env::temp_dir().join(format!("purrly-update-{}", release.version));
-    let _ = std::fs::create_dir_all(&tmp);
-    let installer = tmp.join(format!("Purrly-v{}-{label}.{ext}", release.version));
+    let installer = dir.join(format!("Purrly-v{}-{label}.{ext}", release.version));
     let mut file = std::fs::File::create(&installer).map_err(|e| format!("create: {e}"))?;
     runtime().block_on(async {
         let mut resp = next_part(client().get(&release.asset_url).send()).await?;
@@ -541,6 +587,22 @@ fn swap_app_command(pid: u32, app: &Path, staged: &Path) -> std::process::Comman
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_downloads_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("purrly-downloads-{}", std::process::id()));
+        let download = dir.join("purrly-update-1.2.3");
+        let other = dir.join("other");
+        for dir in [&download, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("file"), b"x").unwrap();
+        }
+        super::delete_downloads_in(&dir, std::time::Duration::from_secs(3600));
+        assert!(download.exists());
+        super::delete_downloads_in(&dir, std::time::Duration::ZERO);
+        assert!(!download.exists() && other.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     #[test]

@@ -1,9 +1,10 @@
 //! Downloading images from any public server.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::http_client::{
-    AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request, http,
+    AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request, RequestTimeout, http,
 };
 
 /// Why an image download failed.
@@ -38,12 +39,16 @@ pub fn status_error(status: http::StatusCode) -> FetchError {
     }
 }
 
-/// Downloads an image of at most `max_bytes` from a public server, following
-/// redirects.
+/// How long the download of a small image, such as a preview, may take.
+pub const SMALL_IMAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Downloads an image of at most `max_bytes` from a public server within
+/// `timeout`, following redirects.
 pub async fn download_image(
     http: &Arc<dyn HttpClient>,
     url: &str,
     max_bytes: usize,
+    timeout: Duration,
 ) -> std::result::Result<Vec<u8>, FetchError> {
     let req = Request::builder()
         .method(http::Method::GET)
@@ -51,6 +56,7 @@ pub async fn download_image(
         .follow_redirects(RedirectPolicy::FollowAll)
         .extension(crate::net::http::MaxBodyBytes(max_bytes))
         .extension(crate::net::http::PublicOnly)
+        .extension(RequestTimeout(timeout))
         .body(AsyncBody::empty())
         .map_err(|_| FetchError::Permanent)?;
     let resp = http.send(req).await.map_err(no_response)?;

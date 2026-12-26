@@ -15,7 +15,7 @@ use gpui_kit::http_client::{
 };
 
 use crate::bounded::BoundedMap;
-use crate::images::fetch::{FetchError, image_dimensions};
+use crate::images::fetch::{FetchError, SMALL_IMAGE_TIMEOUT, download_image, image_dimensions};
 
 /// Counts the finished lookups that can change what a message previews.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -565,7 +565,7 @@ async fn load_file(
         return cached;
     }
     let downloaded = async {
-        let bytes = crate::images::fetch::download_image(http, url, max_bytes).await?;
+        let bytes = download_image(http, url, max_bytes, SMALL_IMAGE_TIMEOUT).await?;
         let (width, height) = image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
         let path = crate::images::preview_files::store_preview(url, &bytes)
             .map_err(|_| FetchError::Transient)?;

@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui_kit::http_client::HttpClient;
 
 use super::cache::{expired_files, fnv1a, write_whole};
-use super::fetch::download_image;
+use super::fetch::{SMALL_IMAGE_TIMEOUT, download_image};
 use crate::twitch::Helix;
 
 /// How long an avatar is kept after its download.
@@ -40,7 +40,9 @@ async fn fetch_into(
     if path.exists() {
         return Some(path);
     }
-    let bytes = download_image(&http, &url, MAX_BYTES).await.ok()?;
+    let bytes = download_image(&http, &url, MAX_BYTES, SMALL_IMAGE_TIMEOUT)
+        .await
+        .ok()?;
     image::guess_format(&bytes).ok()?;
     write_whole(&path, &bytes).ok()?;
     Some(path)

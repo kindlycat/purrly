@@ -726,6 +726,7 @@ struct OwnedSelection {
 enum LayoutItem {
     Text {
         text: SharedString,
+        color: Hsla,
         bold: bool,
         tabular: bool,
     },
@@ -762,11 +763,13 @@ fn layout_key(
             .map(|item| match item {
                 LineItem::Text {
                     text,
+                    color,
                     bold,
                     tabular,
                     ..
                 } => LayoutItem::Text {
                     text: text.clone(),
+                    color: *color,
                     bold: *bold,
                     tabular: *tabular,
                 },
@@ -2028,5 +2031,17 @@ mod tests {
             |family: &str| super::layout_key(&[], px(200.), px(15.), px(20.), 1.0, family.into());
         assert!(key("Apple Chancery") == key("Apple Chancery"));
         assert!(key("Apple Chancery") != key("Helvetica"));
+    }
+
+    #[test]
+    fn layout_cache_key_tracks_the_text_colour() {
+        // The shaped text holds its colour, so a mention would keep the old one
+        // when its user's colour becomes known or the setting is changed.
+        let key = |color| {
+            let items = [super::LineItem::text("@user", color, true)];
+            super::layout_key(&items, px(200.), px(15.), px(20.), 1.0, "Helvetica".into())
+        };
+        assert!(key(gpui_kit::red()) == key(gpui_kit::red()));
+        assert!(key(gpui_kit::red()) != key(gpui_kit::blue()));
     }
 }

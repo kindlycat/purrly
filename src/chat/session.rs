@@ -5,9 +5,7 @@ use std::sync::Arc;
 use gpui_kit::http_client::{HttpClient, http::StatusCode};
 use gpui_kit::*;
 
-use super::emote_sets::{
-    AccountEmotesHandle, TwitchEmoteSets, cached_badges, cached_third_party, share,
-};
+use super::emote_sets::{AccountEmotesHandle, TwitchEmoteSets, cached_sets, share};
 use super::line::or_now;
 use super::{ChatTab, ChatTabEvent, ConnectionState, is_blocked};
 use crate::emotes::seventv::Topic;
@@ -100,16 +98,12 @@ impl ChatTab {
     pub(super) fn reload_sets(&mut self, cx: &mut Context<Self>) {
         let id = self.known_broadcaster_id();
         self.sets_task = Some(cx.spawn(async move |weak, cx| {
-            let (sets, badges) = smol::unblock(move || {
-                let id = id.as_deref();
-                (cached_third_party(id), cached_badges(id))
-            })
-            .await;
+            let sets = smol::unblock(move || cached_sets(id.as_deref())).await;
             cx.update(|cx| {
                 if let Some(tab) = weak.upgrade() {
                     tab.update(cx, |tab, cx| {
                         tab.sets_task = None;
-                        tab.install_sets(sets, badges, cx);
+                        tab.install_sets(sets, cx);
                     });
                 }
             });
@@ -385,7 +379,10 @@ fn shown_in_channel(file: &str, broadcaster_id: Option<&str>) -> bool {
     use crate::emotes::badge_cache_file;
     matches!(
         file,
-        "ffz_global.json" | "bttv_global.json" | "7tv_global.json"
+        "ffz_global.json"
+            | crate::emotes::ffz::SUBSCRIBERS_FILE
+            | "bttv_global.json"
+            | "7tv_global.json"
     ) || file == badge_cache_file("global")
         || broadcaster_id.is_some_and(|id| {
             file == format!("ffz_room_{id}.json")

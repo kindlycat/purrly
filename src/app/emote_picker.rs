@@ -12,6 +12,7 @@ use crate::config;
 use crate::ui::chatline::EmoteLayer;
 use crate::ui::emote_image::Scrolling;
 use crate::ui::emote_panel::{EmoteTab, GridLayout, PanelItem};
+use crate::ui::emote_tip::EmoteTip;
 
 /// The emote panel.
 #[derive(Default)]
@@ -241,6 +242,46 @@ fn push_section(
     }
 }
 
+/// The emotes of a global third-party `set`, without its effects.
+fn push_emotes(
+    items: &mut Vec<PanelItem>,
+    section: &str,
+    source: crate::emotes::EmoteSource,
+    set: Vec<crate::emotes::Emote>,
+) {
+    let emotes = set.into_iter().filter(|e| e.effect.is_none());
+    push_section(
+        items,
+        section,
+        source,
+        None,
+        emotes.map(|e| (e.name, e.url)),
+    );
+}
+
+/// The effects of a global third-party `set`, with tooltips that show what they
+/// do: those for subscribers of FrankerFaceZ only if `subscriber`.
+fn push_effects(
+    items: &mut Vec<PanelItem>,
+    section: &str,
+    source: crate::emotes::EmoteSource,
+    set: Vec<crate::emotes::Emote>,
+    subscriber: bool,
+) {
+    let start = items.len();
+    let effects: std::collections::HashMap<_, _> = set
+        .iter()
+        .filter_map(|e| Some((e.name.clone(), e.effect?)))
+        .filter(|(_, effect)| subscriber || !effect.paid)
+        .collect();
+    let codes = set.into_iter().filter(|e| effects.contains_key(&e.name));
+    push_section(items, section, source, None, codes.map(|e| (e.name, e.url)));
+    for item in &mut items[start..] {
+        let effect = effects.get(&item.name).copied();
+        item.tooltip = item.tooltip.take().map(|tip| tip.with_effect(effect));
+    }
+}
+
 fn twitch_url(emote: &Arc<crate::twitch::Emote>) -> (String, String) {
     let url = crate::images::cache::animated_url(&emote.images.url_2x).into_owned();
     (emote.name.clone(), url)
@@ -279,9 +320,24 @@ fn global_items(twitch: Vec<Arc<crate::twitch::Emote>>) -> Vec<PanelItem> {
         ("FrankerFaceZ", "ffz_global.json", EmoteSource::Ffz),
         ("BetterTTV", "bttv_global.json", EmoteSource::Bttv),
     ] {
-        let emotes = crate::emotes::cached_set(file);
-        let emotes = emotes.into_iter().map(|e| (e.name, e.url));
-        push_section(&mut items, section, source, None, emotes);
+        push_emotes(&mut items, section, source, crate::emotes::cached_set(file));
+    }
+    items
+}
+
+/// The effects that the account `user_id` can use. Reads them from disk.
+fn effect_items(user_id: Option<&str>) -> Vec<PanelItem> {
+    use crate::emotes::EmoteSource;
+    let subscriber = user_id
+        .and_then(|id| id.parse().ok())
+        .is_some_and(|id| crate::emotes::ffz::subscribers().contains(&id));
+    let mut items = Vec::new();
+    for (section, file, source) in [
+        ("FrankerFaceZ", "ffz_global.json", EmoteSource::Ffz),
+        ("BetterTTV", "bttv_global.json", EmoteSource::Bttv),
+    ] {
+        let set = crate::emotes::cached_set(file);
+        push_effects(&mut items, section, source, set, subscriber);
     }
     items
 }
@@ -319,6 +375,36 @@ impl App {
             return Vec::new();
         };
         crate::chat::my_sub_emote_groups(&account.mine, &account.mine_logins)
+    }
+
+    /// A random emote of the active channel, for the tooltip of an effect to show
+    /// it on; one that can be shown at once, if there is any.
+    pub(super) fn random_emote(&self, cx: &gpui_kit::App) -> Option<EmoteTip> {
+        let registry = &self.tabs.get(self.active)?.read(cx).registry;
+        let emotes: Vec<_> = registry
+            .emotes()
+            .filter(|known| !known.zero_width && !known.emote.images.url_2x.is_empty())
+            .collect();
+        let cached = emotes.iter().copied();
+        let cached: Vec<_> = cached
+            .filter(|known| crate::images::cache::is_cached(&known.url()))
+            .collect();
+        let emotes = if cached.is_empty() { emotes } else { cached };
+        let mut random = [0; 8];
+        // Any emote will do, so the first one would too.
+        let _ = getrandom::fill(&mut random);
+        let count = emotes.len() as u64;
+        let start = u64::from_le_bytes(random).checked_rem(count)? as usize;
+        // The tooltip shows it up to four times side by side, so a wide one is
+        // passed over if there is another near it.
+        let mut near = emotes[start..].iter().chain(&emotes[..start]).take(10);
+        let narrow = near.find(|known| known.dims().is_none_or(|(w, h)| w <= 2 * h));
+        let known = narrow.unwrap_or(&emotes[start]);
+        Some(EmoteTip::sample(
+            &known.emote.name,
+            known.source,
+            &known.url(),
+        ))
     }
 
     /// Loads the emote panel's full item list for `tab` (unfiltered; the
@@ -366,6 +452,10 @@ impl App {
                 let twitch = account.as_deref().map(|account| account.global.clone());
                 Box::new(move || global_items(twitch.unwrap_or_default()))
             }
+            EmoteTab::Effects => {
+                let user_id = self.config.user_id.clone();
+                Box::new(move || effect_items(user_id.as_deref()))
+            }
         };
         self.emote_picker.items_task = Some(cx.spawn(async move |this, cx| {
             let items = smol::unblock(load).await;
@@ -396,10 +486,10 @@ impl App {
         if text.is_empty() || !self.can_write(cx) {
             return;
         }
-        let is_emote = self
-            .tabs
-            .get(self.active)
-            .is_some_and(|tab| tab.read(cx).registry.contains(text));
+        let is_emote = self.tabs.get(self.active).is_some_and(|tab| {
+            let user_id = self.config.user_id.as_deref();
+            tab.read(cx).registry.get_for(text, user_id).is_some()
+        });
         let needs_leading_space = is_emote && !text.starts_with(':') && {
             let input = self.message_input.read(cx);
             let sel = input.selected_range();
@@ -648,5 +738,51 @@ mod tests {
         // A search finds them in any case.
         let found = items.iter().filter(|item| item.matches("pog")).count();
         assert_eq!(found, 3);
+    }
+
+    #[test]
+    fn effects_are_listed_apart_from_emotes() {
+        use crate::emotes::{Emote, EmoteSource, effects};
+        let emote = |name: &str, paid: Option<bool>| Emote {
+            id: name.into(),
+            name: name.into(),
+            url: String::new(),
+            width: 0,
+            height: 0,
+            zero_width: false,
+            source: None,
+            effect: paid.map(|paid| effects::EffectCode {
+                effects: effects::Effects::SPIN,
+                before: false,
+                paid,
+            }),
+        };
+        let set = || {
+            vec![
+                emote("ffzX", Some(false)),
+                emote("ffzSpin", Some(true)),
+                emote("ZrehplaR", None),
+            ]
+        };
+        let names = |items: &[super::PanelItem]| -> Vec<String> {
+            items.iter().map(|item| item.name.clone()).collect()
+        };
+        let mut items = Vec::new();
+        super::push_emotes(&mut items, "FrankerFaceZ", EmoteSource::Ffz, set());
+        assert_eq!(names(&items), ["ZrehplaR"]);
+        for (subscriber, expected) in [(true, vec!["ffzSpin", "ffzX"]), (false, vec!["ffzX"])] {
+            let mut items = Vec::new();
+            super::push_effects(
+                &mut items,
+                "FrankerFaceZ",
+                EmoteSource::Ffz,
+                set(),
+                subscriber,
+            );
+            assert_eq!(names(&items), expected);
+            let has_effect =
+                |item: &super::PanelItem| item.tooltip.as_ref().is_some_and(|t| t.effect.is_some());
+            assert!(items.iter().all(has_effect));
+        }
     }
 }

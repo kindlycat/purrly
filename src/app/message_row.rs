@@ -14,6 +14,7 @@ use super::live_events::AutoModAction;
 use super::moderation::ModTarget;
 use crate::chat::{self, Fragment, ReplyTarget};
 use crate::config;
+use crate::emotes::effects::Effects;
 use crate::images::preview::Found;
 use crate::ui::style::{self, BLOCK_RADIUS, PILL};
 use crate::ui::theme;
@@ -38,6 +39,7 @@ fn render_clip_card(
         width: px(w),
         height: px(h),
         overlay: false,
+        joined: false,
         text: None,
         tag: None,
         tooltip: None,
@@ -162,6 +164,7 @@ pub(super) fn line_items(
             width: px(18.0),
             height: px(18.0),
             overlay: false,
+            joined: false,
             text: None,
             tag: None,
             tooltip: None,
@@ -333,12 +336,15 @@ fn push_fragments(
             }
             Fragment::Emote {
                 name,
+                text,
                 url,
                 width,
                 height,
                 zero_width,
                 source: source_kind,
                 scope,
+                effects,
+                effect,
             } => {
                 // Twitch does not tell the size of an emote: it is known once
                 // the image is there, which may be after the message.
@@ -355,39 +361,39 @@ fn push_fragments(
                 } else {
                     (32.0, 32.0)
                 };
+                let (w, h) = crate::images::effects::size_with(*effects, w, h);
                 // Without an image URL, or when its image is not available
                 // locally yet / never downloaded (e.g. the emote set could not
                 // be fetched because of connection problems), show the emote's
-                // plain name as text instead of an empty atom. Overlay spacing
-                // is kept as-is so the copy text matches the message.
-                // A zero-width emote overlays the emote before it; the
-                // whitespace between them was hidden for display but belongs
-                // to the message text, so it is kept when copying.
-                let text = if *zero_width {
-                    format!(" {name}")
-                } else {
-                    name.clone()
-                };
+                // plain name as text instead of an empty atom, with the codes of
+                // its effects.
                 if let Some(source) = crate::images::cache::ready_source(url, cx) {
                     items.push(LineItem::Atom {
-                        source,
+                        source: crate::images::effects::with_effects(source, *effects),
                         width: px(w),
                         height: px(h),
                         overlay: *zero_width,
-                        text: Some(text.into()),
+                        joined: effects.has(Effects::JOINED),
+                        text: Some(text.clone().into()),
                         tag: None,
                         tooltip: Some(
                             crate::ui::emote_tip::EmoteTip::emote_scoped(
-                                name.clone(),
+                                if effects.is_empty() {
+                                    name.clone()
+                                } else {
+                                    text.trim().to_string()
+                                },
                                 *source_kind,
                                 scope.clone(),
                                 url,
                             )
+                            .with_effect(*effect)
+                            .with_effects(*effects)
                             .with_aspect(width, height),
                         ),
                     })
                 } else {
-                    items.push(LineItem::text(text, message_color, false))
+                    items.push(LineItem::text(text.clone(), message_color, false))
                 }
             }
             Fragment::Emoji { code, tone } => {
@@ -417,6 +423,7 @@ fn push_fragments(
                         width: px(h),
                         height: px(h),
                         overlay: false,
+                        joined: false,
                         text: Some(glyph.into()),
                         tag: None,
                         tooltip: Some(crate::ui::emote_tip::EmoteTip::emoji(emoji, *tone, style)),
@@ -867,6 +874,7 @@ fn preview_element(
         width: px(width),
         height: px(height),
         overlay: false,
+        joined: false,
         text: None,
         tag: Some(url.clone().into()),
         tooltip: None,

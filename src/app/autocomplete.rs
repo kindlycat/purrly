@@ -61,7 +61,8 @@ impl App {
                 let Some(tab) = this.tabs.get(this.active) else {
                     return Vec::new();
                 };
-                tab.read(cx).registry.names().cloned().collect()
+                let user_id = this.config.user_id.as_deref();
+                tab.read(cx).registry.names_for(user_id).cloned().collect()
             })
         };
         // Only the commands that the user can use in the channel.
@@ -253,6 +254,11 @@ impl App {
                 let raw = self.message_input.read(cx).value().to_string();
                 self.tokenize_finished_word(&raw, window, cx);
                 self.tokenize_typed_emoji(&raw, window, cx);
+                // Once the input is done with the change.
+                cx.defer_in(window, |this, _, cx| {
+                    let input = this.message_input.clone();
+                    this.combine_effects(&input, cx);
+                });
                 let value = raw.trim().to_string();
                 let list = self.nick_list.clone();
                 cx.spawn_in(window, async move |_, cx| {
@@ -289,17 +295,19 @@ impl App {
     /// make it an emote token (drawn as the emote image).
     fn tokenize_finished_word(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((range, word)) = crate::ui::autocomplete::word_before_trailing_space(raw) {
+            let user_id = self.config.user_id.as_deref();
             let is_emote = self
                 .tabs
                 .get(self.active)
-                .is_some_and(|tab| tab.read(cx).registry.contains(word));
-            // Skip when the range is already an emote token.
+                .is_some_and(|tab| tab.read(cx).registry.get_for(word, user_id).is_some());
+            // Skip when the word is already an emote token, or part of one with
+            // effects.
             let already_token = self
                 .message_input
                 .read(cx)
                 .tokens()
                 .iter()
-                .any(|span| span.range() == range && span.token().id().as_ref() == word);
+                .any(|span| span.range().start <= range.start && range.end <= span.range().end);
             if is_emote && !already_token {
                 let input = self.message_input.clone();
                 let name = word.to_string();

@@ -135,6 +135,7 @@ fn raw_to_emote(e: SevenTvRawEmote) -> Option<Emote> {
         height,
         zero_width,
         source: Some(crate::emotes::EmoteSource::SevenTv),
+        effect: None,
     })
 }
 
@@ -780,6 +781,7 @@ mod tests {
             height: 0,
             zero_width: false,
             source: None,
+            effect: None,
         }
     }
 

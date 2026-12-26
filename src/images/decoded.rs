@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::cache::{cached_image_path, image_cache_dir, is_cached};
+use super::effects::{self, EffectLoader};
 use super::padding::{pad_fitted, pad_frame, pad_frames};
 use super::preview_files::is_preview;
 
@@ -135,6 +136,15 @@ impl SeenImages {
         seen.frame == self.frame
             || seen.body_frame == self.body_frame
             || Some(seen.panel_frame) == self.panel_frame
+    }
+
+    /// The images with effects that are made from the image file `resource`.
+    fn made_from(&self, resource: &gpui_kit::Resource) -> Vec<gpui_kit::Resource> {
+        self.images
+            .keys()
+            .filter(|key| effects::split(key).is_some_and(|(file, _)| file == *resource))
+            .cloned()
+            .collect()
     }
 
     /// Returns the images that went off screen before [`PaddedLoader`] was done
@@ -396,11 +406,25 @@ fn evict_unseen_images(cx: &mut gpui_kit::App) {
     }
 }
 
+/// Drops the decoded copies of an image file that has changed, also the ones
+/// with effects.
+pub(super) fn drop_changed(resource: gpui_kit::Resource, cx: &mut gpui_kit::App) {
+    for changed in SEEN.with_borrow(|seen| seen.made_from(&resource)) {
+        drop_decoded(changed, cx);
+    }
+    drop_decoded(resource, cx);
+}
+
 /// Drops the decoded copies of an image.
-pub(super) fn drop_decoded(resource: gpui_kit::Resource, cx: &mut gpui_kit::App) {
+fn drop_decoded(resource: gpui_kit::Resource, cx: &mut gpui_kit::App) {
     cx.remove_asset::<PaddedLoader>(&resource);
     cx.remove_asset::<OpeningLoader>(&resource);
     cx.remove_asset::<PreviewLoader>(&resource);
+    if effects::split(&resource).is_some() {
+        for still in [false, true] {
+            cx.remove_asset::<EffectLoader>(&(resource.clone(), still));
+        }
+    }
     gpui_kit::ImageSource::Resource(resource).remove_asset(cx);
 }
 
@@ -489,7 +513,7 @@ enum OpeningLoader {}
 
 impl gpui_kit::Asset for OpeningLoader {
     type Source = gpui_kit::Resource;
-    type Output = Result<(std::sync::Arc<gpui_kit::RenderImage>, bool), gpui_kit::ImageCacheError>;
+    type Output = Padded;
 
     fn load(
         source: Self::Source,
@@ -509,14 +533,17 @@ fn animations_off(cx: &gpui_kit::App) -> bool {
     !crate::config::settings().animate_emotes || cx.reduce_motion()
 }
 
+/// A decoded and padded image, and whether that is all of it.
+pub(super) type Padded =
+    Result<(std::sync::Arc<gpui_kit::RenderImage>, bool), gpui_kit::ImageCacheError>;
+
 /// Decodes and pads an image, but of an animation no more than its first
 /// `length`. Also tells whether that is all of the image.
-fn load_padded(
+pub(super) fn load_padded(
     source: gpui_kit::Resource,
     length: std::time::Duration,
     cx: &mut gpui_kit::App,
-) -> impl std::future::Future<Output = <OpeningLoader as gpui_kit::Asset>::Output> + Send + 'static
-{
+) -> impl std::future::Future<Output = Padded> + Send + 'static {
     let file = match &source {
         gpui_kit::Resource::Path(path) => Some(path.clone()),
         _ => None,
@@ -624,6 +651,13 @@ pub fn use_padded(
     if is_preview(resource) {
         note_visible(resource);
         let data = window.use_asset::<PreviewLoader>(resource, cx)?.ok()?;
+        set_decoded(resource, Decoded::Whole, &data);
+        return Some(data);
+    }
+    if effects::split(resource).is_some() {
+        note_visible(resource);
+        let source = (resource.clone(), animations_off(cx));
+        let data = window.use_asset::<EffectLoader>(&source, cx)?.ok()?;
         set_decoded(resource, Decoded::Whole, &data);
         return Some(data);
     }
@@ -860,9 +894,34 @@ pub fn preview_decoded(resource: &gpui_kit::Resource, cx: &mut gpui_kit::App) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_animation, decode_first, pad_frame};
+    use super::{SeenImages, decode_animation, decode_first, pad_frame};
+    use crate::emotes::effects::Effects;
     use image::{Delay, Frame, RgbaImage};
     use std::time::Duration;
+
+    #[test]
+    fn copies_with_effects_are_found_by_their_file() {
+        let resource = |file: &str, bits: u32| {
+            let source = std::path::PathBuf::from(file).into();
+            match crate::images::effects::with_effects(source, Effects::from_bits(bits)) {
+                gpui_kit::ImageSource::Resource(resource) => resource,
+                _ => unreachable!(),
+            }
+        };
+        let mut seen = SeenImages::default();
+        for (file, bits) in [
+            ("/a.webp", 0),
+            ("/a.webp", 1),
+            ("/a.webp", 2),
+            ("/b.webp", 1),
+        ] {
+            seen.note(&resource(file, bits), false, 0);
+        }
+        let found = seen.made_from(&resource("/a.webp", 0));
+        assert_eq!(found.len(), 2);
+        assert!(found.contains(&resource("/a.webp", 1)));
+        assert!(found.contains(&resource("/a.webp", 2)));
+    }
 
     #[test]
     fn an_animation_is_decoded_and_padded_frame_by_frame() {

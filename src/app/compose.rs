@@ -4,7 +4,7 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::*;
 
 use super::App;
-use crate::chat::{ChatTab, ReplyTarget};
+use crate::chat::{self, ChatTab, ReplyTarget};
 use crate::ui::autocomplete::MentionItem;
 
 /// Image uploads.
@@ -424,9 +424,9 @@ impl App {
         let mut tokens: Vec<(std::ops::Range<usize>, InlineToken)> = Vec::new();
         if let Some(tab) = self.tabs.get(self.active) {
             let registry = &tab.read(cx).registry;
-            for (range, word) in
-                crate::ui::autocomplete::emote_words(&text, &|w| registry.contains(w))
-            {
+            let user_id = self.config.user_id.as_deref();
+            let is_emote = |word: &str| registry.get_for(word, user_id).is_some();
+            for (range, word) in crate::ui::autocomplete::emote_words(&text, &is_emote) {
                 tokens.push((range, InlineToken::new(word.to_string(), word.to_string())));
             }
         }
@@ -462,6 +462,7 @@ impl App {
             ));
         }
         if tokens.is_empty() {
+            self.combine_effects(input, cx);
             return;
         }
         let selection = input.read(cx).selected_range();
@@ -503,6 +504,57 @@ impl App {
         }
         if changed {
             input.update(cx, |input, cx| input.set_selected_range(new_selection, cx));
+        }
+        self.combine_effects(input, cx);
+    }
+
+    /// Makes one token of every emote token and those of the effects on it. The
+    /// text stays the same.
+    pub(super) fn combine_effects(&self, input: &Entity<TextareaState>, cx: &mut Context<Self>) {
+        use gpui_kit::component::input::{InlineToken, InputContent};
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let state = input.read(cx);
+        let text = state.value();
+        let is_emote = |id: &str| !id.starts_with("mention:") && !id.starts_with("emoji:");
+        let words: Vec<_> = state
+            .tokens()
+            .iter()
+            .filter(|span| is_emote(span.token().id()))
+            .map(|span| span.range())
+            .collect();
+        let user_id = self.config.user_id.as_deref().unwrap_or_default();
+        let registry = &tab.read(cx).registry;
+        let mut combined = chat::emotes_with_codes(&text, &words, user_id, registry);
+        combined.retain(|range| !words.contains(range));
+        if combined.is_empty() {
+            return;
+        }
+        let kept = state
+            .tokens()
+            .iter()
+            .map(|span| (span.range(), span.token().clone()))
+            .filter(|(token, _)| {
+                let covers = |range: &std::ops::Range<usize>| {
+                    range.start < token.end && token.start < range.end
+                };
+                !combined.iter().any(covers)
+            });
+        let new = combined.iter().map(|range| {
+            let text = text[range.clone()].to_string();
+            (range.clone(), InlineToken::new(text.clone(), text))
+        });
+        let content = kept.chain(new).try_fold(
+            InputContent::new(text.clone()),
+            |content, (range, token)| content.with_token(range, token),
+        );
+        if let Ok(content) = content {
+            // Refused while the cursor is between the emote and a code, and
+            // while a character is being composed: the next change tries again.
+            input.update(cx, |input, cx| {
+                let _ = input.set_tokens(content, cx);
+            });
         }
     }
 }

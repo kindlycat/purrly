@@ -2,10 +2,14 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::input::InlineTokenSpan;
 use gpui_kit::*;
 
 use super::App;
 use super::contrast::name_on;
+use crate::chat::Fragment;
+use crate::emotes::effects::Effects;
+use crate::twitch::{EmoteRegistry, KnownEmote};
 use crate::ui::chatline::EmoteLayer;
 use crate::ui::emote_image::{Animate, EmoteImage};
 
@@ -31,49 +35,50 @@ fn token_tip(
         let style = crate::emotes::emoji::Style::from_key(&crate::config::settings().emoji_style);
         return Some(crate::ui::emote_tip::EmoteTip::emoji(emoji, tone, style));
     }
-    // An emote token: its id/text are the emote name.
-    let name = text.to_string();
+    // An emote token: its text is the emote's name, with the codes of the effects
+    // on it.
     let app = weak.upgrade()?;
     let this = app.read(cx);
     let tab = this.tabs.get(this.active)?.read(cx);
-    let known = tab.registry.get(&name)?;
+    let user_id = this.config.user_id.as_deref().unwrap_or_default();
+    let (known, effects) = token_emote(text, user_id, &tab.registry)?;
     let (source, scope) = (known.source, known.scope.clone());
+    let name = text.trim().to_string();
     let tip = crate::ui::emote_tip::EmoteTip::emote_scoped(name, source, scope, &known.url());
-    Some(tip.with_aspect(0, 0))
+    Some(
+        tip.with_effect(known.effect)
+            .with_effects(effects)
+            .with_aspect(0, 0),
+    )
 }
 
-/// Reports a message-box token under the pointer to the shared emote tooltip
-/// state (`emote_tip`), which the emote overlay paints during prepaint.
-pub(super) fn input_token_hover(
-    weak: &WeakEntity<App>,
-    event: &gpui_kit::component::input::InlineTokenHoverEvent,
-    cx: &mut gpui_kit::App,
-) {
-    let Some(tip) = token_tip(event.token().id(), event.token().text(), weak, cx) else {
-        return;
-    };
-    let target = crate::ui::emote_tip::TipTarget {
-        bounds: event.bounds(),
-        tip,
-    };
-    if event.is_hovered() {
-        crate::ui::emote_tip::set_hovered(Some(target), cx);
-    } else {
-        // Leaving a token: clear its tooltip (only if it is the one shown).
-        crate::ui::emote_tip::clear_if(&target, cx);
+/// The emote or code that a token with this text stands for, and the effects on
+/// it.
+fn token_emote<'a>(
+    text: &str,
+    user_id: &str,
+    registry: &'a EmoteRegistry,
+) -> Option<(&'a KnownEmote, Effects)> {
+    if let Some(known) = registry.get(text) {
+        return Some((known, Effects::default()));
     }
+    let emotes = crate::chat::text_emotes(text, user_id, registry);
+    let [Fragment::Emote { name, effects, .. }] = emotes.as_slice() else {
+        return None;
+    };
+    Some((registry.get(name)?, *effects))
 }
 
-/// An invisible layer over a message-box emote or emoji token that keeps its
-/// tooltip up for as long as the token is drawn (see `emote_tip::claim`).
-fn token_tip_claim(tip: Option<crate::ui::emote_tip::EmoteTip>) -> impl IntoElement {
+/// An invisible layer over a message-box emote or emoji token that shows its
+/// tooltip while the pointer is on it.
+fn token_tip_area(tip: Option<crate::ui::emote_tip::EmoteTip>) -> impl IntoElement {
     canvas(
-        |_, _, _| {},
-        move |bounds, (), window, _cx| {
-            crate::ui::emote_tip::claim(
-                |target| Some(&target.tip) == tip.as_ref() && target.bounds.intersects(&bounds),
-                window,
-            );
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _| {
+            if let Some(tip) = tip {
+                let target = crate::ui::emote_tip::TipTarget { bounds, tip };
+                crate::ui::emote_tip::track_single(target, hitbox, window);
+            }
         },
     )
     .absolute()
@@ -81,7 +86,8 @@ fn token_tip_claim(tip: Option<crate::ui::emote_tip::EmoteTip>) -> impl IntoElem
 }
 
 /// Draws an inline token in the message box: an emote token (id/text is the
-/// emote name) draws the emote image at the input's line height; a mention
+/// emote name, with the codes of its effects) draws the emote image with these
+/// effects at the input's line height; a mention
 /// token (id `mention:<name>`, text `@name`) draws the text in the user's
 /// chat colour, as mentions are drawn in chat. Other tokens get the default
 /// look.
@@ -140,7 +146,7 @@ pub(super) fn render_input_token(
                 .left(lx(base.width))
                 .child(emote_img(&base, cx)),
         )
-        .child(token_tip_claim(tip))
+        .child(token_tip_area(tip))
         .children(overlays.iter().map(|overlay| {
             div()
                 .absolute()
@@ -230,12 +236,13 @@ fn render_emoji_token(
         .rounded(cx.theme().radius)
         .when(selected, |el| el.bg(cx.theme().selection))
         .child(inner)
-        .child(token_tip_claim(tip))
+        .child(token_tip_area(tip))
         .into_any_element()
 }
 
 struct TokenImage {
     url: String,
+    effects: Effects,
     width: f32,
     height: f32,
 }
@@ -264,8 +271,8 @@ impl EmoteToken {
         let tab = this.tabs.get(this.active)?.read(cx);
         let registry = &tab.registry;
         let line_height_f = f32::from(ctx.line_height());
-        let emote_image = |name: &str| -> Option<TokenImage> {
-            let known = registry.get(name)?;
+        let user_id = this.config.user_id.as_deref().unwrap_or_default();
+        let emote_image = |known: &KnownEmote, effects: Effects| -> Option<TokenImage> {
             let url = known.url().into_owned();
             if url.is_empty() {
                 return None;
@@ -283,10 +290,16 @@ impl EmoteToken {
             } else {
                 height
             };
-            Some(TokenImage { url, width, height })
+            let (width, height) = crate::images::effects::size_with(effects, width, height);
+            Some(TokenImage {
+                url,
+                effects,
+                width,
+                height,
+            })
         };
-        let name = ctx.token().text().to_string();
-        let current = emote_image(&name)?;
+        let (known, effects) = token_emote(ctx.token().text(), user_id, registry)?;
+        let mut current = emote_image(known, effects)?;
 
         let input = this.message_input.read(cx);
         let spans = input.tokens();
@@ -300,16 +313,16 @@ impl EmoteToken {
                 return false;
             }
             let span = &spans[i];
-            let name = span.token().text();
-            if !registry.get(name).is_some_and(|known| known.zero_width) {
+            let emote =
+                |span: &InlineTokenSpan| token_emote(span.token().text(), user_id, registry);
+            if !emote(span).is_some_and(|(known, _)| known.zero_width) {
                 return false;
             }
             let prev = &spans[i - 1];
             if prev.token().id().strip_prefix("mention:").is_some() {
                 return false;
             }
-            let prev_name = prev.token().text();
-            if !registry.contains(prev_name) {
+            if !emote(prev).is_some_and(|(known, _)| known.effect.is_none()) {
                 return false;
             }
             let between = prev.range().end.min(text.len())..span.range().start.min(text.len());
@@ -330,10 +343,24 @@ impl EmoteToken {
         let mut overlays = Vec::new();
         let mut j = ix + 1;
         while j < spans.len() && is_overlay(j) {
-            if let Some(image) = emote_image(spans[j].token().text()) {
-                overlays.push(image);
-            }
             j += 1;
+        }
+        // An effect after an overlay is also one on what is below it.
+        if j > ix + 1 {
+            let end = spans[j - 1].range().end;
+            let together = text.get(range.start..end).unwrap_or_default();
+            let mut images = crate::chat::text_emotes(together, user_id, registry)
+                .into_iter()
+                .filter_map(|fragment| match fragment {
+                    Fragment::Emote { name, effects, .. } => {
+                        emote_image(registry.get(&name)?, effects)
+                    }
+                    _ => None,
+                });
+            if let Some(base) = images.next() {
+                current = base;
+            }
+            overlays.extend(images);
         }
         Some(Self {
             base: current,
@@ -346,8 +373,9 @@ impl EmoteToken {
 /// The image fills its box, which is at most a line tall and has the emote's
 /// aspect ratio. The emote overlay animates it, like the emotes in chat.
 fn emote_img(image: &TokenImage, cx: &mut gpui_kit::App) -> EmoteImage {
+    let source = crate::images::cache::image_source(&image.url, cx);
     EmoteImage::new(
-        crate::images::cache::image_source(&image.url, cx),
+        crate::images::effects::with_effects(source, image.effects),
         size(px(image.width), px(image.height)),
         Animate::Layer(EmoteLayer::Body),
     )

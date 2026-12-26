@@ -37,6 +37,8 @@ pub enum LineItem {
         /// A 7TV zero-width emote: drawn over the preceding emote (same box)
         /// instead of taking its own space.
         overlay: bool,
+        /// Without a gap to the image before it.
+        joined: bool,
         /// The text the atom copies as when selected (an emote's name); `None`
         /// for images that copy as nothing (badges, previews).
         text: Option<SharedString>,
@@ -164,6 +166,8 @@ pub enum EmoteLayer {
 /// An emote drawn inside a cached view, for the layer above it to paint.
 struct RegisteredEmote {
     bounds: Bounds<Pixels>,
+    /// Where the image is drawn: larger than `bounds` if an effect moves it.
+    drawn: Bounds<Pixels>,
     /// The clip region it was drawn in (e.g. the message list's viewport): the
     /// layer clips it the same way.
     clip: Bounds<Pixels>,
@@ -202,6 +206,7 @@ pub fn register_emote(
 ) {
     let emote = RegisteredEmote {
         bounds,
+        drawn: bounds,
         clip: window.content_mask().bounds,
         strip: None,
         image,
@@ -228,7 +233,7 @@ pub fn cover_emotes(cover: Bounds<Pixels>) {
 pub fn cover_emotes_with_strip(strip: Bounds<Pixels>) {
     with_registered(EmoteLayer::Body, |list| {
         for emote in list {
-            if emote.bounds.intersects(&strip) {
+            if emote.drawn.intersects(&strip) {
                 emote.strip = Some(strip);
             }
         }
@@ -343,7 +348,7 @@ pub fn paint_registered_emotes(layer: EmoteLayer, window: &mut Window, cx: &mut 
             // The list's viewport clip when the line was painted: the overlay
             // sits above the tab bar and composer too, so it must clip the
             // emote the way the line was clipped.
-            let visible = emote.bounds.intersect(&emote.clip);
+            let visible = emote.drawn.intersect(&emote.clip);
             if visible.size.width <= Pixels::ZERO || visible.size.height <= Pixels::ZERO {
                 continue;
             }
@@ -361,7 +366,7 @@ pub fn paint_registered_emotes(layer: EmoteLayer, window: &mut Window, cx: &mut 
             };
             for bounds in clips {
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    paint_atom(emote.bounds, emote.radius, data, frame_ix, window);
+                    paint_atom(emote.drawn, emote.radius, data, frame_ix, window);
                     if emote.selected {
                         window.paint_quad(PaintQuad {
                             bounds: emote.bounds,
@@ -422,6 +427,17 @@ const ATOM_LEN: usize = 1;
 /// Horizontal gap carved out after each inline image atom, separating badges
 /// from each other and from the nickname / text around them.
 const ATOM_GAP: Pixels = px(4.0);
+
+/// The gap after the image `items[ix]`: none if the next one is joined to it.
+fn gap_after(items: &[LineItem], ix: usize) -> Pixels {
+    let next = items[ix + 1..]
+        .iter()
+        .find(|item| !matches!(item, LineItem::Atom { overlay: true, .. }));
+    match next {
+        Some(LineItem::Atom { joined: true, .. }) => Pixels::ZERO,
+        _ => ATOM_GAP,
+    }
+}
 
 /// OpenType `tnum`: equal-width digits, so times whose digits differ
 /// (00:00 vs 11:11) take the same space in the proportional font.
@@ -539,7 +555,10 @@ impl ChatLineElement {
                     fragments.push(LineFragment::element(px(0.0), ATOM_LEN));
                 }
                 LineItem::Atom { .. } => {
-                    fragments.push(LineFragment::element(slot_widths[ix] + ATOM_GAP, ATOM_LEN));
+                    fragments.push(LineFragment::element(
+                        slot_widths[ix] + gap_after(items, ix),
+                        ATOM_LEN,
+                    ));
                 }
             }
         }
@@ -676,7 +695,7 @@ impl ChatLineElement {
                             height: *height,
                         });
                         base_atom = Some(atoms.len() - 1);
-                        x += slot + ATOM_GAP;
+                        x += slot + gap_after(items, ix);
                     }
                 }
             }
@@ -714,6 +733,7 @@ enum LayoutItem {
         width: Pixels,
         height: Pixels,
         overlay: bool,
+        joined: bool,
     },
 }
 
@@ -754,11 +774,13 @@ fn layout_key(
                     width,
                     height,
                     overlay,
+                    joined,
                     ..
                 } => LayoutItem::Atom {
                     width: *width,
                     height: *height,
                     overlay: *overlay,
+                    joined: *joined,
                 },
             })
             .collect(),
@@ -1003,6 +1025,7 @@ impl Element for ChatLineElement {
                         atoms.push(PreparedAtom {
                             item_ix: atom.item_ix,
                             bounds,
+                            drawn: crate::images::effects::drawn_bounds(resource, bounds),
                             text: copy_text,
                             kind: PreparedAtomKind::Image(data),
                         });
@@ -1020,6 +1043,7 @@ impl Element for ChatLineElement {
                 atoms.push(PreparedAtom {
                     item_ix: atom.item_ix,
                     bounds,
+                    drawn: bounds,
                     text: copy_text,
                     kind: PreparedAtomKind::Element(element),
                 });
@@ -1131,12 +1155,12 @@ impl Element for ChatLineElement {
         let visible = window.content_mask().bounds;
         let mut next_change: Option<std::time::Duration> = None;
         for (atom_ix, atom) in prepaint.atoms.iter_mut().enumerate() {
-            let bounds = &atom.bounds;
+            let (bounds, drawn) = (&atom.bounds, atom.drawn);
             let selected = selected_atoms.get(atom_ix).copied().unwrap_or(false);
             match &mut atom.kind {
                 PreparedAtomKind::Image(data) => {
                     let count = data.frame_count();
-                    let on_screen = bounds.intersects(&visible);
+                    let on_screen = drawn.intersects(&visible);
                     if self.external_emotes {
                         // The emote overlay paints the animated atoms above the
                         // cached body; lines here only hand them over (the
@@ -1145,6 +1169,7 @@ impl Element for ChatLineElement {
                             with_registered(EmoteLayer::Body, |list| {
                                 list.push(RegisteredEmote {
                                     bounds: *bounds,
+                                    drawn,
                                     clip: visible,
                                     strip: None,
                                     image: data.clone(),
@@ -1154,14 +1179,14 @@ impl Element for ChatLineElement {
                             });
                             continue;
                         }
-                        paint_atom(*bounds, self.atom_radius, data, 0, window);
+                        paint_atom(drawn, self.atom_radius, data, 0, window);
                     } else {
                         let (frame_ix, until) = if count <= 1 || !animate || !on_screen {
                             (0, None)
                         } else {
                             animation_frame(data, elapsed)
                         };
-                        paint_atom(*bounds, self.atom_radius, data, frame_ix, window);
+                        paint_atom(drawn, self.atom_radius, data, frame_ix, window);
                         release_old_frames(data, window);
                         if let Some(until) = until {
                             next_change = Some(match next_change {
@@ -1418,6 +1443,8 @@ pub struct PreparedAtom {
     item_ix: usize,
     /// The atom's window-coordinate bounds.
     bounds: Bounds<Pixels>,
+    /// Where its image is drawn (see [`RegisteredEmote::drawn`]).
+    drawn: Bounds<Pixels>,
     /// The text the atom copies as when selected (an emote's name).
     text: Option<SharedString>,
     kind: PreparedAtomKind,

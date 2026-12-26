@@ -2,6 +2,7 @@
 //! for emote and badge indexes.
 
 pub mod bttv;
+pub mod effects;
 pub mod emoji;
 pub mod ffz;
 pub mod seventv;
@@ -81,6 +82,9 @@ pub struct Emote {
     /// existed deserialize as `None`; the registry falls back to the URL.
     #[serde(default)]
     pub source: Option<EmoteSource>,
+    /// Set when this is no emote but a code that changes the one next to it.
+    #[serde(default)]
+    pub effect: Option<effects::EffectCode>,
 }
 
 impl Emote {
@@ -180,6 +184,25 @@ pub fn replace_cached_set(file_name: &str, emotes: Vec<Emote>) {
     let changed = read_cache(&path).is_none_or(|old| old.emotes != emotes);
     write_cache(&path, &emotes);
     if changed {
+        notify_cache_refreshed(file_name);
+    }
+}
+
+/// The user ids saved in `file_name`; none if it is not on disk.
+fn cached_users(file_name: &str) -> BTreeSet<u64> {
+    std::fs::read(cache_dir().join(file_name))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Saves newly loaded user ids, telling the tabs if they changed.
+fn replace_cached_users(file_name: &str, users: &BTreeSet<u64>) {
+    if cached_users(file_name) == *users {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(users) {
+        let _ = crate::images::cache::write_whole(&cache_dir().join(file_name), &bytes);
         notify_cache_refreshed(file_name);
     }
 }

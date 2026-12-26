@@ -18,7 +18,7 @@ use super::App;
 use super::chat_view::ChatRenderArgs;
 use super::compose::{MAX_MESSAGE_CHARS, chars_left};
 use super::contrast::readable_on;
-use super::input_tokens::{input_token_hover, render_input_token};
+use super::input_tokens::render_input_token;
 use crate::chat::ReplyTarget;
 use crate::ui::autocomplete::NickDelegate;
 use crate::ui::style::{self, BLOCK_RADIUS};
@@ -259,14 +259,6 @@ fn render_textarea(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl IntoEle
             let weak = cx.weak_entity();
             move |ctx, _window, cx| render_input_token(ctx, &weak, cx)
         })
-        // Hovering an emote/emoji token shows its tooltip (name and source),
-        // like the emotes in a chat line.
-        .on_token_hover({
-            let weak = cx.weak_entity();
-            move |event: &gpui_kit::component::input::InlineTokenHoverEvent, _, cx| {
-                input_token_hover(&weak, event, cx);
-            }
-        })
         // Pasting an image uploads it and inserts the link; pasting text that
         // names emotes turns those words into emote tokens.
         .on_paste({
@@ -334,7 +326,9 @@ fn handle_message_paste(
             let this = app.read(cx);
             this.tabs.get(this.active).is_some_and(|tab| {
                 let registry = &tab.read(cx).registry;
-                !crate::ui::autocomplete::emote_words(&text, &|w| registry.contains(w)).is_empty()
+                let user_id = this.config.user_id.as_deref();
+                let is_emote = |word: &str| registry.get_for(word, user_id).is_some();
+                !crate::ui::autocomplete::emote_words(&text, &is_emote).is_empty()
             })
         };
     if !has_tokens {
@@ -430,6 +424,14 @@ fn accept_or_open_on_tab(
         }
         // No popup: Tab on a word opens the emote list for it.
         if list.read(cx).delegate().is_active(&value) {
+            return;
+        }
+        // Not for a code that is part of an emote's token: completing it would
+        // replace the emote too.
+        let in_token = input.read(cx).tokens().last().is_some_and(|span| {
+            span.range().end == value.len() && span.token().text().contains(char::is_whitespace)
+        });
+        if in_token {
             return;
         }
         let opened = list.update(cx, |list, cx| {

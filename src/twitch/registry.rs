@@ -1,13 +1,14 @@
 //! Emote and badge lookup tables used by the chat renderer.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::Deserialize;
 
 use super::irc::ChatMessage;
 use crate::emotes::EmoteSource;
+use crate::emotes::effects::EffectCode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Emote {
@@ -60,6 +61,8 @@ pub struct KnownEmote {
     pub scope: Option<TwitchEmoteScope>,
     /// A third-party emote that is drawn over the preceding one.
     pub zero_width: bool,
+    /// Set when this is no emote but a code that changes the one next to it.
+    pub effect: Option<EffectCode>,
     /// The size of the source image, when the set tells it: Twitch's do not.
     dims: Option<(u32, u32)>,
 }
@@ -90,6 +93,8 @@ pub struct EmoteRegistry {
     /// The Twitch emotes by the id that messages refer to them with.
     twitch_by_id: HashMap<String, Arc<KnownEmote>>,
     pub badges: HashMap<String, String>, // "set_id/version" -> image URL (4x source)
+    /// Who can use the paid effects (see [`crate::emotes::ffz::subscribers`]).
+    subscribers: Arc<BTreeSet<u64>>,
 }
 
 impl EmoteRegistry {
@@ -99,13 +104,46 @@ impl EmoteRegistry {
         known.map(Arc::as_ref)
     }
 
-    pub fn contains(&self, name: &str) -> bool {
-        self.get(name).is_some()
+    /// The emote that the word `name` stands for when the Twitch user `user_id`
+    /// writes it: paid effects only work for subscribers.
+    pub fn get_for(&self, name: &str, user_id: Option<&str>) -> Option<&KnownEmote> {
+        self.get(name).filter(|known| self.usable(known, user_id))
+    }
+
+    fn usable(&self, known: &KnownEmote, user_id: Option<&str>) -> bool {
+        !known.effect.is_some_and(|effect| effect.paid) || self.is_subscriber(user_id)
+    }
+
+    fn is_subscriber(&self, user_id: Option<&str>) -> bool {
+        user_id
+            .and_then(|id| id.parse().ok())
+            .is_some_and(|id: u64| self.subscribers.contains(&id))
+    }
+
+    pub fn set_subscribers(&mut self, ids: BTreeSet<u64>) {
+        if *self.subscribers != ids {
+            self.subscribers = Arc::new(ids);
+        }
+    }
+
+    /// The emotes, without the effects.
+    pub fn emotes(&self) -> impl Iterator<Item = &KnownEmote> {
+        let emotes = self.names().filter_map(|name| self.get(name));
+        emotes.filter(|known| known.effect.is_none())
     }
 
     /// The Twitch emote with the id that a message gives.
     pub fn twitch_by_id(&self, id: &str) -> Option<&KnownEmote> {
         self.twitch_by_id.get(id).map(Arc::as_ref)
+    }
+
+    /// The names of all emotes and effects that `user_id` can use, each once.
+    pub fn names_for(&self, user_id: Option<&str>) -> impl Iterator<Item = &String> {
+        let subscriber = self.is_subscriber(user_id);
+        self.names().filter(move |name| {
+            let paid = |known: &KnownEmote| known.effect.is_some_and(|effect| effect.paid);
+            subscriber || !self.get(name).is_some_and(paid)
+        })
     }
 
     /// Every emote name, each once.
@@ -127,6 +165,7 @@ impl EmoteRegistry {
                 source: EmoteSource::Twitch,
                 scope: Some(scope.clone()),
                 zero_width: false,
+                effect: None,
                 dims: None,
                 emote,
             });
@@ -158,6 +197,7 @@ impl EmoteRegistry {
             source: e.source(),
             scope: None,
             zero_width: e.zero_width,
+            effect: e.effect,
             dims: (e.width > 0 && e.height > 0).then_some((e.width, e.height)),
             emote: Arc::new(Emote {
                 id: e.id,
@@ -214,6 +254,11 @@ impl EmoteRegistry {
                 .chain(changed(&old.third_party, &self.third_party))
                 .collect(),
             badges: changed(&old.badges, &self.badges).collect(),
+            subscribers: self
+                .subscribers
+                .symmetric_difference(&old.subscribers)
+                .map(u64::to_string)
+                .collect(),
         }
     }
 
@@ -242,6 +287,8 @@ pub struct RegistryChanges {
     emotes: HashSet<String>,
     /// Badges, as "set_id/version".
     badges: HashSet<String>,
+    /// The ids of users who can use the paid effects now, or could before.
+    subscribers: HashSet<String>,
 }
 
 impl RegistryChanges {
@@ -254,6 +301,7 @@ impl RegistryChanges {
             && (msg.text.split_whitespace().any(emote)
                 || msg.emotes.iter().any(|(id, _)| emote(id))))
             || (!self.badges.is_empty() && msg.badges.iter().any(badge))
+            || self.subscribers.contains(&msg.user_id)
     }
 }
 
@@ -270,6 +318,7 @@ mod tests {
             height: 32,
             zero_width: true,
             source: Some(source),
+            effect: None,
         }
     }
 
@@ -353,12 +402,47 @@ mod tests {
         assert!(changes.affect(&msg(":-)", Some("25"))));
         assert!(!changes.affect(&msg("kept goner", Some("26"))));
 
+        let mut with_subscriber = registry.clone();
+        with_subscriber.set_subscribers(BTreeSet::from([7]));
+        let mut by_subscriber = msg("", None);
+        assert!(!changes.affect(&by_subscriber));
+        by_subscriber.user_id = "7".into();
+        let changes = with_subscriber.changes_since(&registry);
+        assert!(changes.affect(&by_subscriber) && !changes.affect(&msg("", None)));
+
         let mut with_badge = registry.clone();
         with_badge.badges.insert("vip/1".into(), "url".into());
         assert!(with_badge.changes_since(&registry).affect(&msg("", None)));
         with_badge.badges.insert("sub/1".into(), "url".into());
         let same = with_badge.changes_since(&with_badge.clone());
         assert!(!same.affect(&msg("kept gone", Some("25"))));
+    }
+
+    #[test]
+    fn only_subscribers_can_use_paid_effects() {
+        let code = |name: &str, paid| crate::emotes::Emote {
+            effect: Some(EffectCode {
+                effects: crate::emotes::effects::Effects::SPIN,
+                before: false,
+                paid,
+            }),
+            ..third_party(name, name, EmoteSource::Ffz)
+        };
+        let mut registry = EmoteRegistry::default();
+        registry.insert_third_party(vec![code("free", false), code("paid", true)]);
+        registry.set_subscribers(BTreeSet::from([7]));
+        let names = |user_id| {
+            let mut names: Vec<_> = registry.names_for(user_id).cloned().collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(Some("7")), ["free", "paid"]);
+        for user_id in [None, Some(""), Some("8")] {
+            assert_eq!(names(user_id), ["free"]);
+            assert!(registry.get_for("free", user_id).is_some());
+            assert!(registry.get_for("paid", user_id).is_none());
+        }
+        assert_eq!(registry.emotes().count(), 0);
     }
 
     #[test]

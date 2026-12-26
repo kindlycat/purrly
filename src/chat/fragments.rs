@@ -1,5 +1,6 @@
 //! Splitting message text into plain text, emotes, emoji, mentions and links.
 
+use crate::emotes::effects::{EffectCode, Effects};
 use crate::twitch::EmoteRegistry;
 use crate::twitch::irc::{ChatMessage, ReplyInfo};
 
@@ -21,8 +22,11 @@ pub enum Fragment {
     /// An inline emote; `width`/`height` are the source image's pixel size
     /// (0 when unknown — treat as square).
     Emote {
-        /// The emote's text name (what the emote copies as).
         name: String,
+        /// The part of the message it stands for (what it copies as): its name,
+        /// with the codes of its effects and, if it is joined to the emote
+        /// before it, the space between them.
+        text: String,
         url: String,
         width: u32,
         height: u32,
@@ -33,6 +37,10 @@ pub enum Fragment {
         /// For Twitch emotes, the set they come from (global or a channel),
         /// shown in the tooltip as `Twitch Global` / `Twitch <channel>`.
         scope: Option<crate::twitch::TwitchEmoteScope>,
+        /// The effects on it, from the codes next to it.
+        effects: Effects,
+        /// Set when it is itself such a code, with no emote to change.
+        effect: Option<EffectCode>,
     },
     /// A unicode emoji (from a `:shortcode:` or typed raw), shown as an
     /// image from the selected emoji set or as its glyph (native style).
@@ -44,10 +52,11 @@ pub enum Fragment {
     },
 }
 
-/// Splits a plain text span into fragments, turning whitespace-delimited
-/// words that name a known emote (7TV and Twitch) into emote fragments, and
-/// `:shortcode:` tokens (like `:point_right:`) into their unicode emoji.
-fn split_text_emotes(text: &str, registry: &EmoteRegistry, out: &mut Vec<Fragment>) {
+/// Splits a plain text span that `user_id` wrote into fragments, turning
+/// whitespace-delimited words that name a known emote (7TV and Twitch) into
+/// emote fragments, and `:shortcode:` tokens (like `:point_right:`) into their
+/// unicode emoji. [`combine_emotes`] has to follow.
+fn split_text_emotes(text: &str, user_id: &str, registry: &EmoteRegistry, out: &mut Vec<Fragment>) {
     let mut rest = text;
     let mut plain = String::new();
     while !rest.is_empty() {
@@ -65,23 +74,22 @@ fn split_text_emotes(text: &str, registry: &EmoteRegistry, out: &mut Vec<Fragmen
         let (token, tail) = rest.split_at(end);
         rest = tail;
         if !is_ws {
-            if let Some(known) = registry.get(token) {
+            if let Some(known) = registry.get_for(token, Some(user_id)) {
                 if !plain.is_empty() {
                     out.push(Fragment::Text(std::mem::take(&mut plain)));
                 }
                 let (width, height) = known.dims().unwrap_or((0, 0));
-                // A zero-width emote overlays the emote right before it; the
-                // whitespace separating them is not shown. Without a preceding
-                // emote it is an ordinary emote.
-                let zero_width = known.zero_width && strip_space_before_emote(out);
                 out.push(Fragment::Emote {
                     name: token.to_string(),
+                    text: token.to_string(),
                     url: known.url().into_owned(),
                     width,
                     height,
-                    zero_width,
+                    zero_width: known.zero_width,
                     source: known.source,
                     scope: known.scope.clone(),
+                    effects: Effects::default(),
+                    effect: known.effect,
                 });
                 continue;
             }
@@ -225,19 +233,201 @@ fn split_mention(token: &str) -> Option<(&str, &str, &str)> {
     Some((&token[..1 + len], &rest[..len], &rest[len..]))
 }
 
-/// Removes the whitespace separating a zero-width emote from the emote before
-/// it. Returns whether there is one: with anything else between them, the
-/// zero-width emote has nothing to be drawn over.
-fn strip_space_before_emote(out: &mut Vec<Fragment>) -> bool {
-    let len = out.len();
-    let before_is_emote = len >= 2 && matches!(out.get(len - 2), Some(Fragment::Emote { .. }));
-    match out.last() {
-        Some(Fragment::Emote { .. }) => true,
-        Some(Fragment::Text(text)) if before_is_emote && text.trim().is_empty() => {
-            out.pop();
-            true
+/// The emotes that `text`, written by `user_id`, is shown as.
+pub fn text_emotes(text: &str, user_id: &str, registry: &EmoteRegistry) -> Vec<Fragment> {
+    let mut fragments = Vec::new();
+    split_text_emotes(text, user_id, registry, &mut fragments);
+    let mut fragments = combine_emotes(fragments);
+    fragments.retain(|fragment| is_emote(Some(fragment)));
+    fragments
+}
+
+/// The parts of `text` that are an emote together with the codes of its effects.
+/// Only what lies in `words` counts: the ranges of the emotes and codes that are
+/// done, in order.
+pub fn emotes_with_codes(
+    text: &str,
+    words: &[std::ops::Range<usize>],
+    user_id: &str,
+    registry: &EmoteRegistry,
+) -> Vec<std::ops::Range<usize>> {
+    // Words with nothing but spaces in between.
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for word in words {
+        let near = runs.last_mut().filter(|run| {
+            let between = text.get(run.end..word.start);
+            between.is_some_and(|space| space.chars().all(|c| c.is_whitespace() && c != '\n'))
+        });
+        match near {
+            Some(run) => run.end = word.end,
+            None => runs.push(word.clone()),
         }
-        _ => false,
+    }
+    let mut found = Vec::new();
+    for run in runs {
+        let Some(part) = text.get(run.clone()) else {
+            continue;
+        };
+        let mut fragments = Vec::new();
+        split_text_emotes(part, user_id, registry, &mut fragments);
+        let mut at = run.start;
+        for fragment in combine_emotes(fragments) {
+            match fragment {
+                Fragment::Text(text) => at += text.len(),
+                Fragment::Emote {
+                    name,
+                    text,
+                    effects,
+                    ..
+                } => {
+                    let end = at + text.len();
+                    // The space before a joined emote is not shown.
+                    let start = if effects.has(Effects::JOINED) {
+                        at
+                    } else {
+                        end - text.trim_start().len()
+                    };
+                    if text.trim() != name {
+                        found.push(start..end);
+                    }
+                    at = end;
+                }
+                // Not an emote any more: another channel, or signed out.
+                _ => break,
+            }
+        }
+    }
+    found
+}
+
+/// Applies the codes of effects to the emotes next to them, and puts zero-width
+/// emotes over the emote right before them. The whitespace in between is not
+/// shown then, but copied with the emote. With no emote there, a zero-width
+/// emote is an ordinary one, and a code is shown by its own image or, if it
+/// would go before an emote, stays text.
+fn combine_emotes(fragments: Vec<Fragment>) -> Vec<Fragment> {
+    let mut out: Vec<Fragment> = Vec::with_capacity(fragments.len());
+    for mut fragment in fragments {
+        if let Fragment::Emote {
+            name,
+            text,
+            zero_width,
+            effects,
+            effect,
+            ..
+        } = &mut fragment
+        {
+            match effect {
+                Some(code) if !code.before => {
+                    let space = take_space(&mut out);
+                    if change_last_emote(&mut out, code.effects, &format!("{space}{name}")) {
+                        continue;
+                    }
+                    push_text(&mut out, &space);
+                }
+                Some(_) => {}
+                None => {
+                    let mut space = take_space(&mut out);
+                    while let Some(code) = take_code_before(&mut out) {
+                        *effects |= code.1;
+                        text.insert_str(0, &format!("{}{space}", code.0));
+                        space = take_space(&mut out);
+                    }
+                    let after_emote = is_emote(out.last());
+                    if after_emote && (*zero_width || effects.has(Effects::JOINED)) {
+                        text.insert_str(0, &space);
+                    } else {
+                        push_text(&mut out, &space);
+                        *zero_width = false;
+                        *effects = effects.without(Effects::JOINED);
+                    }
+                }
+            }
+        }
+        out.push(fragment);
+    }
+    if !out.iter().any(|fragment| code_before(fragment).is_some()) {
+        return out;
+    }
+    let mut shown = Vec::with_capacity(out.len());
+    for fragment in out {
+        match (code_before(&fragment), &fragment) {
+            (Some((name, _)), _) => push_text(&mut shown, name),
+            (None, Fragment::Text(text)) => push_text(&mut shown, text),
+            _ => shown.push(fragment),
+        }
+    }
+    shown
+}
+
+fn is_emote(fragment: Option<&Fragment>) -> bool {
+    matches!(fragment, Some(Fragment::Emote { effect: None, .. }))
+}
+
+/// The name and the effects of a code that goes before an emote.
+fn code_before(fragment: &Fragment) -> Option<(&str, Effects)> {
+    match fragment {
+        Fragment::Emote {
+            name,
+            effect: Some(code),
+            ..
+        } if code.before => Some((name, code.effects)),
+        _ => None,
+    }
+}
+
+/// Removes such a code from the end of `out`.
+fn take_code_before(out: &mut Vec<Fragment>) -> Option<(String, Effects)> {
+    let (name, effects) = code_before(out.last()?)?;
+    let code = (name.to_string(), effects);
+    out.pop();
+    Some(code)
+}
+
+/// Adds `effects`, written as `code`, to the emote that `out` ends with and to
+/// what it is drawn over. Returns whether there is one.
+fn change_last_emote(out: &mut [Fragment], added: Effects, code: &str) -> bool {
+    if !is_emote(out.last()) {
+        return false;
+    }
+    if let Some(Fragment::Emote { text, .. }) = out.last_mut() {
+        text.push_str(code);
+    }
+    for fragment in out.iter_mut().rev() {
+        let Fragment::Emote {
+            effects,
+            zero_width,
+            ..
+        } = fragment
+        else {
+            break;
+        };
+        *effects |= added;
+        if !*zero_width {
+            break;
+        }
+    }
+    true
+}
+
+/// Removes the whitespace that `out` ends with, if that is a fragment.
+fn take_space(out: &mut Vec<Fragment>) -> String {
+    match out.last_mut() {
+        Some(Fragment::Text(text)) if text.trim().is_empty() => {
+            let space = std::mem::take(text);
+            out.pop();
+            space
+        }
+        _ => String::new(),
+    }
+}
+
+/// Adds `text` to `out`, to the text it ends with if it does.
+fn push_text(out: &mut Vec<Fragment>, text: &str) {
+    match out.last_mut() {
+        _ if text.is_empty() => {}
+        Some(Fragment::Text(last)) => last.push_str(text),
+        _ => out.push(Fragment::Text(text.to_string())),
     }
 }
 
@@ -337,7 +527,7 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
         }
         if start > cursor {
             let plain: String = chars[cursor..start].iter().collect();
-            split_text_emotes(&plain, registry, &mut out);
+            split_text_emotes(&plain, &msg.user_id, registry, &mut out);
         }
         let text = chars[start..=end].iter().collect::<String>();
         // A known emote uses the registry's image; an emote from a channel
@@ -359,6 +549,7 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
         };
         let (width, height) = crate::images::cache::image_dims(&url).unwrap_or((0, 0));
         out.push(Fragment::Emote {
+            text: name.clone(),
             name,
             url,
             width,
@@ -366,13 +557,16 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
             zero_width: false,
             source: crate::emotes::EmoteSource::Twitch,
             scope,
+            effects: Effects::default(),
+            effect: None,
         });
         cursor = end + 1;
     }
     if cursor < chars.len() {
         let plain: String = chars[cursor..].iter().collect();
-        split_text_emotes(&plain, registry, &mut out);
+        split_text_emotes(&plain, &msg.user_id, registry, &mut out);
     }
+    let mut out = combine_emotes(out);
     if out.is_empty() {
         out.push(Fragment::Text(stripped.to_string()));
     }
@@ -381,7 +575,7 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
 
 #[cfg(test)]
 mod tests {
-    use super::{Fragment, find_url, split_text_emotes, strip_reply_mention};
+    use super::{Effects, Fragment, find_url, split_text_emotes, strip_reply_mention};
     use crate::twitch::EmoteRegistry;
     use crate::twitch::irc::ReplyInfo;
 
@@ -425,8 +619,9 @@ mod tests {
     fn parts_of(text: &str, registry: &EmoteRegistry) -> Vec<String> {
         crate::emotes::emoji::ensure_test_catalogue();
         let mut out = Vec::new();
-        split_text_emotes(text, registry, &mut out);
-        out.into_iter()
+        split_text_emotes(text, "7", registry, &mut out);
+        super::combine_emotes(out)
+            .into_iter()
             .map(|f| match f {
                 Fragment::Text(text) => text,
                 Fragment::Link { url, .. } => format!("link {url}"),
@@ -478,6 +673,7 @@ mod tests {
             height: 0,
             zero_width,
             source: Some(EmoteSource::SevenTv),
+            effect: None,
         };
         let mut registry = EmoteRegistry::default();
         registry.insert_third_party(vec![emote("Base", false), emote("Rain", true)]);
@@ -493,10 +689,131 @@ mod tests {
         assert_eq!(parts("hello Rain"), ["hello ", "emote Rain"]);
     }
 
+    #[test]
+    fn codes_change_the_emote_next_to_them() {
+        use crate::emotes::{Emote, EmoteSource};
+        let emote = |name: &str, effect| Emote {
+            id: name.into(),
+            name: name.into(),
+            url: format!("https://cdn.7tv.app/emote/{name}/2x.webp"),
+            width: 0,
+            height: 0,
+            zero_width: name == "Rain",
+            source: Some(EmoteSource::SevenTv),
+            effect,
+        };
+        let code = |effects, before, paid| {
+            Some(super::EffectCode {
+                effects,
+                before,
+                paid,
+            })
+        };
+        const X: Effects = Effects::FLIP_X;
+        const WIDE: Effects = Effects::EXTRA_WIDE;
+        let mut registry = EmoteRegistry::default();
+        registry.insert_third_party(vec![
+            emote("A", None),
+            emote("Rain", None),
+            emote("w!", code(WIDE, true, false)),
+            emote("z!", code(Effects::JOINED, true, false)),
+            emote("X", code(X, false, false)),
+            emote("Spin", code(Effects::SPIN, false, true)),
+        ]);
+        let words = |text: &str| -> Vec<_> {
+            crate::ui::autocomplete::emote_words(text, &|word| registry.get(word).is_some())
+                .into_iter()
+                .map(|(range, _)| range)
+                .collect()
+        };
+        for (text, expected) in [
+            ("hi w! A X you A", vec!["w! A X"]),
+            ("A z! A  X A", vec![" z! A  X"]),
+            ("A Rain X", vec!["Rain X"]),
+            ("A w! Rain", vec!["w! Rain"]),
+            ("w! hi A\nX", vec![]),
+            ("A Spin", vec![]),
+        ] {
+            let found = super::emotes_with_codes(text, &words(text), "7", &registry);
+            let found: Vec<_> = found.into_iter().map(|range| &text[range]).collect();
+            assert_eq!(found, expected, "{text}");
+        }
+        // The code that is still being typed changes nothing yet.
+        let typed = words("A");
+        assert!(super::emotes_with_codes("A X", &typed, "7", &registry).is_empty());
+        // As they are once they are combined.
+        let again = super::emotes_with_codes("w! A X", &[0..4, 5..6], "7", &registry);
+        assert_eq!(again, vec![0..6; 1]);
+
+        let mut combined = |text: &str, subscribers: &[u64]| -> Vec<(String, u32)> {
+            registry.set_subscribers(subscribers.iter().copied().collect());
+            let mut out = Vec::new();
+            split_text_emotes(text, "7", &registry, &mut out);
+            super::combine_emotes(out)
+                .into_iter()
+                .map(|fragment| match fragment {
+                    Fragment::Text(text) => (text, 0),
+                    Fragment::Emote {
+                        text,
+                        effects,
+                        effect,
+                        zero_width,
+                        ..
+                    } => {
+                        let kind = match (effect, zero_width) {
+                            (Some(_), _) => "code ",
+                            (None, true) => "over:",
+                            (None, false) => "emote ",
+                        };
+                        (format!("{kind}{text}"), effects.bits())
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let mut check = |text: &str, expected: &[(&str, Effects)]| {
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(text, effects)| (text.to_string(), effects.bits()))
+                .collect();
+            assert_eq!(combined(text, &[7]), expected, "{text}");
+        };
+        let none = Effects::default();
+        check(
+            "hi w! A X you",
+            &[("hi ", none), ("emote w! A X", WIDE | X), (" you", none)],
+        );
+        check("A A X", &[("emote A", none), (" ", none), ("emote A X", X)]);
+        check(
+            "A z! w! A",
+            &[
+                ("emote A", none),
+                ("emote  z! w! A", Effects::JOINED | WIDE),
+            ],
+        );
+        // Without an emote to join.
+        check("a z! A", &[("a ", none), ("emote z! A", none)]);
+        // A code after an emote also changes what lies over that.
+        check("A Rain X", &[("emote A", X), ("over: Rain X", X)]);
+        check("a w! Rain", &[("a ", none), ("emote w! Rain", WIDE)]);
+        // Codes without an emote.
+        check("w! a w!", &[("w! a w!", none)]);
+        check(
+            "A a X",
+            &[("emote A", none), (" a ", none), ("code X", none)],
+        );
+        check("A Spin", &[("emote A Spin", Effects::SPIN)]);
+        // Not by someone who may not use it.
+        assert_eq!(
+            combined("A Spin", &[8]),
+            [("emote A".to_string(), 0), (" Spin".to_string(), 0)]
+        );
+    }
+
     fn text_of(text: &str) -> String {
         crate::emotes::emoji::ensure_test_catalogue();
         let mut out = Vec::new();
-        split_text_emotes(text, &EmoteRegistry::default(), &mut out);
+        split_text_emotes(text, "", &EmoteRegistry::default(), &mut out);
         out.into_iter()
             .map(|f| match f {
                 Fragment::Text(t) => t,
@@ -562,6 +879,7 @@ mod tests {
             height: 0,
             zero_width: false,
             source: Some(EmoteSource::SevenTv),
+            effect: None,
         }]);
         registry.insert_emotes_scoped(
             [std::sync::Arc::new(crate::twitch::Emote {
@@ -576,7 +894,7 @@ mod tests {
             crate::twitch::TwitchEmoteScope::Global,
         );
         let mut out = Vec::new();
-        split_text_emotes("Kappa Kappa7", &registry, &mut out);
+        split_text_emotes("Kappa Kappa7", "", &registry, &mut out);
         let sources: Vec<EmoteSource> = out
             .into_iter()
             .filter_map(|f| match f {
@@ -624,9 +942,10 @@ mod tests {
             height: 0,
             zero_width: false,
             source: Some(EmoteSource::SevenTv),
+            effect: None,
         }]);
         let mut out = Vec::new();
-        split_text_emotes("Kappa subhype Kappa7", &registry, &mut out);
+        split_text_emotes("Kappa subhype Kappa7", "", &registry, &mut out);
         let scopes: Vec<Option<TwitchEmoteScope>> = out
             .into_iter()
             .filter_map(|f| match f {

@@ -29,6 +29,9 @@ const ZERO_WIDTH: [&str; 8] = [
 struct BttvRawEmote {
     id: String,
     code: String,
+    /// Whether it is no emote but a code that changes the one after it.
+    #[serde(default)]
+    modifier: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -44,6 +47,7 @@ fn parse_emotes(raw: Vec<BttvRawEmote>) -> Vec<Emote> {
         .map(|e| Emote {
             url: format!("https://cdn.betterttv.net/emote/{}/2x.webp", e.id),
             zero_width: ZERO_WIDTH.contains(&e.code.as_str()),
+            effect: e.modifier.then(|| emotes::effects::bttv(&e.code)).flatten(),
             id: e.id,
             name: e.code,
             // BTTV does not report the image size; displayed square.

@@ -16,10 +16,11 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::emotes::EmoteSource;
+use crate::emotes::effects::{EffectCode, Effects};
 
 /// What a tooltip describes: an emote (name + source) or an emoji (shortcode
 /// + category).
@@ -61,6 +62,11 @@ pub struct EmoteTip {
     /// image has been downloaded. `None` when the image is not scaled or the
     /// size cannot be derived (then the box uses the image's natural size).
     pub box_dims: Option<(u32, u32)>,
+    /// Set for the code of an effect: the tooltip shows a random emote without
+    /// and with it.
+    pub effect: Option<EffectCode>,
+    /// The effects on the emote, which the preview shows too.
+    pub effects: Effects,
 }
 
 /// Picks the preview image to paint: the larger `large` image when it is on
@@ -105,7 +111,29 @@ impl EmoteTip {
             chat_image: Some(url.to_string()),
             aspect: None,
             box_dims: None,
+            effect: None,
+            effects: Effects::default(),
         }
+    }
+
+    /// An emote to show an effect on, in its size for the chat: the image is
+    /// drawn twice, and some effects make it wider.
+    pub fn sample(name: &str, source: EmoteSource, url: &str) -> Self {
+        let tip = Self::emote_scoped(name, source, None, url);
+        Self {
+            image: tip.chat_image.clone(),
+            ..tip
+        }
+    }
+
+    pub fn with_effect(mut self, effect: Option<EffectCode>) -> Self {
+        self.effect = effect;
+        self
+    }
+
+    pub fn with_effects(mut self, effects: Effects) -> Self {
+        self.effects = effects;
+        self
     }
 
     /// A tooltip for the emoji `emoji` (its primary shortcode and category),
@@ -124,6 +152,8 @@ impl EmoteTip {
             chat_image: None,
             aspect: None,
             box_dims: None,
+            effect: None,
+            effects: Effects::default(),
         }
     }
 
@@ -171,63 +201,110 @@ impl EmoteTip {
     /// The secondary line: where it comes from.
     fn source_line(&self) -> String {
         match &self.kind {
+            TipKind::Emote { source, .. } if self.effect.is_some() => {
+                format!("{} effect", source.label())
+            }
             TipKind::Emote { source, scope, .. } => source.label_with_scope(scope.as_ref()),
             TipKind::Emoji { category, .. } => format!("Emoji · {category}"),
         }
+    }
+
+    /// How the code of an effect is written with the emote `name`.
+    fn usage(&self, effect: EffectCode, name: &str) -> String {
+        let code = self.title();
+        if effect.effects.has(Effects::JOINED) {
+            format!("{name} {code} {name}")
+        } else if effect.before {
+            format!("{code} {name}")
+        } else {
+            format!("{name} {code}")
+        }
+    }
+
+    /// The content for the code of `effect`: the emote `sample`, with its image
+    /// at `url`, without and with it.
+    fn effect_content(
+        &self,
+        effect: EffectCode,
+        sample: &EmoteTip,
+        url: Option<&str>,
+        cx: &mut App,
+    ) -> Div {
+        let effects = effect.effects;
+        let image = |effects| {
+            let chat_image = sample.chat_image.as_deref();
+            Preview::new(url, chat_image, sample.aspect, None).with_effects(effects)
+        };
+        // This one is about two emotes.
+        let joins = effects.has(Effects::JOINED);
+        let picture = |effects: Effects, gap: Pixels| {
+            h_flex()
+                .gap(gap)
+                .child(image(effects))
+                .children(joins.then(|| image(effects)))
+        };
+        let pictures = h_flex()
+            .gap_3()
+            .child(picture(Effects::default(), px(8.0)))
+            .child(div().text_color(cx.theme().muted_foreground).child("→"))
+            .child(picture(effects, Pixels::ZERO));
+        self.captioned(pictures, self.usage(effect, &sample.title()), cx)
     }
 
     /// The tooltip's content: the preview image above the name and source.
     /// `preview` overrides the automatically chosen preview image (`None`
     /// picks it via [`Self::preview_url`]).
     fn content(&self, preview: Option<&str>, cx: &mut App) -> Div {
-        let title = self.title();
-        let source = self.source_line();
         let image = match preview {
             Some(url) => Some(url.to_string()),
             None => self.preview_url().map(str::to_string),
         };
-        v_flex()
-            .gap_2()
-            .items_center()
-            .child(match image {
-                // The preview image is drawn at the image's natural pixel
-                // size (not scaled) and animates when the emote is animated.
-                Some(url) => div()
-                    .flex()
-                    .justify_center()
-                    .child(Preview::new(
-                        Some(&url),
-                        self.chat_image.as_deref(),
-                        self.aspect,
-                        self.box_dims,
-                    ))
-                    .into_any_element(),
-                None => div().into_any_element(),
-            })
-            .child(
-                v_flex()
-                    .gap_0p5()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().popover_foreground)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(source),
-                    ),
-            )
+        let picture = match image {
+            // The preview image is drawn at the image's natural pixel
+            // size (not scaled) and animates when the emote is animated.
+            Some(url) => {
+                let chat_image = self.chat_image.as_deref();
+                let preview = Preview::new(Some(&url), chat_image, self.aspect, self.box_dims);
+                let preview = preview.with_effects(self.effects);
+                div().flex().justify_center().child(preview)
+            }
+            None => div(),
+        };
+        self.captioned(picture, self.title(), cx)
+    }
+
+    /// `picture` above the `title` and where the emote comes from.
+    fn captioned(&self, picture: Div, title: String, cx: &mut App) -> Div {
+        let source = self.source_line();
+        v_flex().gap_2().items_center().child(picture).child(
+            v_flex()
+                .gap_0p5()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().popover_foreground)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(source),
+                ),
+        )
     }
 
     /// The tooltip card drawn by the emote overlay above the chat: a popover
     /// panel with generous padding around the preview and the text.
-    /// `preview` overrides the chosen preview image (`None` = automatic).
-    fn card(self, preview: Option<&str>, cx: &mut App) -> Div {
+    /// `preview` overrides the chosen preview image (`None` = automatic); it is
+    /// that of `sample`, if there is one: the emote to show the effect on.
+    fn card(self, preview: Option<&str>, sample: Option<&EmoteTip>, cx: &mut App) -> Div {
+        let content = match self.effect.zip(sample) {
+            Some((effect, sample)) => self.effect_content(effect, sample, preview, cx),
+            None => self.content(preview, cx),
+        };
         let theme = cx.theme();
         div()
             .flex()
@@ -239,7 +316,7 @@ impl EmoteTip {
             .rounded(theme.radius)
             .shadow_md()
             .text_sm()
-            .child(self.content(preview, cx))
+            .child(content)
     }
 }
 
@@ -327,10 +404,16 @@ struct Preview {
     /// Size of the box the image is painted in (its natural pixel size; a
     /// placeholder of the final size until the image is available).
     dims: Size<Pixels>,
+    effects: Effects,
 }
+
+/// The most that an effect widens an emote to in a tooltip.
+const MAX_CHANGED_WIDTH: f32 = 384.0;
 
 struct PreviewPrepaint {
     data: Option<std::sync::Arc<RenderImage>>,
+    /// Where it is drawn: larger than the box if an effect moves it.
+    drawn: Bounds<Pixels>,
     frame: usize,
     until: Option<std::time::Duration>,
 }
@@ -350,6 +433,7 @@ impl Preview {
             return Self {
                 url: None,
                 dims: size(Pixels::ZERO, Pixels::ZERO),
+                effects: Effects::default(),
             };
         };
         // The box's pixel size: the expected size computed when the tip was
@@ -365,7 +449,18 @@ impl Preview {
         Self {
             url: Some(url.to_string()),
             dims,
+            effects: Effects::default(),
         }
+    }
+
+    fn with_effects(mut self, effects: Effects) -> Self {
+        let (w, h) = (self.dims.width.as_f32(), self.dims.height.as_f32());
+        let (wide, h) = crate::images::effects::size_with(effects, w, h);
+        // An emote that an effect makes very wide is drawn smaller.
+        let scale = (MAX_CHANGED_WIDTH.max(w) / wide).min(1.0);
+        self.dims = size(px(wide * scale), px(h * scale));
+        self.effects = effects;
+        self
     }
 }
 
@@ -447,6 +542,7 @@ impl Element for Preview {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let style = Style {
             size: size(self.dims.width.into(), self.dims.height.into()),
+            flex_shrink: 0.0,
             ..Default::default()
         };
         (window.request_layout(style, None, cx), ())
@@ -456,7 +552,7 @@ impl Element for Preview {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
@@ -464,13 +560,17 @@ impl Element for Preview {
         let Some(url) = self.url.as_deref() else {
             return PreviewPrepaint {
                 data: None,
+                drawn: bounds,
                 frame: 0,
                 until: None,
             };
         };
         let source = crate::images::cache::image_source(url, cx);
+        let source = crate::images::effects::with_effects(source, self.effects);
+        let mut drawn = bounds;
         let data = match &source {
             ImageSource::Resource(resource) => {
+                drawn = crate::images::effects::drawn_bounds(resource, bounds);
                 crate::images::decoded::use_padded(resource, window, cx)
             }
             ImageSource::Render(data) => Some(data.clone()),
@@ -479,6 +579,7 @@ impl Element for Preview {
         let Some(data) = data else {
             return PreviewPrepaint {
                 data: None,
+                drawn,
                 frame: 0,
                 until: None,
             };
@@ -494,6 +595,7 @@ impl Element for Preview {
         };
         PreviewPrepaint {
             data: Some(data),
+            drawn,
             frame,
             until,
         }
@@ -503,7 +605,7 @@ impl Element for Preview {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
@@ -514,7 +616,8 @@ impl Element for Preview {
         };
         // The element is sized to the image's natural pixel size; draw it at
         // that size (no scaling) centred in its box.
-        let image_bounds = crate::images::padding::padded_bounds(bounds, data.size(prepaint.frame));
+        let image_bounds =
+            crate::images::padding::padded_bounds(prepaint.drawn, data.size(prepaint.frame));
         let _ = window.paint_image(
             image_bounds,
             image_bounds,
@@ -581,7 +684,13 @@ struct HoverState {
     /// The card measured and positioned for the current target: drawn at
     /// this place from the first frame it is visible.
     placed: Option<PlacedTip>,
+    /// The emote that the tooltip of an effect shows it on: another one each
+    /// time.
+    sample: Option<EmoteTip>,
 }
+
+/// Picks a random emote to show an effect on.
+type PickSample = Rc<dyn Fn(&App) -> Option<EmoteTip>>;
 
 /// How long the pointer must rest on an atom before its tooltip appears.
 const SHOW_DELAY: Duration = Duration::from_millis(400);
@@ -592,11 +701,28 @@ const GAP: Pixels = px(6.0);
 
 thread_local! {
     static HOVER: RefCell<HoverState> = RefCell::new(HoverState::default());
+    static PICK_SAMPLE: RefCell<Option<PickSample>> = const { RefCell::new(None) };
     /// The view that draws the tooltip card (the emote overlay): refreshed on
     /// every call to [`visible`], which is the only caller. Hover changes
     /// notify just this view instead of refreshing the whole window (which
     /// would rebuild the cached chat body and its hover listeners).
     static OVERLAY_VIEW: std::cell::Cell<Option<EntityId>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets where the emotes come from that effects are shown on.
+pub fn set_samples(pick: impl Fn(&App) -> Option<EmoteTip> + 'static) {
+    PICK_SAMPLE.set(Some(Rc::new(pick)));
+}
+
+/// The emote to show the hovered effect on, until the pointer leaves it.
+fn sample(cx: &App) -> Option<EmoteTip> {
+    if let Some(sample) = with_hover(|state| state.sample.clone()) {
+        return Some(sample);
+    }
+    let pick = PICK_SAMPLE.with_borrow(Clone::clone)?;
+    let sample = pick(cx);
+    with_hover(|state| state.sample = sample.clone());
+    sample
 }
 
 /// Notifies the tooltip's view that the hover state changed, so it re-renders
@@ -640,7 +766,7 @@ pub fn clear_if(target: &TipTarget, cx: &mut App) {
 /// screen, including the frames where a cached view is reused unpainted.
 ///
 /// Returns the handle of this paint, for a hover reported by its listeners.
-pub fn claim(draws: impl Fn(&TipTarget) -> bool, window: &mut Window) -> Rc<()> {
+fn claim(draws: impl Fn(&TipTarget) -> bool, window: &mut Window) -> Rc<()> {
     let owner = Rc::new(());
     with_hover(|state| {
         if state.hovered.as_ref().is_some_and(&draws) {
@@ -683,6 +809,7 @@ pub fn set_hovered(target: Option<TipTarget>, cx: &mut App) {
         if same {
             return;
         }
+        state.sample = None;
         match &target {
             Some(target) => {
                 // Switching atoms while the tooltip is up (or right after
@@ -816,6 +943,18 @@ pub fn track_hover(
     });
 }
 
+/// [`track_hover`] for an element that keeps nothing between frames: one target,
+/// already reported if its tooltip is the one that is up.
+pub fn track_single(target: TipTarget, hitbox: gpui_kit::Hitbox, window: &mut Window) {
+    let reported = with_hover(|state| state.hovered.clone()).filter(|h| h.same(&target));
+    track_hover(
+        Rc::new(vec![target]),
+        Some(hitbox),
+        Rc::new(RefCell::new(reported)),
+        window,
+    );
+}
+
 /// Where the tooltip card goes for a given emote and card size: just above
 /// the emote (centred on it), or just below it when the card does not fit
 /// above the top of the window. Centring is shifted towards the window when
@@ -854,7 +993,8 @@ struct Placement {
 /// card is measured at its final size) and decoded (so it paints at once).
 /// Starts the download/load otherwise; the view is notified when it lands,
 /// which re-renders and calls [`visible`] again.
-fn preview_ready(url: &str, window: &mut Window, cx: &mut App) -> bool {
+/// With `effects`, also with them applied.
+fn preview_ready(url: &str, effects: Effects, window: &mut Window, cx: &mut App) -> bool {
     let source = crate::images::cache::image_source(url, cx);
     match &source {
         ImageSource::Resource(resource) => {
@@ -865,7 +1005,14 @@ fn preview_ready(url: &str, window: &mut Window, cx: &mut App) -> bool {
             // without it `Preview` would fall back to a placeholder size and
             // the card would be measured too small (and overflow the window
             // once the real image lands).
-            decoded && crate::images::cache::image_dims(url).is_some()
+            let changed = match crate::images::effects::with_effects(source.clone(), effects) {
+                ImageSource::Resource(changed) => {
+                    changed == *resource
+                        || crate::images::decoded::use_padded(&changed, window, cx).is_some()
+                }
+                _ => true,
+            };
+            decoded && changed && crate::images::cache::image_dims(url).is_some()
         }
         ImageSource::Render(_) | ImageSource::Image(_) => true,
         ImageSource::Custom(_) => false,
@@ -909,16 +1056,21 @@ pub fn visible(viewport: Size<Pixels>, window: &mut Window, cx: &mut App) -> Opt
     } else {
         tip
     };
+    // What the preview shows: the emote, or the one an effect is shown on.
+    let sample = tip.effect.and_then(|_| sample(cx));
+    let effect = tip.effect.filter(|_| sample.is_some());
+    let effects = effect.map_or(tip.effects, |effect| effect.effects);
+    let shown = sample.as_ref().unwrap_or(&tip);
     // Download: the larger (tooltip) image is served from the disk cache; if
     // it is not cached yet the card falls back to the cached chat image (see
     // `EmoteTip::preview_url`), so `image_source` on the larger URL here just
     // starts its background download into the disk cache for next time.
-    if let Some(large) = tip.image.as_deref() {
+    if let Some(large) = shown.image.as_deref() {
         let _ = crate::images::cache::image_source(large, cx);
     }
     // The preferred preview image: the big (4x/3x) image once it is on disk,
     // else the chat (2x) image, else the big URL (which starts its download).
-    let wanted = tip.preview_url().map(str::to_string);
+    let wanted = shown.preview_url().map(str::to_string);
     // The placement already on screen for this same target (if any) — it was
     // measured for `placed.preview`, which may be the 2x image while the big
     // one is still decoding. Reusing it keeps the card visible across that
@@ -935,7 +1087,7 @@ pub fn visible(viewport: Size<Pixels>, window: &mut Window, cx: &mut App) -> Opt
     // wanted one (measured once its decode lands).
     let wanted_ready = wanted
         .as_deref()
-        .is_some_and(|url| preview_ready(url, window, cx));
+        .is_some_and(|url| preview_ready(url, effects, window, cx));
     let showing: Option<String> = if wanted_ready {
         wanted.clone()
     } else {
@@ -962,7 +1114,8 @@ pub fn visible(viewport: Size<Pixels>, window: &mut Window, cx: &mut App) -> Opt
             // where it goes, then draw it right here — the measurement and
             // this frame's card are the same element, so there is no hidden
             // in-between frame.
-            let mut probe = tip.clone().card(showing.as_deref(), cx).into_any_element();
+            let card = tip.clone().card(showing.as_deref(), sample.as_ref(), cx);
+            let mut probe = card.into_any_element();
             let size = probe.layout_as_root(gpui_kit::AvailableSpace::min_size(), window, cx);
             let placement = place(target_bounds, size, viewport);
             with_hover(|state| {
@@ -981,7 +1134,7 @@ pub fn visible(viewport: Size<Pixels>, window: &mut Window, cx: &mut App) -> Opt
     // Show: the card has been measured and positioned; draw it there with the
     // preview it was measured for.
     Some(
-        tip.card(showing.as_deref(), cx)
+        tip.card(showing.as_deref(), sample.as_ref(), cx)
             .absolute()
             .left(placement.left)
             .bottom(placement.bottom)
@@ -1016,8 +1169,8 @@ impl PlacedTip {
 #[cfg(test)]
 mod tests {
     use super::{
-        EmoteTip, GAP, choose_preview_url, emote_url_scale, expected_preview_dims, human_category,
-        place,
+        EffectCode, Effects, EmoteTip, GAP, choose_preview_url, emote_url_scale,
+        expected_preview_dims, human_category, place,
     };
     use crate::emotes::EmoteSource;
     use crate::twitch::TwitchEmoteScope;
@@ -1083,6 +1236,38 @@ mod tests {
             "https://cdn.frankerfacez.com/emote/1/2",
         );
         assert_eq!(tip.source_line(), "FrankerFaceZ");
+    }
+
+    #[test]
+    fn an_effect_tip_tells_where_to_write_the_code() {
+        let url = "https://cdn.betterttv.net/emote/1/2x.webp";
+        let title = |code: &str, source, before| {
+            let effect = EffectCode {
+                effects: Effects::FLIP_X,
+                before,
+                paid: false,
+            };
+            let tip = EmoteTip::emote_scoped(code, source, None, url).with_effect(Some(effect));
+            (tip.usage(effect, "Kappa"), tip.source_line())
+        };
+        assert_eq!(
+            title("h!", EmoteSource::Bttv, true),
+            ("h! Kappa".to_string(), "BetterTTV effect".to_string())
+        );
+        assert_eq!(
+            title("ffzX", EmoteSource::Ffz, false),
+            ("Kappa ffzX".to_string(), "FrankerFaceZ effect".to_string())
+        );
+        let effect = EffectCode {
+            effects: Effects::JOINED,
+            before: true,
+            paid: false,
+        };
+        let tip = EmoteTip::emote_scoped("z!", EmoteSource::Bttv, None, url);
+        assert_eq!(tip.usage(effect, "Kappa"), "Kappa z! Kappa");
+        // An emote for an effect is shown in its chat size.
+        let sample = EmoteTip::sample("Kappa", EmoteSource::Bttv, url);
+        assert_eq!(sample.image.as_deref(), Some(url));
     }
 
     #[test]

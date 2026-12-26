@@ -139,9 +139,26 @@ pub(super) fn replace_third_party(registry: &mut EmoteRegistry, sets: ThirdParty
     registry.insert_third_party(sets.2);
 }
 
+/// What is saved on disk for a channel.
+pub(super) struct CachedSets {
+    pub(super) emotes: ThirdPartySets,
+    /// See [`crate::emotes::ffz::subscribers`].
+    pub(super) subscribers: std::collections::BTreeSet<u64>,
+    pub(super) badges: Vec<crate::twitch::BadgeSet>,
+}
+
+/// Reads the sets of the channel, only the global ones if its id is not known.
+pub(super) fn cached_sets(broadcaster_id: Option<&str>) -> CachedSets {
+    CachedSets {
+        emotes: cached_third_party(broadcaster_id),
+        subscribers: crate::emotes::ffz::subscribers(),
+        badges: cached_badges(broadcaster_id),
+    }
+}
+
 /// The cached Twitch badge sets (global, then the channel's when known), so
 /// that badges render before the badge API call finishes.
-pub(super) fn cached_badges(broadcaster_id: Option<&str>) -> Vec<crate::twitch::BadgeSet> {
+fn cached_badges(broadcaster_id: Option<&str>) -> Vec<crate::twitch::BadgeSet> {
     let mut sets = crate::emotes::cached_badges("global");
     if let Some(id) = broadcaster_id {
         sets.extend(crate::emotes::cached_badges(id));
@@ -153,7 +170,7 @@ pub(super) fn cached_badges(broadcaster_id: Option<&str>) -> Vec<crate::twitch::
 /// are cached on disk: the global sets always, and the channel-scoped sets when
 /// `broadcaster_id` is known. Order: lowest priority first (FFZ, BTTV, 7TV),
 /// matching the fresh load.
-pub(super) fn cached_third_party(broadcaster_id: Option<&str>) -> ThirdPartySets {
+fn cached_third_party(broadcaster_id: Option<&str>) -> ThirdPartySets {
     let mut sets: ThirdPartySets = (
         crate::emotes::cached_set("ffz_global.json"),
         crate::emotes::cached_set("bttv_global.json"),
@@ -215,6 +232,7 @@ mod tests {
             height: 32,
             zero_width,
             source: Some(crate::emotes::EmoteSource::SevenTv),
+            effect: None,
         };
         let mut registry = EmoteRegistry::default();
         registry.badges.insert("vip/1".into(), "url".into());

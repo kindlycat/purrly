@@ -35,7 +35,7 @@ fn main() {
     // Image files expire while the app runs too.
     std::thread::spawn(|| {
         loop {
-            images::cache::prune_previews();
+            images::preview_files::prune_previews();
             images::cache::prune_images();
             images::avatar::prune();
             updater::delete_old_downloads();
@@ -112,6 +112,7 @@ fn main() {
             settings::init_shortcuts(cx);
             proxy::apply(&saved.settings);
             emotes::emoji::init(cx);
+            images::cache::init_dims_reader(cx);
             // The chosen theme, loaded from the bundled theme files,
             // with any user colour overrides from the settings applied.
             theme::set_system_appearance(cx.window_appearance());

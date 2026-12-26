@@ -471,7 +471,7 @@ impl Element for Preview {
         let source = crate::images::cache::image_source(url, cx);
         let data = match &source {
             ImageSource::Resource(resource) => {
-                crate::images::cache::use_padded(resource, window, cx)
+                crate::images::decoded::use_padded(resource, window, cx)
             }
             ImageSource::Render(data) => Some(data.clone()),
             _ => None,
@@ -514,7 +514,7 @@ impl Element for Preview {
         };
         // The element is sized to the image's natural pixel size; draw it at
         // that size (no scaling) centred in its box.
-        let image_bounds = crate::images::cache::padded_bounds(bounds, data.size(prepaint.frame));
+        let image_bounds = crate::images::padding::padded_bounds(bounds, data.size(prepaint.frame));
         let _ = window.paint_image(
             image_bounds,
             image_bounds,
@@ -622,10 +622,10 @@ fn with_hover<R>(f: impl FnOnce(&mut HoverState) -> R) -> R {
 /// be shown): called when the pointer leaves the atom's line or token, or the
 /// window, or a press/scroll happens on it. Leaves another atom's tooltip
 /// alone, as several lines' listeners see every mouse event.
-pub fn clear_if(target: &TipTarget, window: &mut Window, cx: &mut App) {
+pub fn clear_if(target: &TipTarget, cx: &mut App) {
     let clear = with_hover(|state| state.hovered.as_ref().is_some_and(|h| h.same(target)));
     if clear {
-        set_hovered(None, window, cx);
+        set_hovered(None, cx);
     }
 }
 
@@ -673,7 +673,7 @@ fn drop_orphan(target: &TipTarget, cx: &mut App) {
 /// Reports the atom under the pointer (or `None`) on a mouse move. Hovering a
 /// new atom starts the rest delay (or arms it at once when the tooltip was
 /// just showing another atom); leaving hides it and starts the grace period.
-pub fn set_hovered(target: Option<TipTarget>, _window: &mut Window, cx: &mut App) {
+pub fn set_hovered(target: Option<TipTarget>, cx: &mut App) {
     with_hover(|state| {
         let same = match (&state.hovered, &target) {
             (Some(a), Some(b)) => a.same(b),
@@ -781,37 +781,37 @@ pub fn track_hover(
         *reported_move.borrow_mut() = target.clone();
         match target {
             Some(target) => {
-                set_hovered(Some(target), window, cx);
+                set_hovered(Some(target), cx);
                 with_hover(|state| state.owner = Rc::downgrade(&owner));
             }
             None => {
                 if let Some(previous) = previous {
-                    clear_if(&previous, window, cx);
+                    clear_if(&previous, cx);
                 }
             }
         }
     });
-    let clear = move |window: &mut Window, cx: &mut App| {
+    let clear = move |cx: &mut App| {
         let previous = reported.borrow_mut().take();
         if let Some(previous) = previous {
-            clear_if(&previous, window, cx);
+            clear_if(&previous, cx);
         }
     };
     let clear_exit = clear.clone();
-    window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
         if phase.bubble() {
-            clear_exit(window, cx);
+            clear_exit(cx);
         }
     });
     let clear_down = clear.clone();
-    window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+    window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
         if phase.bubble() {
-            clear_down(window, cx);
+            clear_down(cx);
         }
     });
-    window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+    window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
         if phase.bubble() {
-            clear(window, cx);
+            clear(cx);
         }
     });
 }
@@ -860,7 +860,7 @@ fn preview_ready(url: &str, window: &mut Window, cx: &mut App) -> bool {
         ImageSource::Resource(resource) => {
             // The asset is registered with this view (`use_padded`), so the
             // asset system notifies it once the load finishes.
-            let decoded = crate::images::cache::use_padded(resource, window, cx).is_some();
+            let decoded = crate::images::decoded::use_padded(resource, window, cx).is_some();
             // The card's box size comes from the cached file's pixel size:
             // without it `Preview` would fall back to a placeholder size and
             // the card would be measured too small (and overflow the window

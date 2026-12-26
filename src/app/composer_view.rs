@@ -216,8 +216,8 @@ fn render_textarea(
         // like the emotes in a chat line.
         .on_token_hover({
             let weak = cx.weak_entity();
-            move |event: &gpui_kit::component::input::InlineTokenHoverEvent, window, cx| {
-                input_token_hover(&weak, event, window, cx);
+            move |event: &gpui_kit::component::input::InlineTokenHoverEvent, _, cx| {
+                input_token_hover(&weak, event, cx);
             }
         })
         // Pasting an image uploads it and inserts the link; pasting text that

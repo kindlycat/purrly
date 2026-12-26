@@ -8,12 +8,10 @@ use gpui_kit::component::theme::ThemeColor;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::chat_view::{
-    AutoModActionFn, ChatRowStyles, LineRow, NameClickFn, OnReplyFn, OnRowHoverFn, OnThreadFn,
-};
+use super::chat_view::{AutoModActionFn, ChatHandlers, ChatRowStyles, LineRow, OnThreadFn};
 use super::contrast::readable_on;
 use super::live_events::AutoModAction;
-use super::moderation::{ModClickFn, ModTarget};
+use super::moderation::ModTarget;
 use crate::chat::{self, Fragment, ReplyTarget};
 use crate::config;
 use crate::images::preview::Found;
@@ -22,9 +20,10 @@ use crate::ui::theme;
 
 /// A Twitch clip preview card: the thumbnail with the clip's title,
 /// "<streamer> playing <game>" and "Clipped <date> by <user> – <num> views"
-/// to its right, on a rounded panel as wide as the message.
+/// to its right, on a rounded panel as wide as the message. It is the clip `n` of
+/// the message `ix`.
 fn render_clip_card(
-    ix: usize,
+    (ix, n): (usize, usize),
     clip: &crate::images::preview::ClipInfo,
     card_bg: Hsla,
     external_emotes: bool,
@@ -71,9 +70,12 @@ fn render_clip_card(
         .bg(card_bg)
         .rounded(BLOCK_RADIUS)
         .child(
-            crate::ui::chatline::ChatLine::new(("chat-clip-thumb", ix), vec![thumbnail])
-                .external_emotes(external_emotes)
-                .rounded_atoms(px(6.0)),
+            crate::ui::chatline::ChatLine::new(
+                ElementId::Name(format!("chat-clip-thumb-{ix}-{n}").into()),
+                vec![thumbnail],
+            )
+            .external_emotes(external_emotes)
+            .rounded_atoms(px(6.0)),
         )
         .child(
             v_flex()
@@ -235,15 +237,17 @@ fn split_highlighted(text: &str, terms: &[String]) -> Vec<(String, bool)> {
     let mut plain = String::new();
     let mut i = 0;
     while i < chars.len() {
-        let mut matched = None;
-        for term in &terms {
-            if i + term.len() <= chars.len()
-                && (0..term.len()).all(|k| chars[i + k].to_lowercase().eq(term[k].to_lowercase()))
-            {
-                matched = Some(term.len());
-                break;
-            }
-        }
+        // The longest one: a term may be the start of another.
+        let matched = terms
+            .iter()
+            .map(|term| term.len())
+            .zip(&terms)
+            .filter(|(len, term)| {
+                i + len <= chars.len()
+                    && (0..*len).all(|k| chars[i + k].to_lowercase().eq(term[k].to_lowercase()))
+            })
+            .map(|(len, _)| len)
+            .max();
         match matched {
             Some(len) => {
                 if !plain.is_empty() {
@@ -439,17 +443,13 @@ struct RowStyle {
     link_color: Hsla,
 }
 
-/// All callbacks and settings a chat row needs to build its buttons and
-/// hover behaviour. Groups the arguments so `render_line` and its helpers do
-/// not take a dozen parameters each.
-struct LineCtx<'a> {
-    user_colors: &'a std::collections::HashMap<String, String>,
-    on_reply: &'a OnReplyFn,
-    on_thread: &'a OnThreadFn,
-    /// `None` when signed out.
-    on_copy_send: Option<&'a OnThreadFn>,
-    on_name_click: &'a NameClickFn,
-    on_automod: &'a AutoModActionFn,
+/// What all rows of a list are drawn with.
+pub(super) struct LineCtx<'a> {
+    pub(super) handlers: &'a ChatHandlers,
+    pub(super) user_colors: &'a std::collections::HashMap<String, String>,
+    pub(super) styles: ChatRowStyles,
+    /// Whether animated emotes are painted by the layer above the chat.
+    pub(super) external_emotes: bool,
 }
 
 /// The colour of an announcement.
@@ -704,13 +704,13 @@ fn first_msg_header(muted_color: Hsla) -> AnyElement {
 
 /// The message itself plus any image / clip preview below it.
 fn message_body(
-    ix: usize,
     row: &LineRow,
     row_style: &RowStyle,
     ctx: &LineCtx<'_>,
-    external_emotes: bool,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
+    let ix = row.stream_ix;
+    let external_emotes = ctx.external_emotes;
     use crate::images::preview;
     use crate::ui::chatline::ChatLine;
     let settings = config::settings();
@@ -736,7 +736,7 @@ fn message_body(
             false => settings.preview_images,
         })
         .collect();
-    let mut clip_preview = None;
+    let mut clips: Vec<(String, AnyElement)> = Vec::new();
     let mut preview = None;
     if links.iter().any(|(url, _)| preview::waits_for_click(url)) {
         let urls: Vec<String> = links.iter().map(|(url, _)| url.to_string()).collect();
@@ -748,11 +748,17 @@ fn message_body(
         let mut loading = false;
         for (url, is_clip) in &links {
             if *is_clip {
+                let slug = preview::clip_slug(url).unwrap_or_default();
+                // The same clip may be linked twice.
+                if clips.iter().any(|(shown, _)| *shown == slug) {
+                    continue;
+                }
                 match preview::resolve_clip(url, cx) {
                     Found::Ready(clip) => {
-                        let card_bg = row_style.card_bg;
-                        clip_preview =
-                            Some(render_clip_card(ix, &clip, card_bg, external_emotes, cx));
+                        let id = (ix, clips.len());
+                        let card =
+                            render_clip_card(id, &clip, row_style.card_bg, external_emotes, cx);
+                        clips.push((slug, card));
                     }
                     Found::Loading => loading = true,
                     Found::Nothing => {}
@@ -774,11 +780,7 @@ fn message_body(
             }
         }
         // Who clicked waits for an answer.
-        if settings.preview_on_click
-            && !links.is_empty()
-            && clip_preview.is_none()
-            && preview.is_none()
-        {
+        if settings.preview_on_click && !links.is_empty() && clips.is_empty() && preview.is_none() {
             let text = match loading {
                 true => "Loading preview…",
                 false => "No preview available",
@@ -786,7 +788,7 @@ fn message_body(
             preview = Some(preview_note(None, text.into(), cx));
         }
     }
-    let on_name_click = ctx.on_name_click.clone();
+    let on_name_click = ctx.handlers.on_name_click.clone();
     let deleted = row.deleted;
     div()
         .flex_1()
@@ -818,7 +820,7 @@ fn message_body(
                     },
                 ),
         )
-        .when_some(clip_preview, |el, card| el.child(card))
+        .children(clips.into_iter().map(|(_, card)| card))
         .when_some(preview, |el, preview| {
             el.child(div().pt(px(5.0)).child(preview))
         })
@@ -849,7 +851,7 @@ fn preview_element(
     let resource = gpui_kit::Resource::from(path);
     // The line takes the image's final size at once, and paints it when it
     // is decoded, so it is resized only once.
-    if crate::images::cache::preview_decoded(&resource, cx) == Some(false) {
+    if crate::images::decoded::preview_decoded(&resource, cx) == Some(false) {
         return Found::Nothing;
     }
     let atom = crate::ui::chatline::LineItem::Atom {
@@ -918,14 +920,14 @@ fn oversized_text(size: Option<u64>, max_bytes: usize) -> String {
 /// any layout space, so the message never reflows when the buttons appear or
 /// disappear.
 fn hover_buttons(
-    ix: usize,
-    hovered: bool,
     row: &LineRow,
-    styles: ChatRowStyles,
+    hovered: bool,
     ctx: &LineCtx<'_>,
-    external_emotes: bool,
     cx: &mut gpui_kit::App,
 ) -> Option<AnyElement> {
+    let ix = row.stream_ix;
+    let styles = ctx.styles;
+    let external_emotes = ctx.external_emotes;
     let textless_event = row.event.is_some() && row.text.is_empty();
     if !hovered || row.system || row.automod.is_some() || textless_event {
         return None;
@@ -933,7 +935,11 @@ fn hover_buttons(
     let settings = config::settings();
     // Twitch drops replies to a deleted message.
     let show_reply = settings.reply_button && !row.deleted;
-    let on_copy_send = ctx.on_copy_send.filter(|_| settings.copy_send_button);
+    let on_copy_send = ctx
+        .handlers
+        .on_copy_send
+        .as_ref()
+        .filter(|_| settings.copy_send_button);
     if !show_reply && !settings.copy_button && on_copy_send.is_none() {
         return None;
     }
@@ -942,7 +948,7 @@ fn hover_buttons(
         display_name: row.display_name.clone(),
         body: row.text.clone(),
     };
-    let on_reply = ctx.on_reply.clone();
+    let on_reply = ctx.handlers.on_reply.clone();
     // Not taller than a message of one line: the next message would cover the
     // rest. Without padding there is no space for a strip around the buttons.
     let strip = if styles.padding > 0.0 { 2.0 } else { 0.0 };
@@ -1043,38 +1049,24 @@ fn hover_buttons(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Draws the message `row`; `first` when it is the first one of its list.
 pub(super) fn render_line(
-    ix: usize,
+    row: &LineRow,
     hovered: bool,
     first: bool,
-    row: &LineRow,
-    user_colors: &std::collections::HashMap<String, String>,
-    styles: ChatRowStyles,
-    on_reply: &OnReplyFn,
-    on_thread: &OnThreadFn,
-    on_copy_send: Option<&OnThreadFn>,
-    on_row_hover: &OnRowHoverFn,
-    on_mod_click: &ModClickFn,
-    on_name_click: &NameClickFn,
-    on_automod: &AutoModActionFn,
-    external_emotes: bool,
+    ctx: &LineCtx<'_>,
     cx: &mut gpui_kit::App,
 ) -> AnyElement {
+    let ix = row.stream_ix;
+    let LineCtx {
+        handlers, styles, ..
+    } = *ctx;
     let row_style = row_style(row, hovered, styles, cx);
     let muted_color = readable_on(cx.theme().colors.muted_foreground, row_style.row_bg);
-    let ctx = LineCtx {
-        user_colors,
-        on_reply,
-        on_thread,
-        on_copy_send,
-        on_name_click,
-        on_automod,
-    };
     let is_system = row.system;
-    let on_row_hover = on_row_hover.clone();
+    let on_row_hover = handlers.on_row_hover.clone();
 
-    let buttons = hover_buttons(ix, hovered, row, styles, &ctx, external_emotes, cx);
+    let buttons = hover_buttons(row, hovered, ctx, cx);
     let mod_target = ModTarget {
         login: row.login.clone(),
         display_name: row.display_name.clone(),
@@ -1086,10 +1078,8 @@ pub(super) fn render_line(
     // moderation popup for its sender. On macOS GPUI reports a Ctrl+click as
     // a right-button click with `control` cleared, so there the gesture is a
     // right click with Option held.
-    let on_mod_click = on_mod_click.clone();
     let mod_click = {
-        let on_mod_click = on_mod_click.clone();
-        let mod_target = mod_target.clone();
+        let on_mod_click = handlers.on_mod_click.clone();
         move |position: Point<Pixels>, window: &mut Window, cx: &mut gpui_kit::App| {
             if !is_system {
                 on_mod_click(mod_target.clone(), position, window, cx);
@@ -1115,7 +1105,7 @@ pub(super) fn render_line(
                 automod,
                 row_style.row_bg,
                 muted_color,
-                ctx.on_automod,
+                &handlers.on_automod,
                 cx,
             ))
         })
@@ -1136,7 +1126,7 @@ pub(super) fn render_line(
                 reply,
                 muted_color,
                 styles.link,
-                ctx.on_thread,
+                &handlers.on_thread,
             ))
         })
         .child(
@@ -1145,7 +1135,7 @@ pub(super) fn render_line(
                 .min_w_0()
                 .items_start()
                 .gap_1()
-                .child(message_body(ix, row, &row_style, &ctx, external_emotes, cx)),
+                .child(message_body(row, &row_style, ctx, cx)),
         );
     // The gap above the block belongs to the row, so that the pointer is
     // always on a row while it moves over the chat. The first row keeps its
@@ -1328,6 +1318,10 @@ mod tests {
             vec![("BadWord".to_string(), true), ("!".to_string(), false)]
         );
         // No terms: the whole text is plain.
+        assert_eq!(
+            split_highlighted("a badword", &["bad".into(), "badword".into()]),
+            vec![("a ".to_string(), false), ("badword".to_string(), true)]
+        );
         assert_eq!(
             split_highlighted("hello", &[]),
             vec![("hello".to_string(), false)]

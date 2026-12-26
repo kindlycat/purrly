@@ -25,7 +25,11 @@ pub(super) struct EmotePicker {
     /// The emote panel's full item list for the selected tab, loaded when the
     /// panel opens or the tab changes (searching filters it without touching
     /// disk).
-    pub(super) items: Vec<PanelItem>,
+    items: Vec<PanelItem>,
+    /// The channel tab and panel tab `items` is for.
+    items_for: Option<(EntityId, EmoteTab)>,
+    /// Reads the emotes to list from disk; dropping it cancels that.
+    items_task: Option<Task<()>>,
     /// The rows of `items` that match the search; `None` after `items` was
     /// loaded anew.
     layout: Option<GridLayout>,
@@ -139,7 +143,7 @@ fn time_in_view(speed: f32) -> Duration {
         return Duration::ZERO;
     }
     let time = SPARE * crate::ui::emote_panel::SCROLL_HEIGHT / speed.max(1.0);
-    Duration::from_secs_f32(time).min(crate::images::cache::OPENING)
+    Duration::from_secs_f32(time).min(crate::images::decoded::OPENING)
 }
 
 thread_local! {
@@ -159,7 +163,7 @@ impl Render for EmoteGrid {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The cells drawn in this pass register their animated emotes again.
         crate::ui::chatline::begin_emote_pass(EmoteLayer::Panel);
-        crate::images::cache::begin_panel_pass(cx);
+        crate::images::decoded::begin_panel_pass(cx);
         let Some(app) = self.app.upgrade() else {
             return div().into_any_element();
         };
@@ -237,6 +241,74 @@ fn push_section(
     }
 }
 
+fn twitch_url(emote: &Arc<crate::twitch::Emote>) -> (String, String) {
+    let url = crate::images::cache::animated_url(&emote.images.url_2x).into_owned();
+    (emote.name.clone(), url)
+}
+
+/// The third-party emotes of the channel with this id. Reads them from disk.
+fn channel_items(broadcaster_id: &str) -> Vec<PanelItem> {
+    use crate::emotes::EmoteSource;
+    let (ffz, bttv, seven) = crate::chat::channel_emote_sets(broadcaster_id);
+    let mut items = Vec::new();
+    for (section, source, emotes) in [
+        ("7TV", EmoteSource::SevenTv, seven),
+        ("FrankerFaceZ", EmoteSource::Ffz, ffz),
+        ("BetterTTV", EmoteSource::Bttv, bttv),
+    ] {
+        let emotes = emotes.into_iter().map(|e| (e.name, e.url));
+        push_section(&mut items, section, source, None, emotes);
+    }
+    items
+}
+
+/// The emotes that work in every channel: Twitch's own and the third-party
+/// ones, which are read from disk.
+fn global_items(twitch: Vec<Arc<crate::twitch::Emote>>) -> Vec<PanelItem> {
+    use crate::emotes::EmoteSource;
+    let mut items = Vec::new();
+    push_section(
+        &mut items,
+        "Twitch",
+        EmoteSource::Twitch,
+        Some(crate::twitch::TwitchEmoteScope::Global),
+        twitch.iter().map(twitch_url),
+    );
+    for (section, file, source) in [
+        ("7TV", "7tv_global.json", EmoteSource::SevenTv),
+        ("FrankerFaceZ", "ffz_global.json", EmoteSource::Ffz),
+        ("BetterTTV", "bttv_global.json", EmoteSource::Bttv),
+    ] {
+        let emotes = crate::emotes::cached_set(file);
+        let emotes = emotes.into_iter().map(|e| (e.name, e.url));
+        push_section(&mut items, section, source, None, emotes);
+    }
+    items
+}
+
+/// The account's usable sub emotes across all channels (`/chat/emotes/user`),
+/// grouped by the owning channel, the one of `active_login` first.
+fn my_items(
+    mut groups: Vec<(String, Vec<Arc<crate::twitch::Emote>>)>,
+    active_login: &str,
+) -> Vec<PanelItem> {
+    groups.sort_by_cached_key(|(login, _)| {
+        let login = login.to_lowercase();
+        (login != active_login, login)
+    });
+    let mut items = Vec::new();
+    for (login, emotes) in groups {
+        push_section(
+            &mut items,
+            &login,
+            crate::emotes::EmoteSource::Twitch,
+            Some(crate::twitch::TwitchEmoteScope::Channel(login.clone())),
+            emotes.iter().map(twitch_url),
+        );
+    }
+    items
+}
+
 impl App {
     /// The account's usable Twitch sub emotes, grouped by the login of the
     /// channel that owns them, from the shared account emote store. Used by
@@ -250,141 +322,72 @@ impl App {
     }
 
     /// Loads the emote panel's full item list for `tab` (unfiltered; the
-    /// search filters it while rendering). Items carry the section they belong
+    /// search filters it while rendering), in the background if it has to be
+    /// read from disk. Items carry the section they belong
     /// to: the emote source (7TV, FrankerFaceZ, BetterTTV, Twitch) or the name
     /// of the channel whose sub emotes they are; sections follow each other in
     /// that fixed order.
-    fn load_emote_panel_items(
-        &mut self,
-        tab: crate::ui::emote_panel::EmoteTab,
-        cx: &mut Context<Self>,
-    ) -> Vec<PanelItem> {
-        let third_party = |e: crate::emotes::Emote| (e.name, e.url);
-        let twitch_url = |e: &Arc<crate::twitch::Emote>| {
-            (
-                e.name.clone(),
-                crate::images::cache::animated_url(&e.images.url_2x).into_owned(),
-            )
+    fn load_emote_panel_items(&mut self, tab: EmoteTab, cx: &mut Context<Self>) {
+        self.emote_picker.items_task = None;
+        let Some(channel) = self.tabs.get(self.active).cloned() else {
+            return;
         };
-
-        match tab {
-            crate::ui::emote_panel::EmoteTab::Emoji => {
+        let items_for = (channel.entity_id(), tab);
+        let load: Box<dyn FnOnce() -> Vec<PanelItem> + Send> = match tab {
+            EmoteTab::Emoji => {
                 let settings = crate::config::settings();
                 let tone = settings.emoji_tone;
                 let style = crate::emotes::emoji::Style::from_key(&settings.emoji_style);
-                crate::emotes::emoji::all()
+                let items = crate::emotes::emoji::all()
                     .iter()
                     .map(|e| crate::ui::emote_panel::emoji_item(e, tone, style))
-                    .collect()
+                    .collect();
+                return self.show_emote_panel_items(items_for, items, cx);
             }
-            crate::ui::emote_panel::EmoteTab::Channel => {
-                let Some(tab_entity) = self.tabs.get(self.active) else {
-                    return Vec::new();
+            EmoteTab::Mine => {
+                let login = channel.read(cx).login.to_lowercase();
+                let items = my_items(self.my_sub_emote_groups(), &login);
+                return self.show_emote_panel_items(items_for, items, cx);
+            }
+            EmoteTab::Channel => {
+                let channel = channel.read(cx);
+                let id = channel
+                    .broadcaster_id
+                    .clone()
+                    .or_else(|| config::channel_id(&channel.login));
+                let Some(id) = id else {
+                    return self.show_emote_panel_items(items_for, Vec::new(), cx);
                 };
-                let broadcaster_id = {
-                    let t = tab_entity.read(cx);
-                    t.broadcaster_id
-                        .clone()
-                        .or_else(|| config::channel_id(&t.login))
-                };
-                let Some(id) = broadcaster_id else {
-                    return Vec::new();
-                };
-                // Channel-scoped third-party sets: (FFZ, BTTV, 7TV).
-                let (ffz, bttv, seven) = crate::chat::channel_emote_sets(&id);
-                let mut items = Vec::new();
-                use crate::emotes::EmoteSource;
-                push_section(
-                    &mut items,
-                    "7TV",
-                    EmoteSource::SevenTv,
-                    None,
-                    seven.into_iter().map(third_party),
-                );
-                push_section(
-                    &mut items,
-                    "FrankerFaceZ",
-                    EmoteSource::Ffz,
-                    None,
-                    ffz.into_iter().map(third_party),
-                );
-                push_section(
-                    &mut items,
-                    "BetterTTV",
-                    EmoteSource::Bttv,
-                    None,
-                    bttv.into_iter().map(third_party),
-                );
-                items
+                Box::new(move || channel_items(&id))
             }
-            crate::ui::emote_panel::EmoteTab::Mine => {
-                // The account's usable sub emotes across all channels
-                // (`/chat/emotes/user`), grouped by the owning channel, the
-                // active one first.
-                let active_login = self
-                    .tabs
-                    .get(self.active)
-                    .map(|t| t.read(cx).login.to_lowercase());
-                let mut groups = self.my_sub_emote_groups();
-                groups.sort_by_key(|(login, _)| {
-                    (
-                        Some(login.to_lowercase()) != active_login,
-                        login.to_lowercase(),
-                    )
-                });
-                let mut items = Vec::new();
-                for (login, emotes) in groups {
-                    push_section(
-                        &mut items,
-                        &login,
-                        crate::emotes::EmoteSource::Twitch,
-                        Some(crate::twitch::TwitchEmoteScope::Channel(login.clone())),
-                        emotes.iter().map(twitch_url),
-                    );
-                }
-                items
+            EmoteTab::Global => {
+                // Twitch's are in the shared account store.
+                let account = self.auth.account_emotes.borrow();
+                let twitch = account.as_deref().map(|account| account.global.clone());
+                Box::new(move || global_items(twitch.unwrap_or_default()))
             }
-            crate::ui::emote_panel::EmoteTab::Global => {
-                let mut items = Vec::new();
-                // Twitch's global emotes (from the shared account store).
-                if let Some(account) = self.auth.account_emotes.borrow().as_deref() {
-                    let global = account.global.clone();
-                    push_section(
-                        &mut items,
-                        "Twitch",
-                        crate::emotes::EmoteSource::Twitch,
-                        Some(crate::twitch::TwitchEmoteScope::Global),
-                        global.iter().map(twitch_url),
-                    );
-                }
-                for (section, file, source) in [
-                    (
-                        "7TV",
-                        "7tv_global.json",
-                        crate::emotes::EmoteSource::SevenTv,
-                    ),
-                    (
-                        "FrankerFaceZ",
-                        "ffz_global.json",
-                        crate::emotes::EmoteSource::Ffz,
-                    ),
-                    (
-                        "BetterTTV",
-                        "bttv_global.json",
-                        crate::emotes::EmoteSource::Bttv,
-                    ),
-                ] {
-                    push_section(
-                        &mut items,
-                        section,
-                        source,
-                        None,
-                        crate::emotes::cached_set(file).into_iter().map(third_party),
-                    );
-                }
-                items
-            }
-        }
+        };
+        self.emote_picker.items_task = Some(cx.spawn(async move |this, cx| {
+            let items = smol::unblock(load).await;
+            let _ = this.update(cx, |this, cx| {
+                this.show_emote_panel_items(items_for, items, cx);
+                this.changed(cx);
+            });
+        }));
+    }
+
+    /// Lists `items` in the emote panel from now on.
+    fn show_emote_panel_items(
+        &mut self,
+        items_for: (EntityId, EmoteTab),
+        items: Vec<PanelItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let urls = items.iter().filter_map(|item| item.image.as_deref());
+        crate::images::decoded::load_first_frames(urls, cx);
+        self.emote_picker.items = items;
+        self.emote_picker.items_for = Some(items_for);
+        self.emote_picker.layout = None;
     }
 
     /// Inserts an emote name or emoji into the message box at the cursor (as
@@ -441,6 +444,7 @@ pub(super) fn render_emote_panel_overlay(
     if !app.emote_picker.open {
         // Dropping the key makes the next open reload the list.
         app.emote_picker.items_key = None;
+        app.emote_picker.items_task = None;
         return None;
     }
     let bounds = app.input_bounds.get();
@@ -482,19 +486,19 @@ pub(super) fn render_emote_panel_overlay(
         crate::emotes::emoji::version(),
     );
     if created || app.emote_picker.items_key.as_ref() != Some(&item_key) {
-        // Load the list when the channel or panel tab changed (it reads the
-        // cached emote sets from disk, so it is not done every frame); the
+        // Load the list when the channel or panel tab changed; the
         // search filters it below.
-        app.emote_picker.items = app.load_emote_panel_items(tab, cx);
-        let images = app.emote_picker.items.iter();
-        let urls = images.filter_map(|item| item.image.as_deref());
-        crate::images::cache::load_first_frames(urls, cx);
-        app.emote_picker.layout = None;
+        app.load_emote_panel_items(tab, cx);
         app.emote_picker.items_key = Some(item_key);
     }
     let picker = &mut app.emote_picker;
     let query = query.trim().to_lowercase();
-    let redraw = GridLayout::update(&mut picker.layout, &picker.items, &query, &picker.scroll);
+    let redraw = if picker.items_for == channel.map(|(id, _)| (id, tab)) {
+        GridLayout::update(&mut picker.layout, &picker.items, &query, &picker.scroll)
+    } else {
+        // Empty until the emotes are read, rather than showing another tab's.
+        picker.layout.take().is_some()
+    };
     let grid = picker.grid.get_or_insert_with(|| {
         let app = cx.weak_entity();
         let grid = cx.new(|cx| {
@@ -623,7 +627,7 @@ mod tests {
 
     #[test]
     fn less_is_decoded_the_faster_it_scrolls() {
-        assert_eq!(time_in_view(FAST_SCROLL), crate::images::cache::OPENING);
+        assert_eq!(time_in_view(FAST_SCROLL), crate::images::decoded::OPENING);
         assert!(time_in_view(1500.0) < Duration::from_millis(400));
         assert_eq!(time_in_view(3000.0), Duration::ZERO);
     }

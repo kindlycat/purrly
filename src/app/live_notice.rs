@@ -11,7 +11,7 @@ use gpui_kit::*;
 use super::tab_bar::live_dot;
 use super::{App, system_notice};
 use crate::config;
-use crate::images::{avatar, cache};
+use crate::images::{avatar, decoded};
 use crate::twitch::LiveStream;
 use crate::ui::style::{self, pill_button};
 
@@ -243,7 +243,7 @@ impl App {
 fn render_avatar(notice: &LiveNotice, cx: &mut Context<App>) -> AnyElement {
     if let Some(file) = &notice.avatar {
         let resource = Resource::Path(file.as_path().into());
-        cache::note_visible(&resource);
+        decoded::note_visible(&resource);
         return gpui::img(ImageSource::Resource(resource))
             .flex_none()
             .size(AVATAR_SIZE)

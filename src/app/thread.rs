@@ -5,12 +5,8 @@ use std::rc::Rc;
 use gpui_kit::*;
 
 use super::App;
-use super::chat_view::{
-    AutoModActionFn, ChatHandlers, ChatRowStyles, LineRow, NameClickFn, OnReplyFn, OnRowHoverFn,
-    OnThreadFn,
-};
-use super::message_row::render_line;
-use super::moderation::ModClickFn;
+use super::chat_view::{ChatHandlers, ChatRowStyles, LineRow};
+use super::message_row::{LineCtx, render_line};
 use super::side_panel::{RowCache, SidePanel, render_side_panel};
 
 /// A reply thread shown in a popup panel over the chat.
@@ -47,6 +43,16 @@ impl App {
             rows: RowCache::default(),
         });
     }
+
+    /// Closes a thread of another tab than the active one. It is not shown, but
+    /// Esc would close it before anything else.
+    pub(super) fn close_hidden_thread(&mut self, cx: &gpui_kit::App) {
+        let active = self.tabs.get(self.active).map(|t| &t.read(cx).login);
+        let thread = self.popups.thread.as_ref();
+        if thread.is_some_and(|thread| Some(&thread.channel) != active) {
+            self.popups.thread = None;
+        }
+    }
 }
 
 /// The reply thread panel and its click-outside backdrop.
@@ -55,29 +61,31 @@ pub(super) fn render_thread_overlay(
     hovered_row: Option<usize>,
     handlers: &ChatHandlers,
     styles: ChatRowStyles,
-    user_colors: Rc<std::collections::HashMap<String, String>>,
+    user_colors: &std::collections::HashMap<String, String>,
     cx: &mut Context<App>,
 ) -> Option<AnyElement> {
     let thread = thread?;
-    let rows = render_thread_rows(
-        &thread,
-        hovered_row,
+    let ctx = LineCtx {
+        handlers,
         user_colors,
         // The panel has its own margins.
-        ChatRowStyles {
+        styles: ChatRowStyles {
             side: 4.0,
             side_padding: crate::config::settings().message_side_padding(false),
             edge_to_edge: false,
             ..styles
         },
-        &handlers.on_reply,
-        &handlers.on_thread,
-        handlers.on_copy_send.as_ref(),
-        &handlers.on_row_hover,
-        &handlers.on_mod_click,
-        &handlers.on_name_click,
-        cx,
-    );
+        external_emotes: false,
+    };
+    let rows = thread
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(ix, row)| {
+            let hovered = hovered_row == Some(row.stream_ix);
+            render_line(row, hovered, ix == 0, &ctx, cx)
+        })
+        .collect();
     Some(render_side_panel(
         SidePanel::Thread,
         "Thread",
@@ -90,46 +98,3 @@ pub(super) fn render_thread_overlay(
 /// Thread-panel row indices are offset so they do not collide with the chat
 /// list's stream indices.
 pub(super) const THREAD_ROW_OFFSET: usize = 1_000_000;
-
-/// The messages of a reply thread.
-#[allow(clippy::too_many_arguments)]
-fn render_thread_rows(
-    thread: &ThreadView,
-    hovered_row: Option<usize>,
-    user_colors: Rc<std::collections::HashMap<String, String>>,
-    styles: ChatRowStyles,
-    on_reply: &OnReplyFn,
-    on_thread: &OnThreadFn,
-    on_copy_send: Option<&OnThreadFn>,
-    on_row_hover: &OnRowHoverFn,
-    on_mod_click: &ModClickFn,
-    on_name_click: &NameClickFn,
-    cx: &mut gpui_kit::App,
-) -> Vec<AnyElement> {
-    thread
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(ix, row)| {
-            let row_ix = row.stream_ix;
-            let no_automod: AutoModActionFn = Rc::new(|_, _, _, _| {});
-            render_line(
-                row_ix,
-                hovered_row == Some(row_ix),
-                ix == 0,
-                row,
-                &user_colors,
-                styles,
-                on_reply,
-                on_thread,
-                on_copy_send,
-                on_row_hover,
-                on_mod_click,
-                on_name_click,
-                &no_automod,
-                false,
-                cx,
-            )
-        })
-        .collect()
-}

@@ -48,7 +48,7 @@ use account::AuthState;
 use action_handlers::register_actions;
 use archive::{ArchivePopup, ArchiveView, render_archive_overlay};
 use body::{AppBody, EmoteOverlay};
-use chat_view::{ChatHandlers, ChatRowStyles, ChatSnapshot, LineRow};
+use chat_view::{ChatHandlers, ChatRowStyles, LineRow};
 use compose::Uploads;
 use composer_view::render_autocomplete_popup;
 use emote_picker::{EmotePicker, render_emote_panel_overlay};
@@ -79,10 +79,7 @@ pub struct App {
     /// Bounds of the message box in window coordinates, measured each frame;
     /// the autocomplete popup is positioned against them.
     input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
-    /// Cached per-tab render snapshot (rows + user colours), rebuilt only
-    /// when the tab's lines or user colours change — not every frame.
-    snapshot: Option<(EntityId, Rc<ChatSnapshot>)>,
-    /// The message row currently under the mouse (tab entity, snapshot row
+    /// The message row currently under the mouse (tab entity, stream
     /// index); only that row renders its hover action buttons.
     hovered_row: Option<(EntityId, usize)>,
     /// Set while the user is scrolling: the timer that ends the scroll. The
@@ -125,6 +122,7 @@ pub struct App {
 struct WindowState {
     /// Whether the window is the active (key) window.
     active: bool,
+    pause_key: PauseKey,
     /// Window geometry waiting to be saved (the save is debounced while the
     /// window is being moved or resized).
     pending_geometry: Option<crate::config::WindowGeometry>,
@@ -140,6 +138,23 @@ struct WindowState {
     /// Whether the window is pinned above all other windows (title bar pin
     /// button).
     always_on_top: bool,
+}
+
+/// The modifier that pauses the scrolling while it is held.
+#[derive(Default)]
+struct PauseKey {
+    /// It was down when the window was left. Its release went to another window
+    /// (Alt+Tab), so it counts as down here until the next key or mouse event.
+    left_down: bool,
+}
+
+impl PauseKey {
+    /// Whether the scrolling is paused, given whether the modifier is `down` and
+    /// the window `active`.
+    fn pauses(&mut self, down: bool, active: bool) -> bool {
+        self.left_down = down && (self.left_down || !active);
+        down && !self.left_down
+    }
 }
 
 /// The popups and popovers that may be open over the chat.
@@ -250,13 +265,13 @@ impl App {
             message_input,
             nick_list,
             input_bounds: Rc::new(std::cell::Cell::new(Bounds::default())),
-            snapshot: None,
             hovered_row: None,
             scroll_settle: None,
             follows: FollowsState::default(),
             titlebar: TitlebarState::new(),
             window: WindowState {
                 active: window.is_window_active(),
+                pause_key: PauseKey::default(),
                 pending_geometry: None,
                 save_task: None,
                 ignore_bounds_until: None,
@@ -368,7 +383,7 @@ impl App {
         // applied (resuming tail following) once the modifier is released.
         // `on_modifiers_changed` in `render` re-renders the app as the
         // modifier is pressed and released, so this sees each change.
-        let modifiers_held = {
+        let down = {
             let m = window.modifiers();
             match config::settings().pause_scroll_modifier.as_str() {
                 "cmd" => m.platform,
@@ -377,6 +392,8 @@ impl App {
                 _ => m.alt,
             }
         };
+        let active = window.is_window_active();
+        let modifiers_held = self.window.pause_key.pauses(down, active);
         chat::set_autoscroll_suppressed(modifiers_held);
         if !modifiers_held && self.tabs.iter().any(|tab| tab.read(cx).scroller_stale()) {
             for tab in self.tabs.clone() {
@@ -424,10 +441,10 @@ impl Render for App {
         let body = self.body_entity(cx);
         let overlay = self.emote_overlay_entity(cx);
 
-        crate::images::cache::begin_frame();
+        crate::images::decoded::begin_frame();
         if !self.emote_picker.open {
             // Lets go of the images of the closed panel.
-            crate::images::cache::panel_closed();
+            crate::images::decoded::panel_closed();
             crate::ui::chatline::begin_emote_pass(EmoteLayer::Panel);
         }
 
@@ -576,7 +593,6 @@ impl App {
         let Some(tab_entity) = self.tabs.get(self.active).cloned() else {
             return popups;
         };
-        let snapshot = self.snapshot_for(&tab_entity, cx);
         let hovered_row = self.shown_hovered_row(tab_entity.entity_id());
         if self.autocomplete_visible(window, cx) {
             popups.push(render_autocomplete_popup(
@@ -604,11 +620,7 @@ impl App {
                 let tab = tab_entity.read(cx);
                 let rows = t.rows.get(tab.version, || {
                     let lines = tab.thread_lines(&t.thread_id).into_iter().enumerate();
-                    let row = |(ix, line)| {
-                        let mut row = LineRow::from(line);
-                        row.stream_ix = THREAD_ROW_OFFSET + ix;
-                        row
-                    };
+                    let row = |(ix, line)| LineRow::new(line, THREAD_ROW_OFFSET + ix);
                     lines.map(row).collect()
                 });
                 ThreadView {
@@ -616,11 +628,12 @@ impl App {
                     scroll: t.scroll.clone(),
                 }
             });
+        let user_colors = tab_entity.read(cx).user_colors.clone();
         let archive = self.popups.archive.as_ref().map(|a| ArchiveView {
             rows: a
                 .rows
                 .get(self.tab_versions(cx), || self.mention_archive_rows(cx)),
-            user_colors: snapshot.user_colors.clone(),
+            user_colors: user_colors.clone(),
             scroll: a.scroll.clone(),
         });
         let pasta = self.popups.pasta.as_ref().map(|p| PastaView {
@@ -631,14 +644,9 @@ impl App {
             scroll: p.scroll.clone(),
         });
         let handlers = ChatHandlers::new(tab_entity.clone(), self.config.tokens.is_some(), cx);
-        if let Some(popup) = render_thread_overlay(
-            thread,
-            hovered_row,
-            &handlers,
-            styles,
-            snapshot.user_colors.clone(),
-            cx,
-        ) {
+        if let Some(popup) =
+            render_thread_overlay(thread, hovered_row, &handlers, styles, &user_colors, cx)
+        {
             popups.push(popup);
         }
         if let Some(popup) = render_archive_overlay(archive, styles, cx) {
@@ -694,5 +702,22 @@ impl App {
         } else {
             self.cancel_reply(cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PauseKey;
+
+    #[test]
+    fn a_modifier_released_in_another_window_does_not_pause() {
+        let mut key = PauseKey::default();
+        assert!(key.pauses(true, true));
+        // Alt+Tab away: the release is not seen.
+        assert!(!key.pauses(true, false));
+        // Back, before and after the next event that tells the modifiers.
+        assert!(!key.pauses(true, true));
+        assert!(!key.pauses(false, true));
+        assert!(key.pauses(true, true));
     }
 }

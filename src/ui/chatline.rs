@@ -280,7 +280,7 @@ pub(crate) fn paint_atom(
     frame: usize,
     window: &mut Window,
 ) {
-    let image_bounds = crate::images::cache::padded_bounds(bounds, data.size(frame));
+    let image_bounds = crate::images::padding::padded_bounds(bounds, data.size(frame));
     // The transparent border around the image is cut off with the corners.
     let visible = if radius > Pixels::ZERO {
         bounds
@@ -999,7 +999,7 @@ impl Element for ChatLineElement {
                     // notifies the view when loading finishes); skipped until
                     // loaded. We paint it ourselves so animation frames are
                     // paced by the image's own delays.
-                    if let Some(data) = crate::images::cache::use_padded(resource, window, cx) {
+                    if let Some(data) = crate::images::decoded::use_padded(resource, window, cx) {
                         atoms.push(PreparedAtom {
                             item_ix: atom.item_ix,
                             bounds,
@@ -1066,7 +1066,6 @@ impl Element for ChatLineElement {
             segments,
             atoms,
             hitbox,
-            line_height,
         }
     }
 
@@ -1327,7 +1326,6 @@ impl Element for ChatLineElement {
                 }
             });
         }
-        let _ = prepaint.line_height;
     }
 }
 
@@ -1412,7 +1410,6 @@ pub struct PreparedState {
     segments: Vec<PreparedSegment>,
     atoms: Vec<PreparedAtom>,
     hitbox: Hitbox,
-    line_height: Pixels,
 }
 
 /// An image atom prepared for painting.
@@ -1607,7 +1604,7 @@ fn panel_timeline(data: &RenderImage, now: u128) -> std::rc::Rc<FrameTimeline> {
     if shared.opening {
         return shared;
     }
-    let first = crate::images::cache::empty_frames(data);
+    let first = crate::images::decoded::empty_frames(data);
     let timeline = FrameTimeline {
         start: if first > 0 { on_grid(now) } else { 0 },
         first,
@@ -1646,7 +1643,7 @@ pub(crate) fn play_opening_on(short: &RenderImage, opening: &RenderImage) {
 /// leaves out the empty frames at the start.
 pub(crate) fn play_on(opening: &RenderImage, whole: &RenderImage) {
     let mut timeline = FrameTimeline {
-        first: crate::images::cache::empty_frames(whole),
+        first: crate::images::decoded::empty_frames(whole),
         ..FrameTimeline::new(whole)
     };
     let now = animation_epoch().elapsed().as_nanos();

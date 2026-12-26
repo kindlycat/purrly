@@ -16,9 +16,10 @@ use gpui_kit::*;
 
 use super::App;
 use super::chat_view::ChatRenderArgs;
-use super::compose::{MAX_MESSAGE_CHARS, chars_left};
+use super::compose::{MAX_MESSAGE_CHARS, chars_left, single_line};
 use super::contrast::readable_on;
 use super::input_tokens::render_input_token;
+use super::sent_history::Direction;
 use crate::chat::ReplyTarget;
 use crate::ui::autocomplete::{LIST_PADDING, NickDelegate, is_inside_word};
 use crate::ui::style::{self, BLOCK_RADIUS};
@@ -165,11 +166,12 @@ fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl Into
                 message_input.clone(),
             ))
             .capture_action(select_next_on_down(
+                cx.weak_entity(),
                 nick_list.clone(),
                 message_input.clone(),
             ))
-            .capture_action(select_previous_on_up(nick_list.clone()))
-            .capture_action(accept_on_enter(nick_list.clone()))
+            .capture_action(select_previous_on_up(cx.weak_entity(), nick_list.clone()))
+            .capture_action(accept_on_enter(cx.weak_entity(), nick_list.clone()))
             .capture_action(close_on_escape(nick_list.clone()))
         })
         .child(
@@ -315,10 +317,16 @@ fn handle_message_paste(
         }
     }
     // Plain text paste: only intercept it when the pasted text names emotes
-    // (so those words become emote tokens); otherwise let the input paste.
+    // (so those words become emote tokens) or has line breaks; otherwise let
+    // the input paste.
     let Some(text) = item.text().filter(|t| !t.is_empty()) else {
         return false;
     };
+    let has_line_breaks = text.contains(['\r', '\n']);
+    let text = single_line(&text);
+    if text.is_empty() {
+        return true;
+    }
     let has_tokens = !crate::ui::autocomplete::mention_words(&text).is_empty()
         || !crate::emotes::emoji::find_shortcodes(&text).is_empty()
         || !crate::emotes::emoji::find_raw(&text).is_empty()
@@ -331,11 +339,9 @@ fn handle_message_paste(
                 !crate::ui::autocomplete::emote_words(&text, &is_emote).is_empty()
             })
         };
-    if !has_tokens {
+    if !has_tokens && !has_line_breaks {
         return false;
     }
-    // The message box is multi-line: keep pasted line breaks as they are.
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     app.update(cx, |this, cx| {
         input.update(cx, |input, cx| {
             input.replace(text, window, cx);
@@ -461,9 +467,11 @@ fn accept_or_open_on_tab(
     }
 }
 
-/// Down moves through the popup's rows (wrapping), or opens the popup
-/// for what is typed: selecting the first match after Esc/Enter cleared it.
+/// Down moves through the popup's rows (wrapping), goes on to the next sent
+/// message after Up went back, or opens the popup for what is typed: selecting
+/// the first match after Esc/Enter cleared it.
 fn select_next_on_down(
+    app: WeakEntity<App>,
     list: Entity<ListState<NickDelegate<TextareaMode>>>,
     input: Entity<TextareaState>,
 ) -> impl Fn(&MoveDown, &mut Window, &mut gpui_kit::App) + 'static {
@@ -480,6 +488,10 @@ fn select_next_on_down(
                 list.scroll_to_selected_item(window, cx);
                 cx.notify();
             });
+            cx.stop_propagation();
+            return;
+        }
+        if show_sent_message(&app, Direction::Newer, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -508,13 +520,18 @@ fn select_next_on_down(
     }
 }
 
-/// Up moves to the previous row; on the first row it wraps to the last.
+/// Up moves to the popup's previous row; on the first row it wraps to the last.
+/// Without the popup it goes back to the previous sent message.
 fn select_previous_on_up(
+    app: WeakEntity<App>,
     list: Entity<ListState<NickDelegate<TextareaMode>>>,
 ) -> impl Fn(&MoveUp, &mut Window, &mut gpui_kit::App) + 'static {
     move |_: &MoveUp, window, cx| {
         let shown = list.read(cx).delegate().visible_count(cx);
         if shown == 0 {
+            if show_sent_message(&app, Direction::Older, window, cx) {
+                cx.stop_propagation();
+            }
             return;
         }
         let selected = list.read(cx).selected_index();
@@ -536,14 +553,30 @@ fn select_previous_on_up(
     }
 }
 
+fn show_sent_message(
+    app: &WeakEntity<App>,
+    direction: Direction,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> bool {
+    app.update(cx, |app, cx| app.show_sent_message(direction, window, cx))
+        .unwrap_or(false)
+}
+
 /// Enter accepts the highlighted row; with nothing highlighted it sends
-/// the message as usual.
+/// the message as usual. Shift+Enter does the same: the textarea would add a
+/// line break first.
 fn accept_on_enter(
+    app: WeakEntity<App>,
     list: Entity<ListState<NickDelegate<TextareaMode>>>,
 ) -> impl Fn(&Enter, &mut Window, &mut gpui_kit::App) + 'static {
-    move |_: &Enter, window, cx| {
+    move |action: &Enter, window, cx| {
         let showing = list.read(cx).delegate().visible_count(cx) > 0;
         if !showing || list.read(cx).selected_index().is_none() {
+            if action.shift {
+                _ = app.update(cx, |app, cx| app.send_message(window, cx));
+                cx.stop_propagation();
+            }
             return;
         }
         list.update(cx, |list, cx| {

@@ -149,6 +149,7 @@ impl App {
         let active_tab = self.tabs.get(self.active).cloned();
         let tab = self.tabs.remove(idx);
         tab.update(cx, |tab, _| tab.close());
+        self.forget_sent_in(&tab, cx);
         let login = tab.read(cx).login.clone();
         self.config.channels.retain(|c| c != &login);
         self.close_live_notice(&login, cx);

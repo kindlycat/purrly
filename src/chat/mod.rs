@@ -5,6 +5,7 @@ mod fragments;
 mod line;
 mod names;
 mod recent;
+mod sent_history;
 mod session;
 mod timestamp;
 
@@ -31,6 +32,7 @@ use line::{
     moderation_notice, notice_shown, own_or_mention, to_line,
 };
 use recent::RecentMessages;
+use sent_history::SentHistory;
 
 /// Maximum number of chat lines kept per tab (older lines are dropped):
 /// the configured scrollback length.
@@ -256,6 +258,8 @@ pub struct ChatTab {
     /// repeat can be nudged past Twitch's unique-chat check. Only set for
     /// sent messages.
     last_sent_message: Option<String>,
+    /// What was sent from the message box while this tab was active.
+    pub sent_history: SentHistory,
     /// Our channel role became known (USERSTATE badges or an own message).
     role_known: bool,
     irc: Option<IrcClient>,
@@ -345,6 +349,7 @@ impl ChatTab {
             my_color: None,
             my_badges: Vec::new(),
             last_sent_message: None,
+            sent_history: SentHistory::default(),
             role_known: false,
             irc: None,
             events_task: None,

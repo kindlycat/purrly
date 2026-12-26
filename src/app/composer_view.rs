@@ -20,7 +20,7 @@ use super::compose::{MAX_MESSAGE_CHARS, chars_left};
 use super::contrast::readable_on;
 use super::input_tokens::render_input_token;
 use crate::chat::ReplyTarget;
-use crate::ui::autocomplete::{LIST_PADDING, NickDelegate};
+use crate::ui::autocomplete::{LIST_PADDING, NickDelegate, is_inside_word};
 use crate::ui::style::{self, BLOCK_RADIUS};
 
 /// The border around the message box and the autocomplete list. It is opaque,
@@ -427,32 +427,33 @@ fn accept_or_open_on_tab(
     input: Entity<TextareaState>,
 ) -> impl Fn(&IndentInline, &mut Window, &mut gpui_kit::App) + 'static {
     move |_: &IndentInline, window, cx| {
-        let value = input.read(cx).value().to_string();
         let target = list.read(cx).delegate().target();
         if let Some((kind, name)) = target
-            && list.read(cx).delegate().is_active(&value)
+            && list.read(cx).delegate().visible_count(cx) > 0
         {
-            if crate::ui::autocomplete::apply_completion(&input, &value, kind, &name, window, cx) {
-                list.update(cx, |list, _| list.delegate_mut().clear_bare());
+            if crate::ui::autocomplete::apply_completion(&input, kind, &name, window, cx) {
+                list.update(cx, |list, _| list.delegate_mut().clear_accepted());
                 cx.stop_propagation();
             }
             return;
         }
-        // No popup: Tab on a word opens the emote list for it.
-        if list.read(cx).delegate().is_active(&value) {
-            return;
-        }
-        // Not for a code that is part of an emote's token: completing it would
-        // replace the emote too.
-        let in_token = input.read(cx).tokens().last().is_some_and(|span| {
-            span.range().end == value.len() && span.token().text().contains(char::is_whitespace)
+        // No popup: Tab on a word opens the emote list for it. Not for a code
+        // that is part of an emote's token: completing it would replace the
+        // emote too.
+        let state = input.read(cx);
+        let cursor = state.cursor();
+        let in_token = state.tokens().iter().any(|span| {
+            span.range().end == cursor && span.token().text().contains(char::is_whitespace)
         });
         if in_token {
             return;
         }
-        let opened = list.update(cx, |list, cx| {
-            list.delegate_mut().begin_bare_emote(&value, cx)
-        });
+        // In the middle of a word, the textarea would split it with a tab.
+        if is_inside_word(&state.value(), cursor) {
+            cx.stop_propagation();
+            return;
+        }
+        let opened = list.update(cx, |list, cx| list.delegate_mut().begin_bare_emote(cx));
         if opened {
             cx.stop_propagation();
             window.dispatch_action(Box::new(MoveDown), cx);
@@ -484,8 +485,13 @@ fn select_next_on_down(
         }
         // Closed (or dismissed): search for the text and highlight the
         // first match.
-        let raw = input.read(cx).value().to_string();
-        if !list.read(cx).delegate().is_active(&raw) {
+        let state = input.read(cx);
+        let raw = state.value();
+        let cursor = state.cursor();
+        // Next to a finished name or emote, Down only moves the cursor.
+        let after_token =
+            cursor < raw.len() && state.tokens().iter().any(|span| span.range().end == cursor);
+        if after_token || !list.read(cx).delegate().is_active(cx) {
             return;
         }
         let query = raw.trim().to_string();

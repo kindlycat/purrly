@@ -549,6 +549,9 @@ fn fit((width, height): (u32, u32)) -> (f32, f32) {
     (w * scale, h * scale)
 }
 
+/// How many previews are downloaded at once; the others wait.
+static DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 /// The preview file for `url`: the one on disk while it is fresh, else a new
 /// download (falling back to the old file when that fails).
 async fn load_file(
@@ -577,7 +580,13 @@ async fn load_file(
         return cached;
     }
     let downloaded = async {
-        let bytes = crate::images::fetch::download_image(http, url, max_bytes).await?;
+        let bytes = {
+            let _permit = DOWNLOADS
+                .acquire()
+                .await
+                .map_err(|_| FetchError::Transient)?;
+            crate::images::fetch::download_image(http, url, max_bytes).await?
+        };
         let (width, height) = image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
         let path = crate::images::preview_files::store_preview(url, &bytes)
             .map_err(|_| FetchError::Transient)?;

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use super::chatline::{self, EmoteLayer};
-use crate::images::cache;
+use crate::images::decoded;
 
 /// Who draws the frames of an [`EmoteImage`].
 #[derive(Clone, Copy)]
@@ -106,15 +106,15 @@ impl Element for EmoteImage {
             return None;
         };
         if !matches!(self.animate, Animate::Layer(EmoteLayer::Panel)) {
-            return cache::use_padded(resource, window, cx);
+            return decoded::use_padded(resource, window, cx);
         }
         let (length, loads) = match self.scrolling {
-            Scrolling::No => (cache::OPENING, usize::MAX),
-            Scrolling::Slow => (cache::OPENING, cache::SCROLLING_LOADS),
+            Scrolling::No => (decoded::OPENING, usize::MAX),
+            Scrolling::Slow => (decoded::OPENING, decoded::SCROLLING_LOADS),
             Scrolling::Fast(in_view) => (in_view, 0),
         };
-        cache::in_panel(|| cache::use_opening_first(resource, length, loads, window, cx))
-            .or_else(|| cache::first_frame(resource))
+        decoded::in_panel(|| decoded::use_opening_first(resource, length, loads, window, cx))
+            .or_else(|| decoded::first_frame(resource))
     }
 
     fn paint(

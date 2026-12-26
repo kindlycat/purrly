@@ -624,7 +624,7 @@ fn render_cell(
                     .into_any_element()
             };
             let source =
-                crate::images::cache::in_panel(|| crate::images::cache::image_source(url, cx));
+                crate::images::decoded::in_panel(|| crate::images::cache::image_source(url, cx));
             match source {
                 ImageSource::Resource(Resource::Path(_) | Resource::Embedded(_)) => {
                     EmoteImage::new(

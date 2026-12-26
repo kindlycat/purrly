@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use gpui_kit::http_client::HttpClient;
 
-use super::cache::{download_image, expired_files, fnv1a, write_whole};
+use super::cache::{expired_files, fnv1a, write_whole};
+use super::fetch::download_image;
 use crate::twitch::Helix;
 
 /// How long an avatar is kept after its download.
@@ -47,6 +48,7 @@ async fn fetch_into(
 
 /// Deletes the avatars older than [`MAX_AGE`].
 pub fn prune() {
+    super::cache::prune_partial(&dir());
     for path in expired_files(&dir(), MAX_AGE) {
         let _ = std::fs::remove_file(path);
     }

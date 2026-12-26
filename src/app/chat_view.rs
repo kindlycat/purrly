@@ -15,7 +15,7 @@ use gpui_kit::*;
 use super::App;
 use super::composer_view::render_composer;
 use super::live_events::AutoModAction;
-use super::message_row::render_line;
+use super::message_row::{LineCtx, render_line};
 use super::moderation::ModClickFn;
 use super::status_bar::{AuthNotice, STATUS_ROW_HEIGHT, chat_status_rows, render_status_bar};
 use crate::chat::{self, ChatTab, ReplyTarget};
@@ -31,13 +31,6 @@ pub(super) type OnThreadFn = Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>
 pub(super) type OnOpenThreadFn = Rc<dyn Fn(String, ReplyTarget, &mut Window, &mut gpui_kit::App)>;
 
 pub(super) type OnRowHoverFn = Rc<dyn Fn(usize, bool, &mut Window, &mut gpui_kit::App)>;
-
-/// A tab's lines and user colours, converted for rendering.
-pub(super) struct ChatSnapshot {
-    version: u64,
-    pub(super) rows: Rc<Vec<LineRow>>,
-    pub(super) user_colors: Rc<std::collections::HashMap<String, String>>,
-}
 
 /// Called when the sender's name is clicked: inserts a mention of that login
 /// into the message box at the cursor, or starts a reply to the message when
@@ -101,41 +94,6 @@ impl App {
         }
     }
 
-    /// The render snapshot for `tab`, reusing the cached one when the tab has
-    /// not changed since it was built.
-    pub(super) fn snapshot_for(
-        &mut self,
-        tab: &Entity<ChatTab>,
-        cx: &mut Context<Self>,
-    ) -> Rc<ChatSnapshot> {
-        let version = tab.read(cx).version;
-        if let Some((id, snapshot)) = &self.snapshot
-            && *id == tab.entity_id()
-            && snapshot.version == version
-        {
-            return snapshot.clone();
-        }
-        let t = tab.read(cx);
-        let base = t.line_base;
-        let snapshot = Rc::new(ChatSnapshot {
-            version,
-            rows: Rc::new(
-                t.lines
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, line)| {
-                        let mut row = LineRow::from(line.clone());
-                        row.stream_ix = base + ix;
-                        row
-                    })
-                    .collect(),
-            ),
-            user_colors: t.user_colors.clone(),
-        });
-        self.snapshot = Some((tab.entity_id(), snapshot.clone()));
-        snapshot
-    }
-
     /// Renders the chat view of `tab_entity` (the active tab's content).
     pub fn render_chat_panel(
         &mut self,
@@ -145,12 +103,10 @@ impl App {
     ) -> AnyElement {
         let authorized = self.config.tokens.is_some();
         let tab_entity = tab_entity.clone();
-        let snapshot = self.snapshot_for(&tab_entity, cx);
         let hovered_row = self.shown_hovered_row(tab_entity.entity_id());
         render_chat(
             ChatRenderArgs {
                 tab: tab_entity,
-                snapshot,
                 hovered_row,
                 message_input: self.message_input.clone(),
                 nick_list: self.nick_list.clone(),
@@ -173,7 +129,6 @@ impl App {
 /// Everything `render_chat` needs to draw the chat view.
 pub(super) struct ChatRenderArgs {
     pub(super) tab: Entity<ChatTab>,
-    snapshot: Rc<ChatSnapshot>,
     hovered_row: Option<usize>,
     pub(super) message_input: Entity<TextareaState>,
     pub(super) nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
@@ -198,46 +153,55 @@ pub(super) struct ChatHandlers {
     pub(super) on_copy_send: Option<OnThreadFn>,
     pub(super) on_row_hover: OnRowHoverFn,
     pub(super) on_mod_click: ModClickFn,
-    on_automod: AutoModActionFn,
+    pub(super) on_automod: AutoModActionFn,
     pub(super) on_name_click: NameClickFn,
 }
 
 impl ChatHandlers {
     pub(super) fn new(tab: Entity<ChatTab>, signed_in: bool, cx: &mut Context<App>) -> Self {
         let tab_id = tab.entity_id();
-        let weak = cx.weak_entity();
-        let weak2 = cx.weak_entity();
-        let weak3 = cx.weak_entity();
-        let weak4 = cx.weak_entity();
-        let weak5 = cx.weak_entity();
-        let weak6 = cx.weak_entity();
-        let weak7 = cx.weak_entity();
+        let app = cx.weak_entity();
+        // Runs `f` on the app, if it is still there.
+        fn update(
+            app: &WeakEntity<App>,
+            cx: &mut gpui_kit::App,
+            f: impl FnOnce(&mut App, &mut Context<App>),
+        ) {
+            if let Some(app) = app.upgrade() {
+                app.update(cx, f);
+            }
+        }
         Self {
-            on_reply: Rc::new(move |target, window, cx| {
-                if let Some(app) = weak.upgrade() {
-                    app.update(cx, |this, cx| this.start_reply(target, window, cx));
+            on_reply: Rc::new({
+                let app = app.clone();
+                move |target, window, cx| {
+                    update(&app, cx, |this, cx| this.start_reply(target, window, cx));
                 }
             }),
-            on_thread: Rc::new(move |thread_id, _window, cx| {
-                if let Some(app) = weak2.upgrade() {
-                    app.update(cx, |this, cx| this.open_thread(thread_id, cx));
+            on_thread: Rc::new({
+                let app = app.clone();
+                move |thread_id, _window, cx| {
+                    update(&app, cx, |this, cx| this.open_thread(thread_id, cx));
                 }
             }),
             on_copy_send: signed_in.then(|| -> OnThreadFn {
+                let app = app.clone();
                 Rc::new(move |text, _window, cx| {
-                    if let Some(app) = weak3.upgrade() {
-                        app.update(cx, |this, cx| this.copy_and_send(text, cx));
-                    }
+                    update(&app, cx, |this, cx| this.copy_and_send(text, cx));
                 })
             }),
-            on_row_hover: Rc::new(move |ix, hovered, _window, cx| {
-                if let Some(app) = weak4.upgrade() {
-                    app.update(cx, |this, cx| this.set_row_hover(tab_id, ix, hovered, cx));
+            on_row_hover: Rc::new({
+                let app = app.clone();
+                move |ix, hovered, _window, cx| {
+                    update(&app, cx, |this, cx| {
+                        this.set_row_hover(tab_id, ix, hovered, cx)
+                    });
                 }
             }),
-            on_mod_click: Rc::new(move |target, position, window, cx| {
-                if let Some(app) = weak5.upgrade() {
-                    app.update(cx, |this, cx| {
+            on_mod_click: Rc::new({
+                let app = app.clone();
+                move |target, position, window, cx| {
+                    update(&app, cx, |this, cx| {
                         this.open_mod_popup(target, position, window, cx);
                         if this.popups.moderation.is_some() {
                             // Focus the popup so Esc closes it.
@@ -246,21 +210,20 @@ impl ChatHandlers {
                     });
                 }
             }),
-            on_automod: Rc::new(move |msg_id, action, _window, cx| {
-                if let Some(app) = weak6.upgrade() {
-                    app.update(cx, |this, cx| this.automod_action(msg_id, action, cx));
+            on_automod: Rc::new({
+                let app = app.clone();
+                move |msg_id, action, _window, cx| {
+                    update(&app, cx, |this, cx| this.automod_action(msg_id, action, cx));
                 }
             }),
             on_name_click: Rc::new(move |login, reply_target, shift, window, cx| {
-                if let Some(app) = weak7.upgrade() {
-                    app.update(cx, |this, cx| {
-                        if shift {
-                            this.start_reply(reply_target, window, cx);
-                        } else {
-                            this.insert_mention(login, window, cx);
-                        }
-                    });
-                }
+                update(&app, cx, |this, cx| {
+                    if shift {
+                        this.start_reply(reply_target, window, cx);
+                    } else {
+                        this.insert_mention(login, window, cx);
+                    }
+                });
             }),
         }
     }
@@ -324,7 +287,7 @@ fn render_chat(
 ) -> impl IntoElement {
     let colors = cx.theme().colors;
     let reply_target = args.tab.read(cx).reply_target.clone();
-    let handlers = ChatHandlers::new(args.tab.clone(), args.authorized, cx);
+    let handlers = Rc::new(ChatHandlers::new(args.tab.clone(), args.authorized, cx));
     let styles = ChatRowStyles::new(colors);
 
     let status_rows = chat_status_rows(&args, cx);
@@ -343,7 +306,7 @@ fn render_chat(
                 .relative()
                 .child(render_message_list(
                     &args,
-                    &handlers,
+                    handlers,
                     styles,
                     status_height,
                     window,
@@ -375,7 +338,7 @@ fn render_chat(
 /// The scrolling transcript of message rows.
 fn render_message_list(
     args: &ChatRenderArgs,
-    handlers: &ChatHandlers,
+    handlers: Rc<ChatHandlers>,
     styles: ChatRowStyles,
     status_height: f32,
     _window: &mut Window,
@@ -398,8 +361,7 @@ fn render_message_list(
     // The scrollbar shows itself on any change of scroll position, so it is
     // only present while scrolled up: following new messages would flash it.
     let scrolled_up = scroller.read(cx).is_scrolled_up();
-    let rows = args.snapshot.rows.clone();
-    let user_colors = args.snapshot.user_colors.clone();
+    let tab = args.tab.clone();
     let hovered_row = args.hovered_row;
     // The font family is inherited from the window root (the theme's UI font,
     // set from the font family setting); only the message text size is the
@@ -412,46 +374,27 @@ fn render_message_list(
         MessageScroller::new(
             ElementId::Name(format!("chat-list-{}", crate::ui::theme::revision_id()).into()),
             scroller,
-            {
-                let on_reply = handlers.on_reply.clone();
-                let on_thread = handlers.on_thread.clone();
-                let on_copy_send = handlers.on_copy_send.clone();
-                let on_row_hover = handlers.on_row_hover.clone();
-                let on_mod_click = handlers.on_mod_click.clone();
-                let on_name_click = handlers.on_name_click.clone();
-                let on_automod = handlers.on_automod.clone();
-                move |ix, _window, cx| {
-                    // Read the theme-revision entity so the list's row
-                    // cache re-renders this row when theme colours change.
-                    let _ = crate::ui::theme::revision(cx).read(cx);
-                    rows.get(ix)
-                        .map(|row| {
-                            // Key the row by its stable stream index, not the
-                            // list position: trimming the oldest lines shifts
-                            // every position by one, which would move the
-                            // hovered-row highlight and row ids to the wrong
-                            // message.
-                            let row_ix = row.stream_ix;
-                            render_line(
-                                row_ix,
-                                hovered_row == Some(row_ix),
-                                ix == 0,
-                                row,
-                                &user_colors,
-                                styles,
-                                &on_reply,
-                                &on_thread,
-                                on_copy_send.as_ref(),
-                                &on_row_hover,
-                                &on_mod_click,
-                                &on_name_click,
-                                &on_automod,
-                                true,
-                                cx,
-                            )
-                        })
-                        .unwrap_or_else(|| div().into_any_element())
-                }
+            move |ix, _window, cx| {
+                // Read the theme-revision entity so the list's row
+                // cache re-renders this row when theme colours change.
+                let _ = crate::ui::theme::revision(cx).read(cx);
+                let tab = tab.read(cx);
+                let Some(line) = tab.lines.get(ix) else {
+                    return div().into_any_element();
+                };
+                // Key the row by its stable stream index, not the list
+                // position: trimming the oldest lines shifts every position
+                // by one, which would move the hovered-row highlight and row
+                // ids to the wrong message.
+                let row = LineRow::new(line.clone(), tab.line_base + ix);
+                let ctx = LineCtx {
+                    handlers: &handlers,
+                    user_colors: &tab.user_colors.clone(),
+                    styles,
+                    external_emotes: true,
+                };
+                let hovered = hovered_row == Some(row.stream_ix);
+                render_line(&row, hovered, ix == 0, &ctx, cx)
             },
         )
         .scrollbar(scrolled_up)
@@ -489,8 +432,14 @@ impl std::ops::Deref for LineRow {
     }
 }
 
+impl LineRow {
+    pub(super) fn new(line: Rc<chat::Line>, stream_ix: usize) -> Self {
+        Self { line, stream_ix }
+    }
+}
+
 impl From<Rc<chat::Line>> for LineRow {
     fn from(line: Rc<chat::Line>) -> Self {
-        Self { line, stream_ix: 0 }
+        Self::new(line, 0)
     }
 }

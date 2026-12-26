@@ -137,7 +137,7 @@ impl Render for AppBody {
         // animated emote atoms for the overlay.
         crate::ui::chatline::begin_emote_pass(EmoteLayer::Body);
         // Drops the decoded images that this frame turns out not to need.
-        crate::images::cache::begin_body_pass(cx);
+        crate::images::decoded::begin_body_pass(cx);
         app.update(cx, |app, app_cx| app.render_body(window, app_cx))
             .into_any_element()
     }

@@ -122,6 +122,7 @@ impl App {
         self.titlebar.side_tab_scroll.scroll_to_item(idx);
         self.active = idx;
         self.popups.moderation = None;
+        self.close_hidden_thread(cx);
         let tab = self.tabs[idx].clone();
         tab.update(cx, |tab, cx| {
             if tab.unread_mentions {
@@ -169,6 +170,7 @@ impl App {
             config::remember_last_channel(Some(login));
         }
         self.popups.moderation = None;
+        self.close_hidden_thread(cx);
         self.config.save();
         self.changed(cx);
     }

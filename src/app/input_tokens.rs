@@ -47,7 +47,6 @@ fn token_tip(
 pub(super) fn input_token_hover(
     weak: &WeakEntity<App>,
     event: &gpui_kit::component::input::InlineTokenHoverEvent,
-    window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
     let Some(tip) = token_tip(event.token().id(), event.token().text(), weak, cx) else {
@@ -58,10 +57,10 @@ pub(super) fn input_token_hover(
         tip,
     };
     if event.is_hovered() {
-        crate::ui::emote_tip::set_hovered(Some(target), window, cx);
+        crate::ui::emote_tip::set_hovered(Some(target), cx);
     } else {
         // Leaving a token: clear its tooltip (only if it is the one shown).
-        crate::ui::emote_tip::clear_if(&target, window, cx);
+        crate::ui::emote_tip::clear_if(&target, cx);
     }
 }
 

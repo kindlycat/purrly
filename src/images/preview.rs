@@ -15,7 +15,7 @@ use gpui_kit::http_client::{
 };
 
 use crate::bounded::BoundedMap;
-use crate::images::cache::{FetchError, image_dimensions};
+use crate::images::fetch::{FetchError, image_dimensions};
 
 /// Counts the finished lookups that can change what a message previews.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -452,9 +452,9 @@ async fn probe_image(http: &Arc<dyn HttpClient>, url: &str) -> Result<bool, Fetc
     let resp = http
         .send(req)
         .await
-        .map_err(crate::images::cache::no_response)?;
+        .map_err(crate::images::fetch::no_response)?;
     if !resp.status().is_success() {
-        return Err(crate::images::cache::status_error(resp.status()));
+        return Err(crate::images::fetch::status_error(resp.status()));
     }
     let is_image = resp
         .headers()
@@ -545,7 +545,7 @@ async fn load_file(
     url: &str,
     max_bytes: usize,
 ) -> Result<ImageFile, FetchError> {
-    let path = crate::images::cache::preview_path(url);
+    let path = crate::images::preview_files::preview_path(url);
     let read = |path: &PathBuf| {
         let bytes = std::fs::read(path).map_err(|_| FetchError::Transient)?;
         if bytes.len() > max_bytes {
@@ -559,16 +559,16 @@ async fn load_file(
         })
     };
     let cached = read(&path);
-    if !crate::images::cache::preview_is_stale(&path)
+    if !crate::images::preview_files::preview_is_stale(&path)
         && !matches!(cached, Err(FetchError::Transient | FetchError::Permanent))
     {
         return cached;
     }
     let downloaded = async {
-        let bytes = crate::images::cache::download_image(http, url, max_bytes).await?;
+        let bytes = crate::images::fetch::download_image(http, url, max_bytes).await?;
         let (width, height) = image_dimensions(&bytes).ok_or(FetchError::Permanent)?;
-        let path =
-            crate::images::cache::store_preview(url, &bytes).map_err(|_| FetchError::Transient)?;
+        let path = crate::images::preview_files::store_preview(url, &bytes)
+            .map_err(|_| FetchError::Transient)?;
         Ok(ImageFile {
             path,
             width,

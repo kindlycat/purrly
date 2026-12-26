@@ -1,4 +1,4 @@
-//! The files of link previews, which are kept for a day.
+//! The files of link previews and their shrunk copies, which are kept for a day.
 
 use std::path::PathBuf;
 
@@ -35,6 +35,38 @@ pub(super) fn is_preview(resource: &gpui_kit::Resource) -> bool {
 /// Whether the preview file at `path` is due for a new download.
 pub fn preview_is_stale(path: &std::path::Path) -> bool {
     file_is_stale(path, PREVIEW_TTL_SECS)
+}
+
+/// Where the shrunk copy of the preview file at `path` is kept.
+fn small_path(path: &std::path::Path) -> PathBuf {
+    path.with_extension("small")
+}
+
+/// The shrunk copy of the preview file at `path`, which was written at
+/// `modified`. `None` when there is none, or it was made from an older file.
+pub(super) fn read_small(
+    path: &std::path::Path,
+    modified: std::time::SystemTime,
+) -> Option<Vec<u8>> {
+    let small = small_path(path);
+    let made_from = std::fs::metadata(&small).and_then(|m| m.modified()).ok()?;
+    (made_from == modified).then(|| std::fs::read(small).ok())?
+}
+
+/// Keeps `image` as the shrunk copy of the preview file at `path`. It gets the
+/// time of that file, so both expire together, and a new download is noticed.
+pub(super) fn store_small(
+    path: &std::path::Path,
+    modified: std::time::SystemTime,
+    image: &image::RgbaImage,
+) -> Result<()> {
+    let mut png = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    let small = small_path(path);
+    write_whole(&small, &png)?;
+    let file = std::fs::File::options().write(true).open(small)?;
+    file.set_modified(modified)?;
+    Ok(())
 }
 
 /// Writes the preview file for `url`, making room for it if needed.

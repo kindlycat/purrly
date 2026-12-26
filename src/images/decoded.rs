@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::cache::{cached_image_path, image_cache_dir, is_cached};
 use super::effects::{self, EffectLoader};
 use super::padding::{fit_frame, pad_fitted, pad_frame, pad_frames};
-use super::preview_files::is_preview;
+use super::preview_files::{is_preview, read_small, store_small};
 
 // ── decoded-image visibility tracking ─────────────────────────────────────
 //
@@ -1125,16 +1125,48 @@ async fn wait_for_turn(size: u64) -> Option<tokio::sync::SemaphorePermit<'static
 }
 
 /// Decodes the preview file at `path`. Each frame is shrunk as it comes, so that
-/// an animation is never in memory at full size.
+/// an animation is never in memory at full size. A still image that was shrunk is
+/// kept on disk, and read from there the next time.
 async fn decode_preview(path: &std::path::Path) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
     let file = std::fs::metadata(path).ok()?;
     if !file.is_file() || file.len() > MAX_IMAGE_FILE_BYTES {
         return None;
     }
+    let modified = file.modified().ok();
+    if let Some(small) = modified.and_then(|at| read_small(path, at))
+        && let Some(image) = decode_counted(&small, &PREVIEW_MEMORY)
+    {
+        return Some(image);
+    }
     let bytes = std::fs::read(path).ok()?;
     let size = sized_decoder(&bytes)?.1;
     let _turn = wait_for_turn(size).await;
-    decode_counted(&bytes, &PREVIEW_MEMORY)
+    let image = decode_counted(&bytes, &PREVIEW_MEMORY)?;
+    let shrunk = super::fetch::image_dimensions(&bytes)
+        .is_some_and(|(w, h)| w > PREVIEW_PIXELS.0 || h > PREVIEW_PIXELS.1);
+    if shrunk
+        && animation_frames(&bytes).is_none()
+        && let Some(modified) = modified
+        && let Some(small) = unpadded(&image)
+    {
+        // Without it the image is shrunk again the next time.
+        let _ = store_small(path, modified, &small);
+    }
+    Some(image)
+}
+
+/// The first frame of a decoded image in RGBA, without its border.
+fn unpadded(image: &gpui_kit::RenderImage) -> Option<image::RgbaImage> {
+    let size = image.size(0);
+    let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+    let padded = image::RgbaImage::from_raw(w, h, image.as_bytes(0)?.to_vec())?;
+    let pad = super::padding::IMAGE_PAD;
+    let (w, h) = (w.checked_sub(2 * pad)?, h.checked_sub(2 * pad)?);
+    let mut frame = image::imageops::crop_imm(&padded, pad, pad, w, h).to_image();
+    for px in frame.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Some(frame)
 }
 
 /// [`PaddedLoader`] for chat previews: every frame is also shrunk to fit
@@ -1503,6 +1535,51 @@ mod tests {
             }
         }
         assert!(broken.is_none() && missing.is_none());
+        let _ = std::fs::remove_file(path.with_extension("small"));
+    }
+
+    #[test]
+    fn shrunk_previews_are_kept_on_disk() {
+        let dir = std::env::temp_dir().join(format!("purrly-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("preview_a.img");
+        let small = dir.join("preview_a.small");
+        let decode = || smol::block_on(decode_preview(&path)).unwrap();
+        let photo = |colour| {
+            let image = image::RgbaImage::from_pixel(1200, 800, image::Rgba(colour));
+            encoded(image, image::ImageFormat::Png)
+        };
+        let modified = |path| std::fs::metadata(path).unwrap().modified().unwrap();
+
+        std::fs::write(&path, photo([200, 100, 50, 128])).unwrap();
+        let first = decode();
+        let copy = image::load_from_memory(&std::fs::read(&small).unwrap()).unwrap();
+        assert_eq!((copy.width(), copy.height()), (600, 400));
+        assert_eq!(modified(&small), modified(&path));
+
+        // The copy is what is read now: the file itself is broken.
+        let written = modified(&path);
+        std::fs::write(&path, b"broken").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(written).unwrap();
+        assert_eq!(decode().as_bytes(0), first.as_bytes(0));
+
+        // A new download takes its place.
+        std::fs::write(&path, photo([0, 0, 255, 255])).unwrap();
+        let later = written + Duration::from_secs(1);
+        file.set_modified(later).unwrap();
+        assert_ne!(decode().as_bytes(0), first.as_bytes(0));
+        assert_eq!(modified(&small), later);
+
+        // Small images and animations have no copy.
+        std::fs::remove_file(&small).unwrap();
+        let tiny = encoded(image::RgbImage::new(60, 40), image::ImageFormat::Png);
+        for bytes in [tiny, gif(1200, 800, &COLOURS)] {
+            std::fs::write(&path, bytes).unwrap();
+            decode();
+            assert!(!small.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

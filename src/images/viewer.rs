@@ -132,15 +132,23 @@ fn open_window(
     let result = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| {
             if problem.is_none() {
-                ImageViewer::decode(bytes, cx);
+                ImageViewer::decode(bytes, window, cx);
             }
+            cx.observe_window_activation(window, |viewer: &mut ImageViewer, window, cx| {
+                viewer.play(window, cx);
+            })
+            .detach();
             cx.on_release(move |_, _| {
                 VIEWERS.with_borrow_mut(|viewers| viewers.remove(&released_url));
             })
             .detach();
             let mut viewer = ImageViewer {
                 focus: cx.focus_handle(),
-                image: None,
+                frames: Vec::new(),
+                shown: 0,
+                turns: 0,
+                turning: false,
+                playing: None,
                 problem,
                 titlebar_should_move: false,
                 image_size,
@@ -201,25 +209,47 @@ fn viewer_window_size(
     )
 }
 
-/// A copy of `image` turned by 90 degrees, all its animation frames included.
-fn rotate(image: &RenderImage, clockwise: bool) -> RenderImage {
-    let frames: Vec<image::Frame> = (0..image.frame_count())
-        .filter_map(|i| {
-            let size = image.size(i);
-            let pixels = image::RgbaImage::from_raw(
-                size.width.0 as u32,
-                size.height.0 as u32,
-                image.as_bytes(i)?.to_vec(),
-            )?;
-            let pixels = if clockwise {
-                image::imageops::rotate90(&pixels)
+/// One frame of an image. Each has a [`RenderImage`] of its own, so that they can
+/// be turned one at a time.
+struct ViewerFrame {
+    image: Arc<RenderImage>,
+    /// How long it is shown in an animation.
+    delay: Duration,
+    /// The quarter turns clockwise that `image` was given.
+    turns: u8,
+}
+
+impl ViewerFrame {
+    fn new(frame: image::Frame) -> Self {
+        let delay = Duration::from(frame.delay());
+        Self {
+            // Some files ask for none: as fast as most screens draw.
+            delay: if delay.is_zero() {
+                Duration::from_millis(16)
             } else {
-                image::imageops::rotate270(&pixels)
-            };
-            Some(image::Frame::from_parts(pixels, 0, 0, image.delay(i)))
-        })
-        .collect();
-    RenderImage::new(frames)
+                delay
+            },
+            image: Arc::new(RenderImage::new(vec![frame])),
+            turns: 0,
+        }
+    }
+}
+
+/// A copy of a still `image`, turned clockwise by `turns` quarters.
+fn turn(image: &RenderImage, turns: u8) -> Option<RenderImage> {
+    let size = image.size(0);
+    let pixels = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        size.width.0 as u32,
+        size.height.0 as u32,
+        image.as_bytes(0)?,
+    )?;
+    let turned = match turns % 4 {
+        1 => image::imageops::rotate90(&pixels),
+        2 => image::imageops::rotate180(&pixels),
+        3 => image::imageops::rotate270(&pixels),
+        _ => return None,
+    };
+    Some(RenderImage::new(vec![image::Frame::new(turned)]))
 }
 
 /// The image's size when fit within `viewport`. An image of unknown size is
@@ -294,8 +324,16 @@ fn from_center(position: Point<Pixels>, viewport: Size<Pixels>) -> Point<Pixels>
 
 struct ImageViewer {
     focus: FocusHandle,
-    /// `None` until it is decoded.
-    image: Option<Arc<RenderImage>>,
+    /// Empty until the image is decoded.
+    frames: Vec<ViewerFrame>,
+    /// The frame on screen.
+    shown: usize,
+    /// The quarter turns clockwise that the image is to be shown with.
+    turns: u8,
+    /// Whether the frame on screen is being turned.
+    turning: bool,
+    /// Shows the frames of an animation one after the other.
+    playing: Option<Task<()>>,
     /// Why there is no image to show.
     problem: Option<&'static str>,
     titlebar_should_move: bool,
@@ -314,16 +352,18 @@ struct ImageViewer {
 
 impl ImageViewer {
     /// Decodes the image in the background and shows it.
-    fn decode(bytes: Vec<u8>, cx: &mut Context<Self>) {
+    fn decode(bytes: Vec<u8>, window: &Window, cx: &mut Context<Self>) {
         let decoded = cx.background_executor().spawn(async move {
             let fit = |frame| shrink(frame, (MAX_SIDE, MAX_SIDE));
-            decode_within(&bytes, &LIMITS, fit).map(Arc::new)
+            let frames = decode_within(&bytes, &LIMITS, fit)?;
+            Some(frames.into_iter().map(ViewerFrame::new).collect())
         });
-        cx.spawn(async move |this, cx| {
-            let image = decoded.await;
-            let _ = this.update(cx, |viewer, cx| {
-                viewer.problem = image.is_none().then_some(UNREADABLE);
-                viewer.image = image;
+        cx.spawn_in(window, async move |this, cx| {
+            let frames: Option<Vec<ViewerFrame>> = decoded.await;
+            let _ = this.update_in(cx, |viewer, window, cx| {
+                viewer.problem = frames.is_none().then_some(UNREADABLE);
+                viewer.frames = frames.unwrap_or_default();
+                viewer.play(window, cx);
                 cx.notify();
             });
         })
@@ -397,18 +437,119 @@ impl ImageViewer {
         cx.notify();
     }
 
-    /// Turns the image by 90 degrees and returns to fit.
+    /// Turns the image by 90 degrees and returns to fit, once the frame on screen
+    /// is turned in the background. The others are turned when they are played.
     fn rotate(&mut self, clockwise: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Nothing to turn until the image is decoded.
-        let Some(current) = self.image.take() else {
+        if self.frames.is_empty() {
             return;
-        };
-        let rotated = Arc::new(rotate(&current, clockwise));
-        // Free the unrotated pixels.
-        let _ = window.drop_image(current);
-        self.image = Some(rotated);
-        self.image_size = self.image_size.map(|(w, h)| (h, w));
-        self.reset_zoom(cx);
+        }
+        self.turns = (self.turns + if clockwise { 1 } else { 3 }) % 4;
+        // One at a time, however often this is called: each needs a copy.
+        if self.turning {
+            return;
+        }
+        self.turning = true;
+        self.playing = None;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let turned = this.update_in(cx, |this, window, cx| {
+                    let turned = this.turned(this.shown, cx);
+                    if turned.is_none() {
+                        this.turning = false;
+                        this.play(window, cx);
+                    }
+                    turned
+                });
+                let Ok(Some(turned)) = turned else {
+                    return;
+                };
+                let turned = turned.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let before = this.frames[this.shown].turns;
+                    this.replace_frame(this.shown, turned, window);
+                    if (this.frames[this.shown].turns + before) % 2 == 1 {
+                        this.image_size = this.image_size.map(|(w, h)| (h, w));
+                    }
+                    this.reset_zoom(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Turns a frame the way the image is to be shown, in the background. `None`
+    /// when it is already.
+    fn turned(&self, index: usize, cx: &App) -> Option<Task<(Option<RenderImage>, u8)>> {
+        let frame = &self.frames[index];
+        let turns = self.turns;
+        let by = (turns + 4 - frame.turns) % 4;
+        let image = frame.image.clone();
+        (by != 0).then(|| {
+            cx.background_executor()
+                .spawn(async move { (turn(&image, by), turns) })
+        })
+    }
+
+    /// Takes the result of [`Self::turned`] and frees the old pixels.
+    fn replace_frame(
+        &mut self,
+        index: usize,
+        (image, turns): (Option<RenderImage>, u8),
+        window: &mut Window,
+    ) {
+        let frame = &mut self.frames[index];
+        frame.turns = turns;
+        if let Some(image) = image {
+            let old = std::mem::replace(&mut frame.image, Arc::new(image));
+            let _ = window.drop_image(old);
+        }
+    }
+
+    /// Plays an animation from the frame on screen, while the window is active.
+    fn play(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.playing = None;
+        if self.frames.len() < 2 || self.turning || !window.is_window_active() || cx.reduce_motion()
+        {
+            return;
+        }
+        self.playing = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut due = cx.background_executor().now();
+            loop {
+                let step = this.update(cx, |this, cx| {
+                    let next = (this.shown + 1) % this.frames.len();
+                    (next, this.frames[this.shown].delay, this.turned(next, cx))
+                });
+                let Ok((next, delay, turned)) = step else {
+                    return;
+                };
+                due += delay;
+                if let Some(turned) = turned {
+                    let turned = turned.await;
+                    let _ = this.update_in(cx, |this, window, _| {
+                        this.replace_frame(next, turned, window);
+                    });
+                }
+                let now = cx.background_executor().now();
+                if due > now {
+                    cx.background_executor().timer(due - now).await;
+                } else {
+                    // Too slow: do not hurry through the next ones.
+                    due = now;
+                }
+                let playing = this.update(cx, |this, cx| {
+                    let playing = !cx.reduce_motion();
+                    if playing {
+                        this.shown = next;
+                        cx.notify();
+                    }
+                    playing
+                });
+                if !playing.unwrap_or(false) {
+                    return;
+                }
+            }
+        }));
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -614,11 +755,8 @@ impl ImageViewer {
                     cx.notify();
                 }),
             )
-            .children(self.image.clone().map(|image| {
-                // A keyed `img` (with an id) keeps its per-element animation
-                // state across frames, so animated GIF/WebP images play.
-                img(image)
-                    .id("image-viewer-image")
+            .children(self.frames.get(self.shown).map(|frame| {
+                img(frame.image.clone())
                     .absolute()
                     .left((viewport.width - width) / 2.0 + self.pan.x)
                     .top((viewport.height - height) / 2.0 + self.pan.y)
@@ -674,7 +812,7 @@ impl Render for ImageViewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_ZOOM, clamp_pan, max_zoom, rotate, zoom_at};
+    use super::{MAX_ZOOM, clamp_pan, max_zoom, turn, zoom_at};
     use gpui_kit::{Pixels, Point, RenderImage, point, px, size};
 
     fn assert_near(a: Point<Pixels>, b: Point<Pixels>) {
@@ -730,20 +868,19 @@ mod tests {
     }
 
     #[test]
-    fn rotation_turns_every_frame() {
-        // Two 2x1 frames: pixel `a` left of pixel `b`.
+    fn turns_by_quarters() {
+        // Pixel `a` left of pixel `b`.
         let (a, b) = ([1, 2, 3, 4], [5, 6, 7, 8]);
-        let frame = || {
-            let pixels = image::RgbaImage::from_raw(2, 1, [a, b].concat()).unwrap();
-            image::Frame::new(pixels)
+        let pixels = image::RgbaImage::from_raw(2, 1, [a, b].concat()).unwrap();
+        let image = RenderImage::new(vec![image::Frame::new(pixels)]);
+        let turned = |turns| {
+            let turned = turn(&image, turns).unwrap();
+            let size = turned.size(0);
+            let pixels = turned.as_bytes(0).unwrap().to_vec();
+            (size.width.0, size.height.0, pixels)
         };
-        let image = RenderImage::new(vec![frame(), frame()]);
-
-        let clockwise = rotate(&image, true);
-        assert_eq!(clockwise.frame_count(), 2);
-        assert_eq!(clockwise.size(1).width.0, 1);
-        assert_eq!(clockwise.size(1).height.0, 2);
-        assert_eq!(clockwise.as_bytes(1).unwrap(), [a, b].concat());
-        assert_eq!(rotate(&image, false).as_bytes(0).unwrap(), [b, a].concat());
+        assert_eq!(turned(1), (1, 2, [a, b].concat()));
+        assert_eq!(turned(2), (2, 1, [b, a].concat()));
+        assert_eq!(turned(3), (1, 2, [b, a].concat()));
     }
 }

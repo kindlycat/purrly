@@ -76,6 +76,7 @@ pub(super) fn render_thread_overlay(
             ..styles
         },
         external_emotes: false,
+        scrolling: crate::ui::scrolling::Scrolling::No,
     };
     let rows = thread
         .rows

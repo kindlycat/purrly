@@ -88,6 +88,8 @@ pub struct App {
     /// Set while the user is scrolling: the timer that ends the scroll. The
     /// hovered row's buttons stay hidden until then.
     scroll_settle: Option<gpui_kit::Task<()>>,
+    /// The latest scroll movements, for the speed.
+    scroll_track: crate::ui::scrolling::ScrollTrack,
     follows: FollowsState,
     /// The title bar and tab strips: pointer state and measurements.
     titlebar: TitlebarState,
@@ -276,6 +278,7 @@ impl App {
             input_bounds: Rc::new(std::cell::Cell::new(Bounds::default())),
             hovered_row: None,
             scroll_settle: None,
+            scroll_track: Default::default(),
             follows: FollowsState::default(),
             titlebar: TitlebarState::new(),
             window: WindowState {
@@ -558,7 +561,7 @@ impl Render for App {
                             && !delta.y.is_zero()
                             && let Some(app) = weak_app.upgrade()
                         {
-                            app.update(cx, |this, cx| this.note_scroll(cx));
+                            app.update(cx, |this, cx| this.note_scroll(delta.y, cx));
                         }
                     });
                 },

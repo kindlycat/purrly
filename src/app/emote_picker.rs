@@ -1,6 +1,5 @@
 //! The emote panel's state: which items it lists and what picking one does.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,9 +9,9 @@ use gpui_kit::*;
 use super::{App, OnCloseFn, OnPickFn};
 use crate::config;
 use crate::ui::chatline::EmoteLayer;
-use crate::ui::emote_image::Scrolling;
 use crate::ui::emote_panel::{EmoteTab, GridLayout, PanelItem};
 use crate::ui::emote_tip::EmoteTip;
+use crate::ui::scrolling::{ScrollTrack, Scrolling};
 
 /// The emote panel.
 #[derive(Default)]
@@ -56,11 +55,6 @@ pub struct EmoteGrid {
     settle: Option<Task<()>>,
 }
 
-/// The speed, in pixels a second, from which emotes scrolling into view are
-/// not downloaded, and only the openings of animations are decoded: they are
-/// gone within that time.
-const FAST_SCROLL: f32 = 500.0;
-
 /// How long the grid has to rest until everything in view is loaded.
 const SCROLL_SETTLE: Duration = Duration::from_millis(100);
 
@@ -81,70 +75,12 @@ impl EmoteGrid {
         }
         // It may be drawn for another reason while it scrolls, without having
         // moved since.
-        let speed = self.track.speed();
         if self.settle.is_none() {
             Scrolling::No
-        } else if speed <= FAST_SCROLL {
-            Scrolling::Slow
         } else {
-            Scrolling::Fast(time_in_view(speed))
+            Scrolling::at_speed(self.track.speed(), crate::ui::emote_panel::SCROLL_HEIGHT)
         }
     }
-}
-
-/// The scroll positions of about the last [`Self::WINDOW`]. The speed is their
-/// average, because the time between two redraws says little about it: images
-/// that arrive cause some too, and a mouse wheel moves in jumps.
-#[derive(Default)]
-struct ScrollTrack {
-    /// When each position was reached, the oldest first.
-    moves: VecDeque<(Instant, f32)>,
-}
-
-impl ScrollTrack {
-    const WINDOW: Duration = Duration::from_millis(100);
-
-    /// Adds the position `y` at `now`, and tells whether that is a scroll.
-    fn moved_to(&mut self, y: f32, now: Instant) -> bool {
-        if self.moves.back().is_some_and(|&(_, last)| last == y) {
-            return false;
-        }
-        self.moves.push_back((now, y));
-        // A move after a pause is measured from before the pause.
-        while self.moves.len() > 2 && now.duration_since(self.moves[0].0) > Self::WINDOW {
-            self.moves.pop_front();
-        }
-        self.moves.len() > 1
-    }
-
-    /// The speed in pixels a second, in either direction.
-    fn speed(&self) -> f32 {
-        // No shorter than a frame of a fast display.
-        const SHORTEST: f32 = 0.008;
-        let (Some((start, _)), Some((end, _))) = (self.moves.front(), self.moves.back()) else {
-            return 0.0;
-        };
-        let positions = self.moves.iter().map(|&(_, y)| y);
-        let distance: f32 = positions
-            .clone()
-            .zip(positions.skip(1))
-            .map(|(from, to)| (to - from).abs())
-            .sum();
-        distance / end.duration_since(*start).as_secs_f32().max(SHORTEST)
-    }
-}
-
-/// About how long an emote stays in view while the grid scrolls at `speed`, with
-/// some time to spare because a scroll slows down. It is not worth decoding more
-/// of an animation, nor any of it if the emote only flies past.
-fn time_in_view(speed: f32) -> Duration {
-    const FLIES_PAST: f32 = 2000.0;
-    const SPARE: f32 = 1.5;
-    if speed > FLIES_PAST {
-        return Duration::ZERO;
-    }
-    let time = SPARE * crate::ui::emote_panel::SCROLL_HEIGHT / speed.max(1.0);
-    Duration::from_secs_f32(time).min(crate::images::decoded::OPENING)
 }
 
 thread_local! {
@@ -677,50 +613,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's glob brings its own `#[test]` along.
-    use super::{FAST_SCROLL, ScrollTrack, push_section, time_in_view};
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn the_scroll_speed_is_an_average() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let mut track = ScrollTrack::default();
-        assert!(!track.moved_to(0.0, at(0)));
-        assert_eq!(track.speed(), 0.0);
-        // One notch of a mouse wheel after a pause.
-        assert!(track.moved_to(-100.0, at(1000)));
-        assert_eq!(track.speed(), 100.0);
-
-        // 1000 pixels a second, but every other redraw comes late.
-        let mut y = -100.0;
-        for i in 1..=20 {
-            y -= 16.0;
-            assert!(track.moved_to(y, at(1000 + i * 16 + i % 2 * 10)));
-            assert!(!track.moved_to(y, at(1000 + i * 16 + i % 2 * 10 + 3)));
-            if i > 6 {
-                assert!(
-                    (850.0..1150.0).contains(&track.speed()),
-                    "{}",
-                    track.speed()
-                );
-            }
-        }
-        // Back up, as fast.
-        assert!(track.moved_to(y + 16.0, at(1336)));
-        assert!((850.0..1150.0).contains(&track.speed()));
-
-        let mut track = ScrollTrack::default();
-        track.moved_to(0.0, start);
-        track.moved_to(5.0, start);
-        assert!(track.speed().is_finite());
-    }
-
-    #[test]
-    fn less_is_decoded_the_faster_it_scrolls() {
-        assert_eq!(time_in_view(FAST_SCROLL), crate::images::decoded::OPENING);
-        assert!(time_in_view(1500.0) < Duration::from_millis(400));
-        assert_eq!(time_in_view(3000.0), Duration::ZERO);
-    }
+    use super::push_section;
 
     #[test]
     fn emotes_that_differ_in_letter_case_are_all_listed() {

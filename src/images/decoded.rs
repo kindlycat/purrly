@@ -64,6 +64,8 @@ struct Seen {
     loading: bool,
     /// The last frame that drew its opening.
     opening_frame: u64,
+    /// When it last came into view, for [`use_opening`].
+    in_view_since: Option<std::time::Instant>,
     /// Whether [`OpeningLoader`] was started for it and is not done.
     opening: bool,
     /// What is drawn while [`OpeningLoader`] decodes a longer opening.
@@ -129,7 +131,11 @@ impl SeenImages {
             return true;
         };
         let drawn = std::mem::replace(&mut seen.opening_frame, frame);
-        drawn != frame && last.is_none_or(|last| drawn < last)
+        let comes_into_view = drawn != frame && last.is_none_or(|last| drawn < last);
+        if comes_into_view {
+            seen.in_view_since = Some(std::time::Instant::now());
+        }
+        comes_into_view
     }
 
     fn on_screen(&self, seen: &Seen) -> bool {
@@ -273,6 +279,14 @@ fn set_decoded(resource: &gpui_kit::Resource, decoded: Decoded, image: &gpui_kit
 /// The opening that is drawn while a longer one is decoded.
 fn short_opening(resource: &gpui_kit::Resource) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
     SEEN.with_borrow(|seen| seen.images.get(resource)?.short.clone())
+}
+
+/// How long ago an image that is in view came into view.
+fn time_in_view(resource: &gpui_kit::Resource) -> std::time::Duration {
+    SEEN.with_borrow(|seen| {
+        let since = seen.images.get(resource).and_then(|s| s.in_view_since);
+        since.map_or(std::time::Duration::ZERO, |since| since.elapsed())
+    })
 }
 
 /// Runs `f`, which draws a part of the emote panel's grid.
@@ -471,9 +485,9 @@ impl gpui_kit::Asset for PaddedLoader {
         source: Self::Source,
         cx: &mut gpui_kit::App,
     ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
-        // In the emote panel, after the openings of what comes into view
-        // meanwhile. The chat shows nothing until this is done.
-        let priority = if IN_PANEL.get() {
+        // After the openings of what comes into view meanwhile, if there is
+        // something to show until this is done.
+        let priority = if IN_PANEL.get() || decoded(&source) == Decoded::Opening {
             gpui_kit::Priority::Low
         } else {
             gpui_kit::Priority::Medium
@@ -881,6 +895,8 @@ pub fn use_padded(
 /// all of it does, so a whole page moves soon after a fast scroll stops. The
 /// rest is decoded once the opening is there, while fewer than `loads`
 /// animations are being decoded.
+///
+/// Previews and images with effects have no opening: they are loaded whole.
 pub fn use_opening_first(
     resource: &gpui_kit::Resource,
     length: std::time::Duration,
@@ -888,7 +904,7 @@ pub fn use_opening_first(
     window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::App,
 ) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
-    if animations_off(cx) {
+    if animations_off(cx) || is_preview(resource) || effects::split(resource).is_some() {
         return use_padded(resource, window, cx);
     }
     let opening = use_opening(resource, length, window, cx)?;
@@ -931,8 +947,18 @@ fn use_opening(
     let comes_into_view = SEEN.with_borrow_mut(|seen| seen.note_opening(resource, in_panel));
     let before = decoded(resource);
     if before == Decoded::Whole {
-        return window.use_asset::<PaddedLoader>(resource, cx)?.ok();
+        let data = window.use_asset::<PaddedLoader>(resource, cx)?.ok()?;
+        if comes_into_view && !in_panel {
+            crate::ui::chatline::play_with_others(&data);
+        }
+        return Some(data);
     }
+    // In the panel, every opening is shown from its first frame.
+    let waited = if in_panel {
+        std::time::Duration::ZERO
+    } else {
+        time_in_view(resource)
+    };
     let mut short = short_opening(resource);
     // With nothing to draw yet, the first frame is decoded by itself.
     let nothing = before == Decoded::Nothing && short.is_none();
@@ -949,7 +975,7 @@ fn use_opening(
     {
         let data = data.clone();
         if before == Decoded::Nothing || comes_into_view {
-            crate::ui::chatline::play_opening(&data);
+            crate::ui::chatline::play_opening(&data, waited);
         }
         cx.remove_asset::<OpeningLoader>(resource);
         set_decoded(resource, Decoded::Nothing, &data);
@@ -981,7 +1007,7 @@ fn use_opening(
     if let Some(short) = short {
         crate::ui::chatline::play_opening_on(&short, &data);
     } else if before == Decoded::Nothing || comes_into_view {
-        crate::ui::chatline::play_opening(&data);
+        crate::ui::chatline::play_opening(&data, waited);
     }
     set_decoded(resource, Decoded::Opening, &data);
     Some(data)

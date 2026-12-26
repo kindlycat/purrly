@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::*;
 
 use super::chatline::{self, EmoteLayer};
+use super::scrolling::Scrolling;
 use crate::images::decoded;
 
 /// Who draws the frames of an [`EmoteImage`].
@@ -17,17 +18,6 @@ pub enum Animate {
     /// The image itself, notifying this view (not a cached one, which would
     /// be drawn anew for every frame) when the next one is due.
     View(EntityId),
-}
-
-/// How the list an [`EmoteImage`] is in scrolls, which decides what is loaded.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Scrolling {
-    /// It rests: everything in view, in the emote panel the openings first.
-    No,
-    /// The openings of animations, and the rest of them one after another.
-    Slow,
-    /// Only the openings, for the time an image stays in view.
-    Fast(Duration),
 }
 
 /// An image fitted into a box of a fixed size, animated on the same clock and
@@ -108,11 +98,7 @@ impl Element for EmoteImage {
         if !matches!(self.animate, Animate::Layer(EmoteLayer::Panel)) {
             return decoded::use_padded(resource, window, cx);
         }
-        let (length, loads) = match self.scrolling {
-            Scrolling::No => (decoded::OPENING, usize::MAX),
-            Scrolling::Slow => (decoded::OPENING, decoded::SCROLLING_LOADS),
-            Scrolling::Fast(in_view) => (in_view, 0),
-        };
+        let (length, loads) = self.scrolling.limits();
         decoded::in_panel(|| decoded::use_opening_first(resource, length, loads, window, cx))
             .or_else(|| decoded::first_frame(resource))
     }

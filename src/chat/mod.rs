@@ -9,13 +9,16 @@ mod sent_history;
 mod session;
 mod timestamp;
 
-pub use emote_sets::{AccountEmotes, AccountEmotesHandle, channel_emote_sets, my_sub_emote_groups};
-pub use fragments::{Fragment, emotes_with_codes, text_emotes};
+pub use emote_sets::{
+    AccountEmotes, AccountEmotesHandle, channel_emote_sets, global_registry, my_sub_emote_groups,
+};
+pub use fragments::{Fragment, build_fragments, emotes_with_codes, text_emotes};
 pub use line::{AutoModInfo, AutoModStatus, Line, ReplyRef, ReplyTarget, parse_color, plain_line};
 pub use names::NameStyle;
-pub use session::start;
+pub use session::{fetch_global_sets, global_sets_refreshed, start};
 pub use timestamp::{TimestampFormat, format_time_with};
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -160,6 +163,8 @@ pub enum ChatTabEvent {
     /// Chat can't be joined with this access token: it expired, or Twitch
     /// refused it. It must be refreshed or the user signed in again.
     AuthFailed(String),
+    /// Chat's copy of a whisper, with its emotes. Every tab emits it.
+    Whisper(Rc<ChatMessage>),
 }
 
 impl EventEmitter<ChatTabEvent> for ChatTab {}
@@ -171,7 +176,7 @@ pub struct BlockedUsers(pub std::collections::HashSet<String>);
 
 impl Global for BlockedUsers {}
 
-fn is_blocked(user_id: &str, cx: &gpui_kit::App) -> bool {
+pub fn is_blocked(user_id: &str, cx: &gpui_kit::App) -> bool {
     cx.try_global::<BlockedUsers>()
         .is_some_and(|blocked| blocked.0.contains(user_id))
 }
@@ -625,6 +630,25 @@ impl ChatTab {
         if let Some(account) = account {
             account.apply_to(registry);
         }
+    }
+
+    /// The Twitch emotes known here by a name in `names`, as (name, id): the
+    /// channel's own, and any that somebody wrote in it.
+    pub fn twitch_emote_ids(&self, names: &HashSet<&str>) -> Vec<(String, String)> {
+        let own = self.twitch_emotes.channel.iter();
+        let own = own.map(|emote| (emote.name.clone(), emote.id.clone()));
+        let written = self.lines.iter().flat_map(|line| {
+            let message = &line.source;
+            message.emotes.iter().filter_map(|(id, ranges)| {
+                let (start, end) = *ranges.first()?;
+                let length = (end + 1).checked_sub(start)?;
+                let name = message.text.chars().skip(start).take(length).collect();
+                Some((name, id.clone()))
+            })
+        });
+        own.chain(written)
+            .filter(|(name, _)| names.contains(name.as_str()))
+            .collect()
     }
 
     /// Applies a live 7TV emote-set update: adds, removes or renames the

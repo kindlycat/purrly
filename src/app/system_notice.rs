@@ -9,6 +9,7 @@ use super::App;
 use crate::config;
 use crate::platform::notification;
 use crate::twitch::LiveStream;
+use crate::twitch::eventsub::Whisper;
 use crate::updater::Release;
 
 /// The tag of the notification about an update.
@@ -17,6 +18,10 @@ const UPDATE_TAG: &str = "update";
 /// What the tags of the notifications about streams start with, before the
 /// channel.
 const LIVE_TAG: &str = "live:";
+
+/// What the tags of the notifications about whispers start with, before the id
+/// of the user.
+const WHISPER_TAG: &str = "whisper:";
 
 /// How long a notification waits for the user to allow it.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -93,6 +98,17 @@ fn live_text(login: &str, stream: &LiveStream) -> (String, String) {
         details.join("\n")
     };
     (format!("{name} is live"), body)
+}
+
+/// Shows a received whisper. A click only brings up the window, where it is
+/// shown too.
+pub(super) fn show_whisper(whisper: &Whisper, cx: &gpui_kit::App) {
+    show(
+        format!("{WHISPER_TAG}{}", whisper.user_id),
+        format!("{} whispered to you", whisper.name),
+        whisper.text.clone(),
+        cx,
+    );
 }
 
 /// Says that `release` can be installed.

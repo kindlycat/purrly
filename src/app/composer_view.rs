@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
+use gpui_kit::base::Placement;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::ElementExt as _;
@@ -22,11 +23,13 @@ use super::input_tokens::render_input_token;
 use super::sent_history::Direction;
 use crate::chat::ReplyTarget;
 use crate::ui::autocomplete::{LIST_PADDING, NickDelegate, is_inside_word};
+use crate::ui::chatline::EmoteLayer;
+use crate::ui::emote_image::Animate;
 use crate::ui::style::{self, BLOCK_RADIUS};
 
-/// The border around the message box and the autocomplete list. It is opaque,
+/// The border around a text box and the autocomplete list. It is opaque,
 /// so that it looks the same where the two overlap.
-fn joined_border(colors: &gpui_kit::component::theme::ThemeColor) -> Hsla {
+pub(super) fn joined_border(colors: &gpui_kit::component::theme::ThemeColor) -> Hsla {
     style::raised_bg(colors).blend(style::line(colors))
 }
 
@@ -161,18 +164,7 @@ fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl Into
         .pr(px(16.0))
         // The list is hidden while nothing can be written.
         .when(args.can_write, |el| {
-            el.capture_action(accept_or_open_on_tab(
-                nick_list.clone(),
-                message_input.clone(),
-            ))
-            .capture_action(select_next_on_down(
-                cx.weak_entity(),
-                nick_list.clone(),
-                message_input.clone(),
-            ))
-            .capture_action(select_previous_on_up(cx.weak_entity(), nick_list.clone()))
-            .capture_action(accept_on_enter(cx.weak_entity(), nick_list.clone()))
-            .capture_action(close_on_escape(nick_list.clone()))
+            completion_keys(el, message_input, nick_list, Some(cx.weak_entity()))
         })
         .child(
             div()
@@ -209,6 +201,26 @@ fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl Into
             ),
         )
         .children(render_chars_left(message_input, cx))
+}
+
+/// Lets the keys pressed in `input` choose from its autocomplete list `list`. `el`
+/// has to be around the textarea. `app` is for the message box only: there, Up
+/// and Down also go through the sent messages, and Shift+Enter sends.
+pub(super) fn completion_keys<E: InteractiveElement>(
+    el: E,
+    input: &Entity<TextareaState>,
+    list: &Entity<ListState<NickDelegate<TextareaMode>>>,
+    app: Option<WeakEntity<App>>,
+) -> E {
+    el.capture_action(accept_or_open_on_tab(list.clone(), input.clone()))
+        .capture_action(select_next_on_down(
+            app.clone(),
+            list.clone(),
+            input.clone(),
+        ))
+        .capture_action(select_previous_on_up(app.clone(), list.clone()))
+        .capture_action(accept_on_enter(app, list.clone()))
+        .capture_action(close_on_escape(list.clone()))
 }
 
 /// From how many characters left they are counted down.
@@ -259,7 +271,10 @@ fn render_textarea(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl IntoEle
         // Completed emotes are atomic inline tokens, drawn as emote images.
         .token({
             let weak = cx.weak_entity();
-            move |ctx, _window, cx| render_input_token(ctx, &weak, cx)
+            let input = message_input.clone();
+            // The box is in the cached view below that layer.
+            let animate = Animate::Layer(EmoteLayer::Body);
+            move |ctx, _window, cx| render_input_token(ctx, &input, animate, &weak, cx)
         })
         // Pasting an image uploads it and inserts the link; pasting text that
         // names emotes turns those words into emote tokens.
@@ -332,8 +347,7 @@ fn handle_message_paste(
         || !crate::emotes::emoji::find_raw(&text).is_empty()
         || {
             let this = app.read(cx);
-            this.tabs.get(this.active).is_some_and(|tab| {
-                let registry = &tab.read(cx).registry;
+            this.emotes_in(input, cx).is_some_and(|registry| {
                 let user_id = this.config.user_id.as_deref();
                 let is_emote = |word: &str| registry.get_for(word, user_id).is_some();
                 !crate::ui::autocomplete::emote_words(&text, &is_emote).is_empty()
@@ -353,11 +367,12 @@ fn handle_message_paste(
     true
 }
 
-/// The autocomplete popup: a list joined to the top of the message box, so
-/// that the two look like one panel.
+/// The autocomplete popup: a list joined to the text box at `input_bounds`, so
+/// that the two look like one panel. It is above or below it, as `side` says.
 pub(super) fn render_autocomplete_popup(
     nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
     input_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    side: Placement,
     cx: &mut Context<App>,
 ) -> AnyElement {
     let bounds = input_bounds.get();
@@ -367,15 +382,18 @@ pub(super) fn render_autocomplete_popup(
     let delegate = nick_list.read(cx).delegate();
     let (title, hint) = delegate.heading();
     let max_height = delegate.max_height();
+    let below = side == Placement::Bottom;
     // No shadow: it would fall on the message box.
     let panel = v_flex()
         .occlude()
         .w(bounds.size.width)
         .bg(style::raised_bg(&colors))
         .border_1()
-        .border_b_0()
         .border_color(joined_border(&colors))
-        .rounded_t(BLOCK_RADIUS)
+        .map(|el| match below {
+            true => el.border_t_0().rounded_b(BLOCK_RADIUS),
+            false => el.border_b_0().rounded_t(BLOCK_RADIUS),
+        })
         .text_color(colors.foreground)
         // Keep the input focused while the popup is clicked.
         .capture_any_mouse_down(|_, window, _| window.prevent_default())
@@ -416,7 +434,7 @@ pub(super) fn render_autocomplete_popup(
         );
     deferred(
         gpui_kit::base::Positioner::side(bounds)
-            .placement(gpui_kit::base::Placement::Top)
+            .placement(side)
             .align(gpui_kit::base::Align::Start)
             // Overlaps the message box by 1px, so that no seam shows.
             .offset(px(-1.))
@@ -479,7 +497,7 @@ fn accept_or_open_on_tab(
 /// message after Up went back, or opens the popup for what is typed: selecting
 /// the first match after Esc/Enter cleared it.
 fn select_next_on_down(
-    app: WeakEntity<App>,
+    app: Option<WeakEntity<App>>,
     list: Entity<ListState<NickDelegate<TextareaMode>>>,
     input: Entity<TextareaState>,
 ) -> impl Fn(&MoveDown, &mut Window, &mut gpui_kit::App) + 'static {
@@ -531,7 +549,7 @@ fn select_next_on_down(
 /// Up moves to the popup's previous row; on the first row it wraps to the last.
 /// Without the popup it goes back to the previous sent message.
 fn select_previous_on_up(
-    app: WeakEntity<App>,
+    app: Option<WeakEntity<App>>,
     list: Entity<ListState<NickDelegate<TextareaMode>>>,
 ) -> impl Fn(&MoveUp, &mut Window, &mut gpui_kit::App) + 'static {
     move |_: &MoveUp, window, cx| {
@@ -562,26 +580,30 @@ fn select_previous_on_up(
 }
 
 fn show_sent_message(
-    app: &WeakEntity<App>,
+    app: &Option<WeakEntity<App>>,
     direction: Direction,
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) -> bool {
-    app.update(cx, |app, cx| app.show_sent_message(direction, window, cx))
-        .unwrap_or(false)
+    app.as_ref().is_some_and(|app| {
+        app.update(cx, |app, cx| app.show_sent_message(direction, window, cx))
+            .unwrap_or(false)
+    })
 }
 
 /// Enter accepts the highlighted row; with nothing highlighted it sends
 /// the message as usual. Shift+Enter does the same: the textarea would add a
 /// line break first.
 fn accept_on_enter(
-    app: WeakEntity<App>,
+    app: Option<WeakEntity<App>>,
     list: Entity<ListState<NickDelegate<TextareaMode>>>,
 ) -> impl Fn(&Enter, &mut Window, &mut gpui_kit::App) + 'static {
     move |action: &Enter, window, cx| {
         let showing = list.read(cx).delegate().visible_count(cx) > 0;
         if !showing || list.read(cx).selected_index().is_none() {
-            if action.shift {
+            if action.shift
+                && let Some(app) = &app
+            {
                 _ = app.update(cx, |app, cx| app.send_message(window, cx));
                 cx.stop_propagation();
             }

@@ -116,7 +116,10 @@ impl App {
                 uploads_in_flight: self.uploads.in_flight.len(),
                 upload_error: self.uploads.error.clone(),
                 command_error: self.command_error.clone(),
-                auth_notice: self.auth.notice.clone(),
+                auth_notice: self.auth.notice.clone().or_else(|| {
+                    let ask = self.needs_reauth() && !self.auth.reauth_dismissed;
+                    ask.then_some(AuthNotice::MissingPermissions)
+                }),
                 http: self.http.clone(),
                 input_bounds: self.input_bounds.clone(),
                 autocomplete_visible: self.autocomplete_visible(window, cx),

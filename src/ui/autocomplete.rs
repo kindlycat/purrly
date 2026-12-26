@@ -30,10 +30,11 @@ pub const LIST_PADDING: f32 = 3.0;
 /// The most height the rows of a list take.
 const MAX_ROWS_HEIGHT: f32 = 320.0;
 
-/// The most height of a list with rows of `row_height`. Only whole rows fit: the
-/// list would scroll a little when a row that is cut off is selected.
-fn max_list_height(row_height: f32) -> f32 {
-    (MAX_ROWS_HEIGHT / row_height).floor() * row_height + 2.0 * LIST_PADDING
+/// The height of a list with rows of `row_height` that take `rows_height` at
+/// most. Only whole rows fit: the list would scroll a little when a row that is
+/// cut off is selected.
+fn max_list_height(rows_height: f32, row_height: f32) -> f32 {
+    (rows_height / row_height).floor() * row_height + 2.0 * LIST_PADDING
 }
 
 /// Width of the column of emote images, so that the names line up. Wider emotes
@@ -455,6 +456,8 @@ pub struct NickDelegate<M: InputModeKind = InputMode> {
     /// The input text when the mention list was opened; editing it closes
     /// the list.
     mentions_open_value: String,
+    /// The most height the rows take.
+    rows_height: f32,
 }
 
 impl<M: InputModeKind> NickDelegate<M>
@@ -490,7 +493,14 @@ where
             mentions_mode: false,
             mention_items: Vec::new(),
             mentions_open_value: String::new(),
+            rows_height: MAX_ROWS_HEIGHT,
         }
+    }
+
+    /// Shows only `rows` names at a time.
+    pub fn visible_rows(mut self, rows: u8) -> Self {
+        self.rows_height = f32::from(rows) * ROW_HEIGHT;
+        self
     }
 
     /// Completes the token before the input's cursor with the delegate's item at
@@ -523,11 +533,14 @@ where
     /// The most height of the list.
     pub fn max_height(&self) -> Pixels {
         let commands = !self.mentions_mode && self.kind == Some(TokenKind::Command);
-        px(max_list_height(if commands {
-            COMMAND_ROW_HEIGHT
-        } else {
-            ROW_HEIGHT
-        }))
+        px(max_list_height(
+            self.rows_height,
+            if commands {
+                COMMAND_ROW_HEIGHT
+            } else {
+                ROW_HEIGHT
+            },
+        ))
     }
 
     /// Number of current matches.
@@ -1127,9 +1140,9 @@ fn emoji_matches(prefix: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMMAND_ROW_HEIGHT, Nickname, ROW_HEIGHT, TokenKind, bare_word, best_matches,
-        command_matches, emote_words, is_inside_word, match_range, max_list_height, mention_words,
-        nickname_matches, sent_matches, text_before, token_prefix, token_range,
+        COMMAND_ROW_HEIGHT, MAX_ROWS_HEIGHT, Nickname, ROW_HEIGHT, TokenKind, bare_word,
+        best_matches, command_matches, emote_words, is_inside_word, match_range, max_list_height,
+        mention_words, nickname_matches, sent_matches, text_before, token_prefix, token_range,
         word_before_trailing_space,
     };
 
@@ -1176,8 +1189,14 @@ mod tests {
 
     #[test]
     fn only_whole_rows_fit_in_the_list() {
-        assert_eq!(max_list_height(ROW_HEIGHT), 10.0 * 32.0 + 6.0);
-        assert_eq!(max_list_height(COMMAND_ROW_HEIGHT), 7.0 * 44.0 + 6.0);
+        assert_eq!(
+            max_list_height(MAX_ROWS_HEIGHT, ROW_HEIGHT),
+            10.0 * 32.0 + 6.0
+        );
+        assert_eq!(
+            max_list_height(MAX_ROWS_HEIGHT, COMMAND_ROW_HEIGHT),
+            7.0 * 44.0 + 6.0
+        );
     }
 
     #[test]

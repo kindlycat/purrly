@@ -37,16 +37,27 @@ impl SettingsWindow {
             .error(self.notifications_refused.then_some(
                 "Not allowed in the system settings, so they are shown in the chat window",
             ));
-        let mut events = Card::titled("Notify when").row(
-            switch_row(
-                "notify-live",
-                "Stream goes online",
-                |s| &mut s.notify_live,
-                cx,
+        let mut events = Card::titled("Notify when")
+            .row(
+                switch_row(
+                    "notify-live",
+                    "Stream goes online",
+                    |s| &mut s.notify_live,
+                    cx,
+                )
+                .description("For the channels open in tabs")
+                .keywords("live start"),
             )
-            .description("For the channels open in tabs")
-            .keywords("live start"),
-        );
+            .row(
+                switch_row(
+                    "notify-whispers",
+                    "Whispers",
+                    |s| &mut s.notify_whispers,
+                    cx,
+                )
+                .description("Somebody sends you a private message. Shown until you close it")
+                .keywords("private message dm reply"),
+            );
         // Updates are only looked for where they can be installed.
         if cfg!(any(target_os = "macos", target_os = "windows")) {
             events = events.row(

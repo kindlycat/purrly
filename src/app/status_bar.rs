@@ -23,6 +23,8 @@ pub(super) enum AuthNotice {
     /// The browser is open; waiting for the authorization.
     Waiting,
     SessionExpired,
+    /// The user has yet to allow what was added since they signed in.
+    MissingPermissions,
     Failed(String),
 }
 
@@ -43,9 +45,11 @@ enum StatusAction {
     RetryRecent(Entity<ChatTab>, Arc<dyn HttpClient>),
     DismissRecent(Entity<ChatTab>),
     SignIn,
+    Reauthorize,
     ReopenBrowser,
     CancelSignIn,
     DismissAuth,
+    DismissReauth,
     CancelUploads,
     DismissUploadError,
 }
@@ -67,7 +71,9 @@ impl StatusRow {
 }
 
 pub(super) fn auth_status_row(notice: &AuthNotice) -> StatusRow {
-    use StatusAction::{CancelSignIn, DismissAuth, ReopenBrowser, SignIn};
+    use StatusAction::{
+        CancelSignIn, DismissAuth, DismissReauth, Reauthorize, ReopenBrowser, SignIn,
+    };
     match notice {
         AuthNotice::Waiting => StatusRow::new(
             Severity::Progress,
@@ -78,6 +84,11 @@ pub(super) fn auth_status_row(notice: &AuthNotice) -> StatusRow {
             Severity::Warning,
             "Session expired — sign in again",
             vec![SignIn, DismissAuth],
+        ),
+        AuthNotice::MissingPermissions => StatusRow::new(
+            Severity::Warning,
+            "Purrly needs new permissions for some features",
+            vec![Reauthorize, DismissReauth],
         ),
         AuthNotice::Failed(err) => StatusRow::new(
             Severity::Error,
@@ -224,6 +235,7 @@ fn render_status_button(action: StatusAction, cx: &mut Context<App>) -> AnyEleme
         StatusAction::Reconnect(_) => pill_button("status-reconnect", "Reconnect now"),
         StatusAction::RetryRecent(..) => pill_button("status-retry-recent", "Retry"),
         StatusAction::SignIn => pill_button("status-sign-in", "Sign in"),
+        StatusAction::Reauthorize => pill_button("status-reauthorize", "Re-authorize"),
         StatusAction::ReopenBrowser => pill_button("status-reopen-browser", "Reopen browser"),
         StatusAction::CancelSignIn => pill_button("status-cancel-sign-in", "Cancel"),
         StatusAction::CancelUploads => pill_button("status-cancel-upload", "Cancel"),
@@ -231,6 +243,7 @@ fn render_status_button(action: StatusAction, cx: &mut Context<App>) -> AnyEleme
         StatusAction::DismissCommandError => dismiss("status-dismiss-command"),
         StatusAction::DismissRecent(_) => dismiss("status-dismiss-recent"),
         StatusAction::DismissAuth => dismiss("status-dismiss-auth"),
+        StatusAction::DismissReauth => dismiss("status-dismiss-reauth"),
         StatusAction::DismissUploadError => dismiss("status-dismiss-upload"),
     };
     button
@@ -251,7 +264,7 @@ fn render_status_button(action: StatusAction, cx: &mut Context<App>) -> AnyEleme
                     tab.recent = RecentFetch::Idle;
                     cx.notify();
                 }),
-                StatusAction::SignIn => this.start_auth(cx),
+                StatusAction::SignIn | StatusAction::Reauthorize => this.start_auth(cx),
                 StatusAction::ReopenBrowser => {
                     if let Some(pending) = &this.auth.pending {
                         cx.open_url(&pending.authorize_url());
@@ -259,6 +272,7 @@ fn render_status_button(action: StatusAction, cx: &mut Context<App>) -> AnyEleme
                 }
                 StatusAction::CancelSignIn => this.cancel_sign_in(),
                 StatusAction::DismissAuth => this.auth.notice = None,
+                StatusAction::DismissReauth => this.auth.reauth_dismissed = true,
                 StatusAction::CancelUploads => this.uploads.in_flight.clear(),
                 StatusAction::DismissUploadError => this.uploads.error = None,
             }

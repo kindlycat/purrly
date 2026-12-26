@@ -90,6 +90,23 @@ async fn next_batch<T>(events: &async_channel::Receiver<T>) -> Option<Vec<T>> {
     Some(batch)
 }
 
+/// Saves the third-party emotes that work everywhere on disk, unless they are
+/// there. A channel does that too, but there may be none.
+pub async fn fetch_global_sets(http: Arc<dyn HttpClient>) {
+    ThirdParty::fetch(&http, None).await;
+}
+
+/// Waits until one of the global emote sets was fetched again, as told by
+/// [`crate::emotes::on_cache_refreshed`]. `false` when none will be any more.
+pub async fn global_sets_refreshed(refreshed: &async_channel::Receiver<String>) -> bool {
+    while let Some(files) = next_batch(refreshed).await {
+        if files.iter().any(|file| shown_in_channel(file, None)) {
+            return true;
+        }
+    }
+    false
+}
+
 impl ChatTab {
     /// Installs the third-party emote sets and badges saved on disk, so that
     /// messages render with emotes before any network call finishes. The
@@ -368,6 +385,7 @@ impl ChatTab {
                 self.unsent = true;
                 self.push_system(format!("Not sent: {text}"), crate::time::now_ms(), cx);
             }
+            IrcEvent::Whisper(whisper) => cx.emit(ChatTabEvent::Whisper(std::rc::Rc::new(whisper))),
             IrcEvent::TokenRejected(token) => cx.emit(ChatTabEvent::AuthFailed(token)),
         }
     }

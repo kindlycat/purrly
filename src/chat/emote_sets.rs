@@ -156,6 +156,15 @@ pub(super) fn cached_sets(broadcaster_id: Option<&str>) -> CachedSets {
     }
 }
 
+/// The third-party emotes that work everywhere, as far as they are saved on
+/// disk. Slow: it reads large files.
+pub fn global_registry() -> EmoteRegistry {
+    let mut registry = EmoteRegistry::default();
+    replace_third_party(&mut registry, cached_third_party(None));
+    registry.set_subscribers(crate::emotes::ffz::subscribers());
+    registry
+}
+
 /// The cached Twitch badge sets (global, then the channel's when known), so
 /// that badges render before the badge API call finishes.
 fn cached_badges(broadcaster_id: Option<&str>) -> Vec<crate::twitch::BadgeSet> {

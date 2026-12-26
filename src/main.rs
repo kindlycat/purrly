@@ -38,6 +38,7 @@ fn main() {
             images::cache::prune_previews();
             images::cache::prune_images();
             images::avatar::prune();
+            updater::delete_old_downloads();
             std::thread::sleep(std::time::Duration::from_secs(60 * 60));
         }
     });
@@ -84,8 +85,7 @@ fn main() {
             // Not left to the app's view, which is gone by the time the last
             // window was closed.
             cx.on_app_quit(|_| {
-                config::save_changed_settings();
-                config::save_last_channel();
+                config::save_before_quit();
                 async {}
             })
             .detach();
@@ -105,16 +105,13 @@ fn main() {
 
             // Load the config (and with it the shared settings) before the
             // theme is built, so theme colour overrides are applied.
-            let config_before_theme = config::Config::load();
+            let saved = config::Config::load();
             // Configurable shortcuts (reply, mentions, open stream, resync,
             // pin, tab switching) are bound from the loaded settings and
             // rebound live — must run after `Config::load` fills them in.
             settings::init_shortcuts(cx);
-            proxy::apply(&config_before_theme.settings);
-            // Load the emoji catalogue (disk cache now, refreshed from the
-            // network in the background).
+            proxy::apply(&saved.settings);
             emotes::emoji::init(cx);
-            let _ = &config_before_theme;
             // The chosen theme, loaded from the bundled theme files,
             // with any user colour overrides from the settings applied.
             theme::set_system_appearance(cx.window_appearance());
@@ -133,7 +130,7 @@ fn main() {
             });
             // Restore the last window position and size, when it is still on
             // a connected display.
-            let restored = config_before_theme
+            let restored = saved
                 .window
                 .as_ref()
                 .and_then(|g| window_place::resolve(g, None, cx));

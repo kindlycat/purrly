@@ -31,183 +31,130 @@ pub struct Preset {
 
 /// User-adjustable appearance and behaviour settings (the settings window).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     /// Chat message font family (`None`: the app's default).
-    #[serde(default)]
     pub font_family: Option<String>,
     /// Chat message font size, in logical pixels.
-    #[serde(default = "default_font_size")]
     pub font_size: f32,
     /// Alternate message row backgrounds.
-    #[serde(default)]
     pub alternating_rows: bool,
     /// A thin separator between messages.
-    #[serde(default)]
     pub message_separators: bool,
     /// Messages take the whole width of the chat, instead of being rounded
     /// blocks with space around them.
-    #[serde(default)]
     pub edge_to_edge: bool,
     /// Messages have almost no space around their text.
-    #[serde(default)]
     pub compact_messages: bool,
     /// Which buttons a message shows under the pointer: reply, copy, and copy
     /// and send.
-    #[serde(default = "default_true")]
     pub reply_button: bool,
-    #[serde(default = "default_true")]
     pub copy_button: bool,
-    #[serde(default = "default_true")]
     pub copy_send_button: bool,
     /// Tint messages that mention the signed-in user, and with which colour.
-    #[serde(default = "default_highlight_mentions")]
     pub highlight_mentions: bool,
-    #[serde(default = "default_mention_color")]
     pub mention_color: String,
     /// Tint the signed-in user's own messages, and with which colour.
-    #[serde(default)]
     pub highlight_own: bool,
-    #[serde(default = "default_own_color")]
     pub own_color: String,
     /// Whether the window floats above all other windows (title bar pin).
-    #[serde(default)]
     pub always_on_top: bool,
     /// Show image previews below messages.
-    #[serde(default = "default_true")]
     pub preview_images: bool,
     /// Largest image file that gets a preview, in MB; read it through
     /// [`Settings::preview_max_bytes`].
-    #[serde(default = "default_preview_max_mb")]
     pub preview_max_mb: u32,
     /// Show clip cards below messages.
-    #[serde(default = "default_true")]
     pub preview_clips: bool,
     /// Load a preview only once it is asked for with a click.
-    #[serde(default)]
     pub preview_on_click: bool,
     /// Chat lines kept per tab.
-    #[serde(default = "default_scrollback")]
     pub scrollback_lines: usize,
     /// Shortcut that opens the recent-mentions reply list.
-    #[serde(default = "default_reply_shortcut")]
     pub shortcut_reply: String,
     /// Shortcut that opens/closes the mentions archive.
-    #[serde(default = "default_mentions_shortcut")]
     pub shortcut_mentions: String,
     /// Shortcut that opens the active tab's stream in the browser.
-    #[serde(default = "default_open_stream_shortcut")]
     pub shortcut_open_stream: String,
     /// Shortcut that loads emotes and badges again.
-    #[serde(default = "default_resync_shortcut")]
     pub shortcut_resync: String,
     /// Shortcut that toggles the window's always-on-top pin.
-    #[serde(default = "default_pin_shortcut")]
     pub shortcut_pin: String,
     /// Opens the settings window.
-    #[serde(default = "default_settings_shortcut")]
     pub shortcut_settings: String,
     /// Shortcut that switches to the next settings preset.
-    #[serde(default = "default_next_preset_shortcut")]
     pub shortcut_next_preset: String,
     /// Shortcut that switches to the previous settings preset.
-    #[serde(default = "default_previous_preset_shortcut")]
     pub shortcut_previous_preset: String,
     /// Modifier prefix for switching to tab N: `<prefix>-1` .. `<prefix>-9`.
-    #[serde(default = "default_tab_shortcut")]
     pub shortcut_tab: String,
     /// Modifier that pauses auto-scrolling while held: "option", "cmd",
     /// "control" or "shift".
-    #[serde(default = "default_pause_scroll_modifier")]
     pub pause_scroll_modifier: String,
     /// Show @mentions in the mentioned user's chat colour (otherwise in the
     /// ordinary message colour).
-    #[serde(default = "default_true")]
     pub mention_username_colors: bool,
     /// Timestamp format shown before each message (`off` hides it); see
     /// `chat::TimestampFormat.
-    #[serde(default = "default_timestamp_format")]
     pub timestamp_format: String,
     /// Play a notification sound when someone mentions the signed-in user.
-    #[serde(default = "default_true")]
     pub mention_sound: bool,
     /// Volume of the mention notification sound, from 0.0 (silent) to 1.0.
-    #[serde(default = "default_mention_sound_volume")]
     pub mention_sound_volume: f32,
     /// Custom mention notification sound file (absolute path or `~/...`).
     /// `None` plays the bundled sound.
-    #[serde(default)]
     pub mention_sound_file: Option<String>,
     /// Where the channel tabs live: "top" (a single horizontal strip in the
     /// title bar), "top_wrapped" (wrapping rows of tabs below a row of app
     /// buttons), "left" or "right" (a vertical sidebar).
-    #[serde(default = "default_tab_bar_position")]
     pub tab_bar_position: String,
     /// Width of the left/right tab bar (logical pixels).
-    #[serde(default = "default_side_tab_width")]
     pub side_tab_width: f32,
     /// Keep the tabs of online channels first. One that went online or offline
     /// moves to the end of them.
-    #[serde(default)]
     pub group_online_tabs: bool,
     /// The key of the colour scheme ([`crate::ui::theme::ColorScheme`]).
     /// Changed with [`Settings::set_color_scheme`].
-    #[serde(default = "default_color_scheme")]
     pub color_scheme: String,
     /// The key of the theme for the light scheme. Changed with
     /// [`Settings::set_light_flavor`].
-    #[serde(default = "default_light_flavor")]
     pub light_flavor: String,
     /// The key of the theme for the dark scheme. Changed with
     /// [`Settings::set_dark_flavor`].
-    #[serde(default = "default_flavor")]
     pub dark_flavor: String,
     /// The key of the theme in use ([`crate::ui::theme::Flavor`]), which
     /// follows from the three above ([`Settings::sync_flavor`]).
-    #[serde(default = "default_flavor")]
     pub flavor: String,
     /// Colour overrides for the theme in use (`None`: the theme's colour).
-    #[serde(default)]
     pub theme: ThemeOverrides,
     /// The overrides of the other themes, by the theme's key.
-    #[serde(default)]
     pub other_themes: std::collections::BTreeMap<String, ThemeOverrides>,
     /// Route 7TV/BTTV/FFZ API, CDN and WebSocket traffic through the proxy.
-    #[serde(default)]
     pub proxy_enabled: bool,
     /// Proxy base URL (e.g. `https://ext.rte.net.ru:8443`).
-    #[serde(default = "default_proxy_url")]
     pub proxy_url: String,
     /// Include prerelease builds when checking for updates.
-    #[serde(default = "default_true")]
     pub beta_updates: bool,
     /// Show notifications through the system instead of in the chat window.
-    #[serde(default)]
     pub system_notifications: bool,
     /// Notify when a stream starts in an open channel.
-    #[serde(default = "default_true")]
     pub notify_live: bool,
     /// Look for updates and notify when there is one.
-    #[serde(default = "default_true")]
     pub notify_updates: bool,
     /// Which emoji image set is used: "native", "twitter", "google",
     /// "openmoji" or "blob".
-    #[serde(default = "default_emoji_style")]
     pub emoji_style: String,
     /// Skin tone applied to emoji that support tones: 0 (none) or 1..=5.
-    #[serde(default)]
     pub emoji_tone: u8,
     /// Animate emotes/emoji (GIF/WebP frames); unchecked shows a static frame.
-    #[serde(default = "default_true")]
     pub animate_emotes: bool,
     /// Only animate emotes while the window is focused (otherwise they run
     /// the whole time the window is visible).
-    #[serde(default = "default_true")]
     pub animate_when_focused: bool,
     /// When a message equals the last one sent in the channel, nudge it so
     /// Twitch's unique-chat check no longer sees a duplicate: double the
     /// first space, or append an invisible combining grapheme joiner to a
     /// single word.
-    #[serde(default = "default_true")]
     pub allow_duplicate_messages: bool,
 }
 
@@ -314,72 +261,14 @@ impl ThemeOverrides {
     }
 }
 
-fn default_font_size() -> f32 {
-    15.0
-}
-fn default_true() -> bool {
-    true
-}
-fn default_highlight_mentions() -> bool {
-    true
-}
 /// The default highlight colours. They stand for the red and the green of the
 /// theme in use; these are Catppuccin Frappé's.
 pub const DEFAULT_MENTION_COLOR: &str = "#e78284";
 pub const DEFAULT_OWN_COLOR: &str = "#a6d189";
 
-fn default_color_scheme() -> String {
-    crate::ui::theme::ColorScheme::Auto.key().to_string()
-}
-
-fn default_light_flavor() -> String {
-    crate::ui::theme::Flavor::Latte.key().to_string()
-}
-
-fn default_flavor() -> String {
-    crate::ui::theme::Flavor::Frappe.key().to_string()
-}
-fn default_mention_color() -> String {
-    DEFAULT_MENTION_COLOR.to_string()
-}
-fn default_own_color() -> String {
-    DEFAULT_OWN_COLOR.to_string()
-}
 /// The preview size limits that can be set, in MB.
 pub const PREVIEW_MB_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
 
-fn default_preview_max_mb() -> u32 {
-    10
-}
-
-fn default_scrollback() -> usize {
-    1000
-}
-fn default_reply_shortcut() -> String {
-    "secondary-r".to_string()
-}
-fn default_mentions_shortcut() -> String {
-    "secondary-m".to_string()
-}
-fn default_open_stream_shortcut() -> String {
-    "secondary-o".to_string()
-}
-fn default_resync_shortcut() -> String {
-    "f5".to_string()
-}
-fn default_settings_shortcut() -> String {
-    "secondary-,".to_string()
-}
-
-fn default_pin_shortcut() -> String {
-    "secondary-p".to_string()
-}
-fn default_next_preset_shortcut() -> String {
-    "ctrl-]".to_string()
-}
-fn default_previous_preset_shortcut() -> String {
-    "ctrl-[".to_string()
-}
 /// Whether `prefix` can be the tab-switch prefix: modifiers only (it becomes
 /// `<prefix>-1` .. `<prefix>-9`), or empty when the shortcut is unset.
 fn tab_prefix_ok(prefix: &str) -> bool {
@@ -391,36 +280,13 @@ fn tab_prefix_ok(prefix: &str) -> bool {
             )
         })
 }
-fn default_tab_shortcut() -> String {
-    "secondary".to_string()
-}
-fn default_pause_scroll_modifier() -> String {
-    "option".to_string()
-}
-fn default_tab_bar_position() -> String {
-    "top".to_string()
-}
-fn default_side_tab_width() -> f32 {
-    180.0
-}
-fn default_emoji_style() -> String {
-    "twitter".to_string()
-}
-fn default_mention_sound_volume() -> f32 {
-    1.0
-}
-fn default_timestamp_format() -> String {
-    "hh_mm".to_string()
-}
-pub fn default_proxy_url() -> String {
-    crate::net::proxy::DEFAULT_URL.to_string()
-}
 
+// A setting missing from the config file has the value given here.
 impl Default for Settings {
     fn default() -> Self {
         Self {
             font_family: None,
-            font_size: default_font_size(),
+            font_size: 15.0,
             alternating_rows: false,
             message_separators: false,
             edge_to_edge: false,
@@ -428,47 +294,47 @@ impl Default for Settings {
             reply_button: true,
             copy_button: true,
             copy_send_button: true,
-            highlight_mentions: default_highlight_mentions(),
-            mention_color: default_mention_color(),
+            highlight_mentions: true,
+            mention_color: DEFAULT_MENTION_COLOR.to_string(),
             highlight_own: false,
-            own_color: default_own_color(),
+            own_color: DEFAULT_OWN_COLOR.to_string(),
             always_on_top: false,
             preview_images: true,
-            preview_max_mb: default_preview_max_mb(),
+            preview_max_mb: 10,
             preview_clips: true,
             preview_on_click: false,
-            scrollback_lines: default_scrollback(),
-            shortcut_reply: default_reply_shortcut(),
-            shortcut_mentions: default_mentions_shortcut(),
-            shortcut_open_stream: default_open_stream_shortcut(),
-            shortcut_resync: default_resync_shortcut(),
-            shortcut_pin: default_pin_shortcut(),
-            shortcut_settings: default_settings_shortcut(),
-            shortcut_next_preset: default_next_preset_shortcut(),
-            shortcut_previous_preset: default_previous_preset_shortcut(),
-            shortcut_tab: default_tab_shortcut(),
-            pause_scroll_modifier: default_pause_scroll_modifier(),
+            scrollback_lines: 1000,
+            shortcut_reply: "secondary-r".to_string(),
+            shortcut_mentions: "secondary-m".to_string(),
+            shortcut_open_stream: "secondary-o".to_string(),
+            shortcut_resync: "f5".to_string(),
+            shortcut_pin: "secondary-p".to_string(),
+            shortcut_settings: "secondary-,".to_string(),
+            shortcut_next_preset: "ctrl-]".to_string(),
+            shortcut_previous_preset: "ctrl-[".to_string(),
+            shortcut_tab: "secondary".to_string(),
+            pause_scroll_modifier: "option".to_string(),
             mention_username_colors: true,
-            timestamp_format: default_timestamp_format(),
+            timestamp_format: "hh_mm".to_string(),
             mention_sound: true,
-            mention_sound_volume: default_mention_sound_volume(),
+            mention_sound_volume: 1.0,
             mention_sound_file: None,
-            tab_bar_position: default_tab_bar_position(),
-            side_tab_width: default_side_tab_width(),
+            tab_bar_position: "top".to_string(),
+            side_tab_width: 180.0,
             group_online_tabs: false,
-            color_scheme: default_color_scheme(),
-            light_flavor: default_light_flavor(),
-            dark_flavor: default_flavor(),
-            flavor: default_flavor(),
+            color_scheme: crate::ui::theme::ColorScheme::Auto.key().to_string(),
+            light_flavor: crate::ui::theme::Flavor::Latte.key().to_string(),
+            dark_flavor: crate::ui::theme::Flavor::Frappe.key().to_string(),
+            flavor: crate::ui::theme::Flavor::Frappe.key().to_string(),
             theme: ThemeOverrides::default(),
             other_themes: Default::default(),
             proxy_enabled: false,
-            proxy_url: default_proxy_url(),
+            proxy_url: crate::net::proxy::DEFAULT_URL.to_string(),
             beta_updates: true,
             system_notifications: false,
             notify_live: true,
             notify_updates: true,
-            emoji_style: default_emoji_style(),
+            emoji_style: "twitter".to_string(),
             emoji_tone: 0,
             animate_emotes: true,
             animate_when_focused: true,
@@ -669,18 +535,16 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
 /// then: dragging a slider changes them many times a second.
 const SETTINGS_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Whether the shared settings were changed since they were saved. Locked
-/// while they are being saved.
+/// Whether the shared settings were changed since they were last handed over
+/// for saving.
 fn unsaved_settings() -> std::sync::MutexGuard<'static, bool> {
     static UNSAVED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
     UNSAVED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Saves the settings now if a change by [`update_settings`] is not saved yet.
-/// Called when the app quits, too.
-pub fn save_changed_settings() {
-    let mut unsaved = unsaved_settings();
-    if std::mem::take(&mut *unsaved) {
+fn save_changed_settings() {
+    if std::mem::take(&mut *unsaved_settings()) {
         save_settings();
     }
 }
@@ -688,9 +552,51 @@ pub fn save_changed_settings() {
 /// Writes the shared settings to the config file, leaving the rest of it as
 /// it is.
 pub fn save_settings() {
-    let _ = Config::update_file(&config_path(), |config| {
-        config.settings = (*settings()).clone();
+    update_later(|config| config.settings = (*settings()).clone());
+}
+
+/// Runs `job` after the earlier ones, on a thread that does nothing else: the
+/// UI thread never waits for the config file.
+fn in_background(job: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (jobs, queue) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for job in queue {
+                // One that fails must not stop the later ones.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+        });
+        jobs
     });
+    let _ = jobs.send(Box::new(job));
+}
+
+/// [`Config::update_file`] of the user's config, in the background.
+pub fn update_later(f: impl FnOnce(&mut Config) + Send + 'static) {
+    in_background(|| {
+        let _ = Config::update_file(&config_path(), f);
+    });
+}
+
+/// Waits until everything handed over for saving so far was written. Not for
+/// the UI thread, except when the app quits.
+pub fn finish_saving() {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    in_background(move || drop(done));
+    // Fails once `done` is dropped.
+    let _ = wait.recv();
+}
+
+/// Saves what is not saved yet. Called when the app quits.
+pub fn save_before_quit() {
+    save_changed_settings();
+    save_last_channel();
+    if has_unwritten_account(&config_path()) {
+        update_later(|_| {});
+    }
+    finish_saving();
 }
 
 /// Whether emote/emoji animations should run in a window with the given
@@ -759,47 +665,35 @@ pub fn hex_color(color: gpui_kit::Hsla) -> String {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
-    #[serde(default)]
     pub tokens: Option<Tokens>,
-    #[serde(default)]
     pub channels: Vec<String>,
-    #[serde(default)]
     pub last_channel: Option<String>,
-    #[serde(default)]
     pub login: Option<String>,
     /// The account's Twitch display name (for showing our own messages).
-    #[serde(default)]
     pub display_name: Option<String>,
     /// The account's Twitch user id.
-    #[serde(default)]
     pub user_id: Option<String>,
     /// Window position and size from the last run.
-    #[serde(default)]
     pub window: Option<WindowGeometry>,
     /// Appearance and behaviour settings.
-    #[serde(default)]
     pub settings: Settings,
     /// Channel login -> Twitch broadcaster id, remembered so the cached
     /// per-channel emote/badge sets can be loaded at startup (before the
     /// user-by-login API call returns).
-    #[serde(default)]
     pub channel_ids: std::collections::HashMap<String, String>,
     /// Update version the user chose to ignore ("Skip this version" on the
     /// update notice), so it is not shown again; installing from the
     /// About page still works.
-    #[serde(default)]
     pub ignored_update: Option<String>,
     /// Unix seconds of the last automatic update check, used to throttle the
     /// hourly check across restarts.
-    #[serde(default)]
     pub last_update_check: Option<u64>,
     /// The user's presets. `settings` and `window` above are the live state
     /// of the active one; its stored copy is only refreshed on switching away.
-    #[serde(default)]
     pub presets: Vec<Preset>,
     /// Index of the preset in use.
-    #[serde(default)]
     pub active_preset: usize,
 }
 
@@ -871,6 +765,25 @@ pub fn config_path() -> PathBuf {
     data_dir().join("Purrly").join("config.json")
 }
 
+/// The account in the config file.
+static LAST_ACCOUNT: std::sync::Mutex<Option<Account>> = std::sync::Mutex::new(None);
+
+fn last_account() -> Option<Account> {
+    LAST_ACCOUNT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn set_last_account(account: Account) {
+    *LAST_ACCOUNT.lock().unwrap_or_else(|e| e.into_inner()) = Some(account);
+}
+
+/// The tokens last read from or written to the config file, without reading it.
+pub fn saved_tokens() -> Option<Tokens> {
+    last_account()?.tokens
+}
+
 /// The selected channel, when it has not been saved yet.
 static LAST_CHANNEL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -880,18 +793,97 @@ pub fn remember_last_channel(login: Option<String>) {
     *LAST_CHANNEL.lock().unwrap_or_else(|e| e.into_inner()) = login;
 }
 
-/// Saves the channel to select at the next start. Called when the app quits,
-/// so that switching tabs does not write the file.
-pub fn save_last_channel() {
+/// Saves the channel to select at the next start. Only when the app quits, so
+/// that switching tabs does not write the file.
+fn save_last_channel() {
     let last = LAST_CHANNEL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
     if let Some(login) = last {
-        let _ = Config::update_file(&config_path(), |config| {
-            config.last_channel = Some(login);
-        });
+        update_later(|config| config.last_channel = Some(login));
     }
+}
+
+/// The signed-in account, as far as the config holds it.
+#[derive(Debug, Clone, PartialEq)]
+struct Account {
+    tokens: Option<Tokens>,
+    login: Option<String>,
+    display_name: Option<String>,
+    user_id: Option<String>,
+}
+
+type UnwrittenAccounts = std::collections::HashMap<PathBuf, Account>;
+
+/// The accounts that could not be written to a config file, by its path. A
+/// refreshed token replaces the one in the file for good, so it is written as
+/// soon as that works again, and used in place of the saved one until then.
+fn unwritten_accounts() -> std::sync::MutexGuard<'static, UnwrittenAccounts> {
+    static UNWRITTEN: std::sync::OnceLock<std::sync::Mutex<UnwrittenAccounts>> =
+        std::sync::OnceLock::new();
+    let unwritten = UNWRITTEN.get_or_init(Default::default);
+    unwritten.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn has_unwritten_account(path: &std::path::Path) -> bool {
+    unwritten_accounts().contains_key(path)
+}
+
+/// Remembers what could not be written to `path`, and keeps trying to.
+fn keep_unwritten(path: &std::path::Path, account: Account) {
+    unwritten_accounts().insert(path.to_path_buf(), account);
+    if path == config_path() {
+        write_again_later();
+    }
+}
+
+/// Tries to write the config until nothing is left to write.
+fn write_again_later() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static TRYING: AtomicBool = AtomicBool::new(false);
+    if TRYING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut delay = 1;
+        while has_unwritten_account(&config_path()) {
+            std::thread::sleep(std::time::Duration::from_secs(delay));
+            delay = (delay * 2).min(60);
+            update_later(|_| {});
+            finish_saving();
+        }
+        TRYING.store(false, Ordering::Relaxed);
+        // One may have been added just before.
+        if has_unwritten_account(&config_path()) {
+            write_again_later();
+        }
+    });
+}
+
+/// The presets and the index of the one in use. The file has the same, once it
+/// is written.
+static PRESETS: std::sync::Mutex<(Vec<Preset>, usize)> = std::sync::Mutex::new((Vec::new(), 0));
+
+pub fn presets() -> (Vec<Preset>, usize) {
+    PRESETS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_presets(presets: Vec<Preset>, active: usize) {
+    *PRESETS.lock().unwrap_or_else(|e| e.into_inner()) = (presets, active);
+}
+
+/// Renames a preset and saves it.
+pub fn rename_preset(index: usize, name: &str) {
+    let (presets, active_preset) = presets();
+    let mut config = Config {
+        presets,
+        active_preset,
+        ..Default::default()
+    };
+    config.rename_preset(index, name);
+    set_presets(config.presets.clone(), active_preset);
+    update_later(move |saved| saved.presets = config.presets);
 }
 
 impl Config {
@@ -899,6 +891,8 @@ impl Config {
         let config = Self::read_file();
         set_settings(config.settings.clone());
         set_channel_ids(config.channel_ids.clone());
+        set_last_account(config.account());
+        set_presets(config.presets.clone(), config.active_preset);
         config
     }
 
@@ -909,16 +903,16 @@ impl Config {
         // the portable `secondary-*` binding (Cmd on macOS, Ctrl elsewhere).
         if cfg!(not(target_os = "macos")) {
             if config.settings.shortcut_reply == "cmd-r" {
-                config.settings.shortcut_reply = default_reply_shortcut();
+                config.settings.shortcut_reply = Settings::default().shortcut_reply;
             }
             if config.settings.shortcut_mentions == "cmd-m" {
-                config.settings.shortcut_mentions = default_mentions_shortcut();
+                config.settings.shortcut_mentions = Settings::default().shortcut_mentions;
             }
         }
         // An early version could save a full key combination like `ctrl-1` as
         // the tab-switch prefix: reset those to the default.
         if !tab_prefix_ok(&config.settings.shortcut_tab) {
-            config.settings.shortcut_tab = default_tab_shortcut();
+            config.settings.shortcut_tab = Settings::default().shortcut_tab;
         }
         config.ensure_preset();
         config
@@ -1024,24 +1018,58 @@ impl Config {
         }
     }
 
-    /// Applies a preset operation to the config file and publishes the
-    /// resulting settings. Presets are only ever written through here.
-    pub fn update_presets(f: impl FnOnce(&mut Config)) -> Self {
-        let _guard = write_lock();
-        let path = config_path();
-        let readable = Self::read_to_replace(&path).is_ok();
-        let mut config = Self::read_file();
-        config.settings = (*settings()).clone();
-        f(&mut config);
-        set_settings(config.settings.clone());
-        if readable {
-            let _ = config.write_to(&path);
-        }
-        config
+    /// Applies a preset operation to these settings and this window, publishes
+    /// the resulting settings and saves them.
+    pub fn update_presets(&mut self, f: impl FnOnce(&mut Config)) {
+        self.settings = (*settings()).clone();
+        (self.presets, self.active_preset) = presets();
+        f(self);
+        set_settings(self.settings.clone());
+        set_presets(self.presets.clone(), self.active_preset);
+        let (presets, active_preset) = (self.presets.clone(), self.active_preset);
+        let window = self.window.clone();
+        update_later(move |saved| {
+            saved.settings = (*settings()).clone();
+            saved.window = window;
+            saved.presets = presets;
+            saved.active_preset = active_preset;
+        });
     }
 
+    /// Saves the config in the background.
     pub fn save(&self) {
-        self.save_to(&config_path());
+        let config = self.clone();
+        in_background(move || config.save_to(&config_path()));
+    }
+
+    fn account(&self) -> Account {
+        Account {
+            tokens: self.tokens.clone(),
+            login: self.login.clone(),
+            display_name: self.display_name.clone(),
+            user_id: self.user_id.clone(),
+        }
+    }
+
+    fn set_account(&mut self, account: Account) {
+        self.tokens = account.tokens;
+        self.login = account.login;
+        self.display_name = account.display_name;
+        self.user_id = account.user_id;
+    }
+
+    /// Puts the account that could not be written to `path` in place of the
+    /// older one read from there.
+    fn with_unwritten_account(mut self, path: &std::path::Path) -> Self {
+        if let Some(account) = unwritten_accounts().get(path) {
+            let age = |tokens: &Tokens| (tokens.sign_in, tokens.expires_at);
+            let newer_saved = account.tokens.is_some()
+                && self.tokens.as_ref().map(age) > account.tokens.as_ref().map(age);
+            if !newer_saved {
+                self.set_account(account.clone());
+            }
+        }
+        self
     }
 
     /// [`save`] against an explicit config path (used by tests).
@@ -1060,6 +1088,7 @@ impl Config {
         let Ok(on_disk) = Self::read_to_replace(path) else {
             return;
         };
+        let saved_account = on_disk.account();
         let mut config = self.clone();
         config.settings = (*settings()).clone();
         config.last_update_check = on_disk.last_update_check.or(self.last_update_check);
@@ -1079,7 +1108,7 @@ impl Config {
             config.presets = on_disk.presets;
             config.active_preset = on_disk.active_preset;
         }
-        let _ = config.write_to(path);
+        let _ = config.write_over(path, &saved_account);
     }
 
     /// Changes the saved config in place: reads the file, applies `f` and
@@ -1088,8 +1117,37 @@ impl Config {
     pub fn update_file(path: &std::path::Path, f: impl FnOnce(&mut Config)) -> std::io::Result<()> {
         let _guard = write_lock();
         let mut config = Self::read_to_replace(path)?;
+        let saved_account = config.account();
         f(&mut config);
-        config.write_to(path)
+        config.write_over(path, &saved_account)
+    }
+
+    /// Writes the file, which holds the account `saved`. When that fails, a
+    /// changed account is kept to be written later.
+    fn write_over(&self, path: &std::path::Path, saved: &Account) -> std::io::Result<()> {
+        let written = self.write_to(path);
+        let account = self.account();
+        if written.is_ok() {
+            unwritten_accounts().remove(path);
+        } else if account != *saved {
+            keep_unwritten(path, account);
+        }
+        written
+    }
+
+    /// Replaces the refresh token `used` of the config at `path`, which cannot
+    /// be read now, with `fresh`. Returns whether it was the saved one when the
+    /// file was last read.
+    pub fn keep_refreshed(path: &std::path::Path, used: &str, fresh: &Tokens) -> bool {
+        let refreshes = |tokens: &Tokens| tokens.refresh_token.as_deref() == Some(used);
+        let Some(mut account) = last_account().filter(|a| a.tokens.as_ref().is_some_and(refreshes))
+        else {
+            return false;
+        };
+        account.tokens = Some(fresh.clone());
+        set_last_account(account.clone());
+        keep_unwritten(path, account);
+        true
     }
 
     /// Replaces the file in one step (temporary file, then rename), so that a
@@ -1097,6 +1155,10 @@ impl Config {
     /// loaded as the default one, losing the sign-in and the channels.
     fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
+        // Also when writing fails: a refreshed token has replaced the old one.
+        if path == config_path() {
+            set_last_account(self.account());
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -1116,7 +1178,7 @@ impl Config {
                 file.set_permissions(existing.permissions())?;
             }
             file.write_all(&json)?;
-            // Not synced to disk: most saves run on the UI thread.
+            // Not synced to disk: quitting waits for the last save.
             drop(file);
             std::fs::rename(&temp, &target)
         })();
@@ -1147,8 +1209,9 @@ impl Config {
     fn read_from(path: &std::path::Path) -> Self {
         std::fs::read(path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
             .unwrap_or_default()
+            .with_unwritten_account(path)
     }
 
     /// Reads the config in order to write it back. A damaged file is copied to
@@ -1156,11 +1219,13 @@ impl Config {
     fn read_to_replace(path: &std::path::Path) -> std::io::Result<Self> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default().with_unwritten_account(path));
+            }
             Err(e) => return Err(e),
         };
-        if let Ok(config) = serde_json::from_slice(&bytes) {
-            return Ok(config);
+        if let Ok(config) = serde_json::from_slice::<Self>(&bytes) {
+            return Ok(config.with_unwritten_account(path));
         }
         if !bytes.is_empty() {
             let target = link_target(path)?;
@@ -1185,6 +1250,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_config_has_the_default_settings() {
+        let json = |settings: &Settings| serde_json::to_value(settings).unwrap();
+        let empty: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(json(&empty.settings), json(&Settings::default()));
+        let empty: Config = serde_json::from_str(r#"{"settings":{}}"#).unwrap();
+        assert_eq!(json(&empty.settings), json(&Settings::default()));
+        let some: Settings = serde_json::from_str(r#"{"font_size":20.0}"#).unwrap();
+        assert_eq!((some.font_size, some.scrollback_lines), (20.0, 1000));
+    }
 
     #[test]
     fn preview_size_limit_defaults_and_is_clamped() {
@@ -1393,7 +1469,7 @@ mod tests {
         let mut config = two_presets();
         config.next_preset();
         assert_eq!(config.active_preset, 0);
-        assert_eq!(config.settings.font_size, default_font_size());
+        assert_eq!(config.settings.font_size, Settings::default().font_size);
         assert_eq!(config.window, Some(geometry(1.0)));
         config.next_preset();
         assert_eq!(config.active_preset, 1);
@@ -1416,7 +1492,7 @@ mod tests {
 
     #[test]
     fn the_tab_prefix_is_modifiers_or_unset() {
-        assert!(tab_prefix_ok(&default_tab_shortcut()));
+        assert!(tab_prefix_ok(&Settings::default().shortcut_tab));
         assert!(tab_prefix_ok("ctrl-alt"));
         assert!(tab_prefix_ok(""));
         assert!(!tab_prefix_ok("ctrl-1"));
@@ -1477,6 +1553,57 @@ mod tests {
         assert_eq!(saved.presets.len(), 2);
         assert_eq!(saved.active_preset, 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_token_that_could_not_be_written_is_written_later() {
+        let dir = std::env::temp_dir().join(format!("purrly-unwritten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let set = |t: Option<Tokens>| Config::update_file(&path, |c| c.tokens = t);
+        let on_disk = || {
+            let config: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            config.tokens.map(|t| t.access_token)
+        };
+        set(Some(tokens("old", 1))).unwrap();
+        // A folder in the place of the temporary file: nothing can be written.
+        let blocked = dir.join("config.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(set(Some(tokens("fresh", 2))).is_err());
+        assert_eq!(on_disk().as_deref(), Some("old"));
+        // It is the one in use, also when another write fails.
+        assert!(Config::update_file(&path, |c| c.last_channel = Some("a".into())).is_err());
+        let used = Config::read_from(&path).tokens.unwrap();
+        assert_eq!(used.access_token, "fresh");
+
+        std::fs::remove_dir(&blocked).unwrap();
+        Config::update_file(&path, |_| {}).unwrap();
+        assert_eq!(on_disk().as_deref(), Some("fresh"));
+        assert!(!has_unwritten_account(&path));
+
+        // The same for signing out.
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(set(None).is_err());
+        assert!(Config::read_from(&path).tokens.is_none());
+        std::fs::remove_dir(&blocked).unwrap();
+        Config::update_file(&path, |_| {}).unwrap();
+        assert_eq!(on_disk(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn background_work_is_done_in_order() {
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for n in 0..20 {
+            let done = done.clone();
+            in_background(move || {
+                assert!(n != 5, "one that fails");
+                done.lock().unwrap().push(n);
+            });
+        }
+        finish_saving();
+        let expected: Vec<i32> = (0..20).filter(|n| *n != 5).collect();
+        assert_eq!(*done.lock().unwrap(), expected);
     }
 
     #[test]

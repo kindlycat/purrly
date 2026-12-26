@@ -8,6 +8,10 @@ use crate::config::WindowGeometry;
 /// Smallest window a saved geometry may restore.
 const MIN_SIZE: f32 = 200.0;
 
+/// How much of a restored window has to be on screen in each direction. Less
+/// than [`MIN_SIZE`], so any window can have it.
+const MIN_VISIBLE: f32 = 100.0;
+
 /// An axis-aligned rectangle in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Rect {
@@ -18,11 +22,13 @@ struct Rect {
 }
 
 impl Rect {
-    fn intersects(&self, other: &Rect) -> bool {
-        self.x < other.x + other.w
-            && self.x + self.w > other.x
-            && self.y < other.y + other.h
-            && self.y + self.h > other.y
+    /// Whether enough of this window is inside `area` to see and move it.
+    fn is_usable_in(&self, area: &Rect) -> bool {
+        let shared = |from: f32, len: f32, other_from: f32, other_len: f32| {
+            (from + len).min(other_from + other_len) - from.max(other_from)
+        };
+        shared(self.x, self.w, area.x, area.w) >= MIN_VISIBLE
+            && shared(self.y, self.h, area.y, area.h) >= MIN_VISIBLE
     }
 
     /// This rectangle shrunk and moved as needed to lie inside `area`.
@@ -98,13 +104,13 @@ pub fn resolve(
             fallback
                 .into_iter()
                 .chain(displays.iter())
-                .find(|d| wanted.intersects(&display_area(d.as_ref())))
+                .find(|d| wanted.is_usable_in(&display_area(d.as_ref())))
                 .cloned()
         })
         .or_else(|| displays.iter().find(|d| Some(d.id()) == fallback).cloned())
         .or_else(|| cx.primary_display())?;
     let area = display_area(display.as_ref());
-    let rect = if wanted.intersects(&area) {
+    let rect = if wanted.is_usable_in(&area) {
         wanted
     } else {
         wanted.fit_into(&area)
@@ -283,6 +289,23 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn a_window_barely_on_screen_is_not_usable() {
+        let area = rect(0.0, 0.0, 1000.0, 800.0);
+        for (x, y, usable) in [
+            (0.0, 0.0, true),
+            (900.0, 700.0, true),
+            (-300.0, 0.0, true),
+            (999.0, 0.0, false),
+            (0.0, 799.0, false),
+            (-399.0, 0.0, false),
+            (1500.0, 0.0, false),
+        ] {
+            let window = rect(x, y, 400.0, 600.0);
+            assert_eq!(window.is_usable_in(&area), usable, "{x} {y}");
+        }
     }
 
     #[test]

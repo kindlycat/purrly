@@ -90,7 +90,7 @@ impl Shortcut {
     fn allows(self, binding: &str) -> bool {
         self.combinations(binding)
             .iter()
-            .all(Combination::is_shortcut)
+            .all(|keys| keys.is_shortcut() && !keys.edits_text())
     }
 
     /// What to press, shown while recording.
@@ -175,6 +175,26 @@ impl Combination {
     fn is_navigation_key(&self) -> bool {
         let modified = self.ctrl || self.alt || self.shift || self.cmd;
         !modified && NAVIGATION_KEYS.contains(&self.key.as_str())
+    }
+
+    /// Whether the system uses these keys to edit text (copy, paste, undo, …)
+    /// or, on macOS, to quit: they would stop working in the message box.
+    fn edits_text(&self) -> bool {
+        let mac = cfg!(target_os = "macos");
+        let secondary = if mac {
+            self.cmd && !self.ctrl
+        } else {
+            self.ctrl && !self.cmd
+        };
+        let key = self.key.as_str();
+        secondary
+            && !self.alt
+            && match self.shift {
+                false => {
+                    ["a", "c", "v", "x", "z"].contains(&key) || key == if mac { "q" } else { "y" }
+                }
+                true => key == "z",
+            }
     }
 
     /// Whether this can be a shortcut: it has a modifier other than Shift, or
@@ -556,14 +576,17 @@ impl SettingsWindow {
                             // The keys must not go into the search field.
                             window.focus(&this.focus, cx);
                             this.capturing = Some(shortcut);
+                            this.refused_keys = None;
                             cx.notify();
                         })),
                 );
             Row::new(shortcut.label(), control)
-                .description(if capturing {
-                    shortcut.hint()
-                } else {
-                    description
+                .description(match &self.refused_keys {
+                    Some(keys) if capturing => {
+                        format!("{keys} is needed for editing text or quitting. Press other keys")
+                    }
+                    _ if capturing => shortcut.hint().to_string(),
+                    _ => description.to_string(),
                 })
                 // The description too: it is replaced while recording.
                 .keywords(format!("{description} hotkey keyboard keys"))
@@ -764,6 +787,10 @@ impl SettingsWindow {
         // waiting for another combination.
         if shortcut.allows(&binding) {
             self.record(shortcut, binding, window, cx);
+        } else {
+            let edits_text = Combination::parse(&binding).edits_text();
+            self.refused_keys = edits_text.then(|| shortcut.format(&binding));
+            cx.notify();
         }
         true
     }
@@ -960,6 +987,12 @@ mod tests {
         ] {
             assert!(!Shortcut::Pin.allows(binding), "{binding}");
         }
+        // Copying, pasting and the like keep working.
+        for binding in ["a", "c", "v", "x", "z", "shift-z"] {
+            assert!(!Shortcut::Pin.allows(&format!("secondary-{binding}")));
+        }
+        assert!(Shortcut::Pin.allows("secondary-shift-c"));
+        assert!(Shortcut::Pin.allows("alt-c"));
         assert!(Shortcut::TabPrefix.allows("alt"));
         assert!(Shortcut::TabPrefix.allows("secondary-shift"));
         assert!(!Shortcut::TabPrefix.allows("shift"));

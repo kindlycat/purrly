@@ -262,7 +262,11 @@ impl SettingsWindow {
                     |s| &mut s.preview_images,
                     cx,
                 )
-                .keywords("links pictures thumbnails"),
+                .keywords("links pictures thumbnails privacy ip")
+                .description(
+                    "Every link shown in chat is checked for an image, so its site sees your \
+                     IP address. Turn on \"Click to show previews\" to prevent that.",
+                ),
             )
             .row(
                 Row::new("Max image size", number(&self.controls.preview_max_input))

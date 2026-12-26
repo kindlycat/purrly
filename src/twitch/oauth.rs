@@ -20,7 +20,7 @@ pub const EVENT_SCOPES: &str =
     "user:read:chat user:read:follows channel:moderate moderator:manage:automod";
 
 /// Tokens obtained from Twitch.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tokens {
     pub access_token: String,
     pub refresh_token: Option<String>,

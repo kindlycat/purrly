@@ -75,7 +75,7 @@ pub(super) fn pad_frame(data: &[u8], w: u32, h: u32) -> image::RgbaImage {
 }
 
 /// Multiplies the colour of every BGRA pixel by its alpha.
-fn premultiply(data: &mut [u8]) {
+pub(super) fn premultiply(data: &mut [u8]) {
     for px in data.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         for c in &mut px[..3] {
@@ -85,7 +85,7 @@ fn premultiply(data: &mut [u8]) {
 }
 
 /// Reverses [`premultiply`].
-fn unpremultiply(data: &mut [u8]) {
+pub(super) fn unpremultiply(data: &mut [u8]) {
     for px in data.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a == 0 {

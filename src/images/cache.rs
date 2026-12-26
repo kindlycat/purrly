@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, http};
 
-use super::decoded::{drop_decoded, note_visible};
+use super::decoded::{drop_changed, note_visible};
 use super::fetch::{FetchError, status_error};
 use crate::bounded::BoundedMap;
 
@@ -351,7 +351,7 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
                 // Repaint so the refreshed file is picked up by the image loader.
                 cx.update(|cx| {
                     if saved == Saved::Changed {
-                        drop_decoded(gpui_kit::Resource::Path(path.into()), cx);
+                        drop_changed(gpui_kit::Resource::Path(path.into()), cx);
                     }
                     refresh_after_download(cx);
                 });

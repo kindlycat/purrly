@@ -130,6 +130,13 @@ impl Element for EmoteImage {
         let Some(data) = data.take() else {
             return;
         };
+        // An effect that moves it also draws around its box.
+        let bounds = match &self.source {
+            ImageSource::Resource(resource) => {
+                crate::images::effects::drawn_bounds(resource, bounds)
+            }
+            _ => bounds,
+        };
         if !bounds.intersects(&window.content_mask().bounds) {
             return;
         }

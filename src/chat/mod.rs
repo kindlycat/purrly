@@ -9,7 +9,7 @@ mod session;
 mod timestamp;
 
 pub use emote_sets::{AccountEmotes, AccountEmotesHandle, channel_emote_sets, my_sub_emote_groups};
-pub use fragments::Fragment;
+pub use fragments::{Fragment, emotes_with_codes, text_emotes};
 pub use line::{AutoModInfo, AutoModStatus, Line, ReplyRef, ReplyTarget, parse_color, plain_line};
 pub use names::NameStyle;
 pub use session::start;
@@ -23,9 +23,9 @@ use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
 use crate::bounded::BoundedMap;
+use crate::twitch::EmoteRegistry;
 use crate::twitch::irc::{Announcement, ChatMessage, IrcClient, IrcEvent, UserNotice};
-use crate::twitch::{BadgeSet, EmoteRegistry};
-use emote_sets::{ThirdPartySets, TwitchEmoteSets, replace_third_party};
+use emote_sets::{CachedSets, TwitchEmoteSets, replace_third_party};
 use line::{
     dim_all, dim_message, dim_user, hidden_gift, is_deleted, live_notice, mark_lines_for,
     moderation_notice, notice_shown, own_or_mention, to_line,
@@ -580,19 +580,15 @@ impl ChatTab {
         cx.notify();
     }
 
-    /// Replaces the third-party emotes with `sets`, so that emotes missing from
-    /// them stop working, and adds `badges`. The Twitch emotes come from this
+    /// Replaces the third-party emotes with those of `sets`, so that emotes
+    /// missing from them stop working, and adds the badges. The Twitch emotes come from this
     /// channel's own set and the account's shared emotes.
-    fn install_sets(
-        &mut self,
-        sets: ThirdPartySets,
-        badges: Vec<BadgeSet>,
-        cx: &mut Context<Self>,
-    ) {
+    fn install_sets(&mut self, sets: CachedSets, cx: &mut Context<Self>) {
         let before = self.registry.clone();
         let registry = Arc::make_mut(&mut self.registry);
-        replace_third_party(registry, sets);
-        registry.insert_badges(badges);
+        replace_third_party(registry, sets.emotes);
+        registry.set_subscribers(sets.subscribers);
+        registry.insert_badges(sets.badges);
         self.sets_loaded = true;
         let account = self.account_emotes.borrow().clone();
         self.replace_twitch_emotes(account.as_deref());

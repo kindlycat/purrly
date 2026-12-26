@@ -301,6 +301,9 @@ impl App {
             emote_overlay: None,
         };
 
+        let weak = cx.weak_entity();
+        crate::ui::emote_tip::set_samples(move |cx| weak.upgrade()?.read(cx).random_emote(cx));
+
         app.restore_tabs(window, cx);
         app.fetch_missing_login(cx);
 

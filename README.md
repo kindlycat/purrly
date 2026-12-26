@@ -7,7 +7,7 @@ Purrly is a desktop app for Twitch. Built with Rust and GPUI Kit. Purely vibecod
 ## Features
 
 - **Channels in tabs:** at the top, left or right of the window, with recent messages loaded when you open a channel. You can read chats without signing in.
-- **Emotes:** Twitch, 7TV, BetterTTV, FrankerFaceZ and emoji, with a searchable emote panel, autocomplete and larger previews on hover.
+- **Emotes:** Twitch, 7TV, BetterTTV, FrankerFaceZ and emoji, with BetterTTV and FrankerFaceZ effects, a searchable emote panel, autocomplete and larger previews on hover.
 - **Replies and mentions:** reply threads, highlighted mentions with an optional sound, and one list of mentions from all open channels.
 - **Previews:** images and Twitch clips shown right in the chat, and an image viewer with zoom and rotation.
 - **Live channels:** a list of the live channels you follow, and notifications when a channel in your tabs goes online or offline.

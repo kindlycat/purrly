@@ -3,6 +3,7 @@
 pub mod avatar;
 pub mod cache;
 pub mod decoded;
+pub mod effects;
 pub mod fetch;
 pub mod padding;
 pub mod preview;

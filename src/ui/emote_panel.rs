@@ -31,15 +31,18 @@ pub enum EmoteTab {
     Mine,
     /// The global emotes: Twitch, 7TV, FFZ, BTTV.
     Global,
+    /// The codes of FFZ and BTTV that change the emote next to them.
+    Effects,
     /// Emoji.
     Emoji,
 }
 
 impl EmoteTab {
-    pub const ALL: [EmoteTab; 4] = [
+    pub const ALL: [EmoteTab; 5] = [
         EmoteTab::Channel,
         EmoteTab::Mine,
         EmoteTab::Global,
+        EmoteTab::Effects,
         EmoteTab::Emoji,
     ];
 
@@ -48,6 +51,7 @@ impl EmoteTab {
             EmoteTab::Channel => "Channel",
             EmoteTab::Mine => "My emotes",
             EmoteTab::Global => "Global",
+            EmoteTab::Effects => "Fx",
             EmoteTab::Emoji => "Emoji",
         }
     }
@@ -535,7 +539,8 @@ pub fn render_grid(
         .into_any_element()
 }
 
-/// The panel's tabs: joined buttons, with the open one filled.
+/// The panel's tabs: joined buttons, with the open one filled. Each is as wide
+/// as its label and an equal share of the room that is left.
 fn render_tabs(tab: EmoteTab, colors: &ThemeColor, on_tab: &OnTabFn) -> Div {
     style::capsule(colors)
         .w_full()
@@ -544,7 +549,7 @@ fn render_tabs(tab: EmoteTab, colors: &ThemeColor, on_tab: &OnTabFn) -> Div {
             let on_tab = on_tab.clone();
             h_flex()
                 .id(("emote-tab", t as usize))
-                .flex_1()
+                .flex_auto()
                 .h(px(22.0))
                 .justify_center()
                 .rounded_full()

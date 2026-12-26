@@ -317,7 +317,9 @@ impl App {
             .take(10)
             .map(|l| MentionItem {
                 id: l.id.clone(),
-                display_name: l.display_name.clone(),
+                display_name: crate::chat::NameStyle::current()
+                    .short(&l.display_name, &l.login)
+                    .to_string(),
                 text: l.text.clone(),
             })
             .collect()

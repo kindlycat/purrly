@@ -5,6 +5,7 @@ use std::rc::Rc;
 use gpui_kit::*;
 
 use super::fragments::{Fragment, build_fragments, strip_reply_mention};
+use super::names::NameStyle;
 use crate::bounded::BoundedMap;
 use crate::twitch::EmoteRegistry;
 use crate::twitch::irc::{ChatMessage, UserNotice};
@@ -15,6 +16,7 @@ pub struct ReplyRef {
     /// Id of the thread root (the parent itself when replying to the root).
     pub thread_id: String,
     pub display_name: String,
+    pub login: String,
     /// Plain text of the replied-to message.
     pub body: String,
 }
@@ -149,6 +151,7 @@ pub fn to_line(msg: &ChatMessage, registry: &EmoteRegistry) -> Line {
         reply: msg.reply.as_ref().map(|r| ReplyRef {
             thread_id: r.thread_parent_id.clone(),
             display_name: r.parent_display_name.clone(),
+            login: r.parent_login.clone(),
             body: r.parent_body.clone(),
         }),
         // The text without a reply's leading "@name " mention (as shown).
@@ -243,7 +246,7 @@ pub(super) fn dim_user(lines: &mut [Rc<Line>], login: &str, user_id: &str, ts: u
             continue;
         }
         if !line.display_name.is_empty() {
-            name.clone_from(&line.display_name);
+            name = NameStyle::current().full(&line.display_name, &line.login);
         }
         if !line.deleted && (ts == 0 || line.ts <= ts) {
             Rc::make_mut(line).deleted = true;
@@ -279,10 +282,9 @@ pub(super) fn notice_shown(lines: &[Rc<Line>], text: &str, ts: u64) -> bool {
 
 fn deleted_notice(lines: &[Rc<Line>], msg_id: &str) -> Option<String> {
     let line = lines.iter().find(|l| l.id == msg_id)?;
-    let name = if line.display_name.is_empty() {
-        "unknown"
-    } else {
-        &line.display_name
+    let name = match NameStyle::current().full(&line.display_name, &line.login) {
+        name if name.is_empty() => "unknown".to_string(),
+        name => name,
     };
     Some(format!("A message from {name} was deleted: {}", line.text))
 }

@@ -171,29 +171,31 @@ pub(super) fn line_items(
     // name (the whole message is the sender's emote).
     let message_color = if row.action { name_color } else { text_color };
     // The sender's name is clickable: clicking it inserts a mention of them
-    // into the message box at the cursor (the tag `name:<display
-    // name>` carries the message id and text for Shift+click, which starts a
+    // into the message box at the cursor (the tag `name:<name>` carries the message id and text for Shift+click, which starts a
     // reply, and is handled by `on_name_click`). The `: ` (or space for `/me`)
     // after it is separate so only the name itself is clickable.
+    let name_style = chat::NameStyle::current();
     if row.login.is_empty() {
         let separator = if row.action { " " } else { ": " };
         let name = format!("{}{separator}", row.display_name);
         items.push(LineItem::text(name, name_color, true));
     } else {
         items.push(LineItem::Text {
-            text: row.display_name.clone().into(),
+            text: name_style.full(&row.display_name, &row.login).into(),
             color: name_color,
             bold: true,
             tabular: false,
             link: None,
-            // The display name (with its original casing) is what gets
+            // The short name (with its original casing) is what gets
             // mentioned when the name is clicked; the message id and body
             // follow (separated by `\u{1f}`, which cannot occur in chat
             // text) for Shift+click to reply.
             tag: Some(
                 format!(
                     "name:{}\u{1f}{}\u{1f}{}",
-                    row.display_name, row.id, row.text
+                    name_style.short(&row.display_name, &row.login),
+                    row.id,
+                    row.text
                 )
                 .into(),
             ),
@@ -570,7 +572,10 @@ fn reply_header(
                 .flex_none()
                 .cursor_pointer()
                 .hover(|s| s.text_color(link_color))
-                .child(format!("Replying to {}:", reply.display_name))
+                .child(format!(
+                    "Replying to {}:",
+                    chat::NameStyle::current().short(&reply.display_name, &reply.login)
+                ))
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_thread(thread_id.clone(), window, cx)
                 }),
@@ -948,7 +953,9 @@ fn hover_buttons(
     }
     let target = ReplyTarget {
         id: row.id.clone(),
-        display_name: row.display_name.clone(),
+        display_name: chat::NameStyle::current()
+            .short(&row.display_name, &row.login)
+            .to_string(),
         body: row.text.clone(),
     };
     let on_reply = ctx.handlers.on_reply.clone();
@@ -1072,7 +1079,7 @@ pub(super) fn render_line(
     let buttons = hover_buttons(row, hovered, ctx, cx);
     let mod_target = ModTarget {
         login: row.login.clone(),
-        display_name: row.display_name.clone(),
+        display_name: chat::NameStyle::current().full(&row.display_name, &row.login),
         id: row.id.clone(),
         user_id: row.user_id.clone(),
         own: row.own,

@@ -16,6 +16,7 @@ pub struct ReplyInfo {
     /// replying to the root.
     pub thread_parent_id: String,
     pub parent_display_name: String,
+    pub parent_login: String,
     /// Plain text of the replied-to message (`reply-parent-msg-body`).
     pub parent_body: String,
 }
@@ -1093,6 +1094,7 @@ fn parse_reply(tags: &HashMap<&str, &str>) -> Option<ReplyInfo> {
     Some(ReplyInfo {
         thread_parent_id,
         parent_display_name,
+        parent_login: tag("reply-parent-user-login"),
         parent_body: tag("reply-parent-msg-body"),
     })
 }

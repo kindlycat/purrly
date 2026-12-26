@@ -17,6 +17,7 @@ use gpui_kit::component::{ActiveTheme as _, IndexPath, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::emote_image::EmoteImage;
+use crate::chat::NameStyle;
 
 /// Height of a reply-to-mention list row (fits an emote atom).
 const MENTION_ROW_HEIGHT: f32 = 30.0;
@@ -257,9 +258,19 @@ where
 /// Supplies the autocomplete candidates for the active tab.
 pub type CandidatesFn = Rc<dyn Fn(&App) -> Vec<String>>;
 
+/// A user whose name can be completed, by either name.
+#[derive(Clone, Debug)]
+pub struct Nickname {
+    pub display_name: String,
+    pub login: String,
+}
+
+/// Supplies the users of the active tab.
+pub type NicknamesFn = Rc<dyn Fn(&App) -> Vec<Nickname>>;
+
 /// The names the popup completes, by kind.
 pub struct Candidates {
-    pub nicknames: CandidatesFn,
+    pub nicknames: NicknamesFn,
     pub emotes: CandidatesFn,
     /// Command names, without the slash.
     pub commands: CandidatesFn,
@@ -359,6 +370,8 @@ pub struct NickDelegate<M: InputModeKind = InputMode> {
     mention_row: MentionRowFn,
     on_mention_picked: MentionPickedFn,
     items: Vec<String>,
+    /// The names shown for `items` while these are nicknames.
+    nickname_labels: Vec<String>,
     kind: Option<TokenKind>,
     selected: Option<IndexPath>,
     /// The plain word (as it was when Tab was pressed) the emote popup was
@@ -394,6 +407,7 @@ where
             mention_row,
             on_mention_picked,
             items: Vec::new(),
+            nickname_labels: Vec::new(),
             kind: None,
             selected: None,
             bare_seed: None,
@@ -568,11 +582,10 @@ where
         };
         self.items = match token {
             Some((TokenKind::Mention, prefix)) => {
-                let prefix = prefix.to_lowercase();
-                (self.candidates.nicknames)(cx)
-                    .into_iter()
-                    .filter(|name| name.to_lowercase().starts_with(&prefix))
-                    .collect()
+                let users = (self.candidates.nicknames)(cx);
+                let (names, labels) = nickname_matches(&users, &prefix, NameStyle::current());
+                self.nickname_labels = labels;
+                names
             }
             Some((TokenKind::BareEmote, prefix)) => {
                 emote_matches(&self.candidates.emotes, &prefix, cx)
@@ -699,12 +712,13 @@ where
             }
             _ => {
                 // A nickname is drawn in the user's chat colour, when known.
+                let label = self.nickname_labels.get(ix.row).unwrap_or(&name);
                 let color = (self.user_color)(cx, &name);
                 Some(
                     ListItem::new(ix.row).rounded(px(6.)).px(px(6.)).child(
                         div()
                             .when_some(color, |el, c| el.text_color(c))
-                            .child(format!("@{name}")),
+                            .child(format!("@{label}")),
                     ),
                 )
             }
@@ -765,6 +779,29 @@ where
         self.kind = None;
         cx.notify();
     }
+}
+
+/// The users one of whose names starts with `prefix`, in any case: the names to
+/// insert, and those to show in the list.
+fn nickname_matches(
+    users: &[Nickname],
+    prefix: &str,
+    style: NameStyle,
+) -> (Vec<String>, Vec<String>) {
+    let prefix = prefix.to_lowercase();
+    users
+        .iter()
+        .filter(|user| {
+            [&user.display_name, &user.login]
+                .into_iter()
+                .any(|name| name.to_lowercase().starts_with(&prefix))
+        })
+        .map(|user| {
+            let (display_name, login) = (&user.display_name, &user.login);
+            let name = style.short(display_name, login).to_string();
+            (name, style.full(display_name, login))
+        })
+        .unzip()
 }
 
 /// Emotes matching `prefix` (substring, case-insensitive): names starting
@@ -831,8 +868,8 @@ fn emoji_matches(prefix: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TokenKind, bare_word, best_matches, command_matches, emote_words, mention_words,
-        token_prefix, token_range, word_before_trailing_space,
+        Nickname, TokenKind, bare_word, best_matches, command_matches, emote_words, mention_words,
+        nickname_matches, token_prefix, token_range, word_before_trailing_space,
     };
 
     #[test]
@@ -848,6 +885,32 @@ mod tests {
         assert_eq!(matches("Kap", 3), ["Kap", "KAPOW", "Kappa"]);
         assert_eq!(matches("kap", 5).len(), 5);
         assert!(matches("x", 50).is_empty());
+    }
+
+    #[test]
+    fn users_are_found_by_either_name() {
+        use crate::chat::NameStyle;
+        let users =
+            [("Tom", "tom"), ("太郎", "taro123"), ("Ann", "ann")].map(|(name, login)| Nickname {
+                display_name: name.into(),
+                login: login.into(),
+            });
+        let matches = |prefix: &str, style| nickname_matches(&users, prefix, style);
+        let taro = (vec!["太郎".to_string()], vec!["太郎 (taro123)".to_string()]);
+        assert_eq!(matches("TAR", NameStyle::Both), taro);
+        assert_eq!(matches("太", NameStyle::Both), taro);
+        for prefix in ["tar", "太"] {
+            let (names, labels) = matches(prefix, NameStyle::DisplayName);
+            assert_eq!(
+                (&names[..], &labels[..]),
+                (&["太郎".into()][..], &["太郎".into()][..])
+            );
+            let (names, _) = matches(prefix, NameStyle::Login);
+            assert_eq!(names, ["taro123"]);
+        }
+        assert_eq!(matches("t", NameStyle::Both).0, ["Tom", "太郎"]);
+        assert_eq!(matches("", NameStyle::Both).0.len(), 3);
+        assert!(matches("x", NameStyle::Both).0.is_empty());
     }
 
     #[test]

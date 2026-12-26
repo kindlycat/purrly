@@ -122,6 +122,7 @@ impl App {
         self.titlebar.side_tab_scroll.scroll_to_item(idx);
         self.active = idx;
         self.popups.moderation = None;
+        self.close_sent_list(cx);
         self.close_hidden_thread(cx);
         let tab = self.tabs[idx].clone();
         tab.update(cx, |tab, cx| {
@@ -150,6 +151,7 @@ impl App {
         let tab = self.tabs.remove(idx);
         tab.update(cx, |tab, _| tab.close());
         self.forget_sent_in(&tab, cx);
+        self.close_sent_list(cx);
         let login = tab.read(cx).login.clone();
         self.config.channels.retain(|c| c != &login);
         self.close_live_notice(&login, cx);

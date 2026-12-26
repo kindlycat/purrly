@@ -231,6 +231,7 @@ impl App {
         }
         // A message that could not be sent stays in the box.
         if self.send_text(&text, cx) {
+            self.close_sent_list(cx);
             if let Some(tab) = self.tabs.get(self.active) {
                 tab.update(cx, |tab, _| tab.sent_history.push(&text));
             }

@@ -19,6 +19,7 @@ use crate::config::{self, Settings};
 pub(super) enum Shortcut {
     Reply,
     Mentions,
+    SentMessages,
     OpenStream,
     Resync,
     Pin,
@@ -30,9 +31,10 @@ pub(super) enum Shortcut {
 }
 
 impl Shortcut {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Reply,
         Self::Mentions,
+        Self::SentMessages,
         Self::OpenStream,
         Self::Resync,
         Self::Pin,
@@ -46,6 +48,7 @@ impl Shortcut {
         match self {
             Self::Reply => "Fast reply",
             Self::Mentions => "Open mentions",
+            Self::SentMessages => "Search sent messages",
             Self::OpenStream => "Open stream in browser",
             Self::Resync => "Reload emotes/badges",
             Self::Pin => "Pin window on top",
@@ -60,6 +63,7 @@ impl Shortcut {
         match self {
             Self::Reply => &settings.shortcut_reply,
             Self::Mentions => &settings.shortcut_mentions,
+            Self::SentMessages => &settings.shortcut_sent,
             Self::OpenStream => &settings.shortcut_open_stream,
             Self::Resync => &settings.shortcut_resync,
             Self::Pin => &settings.shortcut_pin,
@@ -75,6 +79,7 @@ impl Shortcut {
         let slot = match self {
             Self::Reply => &mut settings.shortcut_reply,
             Self::Mentions => &mut settings.shortcut_mentions,
+            Self::SentMessages => &mut settings.shortcut_sent,
             Self::OpenStream => &mut settings.shortcut_open_stream,
             Self::Resync => &mut settings.shortcut_resync,
             Self::Pin => &mut settings.shortcut_pin,
@@ -350,6 +355,7 @@ pub fn bind_shortcuts(cx: &mut App) {
                 bare,
                 "ReplyMentions"
                     | "ToggleMentions"
+                    | "ToggleSentMessages"
                     | "OpenTabStream"
                     | "ResyncEmotes"
                     | "TogglePin"
@@ -403,8 +409,9 @@ fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
     );
     let mut push = |keys: &str, action| push_in(key_contexts(keys), keys, action);
     for (keys, action_name) in [
-        // First, so that a shortcut set to the same keys before this one
+        // First, so that a shortcut set to the same keys before these two
         // existed still wins.
+        (settings.shortcut_sent.as_str(), "sent"),
         (settings.shortcut_settings.as_str(), "settings"),
         (settings.shortcut_reply.as_str(), "reply"),
         (settings.shortcut_mentions.as_str(), "mentions"),
@@ -416,6 +423,7 @@ fn shortcut_bindings(cx: &App, settings: &Settings) -> Vec<KeyBinding> {
             "settings" => Box::new(crate::actions::OpenSettings),
             "reply" => Box::new(crate::actions::ReplyMentions),
             "mentions" => Box::new(crate::actions::ToggleMentions),
+            "sent" => Box::new(crate::actions::ToggleSentMessages),
             "open-stream" => Box::new(crate::actions::OpenTabStream),
             "pin" => Box::new(crate::actions::TogglePin),
             _ => Box::new(crate::actions::ResyncEmotes),
@@ -601,6 +609,10 @@ impl SettingsWindow {
             .row(shortcut_row(
                 Shortcut::Mentions,
                 "Show or hide the mentions archive",
+            ))
+            .row(shortcut_row(
+                Shortcut::SentMessages,
+                "List the messages you sent in this tab, to use one again",
             ))
             .row(self.render_pause_modifier(cx));
         let window = Card::titled("Window and tabs")

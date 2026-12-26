@@ -16,7 +16,8 @@ use super::message_row::line_items;
 use crate::chat;
 use crate::ui::autocomplete::{
     Candidates, CandidatesFn, EmotePreview, EmotePreviewFn, MentionItem, MentionPickedFn,
-    MentionRowFn, NickDelegate, Nickname, NicknamesFn, text_before, word_before_trailing_space,
+    MentionRowFn, NickDelegate, Nickname, NicknamesFn, SentPickedFn, text_before,
+    word_before_trailing_space,
 };
 use crate::ui::emote_image::{Animate, EmoteImage};
 
@@ -88,6 +89,23 @@ impl App {
                     })
                     .map(|command| command.name.to_string())
                     .collect()
+            })
+        };
+        let sent: CandidatesFn = {
+            let weak_app = weak_app.clone();
+            Rc::new(move |cx: &gpui_kit::App| {
+                weak_app
+                    .upgrade()
+                    .map(|app| app.read(cx).sent_messages(cx))
+                    .unwrap_or_default()
+            })
+        };
+        let on_sent_picked: SentPickedFn = {
+            let weak_app = weak_app.clone();
+            Rc::new(move |cx: &mut gpui_kit::App, text: String| {
+                if let Some(app) = weak_app.upgrade() {
+                    app.update(cx, |this, cx| this.pick_sent_message(text, cx));
+                }
             })
         };
         let emote_preview: EmotePreviewFn = {
@@ -230,11 +248,13 @@ impl App {
                         nicknames,
                         emotes,
                         commands,
+                        sent,
                     },
                     emote_preview,
                     user_color,
                     mention_row,
                     on_mention_picked,
+                    on_sent_picked,
                 ),
                 window,
                 cx,

@@ -19,8 +19,26 @@ use gpui_kit::*;
 use super::emote_image::EmoteImage;
 use crate::chat::NameStyle;
 
-/// Height of a reply-to-mention list row (fits an emote atom).
-const MENTION_ROW_HEIGHT: f32 = 30.0;
+/// Heights of the rows. Each list has rows of one height, as it measures only
+/// one of them.
+const ROW_HEIGHT: f32 = 32.0;
+const COMMAND_ROW_HEIGHT: f32 = 44.0;
+
+/// Space around the rows.
+pub const LIST_PADDING: f32 = 3.0;
+
+/// The most height the rows of a list take.
+const MAX_ROWS_HEIGHT: f32 = 320.0;
+
+/// The most height of a list with rows of `row_height`. Only whole rows fit: the
+/// list would scroll a little when a row that is cut off is selected.
+fn max_list_height(row_height: f32) -> f32 {
+    (MAX_ROWS_HEIGHT / row_height).floor() * row_height + 2.0 * LIST_PADDING
+}
+
+/// Width of the column of emote images, so that the names line up. Wider emotes
+/// take more.
+const IMAGE_COLUMN: f32 = 28.0;
 
 /// What kind of token the popup is completing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -292,9 +310,16 @@ pub type MentionPickedFn = Rc<dyn Fn(&mut App, MentionItem)>;
 /// emotes).
 pub type MentionRowFn = Rc<dyn Fn(&mut App, &MentionItem) -> AnyElement>;
 
-/// Resolves an emote name to its image source and display size for the
-/// autocomplete rows.
-pub type EmoteImageFn = Rc<dyn Fn(&mut App, &str) -> Option<EmoteImage>>;
+/// What the autocomplete rows show of an emote besides its name.
+#[derive(Default)]
+pub struct EmotePreview {
+    pub image: Option<EmoteImage>,
+    /// Where the emote comes from, such as "7TV".
+    pub source: &'static str,
+}
+
+/// Resolves an emote name for the autocomplete rows.
+pub type EmotePreviewFn = Rc<dyn Fn(&mut App, &str) -> EmotePreview>;
 
 /// Resolves a user's chat colour (ready to draw on the popup background) for
 /// the user autocomplete rows.
@@ -364,7 +389,7 @@ comp_input!(TextareaMode);
 pub struct NickDelegate<M: InputModeKind = InputMode> {
     input: Entity<InputBaseState<M>>,
     candidates: Candidates,
-    emote_image: EmoteImageFn,
+    emote_preview: EmotePreviewFn,
     user_color: UserColorFn,
     _mode: std::marker::PhantomData<fn() -> M>,
     mention_row: MentionRowFn,
@@ -372,6 +397,8 @@ pub struct NickDelegate<M: InputModeKind = InputMode> {
     items: Vec<String>,
     /// The names shown for `items` while these are nicknames.
     nickname_labels: Vec<String>,
+    /// What `items` were searched for, without the `@`, `:` or `/`.
+    query: String,
     kind: Option<TokenKind>,
     selected: Option<IndexPath>,
     /// The plain word (as it was when Tab was pressed) the emote popup was
@@ -393,7 +420,7 @@ where
     pub fn new(
         input: Entity<InputBaseState<M>>,
         candidates: Candidates,
-        emote_image: EmoteImageFn,
+        emote_preview: EmotePreviewFn,
         user_color: UserColorFn,
         mention_row: MentionRowFn,
         on_mention_picked: MentionPickedFn,
@@ -401,13 +428,14 @@ where
         Self {
             input,
             candidates,
-            emote_image,
+            emote_preview,
             user_color,
             _mode: std::marker::PhantomData,
             mention_row,
             on_mention_picked,
             items: Vec::new(),
             nickname_labels: Vec::new(),
+            query: String::new(),
             kind: None,
             selected: None,
             bare_seed: None,
@@ -427,6 +455,29 @@ where
         };
         let value = self.input.read(cx).input_value().to_string();
         apply_completion(&self.input, &value, kind, &name, window, cx);
+    }
+
+    /// The popup's title, and what its keys do.
+    pub fn heading(&self) -> (&'static str, &'static str) {
+        if self.mentions_mode {
+            return ("Reply to a mention", "Enter to reply");
+        }
+        let title = match self.kind {
+            Some(TokenKind::Emote | TokenKind::BareEmote) => "Emotes",
+            Some(TokenKind::Command) => "Commands",
+            Some(TokenKind::Mention) | None => "People",
+        };
+        (title, "Tab or Enter to insert")
+    }
+
+    /// The most height of the list.
+    pub fn max_height(&self) -> Pixels {
+        let commands = !self.mentions_mode && self.kind == Some(TokenKind::Command);
+        px(max_list_height(if commands {
+            COMMAND_ROW_HEIGHT
+        } else {
+            ROW_HEIGHT
+        }))
     }
 
     /// Number of current matches.
@@ -467,6 +518,7 @@ where
         };
         self.bare_seed = Some(word.to_string());
         self.kind = Some(TokenKind::BareEmote);
+        self.query = word.to_string();
         self.items = emote_matches(&self.candidates.emotes, word, cx);
         self.selected = None;
         !self.items.is_empty()
@@ -580,6 +632,10 @@ where
                 }
             },
         };
+        self.query = token
+            .as_ref()
+            .map(|(_, prefix)| prefix.clone())
+            .unwrap_or_default();
         self.items = match token {
             Some((TokenKind::Mention, prefix)) => {
                 let users = (self.candidates.nicknames)(cx);
@@ -630,99 +686,113 @@ where
         if self.mentions_mode {
             let item = self.mention_items.get(ix.row)?.clone();
             let row = (self.mention_row)(cx, &item);
-            // A fixed height for every row: the list measures one row's
-            // height and uses it for all of them.
-            return Some(
-                ListItem::new(ix.row)
-                    .h(px(MENTION_ROW_HEIGHT))
-                    .overflow_hidden()
-                    // Inset rounded row: the selection fill must not bleed
-                    // past the popup panel's rounded corners.
-                    .rounded(px(6.))
-                    .px(px(6.))
-                    .items_center()
-                    .child(div().min_w_0().child(row)),
-            );
+            return Some(row_item(ix, ROW_HEIGHT).child(div().min_w_0().child(row)));
         }
         let name = self.items.get(ix.row)?.clone();
-        match self.kind {
-            Some(TokenKind::Emote) | Some(TokenKind::BareEmote) => {
-                let mut row = h_flex().items_center().gap_2();
-                if let Some(image) = (self.emote_image)(cx, &name) {
-                    row = row.child(image);
-                } else if let Some(emoji) = name
-                    .strip_prefix(':')
-                    .and_then(|n| n.strip_suffix(':'))
-                    .and_then(crate::emotes::emoji::shortcode)
-                {
+        let colors = cx.theme().colors;
+        // Readable on the selected row, it is on the others too.
+        let muted = crate::app::contrast::readable_on(
+            colors.muted_foreground,
+            super::style::selected_row_bg(&colors),
+        );
+        let row = match self.kind {
+            Some(TokenKind::Emote | TokenKind::BareEmote) => {
+                let preview = (self.emote_preview)(cx, &name);
+                let image = match preview.image {
+                    Some(image) => Some(image.into_any_element()),
                     // Native emoji style: show the glyph in the row.
-                    let glyph = crate::emotes::emoji::resolve_glyph(
-                        emoji,
-                        crate::config::settings().emoji_tone,
-                    );
-                    row = row.child(div().text_lg().child(glyph));
-                }
-                Some(
-                    ListItem::new(ix.row)
-                        .rounded(px(6.))
-                        .px(px(6.))
-                        .child(row.child(name)),
+                    None => name
+                        .strip_prefix(':')
+                        .and_then(|n| n.strip_suffix(':'))
+                        .and_then(crate::emotes::emoji::shortcode)
+                        .map(|emoji| {
+                            let tone = crate::config::settings().emoji_tone;
+                            let glyph = crate::emotes::emoji::resolve_glyph(emoji, tone);
+                            div().text_lg().child(glyph).into_any_element()
+                        }),
+                };
+                let matched = HighlightStyle {
+                    color: Some(colors.foreground),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                };
+                let highlights = match_range(&name, &self.query).map(|range| (range, matched));
+                row_item(ix, ROW_HEIGHT).child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .min_w(px(IMAGE_COLUMN))
+                                .justify_center()
+                                .children(image),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(muted)
+                                .child(StyledText::new(name).with_highlights(highlights)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(preview.source),
+                        ),
                 )
             }
             Some(TokenKind::Command) => {
                 let info = crate::command::command_info(&name)?;
-                let colors = &cx.theme().colors;
-                // Readable on the selected row, it is on the others too.
-                let muted = crate::app::contrast::readable_on(
-                    colors.muted_foreground,
-                    super::style::selected_row_bg(colors),
-                );
-                Some(
-                    ListItem::new(ix.row).rounded(px(6.)).px(px(6.)).child(
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .text_sm()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!("/{name}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(muted)
-                                            .child(info.args),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(info.description),
-                            ),
-                    ),
+                row_item(ix, COMMAND_ROW_HEIGHT).child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .line_height(px(18.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("/{name}")),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(muted)
+                                        .child(info.args),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .line_height(px(16.0))
+                                .text_color(muted)
+                                .child(info.description),
+                        ),
                 )
             }
             _ => {
                 // A nickname is drawn in the user's chat colour, when known.
                 let label = self.nickname_labels.get(ix.row).unwrap_or(&name);
                 let color = (self.user_color)(cx, &name);
-                Some(
-                    ListItem::new(ix.row).rounded(px(6.)).px(px(6.)).child(
-                        div()
-                            .when_some(color, |el, c| el.text_color(c))
-                            .child(format!("@{label}")),
-                    ),
+                row_item(ix, ROW_HEIGHT).child(
+                    div()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when_some(color, |el, c| el.text_color(c))
+                        .child(format!("@{label}")),
                 )
             }
-        }
+        };
+        Some(row)
     }
 
     fn set_selected_index(
@@ -804,6 +874,30 @@ fn nickname_matches(
         .unzip()
 }
 
+/// An empty row of the popup.
+fn row_item(ix: IndexPath, height: f32) -> ListItem {
+    ListItem::new(ix.row)
+        .h(px(height))
+        .overflow_hidden()
+        // Inset in the panel, whose corners are rounder.
+        .rounded(px(6.0))
+        .px(px(6.0))
+        .text_sm()
+}
+
+/// Where `name` contains `query`, ignoring case.
+fn match_range(name: &str, query: &str) -> Option<Range<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    let query = query.to_lowercase();
+    let start = name.to_lowercase().find(&query)?;
+    let range = start..start + query.len();
+    // Lowercasing can change the length of some letters.
+    let same = name.get(range.clone())?.to_lowercase() == query;
+    same.then_some(range)
+}
+
 /// Emotes matching `prefix` (substring, case-insensitive): names starting
 /// with the prefix rank above ones that only contain it, then alphabetically;
 /// capped so a short query stays cheap.
@@ -868,7 +962,8 @@ fn emoji_matches(prefix: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Nickname, TokenKind, bare_word, best_matches, command_matches, emote_words, mention_words,
+        COMMAND_ROW_HEIGHT, Nickname, ROW_HEIGHT, TokenKind, bare_word, best_matches,
+        command_matches, emote_words, match_range, max_list_height, mention_words,
         nickname_matches, token_prefix, token_range, word_before_trailing_space,
     };
 
@@ -911,6 +1006,22 @@ mod tests {
         assert_eq!(matches("t", NameStyle::Both).0, ["Tom", "太郎"]);
         assert_eq!(matches("", NameStyle::Both).0.len(), 3);
         assert!(matches("x", NameStyle::Both).0.is_empty());
+    }
+
+    #[test]
+    fn only_whole_rows_fit_in_the_list() {
+        assert_eq!(max_list_height(ROW_HEIGHT), 10.0 * 32.0 + 6.0);
+        assert_eq!(max_list_height(COMMAND_ROW_HEIGHT), 7.0 * 44.0 + 6.0);
+    }
+
+    #[test]
+    fn the_matching_part_of_a_name() {
+        assert_eq!(match_range("sadKap", "kap"), Some(3..6));
+        assert_eq!(match_range(":wave:", "WAVE"), Some(1..5));
+        assert_eq!(match_range("Kappa", ""), None);
+        assert_eq!(match_range("Kappa", "x"), None);
+        // "İ" is longer in lower case.
+        assert_eq!(match_range("İKap", "kap"), None);
     }
 
     #[test]

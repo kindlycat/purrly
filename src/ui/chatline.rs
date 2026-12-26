@@ -13,6 +13,8 @@ use std::rc::Rc;
 use gpui_kit::base::{TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
 use gpui_kit::*;
 
+use super::scrolling::Scrolling;
+
 /// One piece of a chat line.
 #[derive(Clone)]
 pub enum LineItem {
@@ -78,6 +80,7 @@ pub struct ChatLine {
     /// painted above the cached chat body) instead of being painted and paced
     /// here: a line inside the cached body must not schedule its own redraw.
     external_emotes: bool,
+    scrolling: Scrolling,
     atom_radius: Pixels,
 }
 
@@ -89,6 +92,7 @@ impl ChatLine {
             nowrap: false,
             on_tag_click: None,
             external_emotes: false,
+            scrolling: Scrolling::No,
             atom_radius: Pixels::ZERO,
         }
     }
@@ -102,6 +106,7 @@ impl ChatLine {
             nowrap: true,
             on_tag_click: None,
             external_emotes: false,
+            scrolling: Scrolling::No,
             atom_radius: Pixels::ZERO,
         }
     }
@@ -110,6 +115,13 @@ impl ChatLine {
     /// [`paint_registered_emotes`]).
     pub fn external_emotes(mut self, external: bool) -> Self {
         self.external_emotes = external;
+        self
+    }
+
+    /// How the list the line is in scrolls. Only for a line with
+    /// [`Self::external_emotes`].
+    pub fn scrolling(mut self, scrolling: Scrolling) -> Self {
+        self.scrolling = scrolling;
         self
     }
 
@@ -139,6 +151,7 @@ impl IntoElement for ChatLine {
             nowrap: self.nowrap,
             on_tag_click: self.on_tag_click,
             external_emotes: self.external_emotes,
+            scrolling: self.scrolling,
             atom_radius: self.atom_radius,
         }
     }
@@ -150,6 +163,7 @@ pub struct ChatLineElement {
     nowrap: bool,
     on_tag_click: Option<TagClickFn>,
     external_emotes: bool,
+    scrolling: Scrolling,
     atom_radius: Pixels,
 }
 
@@ -356,7 +370,7 @@ pub fn paint_registered_emotes(layer: EmoteLayer, window: &mut Window, cx: &mut 
             let (frame_ix, until) = match layer {
                 _ if data.frame_count() <= 1 => (0, None),
                 EmoteLayer::Panel => panel_animation_frame(data, elapsed, animate),
-                EmoteLayer::Body if animate => animation_frame(data, elapsed),
+                EmoteLayer::Body if animate => frame_of(&chat_timeline(data), elapsed),
                 EmoteLayer::Body => (0, None),
             };
             let clips = match emote.strip {
@@ -1024,7 +1038,15 @@ impl Element for ChatLineElement {
                     // notifies the view when loading finishes); skipped until
                     // loaded. We paint it ourselves so animation frames are
                     // paced by the image's own delays.
-                    if let Some(data) = crate::images::decoded::use_padded(resource, window, cx) {
+                    let data = if self.external_emotes {
+                        let (length, loads) = self.scrolling.limits();
+                        crate::images::decoded::use_opening_first(
+                            resource, length, loads, window, cx,
+                        )
+                    } else {
+                        crate::images::decoded::use_padded(resource, window, cx)
+                    };
+                    if let Some(data) = data {
                         atoms.push(PreparedAtom {
                             item_ix: atom.item_ix,
                             bounds,
@@ -1539,7 +1561,8 @@ struct FrameTimeline {
     delays: Vec<u128>,
     total: u128,
     /// When it started on the animation clock: 0 outside the emote panel, so
-    /// that emotes made to play together do, but for an opening.
+    /// that emotes made to play together do, but for an opening and what goes on
+    /// after it.
     start: u128,
     /// The frame it started with: in the emote panel, the first one that is not
     /// empty.
@@ -1595,6 +1618,9 @@ thread_local! {
     /// Those of whole animations in the emote panel. Apart from the others: the
     /// chat may show the same image.
     static PANEL_TIMELINES: Timelines = RefCell::default();
+    /// Those of whole animations in the chat that went on after their opening,
+    /// until they come into view again (see [`play_with_others`]).
+    static CHAT_TIMELINES: Timelines = RefCell::default();
 }
 
 fn set_timeline(data: &RenderImage, timeline: FrameTimeline) -> std::rc::Rc<FrameTimeline> {
@@ -1643,15 +1669,35 @@ fn panel_timeline(data: &RenderImage, now: u128) -> std::rc::Rc<FrameTimeline> {
     set_timeline_in(&PANEL_TIMELINES, data, timeline)
 }
 
+/// The timeline of `data` in the chat.
+fn chat_timeline(data: &RenderImage) -> std::rc::Rc<FrameTimeline> {
+    CHAT_TIMELINES
+        .with_borrow(|timelines| timelines.get(&data.id).cloned())
+        .unwrap_or_else(|| frame_timeline(data))
+}
+
+/// Lets `whole`, which comes into view in the chat, play on the clock that all
+/// emotes share, no matter when its opening started.
+pub(crate) fn play_with_others(whole: &RenderImage) {
+    CHAT_TIMELINES.with_borrow_mut(|timelines| timelines.remove(&whole.id));
+}
+
 /// How long the frames of `data` take together.
 pub(crate) fn animation_length(data: &RenderImage) -> std::time::Duration {
     std::time::Duration::from_nanos(frame_timeline(data).total as u64)
 }
 
-/// Plays `opening`, the start of an animation, once from now on.
-pub(crate) fn play_opening(opening: &RenderImage) {
+/// Plays `opening`, the start of an animation, once from now on, or from when it
+/// came into view, `waited` ago. So emotes that came into view together play
+/// together, unless one took long to decode.
+pub(crate) fn play_opening(opening: &RenderImage, waited: std::time::Duration) {
+    const SHORT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut start = animation_epoch().elapsed();
+    if waited < SHORT_WAIT {
+        start = start.saturating_sub(waited);
+    }
     let timeline = FrameTimeline {
-        start: on_grid(animation_epoch().elapsed().as_nanos()),
+        start: on_grid(start.as_nanos()),
         opening: true,
         ..FrameTimeline::new(opening)
     };
@@ -1669,7 +1715,7 @@ pub(crate) fn play_opening_on(short: &RenderImage, opening: &RenderImage) {
     set_timeline(opening, timeline);
 }
 
-/// Lets `whole` go on where its `opening` is, in the emote panel. An opening
+/// Lets `whole` go on where its `opening` is, in the emote panel and the chat. An opening
 /// leaves out the empty frames at the start.
 pub(crate) fn play_on(opening: &RenderImage, whole: &RenderImage) {
     let mut timeline = FrameTimeline {
@@ -1678,7 +1724,13 @@ pub(crate) fn play_on(opening: &RenderImage, whole: &RenderImage) {
     };
     let now = animation_epoch().elapsed().as_nanos();
     timeline.go_on(&frame_timeline(opening), now);
-    set_timeline_in(&PANEL_TIMELINES, whole, timeline);
+    let timeline = set_timeline_in(&PANEL_TIMELINES, whole, timeline);
+    CHAT_TIMELINES.with_borrow_mut(|timelines| {
+        if timelines.len() >= 5000 {
+            timelines.clear();
+        }
+        timelines.insert(whole.id, timeline);
+    });
 }
 
 /// Requests a redraw of `view` at `deadline` (one pending timer per view; an
@@ -1939,7 +1991,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_panel_has_its_own_start_of_an_animation() {
+    fn an_animation_goes_on_after_its_opening_until_it_comes_into_view_again() {
         let image = |alphas: &[u8]| {
             let frame = |&alpha: &u8| {
                 let buffer = image::RgbaImage::from_pixel(1, 1, image::Rgba([9, 9, 9, alpha]));
@@ -1949,17 +2001,23 @@ mod tests {
             super::RenderImage::new(alphas.iter().map(frame).collect::<Vec<_>>())
         };
         let ms = std::time::Duration::from_millis;
+        // Where all emotes play together.
         let in_chat = |data| super::animation_frame(data, ms(1000)).0;
         let in_panel = |data| super::panel_animation_frame(data, ms(1000), true).0;
 
         // Decoded in the panel, after an opening that began just now.
         let (opening, whole) = (image(&[255]), image(&[255; 7]));
-        super::play_opening(&opening);
+        super::play_opening(&opening, ms(0));
         super::play_on(&opening, &whole);
         assert_eq!(in_chat(&whole), 3);
         let start = super::panel_timeline(&whole, 0).start;
         assert_eq!(start, super::frame_timeline(&opening).start);
         assert_eq!(super::frame_timeline(&whole).start, 0);
+        // The chat goes on after the opening too, until the emote comes into view
+        // again.
+        assert_eq!(super::chat_timeline(&whole).start, start);
+        super::play_with_others(&whole);
+        assert_eq!(super::chat_timeline(&whole).start, 0);
 
         // It starts empty: the panel skips that, also while nothing moves.
         let late = image(&[0, 0, 255, 255, 255, 255, 255]);

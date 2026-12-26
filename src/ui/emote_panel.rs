@@ -10,7 +10,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::chatline::{self, EmoteLayer};
-use super::emote_image::{Animate, EmoteImage, Scrolling};
+use super::emote_image::{Animate, EmoteImage};
+use super::scrolling::Scrolling;
 use super::style;
 
 /// Called with the tab clicked in the panel.

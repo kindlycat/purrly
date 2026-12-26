@@ -16,6 +16,7 @@ use crate::chat::{self, Fragment, ReplyTarget};
 use crate::config;
 use crate::emotes::effects::Effects;
 use crate::images::preview::Found;
+use crate::ui::scrolling::Scrolling;
 use crate::ui::style::{self, BLOCK_RADIUS, PILL};
 use crate::ui::theme;
 
@@ -486,6 +487,8 @@ pub(super) struct LineCtx<'a> {
     pub(super) styles: ChatRowStyles,
     /// Whether animated emotes are painted by the layer above the chat.
     pub(super) external_emotes: bool,
+    /// How the list scrolls, which decides how much of its emotes is loaded.
+    pub(super) scrolling: Scrolling,
 }
 
 /// The colour of an announcement.
@@ -835,6 +838,7 @@ fn message_body(
         .child(
             ChatLine::new(("chat-line", ix), items)
                 .external_emotes(external_emotes)
+                .scrolling(ctx.scrolling)
                 .on_tag_click(
                     // Clicking the sender's name inserts a mention of them into
                     // the message box at the cursor; Shift+click starts a reply

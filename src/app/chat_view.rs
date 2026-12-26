@@ -21,6 +21,7 @@ use super::status_bar::{AuthNotice, STATUS_ROW_HEIGHT, chat_status_rows, render_
 use crate::chat::{self, ChatTab, ReplyTarget};
 use crate::config;
 use crate::ui::autocomplete::NickDelegate;
+use crate::ui::scrolling::Scrolling;
 
 type OnAutoModActionFn = Rc<dyn Fn(&str, AutoModAction, &mut Window, &mut gpui_kit::App)>;
 
@@ -48,7 +49,11 @@ impl App {
     /// Hides the hovered row's buttons until scrolling stops. Rows passing
     /// under a still pointer each count as hovered, so the buttons would
     /// otherwise flash on every one of them.
-    pub(super) fn note_scroll(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// The emotes load less while it scrolls, so it is redrawn at the end.
+    pub(super) fn note_scroll(&mut self, delta: Pixels, cx: &mut Context<Self>) {
+        self.scroll_track
+            .moved_by(f32::from(delta), std::time::Instant::now());
         let started = self.scroll_settle.is_none();
         // Replacing the task cancels the previous timer.
         self.scroll_settle = Some(cx.spawn(async move |weak, cx| {
@@ -57,15 +62,22 @@ impl App {
                 if let Some(app) = weak.upgrade() {
                     app.update(cx, |this, cx| {
                         this.scroll_settle = None;
-                        if this.hovered_row.is_some() {
-                            this.changed(cx);
-                        }
+                        this.changed(cx);
                     });
                 }
             });
         }));
         if started && self.hovered_row.is_some() {
             self.changed(cx);
+        }
+    }
+
+    /// How the chat is scrolling, in a window of `height`.
+    fn chat_scrolling(&self, height: Pixels) -> Scrolling {
+        if self.scroll_settle.is_none() {
+            Scrolling::No
+        } else {
+            Scrolling::at_speed(self.scroll_track.speed(), f32::from(height))
         }
     }
 
@@ -108,6 +120,7 @@ impl App {
             ChatRenderArgs {
                 tab: tab_entity,
                 hovered_row,
+                scrolling: self.chat_scrolling(window.viewport_size().height),
                 message_input: self.message_input.clone(),
                 nick_list: self.nick_list.clone(),
                 authorized,
@@ -135,6 +148,7 @@ impl App {
 pub(super) struct ChatRenderArgs {
     pub(super) tab: Entity<ChatTab>,
     hovered_row: Option<usize>,
+    scrolling: Scrolling,
     pub(super) message_input: Entity<TextareaState>,
     pub(super) nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
     pub(super) authorized: bool,
@@ -371,6 +385,7 @@ fn render_message_list(
     let scrolled_up = scroller.read(cx).is_scrolled_up();
     let tab = args.tab.clone();
     let hovered_row = args.hovered_row;
+    let scrolling = args.scrolling;
     // The font family is inherited from the window root (the theme's UI font,
     // set from the font family setting); only the message text size is the
     // chat-specific setting.
@@ -400,6 +415,7 @@ fn render_message_list(
                     user_colors: &tab.user_colors.clone(),
                     styles,
                     external_emotes: true,
+                    scrolling,
                 };
                 let hovered = hovered_row == Some(row.stream_ix);
                 render_line(&row, hovered, ix == 0, &ctx, cx)

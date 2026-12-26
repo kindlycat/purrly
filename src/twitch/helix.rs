@@ -139,6 +139,13 @@ pub struct User {
     pub profile_image_url: String,
 }
 
+impl User {
+    /// The name to show for the user.
+    pub fn shown_name(&self) -> String {
+        crate::chat::NameStyle::current().full(&self.display_name, &self.login)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct Data<T> {
     data: T,

@@ -3,6 +3,7 @@
 mod emote_sets;
 mod fragments;
 mod line;
+mod names;
 mod recent;
 mod session;
 mod timestamp;
@@ -10,6 +11,7 @@ mod timestamp;
 pub use emote_sets::{AccountEmotes, AccountEmotesHandle, channel_emote_sets, my_sub_emote_groups};
 pub use fragments::Fragment;
 pub use line::{AutoModInfo, AutoModStatus, Line, ReplyRef, ReplyTarget, parse_color, plain_line};
+pub use names::NameStyle;
 pub use session::start;
 pub use timestamp::{TimestampFormat, format_time_with};
 
@@ -47,7 +49,7 @@ fn estimated_row_height() -> gpui_kit::Pixels {
 /// Somebody who wrote in the channel.
 pub struct Sender {
     pub display_name: String,
-    login: String,
+    pub login: String,
 }
 
 /// Puts the sender called `display_name` first in `senders`, which holds each

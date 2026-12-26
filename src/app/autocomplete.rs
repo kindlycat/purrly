@@ -16,20 +16,20 @@ use super::message_row::line_items;
 use crate::chat;
 use crate::ui::autocomplete::{
     Candidates, CandidatesFn, EmoteImageFn, MentionItem, MentionPickedFn, MentionRowFn,
-    NickDelegate,
+    NickDelegate, Nickname, NicknamesFn,
 };
 use crate::ui::emote_image::{Animate, EmoteImage};
 
 impl App {
     /// The nickname, emote, command and mention autocomplete list of the message input.
-    /// Nickname candidates are the display names seen in the active tab's messages.
+    /// Nickname candidates are the users seen in the active tab's messages.
     pub(super) fn build_nick_list(
         message_input: &Entity<TextareaState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ListState<NickDelegate<TextareaMode>>> {
         let weak_app = cx.weak_entity();
-        let nicknames: CandidatesFn = {
+        let nicknames: NicknamesFn = {
             let weak_app = weak_app.clone();
             Rc::new(move |cx: &gpui_kit::App| {
                 let Some(entity) = weak_app.upgrade() else {
@@ -40,7 +40,13 @@ impl App {
                     .get(this.active)
                     .map(|tab| {
                         let senders = &tab.read(cx).senders;
-                        senders.iter().map(|s| s.display_name.clone()).collect()
+                        senders
+                            .iter()
+                            .map(|s| Nickname {
+                                display_name: s.display_name.clone(),
+                                login: s.login.clone(),
+                            })
+                            .collect()
                     })
                     .unwrap_or_default()
             })

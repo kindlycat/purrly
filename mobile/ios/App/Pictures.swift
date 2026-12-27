@@ -96,7 +96,7 @@ final class Picture: @unchecked Sendable {
 
     private static let maxFrames = 150
 
-    private static func duration(_ source: CGImageSource, _ index: Int) -> Double {
+    static func duration(_ source: CGImageSource, _ index: Int) -> Double {
         let all = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] ?? [:]
         let kinds = [
             (kCGImagePropertyGIFDictionary, kCGImagePropertyGIFUnclampedDelayTime),

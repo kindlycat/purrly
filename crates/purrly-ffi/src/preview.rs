@@ -152,3 +152,11 @@ fn described(path: &Path, bytes: &[u8], max_bytes: usize) -> Option<LinkPreview>
         height,
     })
 }
+
+/// Whether a link leads to an image, as far as its address tells. Pages of emotes
+/// have more to see than the image.
+#[uniffi::export]
+pub fn is_image_link(url: String) -> bool {
+    preview_image_url(&url)
+        .is_some_and(|image| image.starts_with(&url) || !image.starts_with("https://cdn.7tv.app/"))
+}

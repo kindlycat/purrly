@@ -173,10 +173,19 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
             let row = chat.rows[index.item], point = tap.location(in: cell)
             let block = row.blocks.first { $0.frame.insetBy(dx: 0, dy: -4).contains(point) }
             if case .button(let links) = block?.kind { return Previews.shared.ask(links) }
-            if let url = block?.url ?? row.link(at: point) { return UIApplication.shared.open(url) }
+            if let url = block?.url ?? row.link(at: point) {
+                if case .image(let file) = block?.kind { return show(ImageViewer(url, file: file)) }
+                if block == nil, isImageLink(url: url.absoluteString) { return show(ImageViewer(url)) }
+                return UIApplication.shared.open(url)
+            }
         }
         // Closes the keyboard.
         window?.endEditing(true)
+    }
+
+    private func show(_ viewer: ImageViewer) {
+        window?.endEditing(true)
+        window?.rootViewController?.present(viewer, animated: true)
     }
 
     func collectionView(

@@ -14,7 +14,6 @@ use super::live_events::AutoModAction;
 use super::moderation::ModTarget;
 use crate::chat::{self, Fragment, ReplyTarget};
 use crate::config;
-use crate::emotes::effects::Effects;
 use crate::images::preview::Found;
 use crate::ui::scrolling::Scrolling;
 use crate::ui::style::{self, BLOCK_RADIUS, PILL};
@@ -40,7 +39,6 @@ fn render_clip_card(
         width: px(w),
         height: px(h),
         overlay: false,
-        joined: false,
         text: None,
         tag: None,
         tooltip: None,
@@ -165,7 +163,6 @@ pub(super) fn line_items(
             width: px(18.0),
             height: px(18.0),
             overlay: false,
-            joined: false,
             text: None,
             tag: None,
             tooltip: None,
@@ -398,7 +395,6 @@ fn push_fragments(
                         width: px(w),
                         height: px(h),
                         overlay: *zero_width,
-                        joined: effects.has(Effects::JOINED),
                         text: Some(text.clone().into()),
                         tag: None,
                         tooltip: Some(
@@ -448,7 +444,6 @@ fn push_fragments(
                         width: px(h),
                         height: px(h),
                         overlay: false,
-                        joined: false,
                         text: Some(glyph.into()),
                         tag: None,
                         tooltip: Some(crate::ui::emote_tip::EmoteTip::emoji(emoji, *tone, style)),
@@ -907,7 +902,6 @@ fn preview_element(
         width: px(width),
         height: px(height),
         overlay: false,
-        joined: false,
         text: None,
         tag: Some(url.clone().into()),
         tooltip: None,

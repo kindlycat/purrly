@@ -5445,12 +5445,10 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
- "base64 0.23.1",
  "block2 0.6.2",
  "embed-resource",
  "futures",
  "futures-lite",
- "futures-rustls",
  "getrandom 0.4.4",
  "gpui-kit",
  "image",
@@ -5468,8 +5466,6 @@ dependencies = [
  "smallvec",
  "smol",
  "tokio",
- "tungstenite",
- "webpki-roots 1.0.9",
  "windows-sys 0.61.2",
 ]
 
@@ -5479,14 +5475,22 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64 0.23.1",
  "futures",
  "futures-lite",
+ "futures-rustls",
+ "getrandom 0.4.4",
  "gpui_http_client",
+ "image",
+ "jiff 1.1.1",
  "reqwest",
+ "serde",
  "serde_json",
+ "sha2",
  "smol",
  "tokio",
  "tungstenite",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]

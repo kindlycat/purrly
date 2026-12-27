@@ -156,7 +156,7 @@ fn split_shortcodes(token: &str, plain: &mut String, out: &mut Vec<Fragment>) {
             }
             out.push(Fragment::Emoji {
                 code: emoji.code,
-                tone: crate::config::settings().emoji_tone,
+                tone: crate::options::get().emoji_tone,
             });
             rest = &rest[len..];
         } else {
@@ -192,7 +192,7 @@ fn split_raw_emoji(token: &str, plain: &mut String, out: &mut Vec<Fragment>) {
             // A toned raw emoji keeps its own tone; a base one takes the
             // configured skin tone (when the emoji supports tones).
             let tone = if tone == 0 {
-                crate::config::settings().emoji_tone
+                crate::options::get().emoji_tone
             } else {
                 tone
             };
@@ -475,7 +475,7 @@ fn find_url(token: &str) -> Option<(usize, usize)> {
 /// For a reply, the leading `@<parent display name> ` mention that Twitch
 /// clients add to the reply text is redundant with the "Replying to" line, so
 /// it is dropped — unless nothing else would remain.
-pub(super) fn strip_reply_mention<'a>(text: &'a str, reply: Option<&ReplyInfo>) -> &'a str {
+pub fn strip_reply_mention<'a>(text: &'a str, reply: Option<&ReplyInfo>) -> &'a str {
     let Some(reply) = reply else { return text };
     if reply.parent_display_name.is_empty() {
         return text;
@@ -547,7 +547,7 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
                 None,
             ),
         };
-        let (width, height) = crate::images::cache::image_dims(&url).unwrap_or((0, 0));
+        let (width, height) = crate::images::files::image_dims(&url).unwrap_or((0, 0));
         out.push(Fragment::Emote {
             text: name.clone(),
             name,
@@ -569,6 +569,37 @@ pub fn build_fragments(msg: &ChatMessage, registry: &EmoteRegistry) -> Vec<Fragm
     let mut out = combine_emotes(out);
     if out.is_empty() {
         out.push(Fragment::Text(stripped.to_string()));
+    }
+    out
+}
+
+/// Every whitespace-delimited word in `text` that names an emote (per
+/// `is_emote`), with its byte range: `"hi Kappa there Kappa"` →
+/// `(4..9, "Kappa")`, `(16..21, "Kappa")`. Used to turn pasted words into
+/// emote tokens.
+pub fn emote_words<'a>(
+    text: &'a str,
+    is_emote: &impl Fn(&str) -> bool,
+) -> Vec<(std::ops::Range<usize>, &'a str)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        if c.is_whitespace() {
+            if let Some(s) = start.take() {
+                let word = &text[s..i];
+                if is_emote(word) {
+                    out.push((s..i, word));
+                }
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        let word = &text[s..];
+        if is_emote(word) {
+            out.push((s..text.len(), word));
+        }
     }
     out
 }
@@ -721,7 +752,7 @@ mod tests {
             emote("Spin", code(Effects::SPIN, false, true)),
         ]);
         let words = |text: &str| -> Vec<_> {
-            crate::ui::autocomplete::emote_words(text, &|word| registry.get(word).is_some())
+            super::emote_words(text, &|word| registry.get(word).is_some())
                 .into_iter()
                 .map(|(range, _)| range)
                 .collect()

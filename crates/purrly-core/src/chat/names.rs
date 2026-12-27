@@ -18,7 +18,7 @@ impl NameStyle {
 
     /// The style chosen in the settings.
     pub fn current() -> NameStyle {
-        Self::from_key(&crate::config::settings().name_style)
+        crate::options::get().name_style
     }
 
     /// The label shown in the settings dropdown.
@@ -107,7 +107,5 @@ mod tests {
             assert_eq!(NameStyle::from_key(style.key()), style);
         }
         assert_eq!(NameStyle::from_key("?"), NameStyle::Both);
-        let default = crate::config::Settings::default().name_style;
-        assert_eq!(default, NameStyle::default().key());
     }
 }

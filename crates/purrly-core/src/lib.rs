@@ -2,5 +2,12 @@
 //! Shared by the desktop and mobile apps, so nothing here may depend on gpui.
 
 pub mod bounded;
+pub mod chat;
+pub mod command;
+pub mod emotes;
+pub mod images;
 pub mod net;
+pub mod options;
+pub mod paths;
 pub mod time;
+pub mod twitch;

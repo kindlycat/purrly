@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui_kit::http_client::HttpClient;
+use http_client::HttpClient;
 use serde::Deserialize;
 
 use crate::emotes::{self, Emote};

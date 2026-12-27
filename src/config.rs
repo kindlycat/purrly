@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::twitch::oauth::Tokens;
+pub use purrly_core::paths::{data_dir, home_dir};
 
 /// Saved window position and size, in logical pixels (top-left origin).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -533,6 +534,10 @@ pub fn settings() -> Arc<Settings> {
 
 /// Replaces the shared settings (after loading or changing them).
 pub fn set_settings(settings: Settings) {
+    purrly_core::options::set(purrly_core::options::Options {
+        emoji_tone: settings.emoji_tone,
+        name_style: crate::chat::NameStyle::from_key(&settings.name_style),
+    });
     if let Ok(mut guard) = settings_cell().write() {
         *guard = Arc::new(settings);
     }
@@ -715,35 +720,6 @@ pub struct Config {
     pub presets: Vec<Preset>,
     /// Index of the preset in use.
     pub active_preset: usize,
-}
-
-/// Per-user application data directory: `~/Library/Application Support` on
-/// macOS, `%APPDATA%` on Windows, `$XDG_DATA_HOME` (or `~/.local/share`)
-/// elsewhere.
-pub fn data_dir() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        return home_dir().join("Library/Application Support");
-    }
-    if cfg!(target_os = "windows")
-        && let Some(dir) = std::env::var_os("APPDATA").filter(|v| !v.is_empty())
-    {
-        return PathBuf::from(dir);
-    }
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    home_dir().join(".local/share")
-}
-
-/// The user's home directory (`%USERPROFILE%` on Windows, `$HOME` elsewhere),
-/// falling back to the current directory so a missing variable is not fatal.
-fn home_dir() -> PathBuf {
-    for var in ["HOME", "USERPROFILE"] {
-        if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            return PathBuf::from(dir);
-        }
-    }
-    PathBuf::from(".")
 }
 
 /// Moves data saved under the app's previous name (`poglet`) to the current
@@ -1265,6 +1241,40 @@ impl Config {
         }
         self.last_channel = Some(login);
     }
+}
+
+/// The tokens in the config file, for the core to refresh.
+pub struct SavedTokens;
+
+impl crate::twitch::oauth::TokenStore for SavedTokens {
+    fn load(&self) -> Option<Tokens> {
+        // A sign-in or sign-out may still be on its way to the file.
+        finish_saving();
+        Config::read_file().tokens
+    }
+
+    fn replace(&self, used: &str, fresh: &Tokens) -> bool {
+        store_refreshed(&config_path(), used, fresh)
+    }
+}
+
+/// Saves `fresh`, obtained with the refresh token `used`, unless the saved
+/// tokens are no longer the ones it replaces: the user signed out or switched
+/// accounts during the request. Returns whether `fresh` is still wanted.
+fn store_refreshed(path: &std::path::Path, used: &str, fresh: &Tokens) -> bool {
+    let mut wanted = None;
+    let _ = Config::update_file(path, |config| {
+        let refreshed = config
+            .tokens
+            .as_mut()
+            .filter(|t| t.refresh_token.as_deref() == Some(used));
+        wanted = Some(refreshed.is_some());
+        if let Some(tokens) = refreshed {
+            *tokens = fresh.clone();
+        }
+    });
+    // Unknown when the file could not be read.
+    wanted.unwrap_or_else(|| Config::keep_refreshed(path, used, fresh))
 }
 
 #[cfg(test)]
@@ -1842,5 +1852,47 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn refreshed_tokens(name: &str) -> Tokens {
+        Tokens {
+            access_token: format!("access-{name}"),
+            refresh_token: Some(name.to_string()),
+            expires_at: 0,
+            scopes: Vec::new(),
+            sign_in: 0,
+        }
+    }
+
+    #[test]
+    fn refresh_does_not_undo_a_sign_out_or_account_switch() {
+        let dir = std::env::temp_dir().join(format!("purrly-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let save = |t: Option<Tokens>| Config::update_file(&path, |c| c.tokens = t).unwrap();
+        let saved = || {
+            let bytes = std::fs::read(&path).unwrap();
+            let config: Config = serde_json::from_slice(&bytes).unwrap();
+            config.tokens.and_then(|t| t.refresh_token)
+        };
+
+        save(Some(refreshed_tokens("old")));
+        assert!(store_refreshed(&path, "old", &refreshed_tokens("new")));
+        assert_eq!(saved().as_deref(), Some("new"));
+
+        save(Some(refreshed_tokens("other-account")));
+        assert!(!store_refreshed(&path, "old", &refreshed_tokens("new")));
+        assert_eq!(saved().as_deref(), Some("other-account"));
+
+        save(None);
+        assert!(!store_refreshed(&path, "old", &refreshed_tokens("new")));
+        assert_eq!(saved(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_default_name_style_is_known() {
+        let default = Settings::default().name_style;
+        assert_eq!(default, crate::chat::NameStyle::default().key());
     }
 }

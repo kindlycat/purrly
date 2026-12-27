@@ -288,32 +288,28 @@ pub fn version() -> u64 {
 static VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Loads the emoji catalogue in the background: from the on-disk cache when
-/// present, then from the network when the cache is missing or stale. Repaints
-/// the windows each time.
-pub fn init(cx: &mut gpui_kit::App) {
-    let http = cx.http_client();
-    cx.spawn(async move |cx| {
-        let cached = smol::unblock(install_cached).await;
-        if cached != Cached::Missing {
-            cx.update(|cx| cx.refresh_windows());
+/// present, then from the network when the cache is missing or stale. Calls
+/// `loaded` each time, for the UI to be drawn again.
+pub async fn load(http: std::sync::Arc<dyn http_client::HttpClient>, mut loaded: impl FnMut()) {
+    let cached = smol::unblock(install_cached).await;
+    if cached != Cached::Missing {
+        loaded();
+    }
+    if cached == Cached::Fresh {
+        return;
+    }
+    let load = || crate::emotes::get_json::<serde_json::Value>(&http, DATA_URL);
+    let Some(raw) = crate::net::retry::retry(load, || true).await else {
+        return;
+    };
+    smol::unblock(move || {
+        install(&raw);
+        if let Ok(bytes) = serde_json::to_vec(&raw) {
+            let _ = crate::images::files::write_whole(&cache_path(), &bytes);
         }
-        if cached == Cached::Fresh {
-            return;
-        }
-        let load = || crate::emotes::get_json::<serde_json::Value>(&http, DATA_URL);
-        let Some(raw) = crate::net::retry::retry(load, || true).await else {
-            return;
-        };
-        smol::unblock(move || {
-            install(&raw);
-            if let Ok(bytes) = serde_json::to_vec(&raw) {
-                let _ = crate::images::cache::write_whole(&cache_path(), &bytes);
-            }
-        })
-        .await;
-        cx.update(|cx| cx.refresh_windows());
     })
-    .detach();
+    .await;
+    loaded();
 }
 
 /// What the on-disk emoji cache held.
@@ -509,8 +505,8 @@ pub fn find_raw(text: &str) -> Vec<(std::ops::Range<usize>, &'static Emoji, u8)>
 }
 
 /// Loads a small FFZ-format sample catalogue for unit tests.
-#[cfg(test)]
-pub(crate) fn ensure_test_catalogue() {
+#[cfg(any(test, feature = "test-support"))]
+pub fn ensure_test_catalogue() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let raw = serde_json::json!({

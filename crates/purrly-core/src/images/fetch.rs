@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::http_client::{
-    AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request, http,
-};
+use http_client::{AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request, http};
 
 /// Why an image download failed.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -86,7 +84,7 @@ pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{FetchError, image_dimensions};
-    use gpui_kit::http_client::http::StatusCode;
+    use http_client::http::StatusCode;
 
     #[test]
     fn retries_only_rate_limits_and_server_errors() {

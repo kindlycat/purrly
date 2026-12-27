@@ -17,7 +17,6 @@ use gpui_kit::*;
 
 use super::App;
 use super::chat_view::ChatRenderArgs;
-use super::compose::{MAX_MESSAGE_CHARS, chars_left, single_line};
 use super::contrast::readable_on;
 use super::input_tokens::render_input_token;
 use super::sent_history::Direction;
@@ -26,6 +25,7 @@ use crate::ui::autocomplete::{LIST_PADDING, NickDelegate, is_inside_word};
 use crate::ui::chatline::EmoteLayer;
 use crate::ui::emote_image::Animate;
 use crate::ui::style::{self, BLOCK_RADIUS};
+use purrly_core::chat::outgoing::{MAX_MESSAGE_CHARS, chars_left, single_line};
 
 /// The border around a text box and the autocomplete list. It is opaque,
 /// so that it looks the same where the two overlap.

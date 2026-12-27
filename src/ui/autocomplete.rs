@@ -18,7 +18,13 @@ use gpui_kit::*;
 
 use super::emote_image::EmoteImage;
 use crate::chat::NameStyle;
+pub use purrly_core::chat::completion::text_before;
+use purrly_core::chat::completion::{
+    TokenKind, bare_word, best_matches, emoji_matches, last_word_start, nickname_matches,
+    token_prefix, token_range,
+};
 pub use purrly_core::chat::fragments::emote_words;
+use purrly_core::chat::state::Sender;
 
 /// Heights of the rows. Each list has rows of one height, as it measures only
 /// one of them.
@@ -42,54 +48,12 @@ fn max_list_height(rows_height: f32, row_height: f32) -> f32 {
 /// take more.
 const IMAGE_COLUMN: f32 = 28.0;
 
-/// What kind of token the popup is completing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TokenKind {
-    /// `@nickname`
-    Mention,
-    /// `:emote`
-    Emote,
-    /// A bare word, matched against emote names (popup opened with Tab).
-    BareEmote,
-    /// `/command`, at the start of the message
-    Command,
-}
-
-/// The part of `text` before the cursor. Words are completed there, whatever
-/// follows them.
-pub fn text_before(text: &str, cursor: usize) -> &str {
-    text.get(..cursor).unwrap_or(text)
-}
-
 /// Whether the cursor is in the middle of a word: `Kap|pa`.
 pub fn is_inside_word(text: &str, cursor: usize) -> bool {
     let before = text_before(text, cursor);
     let after = &text[before.len()..];
     before.ends_with(|c: char| !c.is_whitespace())
         && after.starts_with(|c: char| !c.is_whitespace())
-}
-
-/// The byte offset just after the last whitespace in `text`, which may be
-/// longer than one byte (a no-break or an ideographic space).
-fn last_word_start(text: &str) -> usize {
-    text.char_indices()
-        .rfind(|(_, c)| c.is_whitespace())
-        .map_or(0, |(i, c)| i + c.len_utf8())
-}
-
-/// The word being typed at the end of `text`, if it is a plain word (no
-/// `@`/`:` prefix and no trailing whitespace).
-pub fn bare_word(text: &str) -> Option<&str> {
-    if text.is_empty() || text.ends_with(char::is_whitespace) {
-        return None;
-    }
-    let word_start = last_word_start(text);
-    let word = &text[word_start..];
-    if word.is_empty() || word.starts_with('@') || word.starts_with(':') {
-        None
-    } else {
-        Some(word)
-    }
 }
 
 /// The word just before a trailing run of whitespace, with its byte range:
@@ -133,54 +97,6 @@ pub fn mention_words(text: &str) -> Vec<(Range<usize>, &str)> {
         i = start + 1 + len;
     }
     out
-}
-
-/// Extracts the token being typed at the end of `text`: if the text ends with
-/// `@word` or `:word` (word not containing whitespace), or is nothing but a
-/// `/word`, returns the kind and the prefix — possibly empty for a lone `@`,
-/// `:` or `/`.
-pub fn token_prefix(text: &str) -> Option<(TokenKind, &str)> {
-    let trimmed = text.trim_end();
-    let word = &trimmed[last_word_start(trimmed)..];
-    if let Some(rest) = word.strip_prefix('@') {
-        if rest.contains('@') || rest.contains(char::is_whitespace) {
-            return None;
-        }
-        return Some((TokenKind::Mention, rest));
-    }
-    if let Some(rest) = word.strip_prefix(':') {
-        if rest.contains(':') || rest.contains(char::is_whitespace) {
-            return None;
-        }
-        return Some((TokenKind::Emote, rest));
-    }
-    // `//text` is not a command, see `parse_command`.
-    if let Some(rest) = trimmed.trim_start().strip_prefix('/')
-        && rest.chars().all(|c| c.is_ascii_alphanumeric())
-    {
-        return Some((TokenKind::Command, rest));
-    }
-    None
-}
-
-/// The byte range of the trailing token in `text` that `kind` would replace:
-/// the `@prefix` word for a mention, the `:prefix` word for an emote, the
-/// bare word for a bare emote, or the `/prefix` that starts the message for a
-/// command. `None` when the trailing word is not of that
-/// kind.
-pub fn token_range(text: &str, kind: TokenKind) -> Option<Range<usize>> {
-    let trimmed_len = text.trim_end().len();
-    let word_start = last_word_start(&text[..trimmed_len]);
-    let word = &text[word_start..trimmed_len];
-    let ok = match kind {
-        TokenKind::Emote => word.starts_with(':'),
-        TokenKind::BareEmote => {
-            !word.is_empty() && !word.starts_with('@') && !word.starts_with(':')
-        }
-        TokenKind::Mention => word.starts_with('@'),
-        TokenKind::Command => word.starts_with('/') && text[..word_start].trim().is_empty(),
-    };
-    (ok && !word.is_empty()).then_some(word_start..trimmed_len)
 }
 
 /// Applies a completion to the word before the cursor. Emote completions become
@@ -276,15 +192,8 @@ where
 /// Supplies the autocomplete candidates for the active tab.
 pub type CandidatesFn = Rc<dyn Fn(&App) -> Vec<String>>;
 
-/// A user whose name can be completed, by either name.
-#[derive(Clone, Debug)]
-pub struct Nickname {
-    pub display_name: String,
-    pub login: String,
-}
-
 /// Supplies the users of the active tab.
-pub type NicknamesFn = Rc<dyn Fn(&App) -> Vec<Nickname>>;
+pub type NicknamesFn = Rc<dyn Fn(&App) -> Vec<Sender>>;
 
 /// The names the popup completes, by kind.
 pub struct Candidates {
@@ -989,29 +898,6 @@ where
     }
 }
 
-/// The users one of whose names starts with `prefix`, in any case: the names to
-/// insert, and those to show in the list.
-fn nickname_matches(
-    users: &[Nickname],
-    prefix: &str,
-    style: NameStyle,
-) -> (Vec<String>, Vec<String>) {
-    let prefix = prefix.to_lowercase();
-    users
-        .iter()
-        .filter(|user| {
-            [&user.display_name, &user.login]
-                .into_iter()
-                .any(|name| name.to_lowercase().starts_with(&prefix))
-        })
-        .map(|user| {
-            let (display_name, login) = (&user.display_name, &user.login);
-            let name = style.short(display_name, login).to_string();
-            (name, style.full(display_name, login))
-        })
-        .unzip()
-}
-
 /// An empty row of the popup.
 fn row_item(ix: IndexPath, height: f32) -> ListItem {
     ListItem::new(ix.row)
@@ -1053,27 +939,6 @@ fn emote_matches(emotes: &CandidatesFn, prefix: &str, cx: &App) -> Vec<String> {
     best_matches(emotes(cx), prefix, 50)
 }
 
-/// The first `max` of [`emote_matches`].
-fn best_matches(names: Vec<String>, prefix: &str, max: usize) -> Vec<String> {
-    let prefix = prefix.to_lowercase();
-    // Thousands of names are searched at every key press, so each is lowercased
-    // once, and only those returned are sorted.
-    let mut matches: Vec<(bool, String, String)> = names
-        .into_iter()
-        .filter_map(|name| {
-            let lower = name.to_lowercase();
-            let contains = lower.contains(&prefix);
-            contains.then(|| (!lower.starts_with(&prefix), lower, name))
-        })
-        .collect();
-    if matches.len() > max {
-        matches.select_nth_unstable(max);
-        matches.truncate(max);
-    }
-    matches.sort_unstable();
-    matches.into_iter().map(|(_, _, name)| name).collect()
-}
-
 /// The commands starting with `prefix`, the one called so first. None when that
 /// one takes no arguments: Enter is to run it, not to complete it to a longer
 /// one (`/shield` to `/shieldoff`).
@@ -1087,75 +952,13 @@ fn command_matches(mut names: Vec<String>, prefix: &str) -> Vec<String> {
     names
 }
 
-/// Emoji shortcode suggestions for a `:prefix` query, as `:name:` strings.
-fn emoji_matches(prefix: &str) -> Vec<String> {
-    let prefix = prefix.to_lowercase();
-    if prefix.is_empty() {
-        return Vec::new();
-    }
-    let mut out: Vec<(String, &'static crate::emotes::emoji::Emoji)> = crate::emotes::emoji::all()
-        .iter()
-        .filter_map(|e| {
-            let name = e.names.iter().find(|n| n.starts_with(&prefix))?;
-            Some(((*name).to_string(), e))
-        })
-        .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out.truncate(25);
-    out.into_iter()
-        .map(|(name, _)| format!(":{name}:"))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        COMMAND_ROW_HEIGHT, MAX_ROWS_HEIGHT, Nickname, ROW_HEIGHT, TokenKind, bare_word,
-        best_matches, command_matches, emote_words, is_inside_word, match_range, max_list_height,
-        mention_words, nickname_matches, sent_matches, text_before, token_prefix, token_range,
-        word_before_trailing_space,
+        COMMAND_ROW_HEIGHT, MAX_ROWS_HEIGHT, ROW_HEIGHT, TokenKind, bare_word, command_matches,
+        emote_words, is_inside_word, match_range, max_list_height, mention_words, sent_matches,
+        token_prefix, token_range, word_before_trailing_space,
     };
-
-    #[test]
-    fn emotes_starting_with_the_prefix_come_first() {
-        let matches = |prefix: &str, max| {
-            let names = ["sadKap", "kappa", "Kappa", "KAPOW", "Kap", "other"];
-            best_matches(names.map(String::from).into(), prefix, max)
-        };
-        assert_eq!(
-            matches("kap", 50),
-            ["Kap", "KAPOW", "Kappa", "kappa", "sadKap"]
-        );
-        assert_eq!(matches("Kap", 3), ["Kap", "KAPOW", "Kappa"]);
-        assert_eq!(matches("kap", 5).len(), 5);
-        assert!(matches("x", 50).is_empty());
-    }
-
-    #[test]
-    fn users_are_found_by_either_name() {
-        use crate::chat::NameStyle;
-        let users =
-            [("Tom", "tom"), ("太郎", "taro123"), ("Ann", "ann")].map(|(name, login)| Nickname {
-                display_name: name.into(),
-                login: login.into(),
-            });
-        let matches = |prefix: &str, style| nickname_matches(&users, prefix, style);
-        let taro = (vec!["太郎".to_string()], vec!["太郎 (taro123)".to_string()]);
-        assert_eq!(matches("TAR", NameStyle::Both), taro);
-        assert_eq!(matches("太", NameStyle::Both), taro);
-        for prefix in ["tar", "太"] {
-            let (names, labels) = matches(prefix, NameStyle::DisplayName);
-            assert_eq!(
-                (&names[..], &labels[..]),
-                (&["太郎".into()][..], &["太郎".into()][..])
-            );
-            let (names, _) = matches(prefix, NameStyle::Login);
-            assert_eq!(names, ["taro123"]);
-        }
-        assert_eq!(matches("t", NameStyle::Both).0, ["Tom", "太郎"]);
-        assert_eq!(matches("", NameStyle::Both).0.len(), 3);
-        assert!(matches("x", NameStyle::Both).0.is_empty());
-    }
 
     #[test]
     fn only_whole_rows_fit_in_the_list() {
@@ -1206,17 +1009,6 @@ mod tests {
     }
 
     #[test]
-    fn words_are_completed_before_the_cursor() {
-        let before = text_before("hi @al there", 6);
-        assert_eq!(token_prefix(before), Some((TokenKind::Mention, "al")));
-        assert_eq!(token_range(before, TokenKind::Mention), Some(3..6));
-        let before = text_before("hi :Kap there", 7);
-        assert_eq!(token_prefix(before), Some((TokenKind::Emote, "Kap")));
-        assert_eq!(bare_word(text_before("Kap there", 3)), Some("Kap"));
-        assert_eq!(text_before("hi", 9), "hi");
-    }
-
-    #[test]
     fn sent_messages_match_anywhere() {
         let messages = ["Hello there", "well", "bye"].map(String::from);
         assert_eq!(sent_matches(&messages, "ELL"), ["Hello there", "well"]);
@@ -1230,19 +1022,6 @@ mod tests {
         for cursor in [0, 2, 3, 8] {
             assert!(!is_inside_word("hi Kappa", cursor), "{cursor}");
         }
-    }
-
-    #[test]
-    fn a_command_is_completed_only_at_the_start() {
-        assert_eq!(token_prefix("/"), Some((TokenKind::Command, "")));
-        assert_eq!(token_prefix("/ti"), Some((TokenKind::Command, "ti")));
-        assert_eq!(token_prefix("  /ti"), Some((TokenKind::Command, "ti")));
-        for text in ["//", "//ti", "hi /ti", "/ban bob", "/ban /ti", "/a/b"] {
-            assert_eq!(token_prefix(text), None, "{text}");
-        }
-        assert_eq!(token_prefix("/ban @bo"), Some((TokenKind::Mention, "bo")));
-        assert_eq!(token_range("  /ti", TokenKind::Command), Some(2..5));
-        assert_eq!(token_range("hi /ti", TokenKind::Command), None);
     }
 
     #[test]

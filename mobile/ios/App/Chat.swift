@@ -11,6 +11,9 @@ final class Chat: ObservableObject, Identifiable {
         didSet { if scrolledUp != oldValue { channel.setScrolledUp(scrolledUp: scrolledUp) } }
     }
 
+    /// Whether somebody mentioned the user since this was last shown.
+    @Published var mentioned = false
+
     private(set) var rows: [LaidRow] = []
     /// How many rows were dropped so far.
     private var dropped = 0
@@ -38,9 +41,11 @@ final class Chat: ObservableObject, Identifiable {
         case .connection(let new): connection = new
         case .history(let new): history = new
         case .mentioned:
-            // Who sees it needs no sound.
             let seen = list?.window != nil && UIApplication.shared.applicationState == .active
-            if !seen { MentionSound.play() }
+            if !seen {
+                mentioned = true
+                MentionSound.play()
+            }
         case .all(let all):
             rows = all
             list?.reload()

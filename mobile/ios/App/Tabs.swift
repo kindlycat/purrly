@@ -7,7 +7,11 @@ final class Tabs: ObservableObject {
     /// The names of those that are live, as far as that is asked for.
     @Published private(set) var live: Set<String> = []
     @Published var selected: String? {
-        didSet { UserDefaults.standard.set(selected, forKey: "selected") }
+        didSet {
+            UserDefaults.standard.set(selected, forKey: "selected")
+            // What came in the one that was left has been seen too.
+            for chat in chats where chat.mentioned && [oldValue, selected].contains(chat.id) { chat.mentioned = false }
+        }
     }
 
     init() {
@@ -81,8 +85,8 @@ struct TabsView: View {
     @State private var adding = false
     /// The user wants to sign in once the sheet has closed.
     @State private var signsIn = false
-    /// Whether the stream is shown too, not only the chat.
-    @AppStorage("watching") private var watching = false
+    /// The channel whose stream is shown. It stays when another tab is selected.
+    @AppStorage("watched") private var watched: String?
     /// Whether only the stream is shown.
     @State private var fullScreen = false
     /// Whether the screen was turned for that, not the phone.
@@ -103,6 +107,9 @@ struct TabsView: View {
             wanted: model.values.liveFirst && signedIn, active: phase == .active, names: Set(tabs.chats.map(\.id)))
     }
 
+    /// The channel to play, if it is still open.
+    private var stream: String? { tabs.chats.contains { $0.id == watched } ? watched : nil }
+
     /// The phone is held sideways.
     private var sideways: Bool { height == .compact }
 
@@ -111,8 +118,8 @@ struct TabsView: View {
         // turned.
         let layout = sideways ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
         layout {
-            if watching, let chat = tabs.current {
-                PlayerView(channel: chat.id, fills: sideways || fullScreen, fullScreen: $fullScreen)
+            if let stream {
+                PlayerView(channel: stream, fills: sideways || fullScreen, fullScreen: $fullScreen)
                     .ignoresSafeArea(.keyboard)
                     .background { if sideways || fullScreen { Color.black.ignoresSafeArea() } }
             }
@@ -130,7 +137,7 @@ struct TabsView: View {
                         }
                     }
                 }
-                .frame(width: sideways && watching && tabs.current != nil ? 300 : nil)
+                .frame(width: sideways && stream != nil ? 300 : nil)
                 .foregroundStyle(Color(model.values.color(\.text)), Color(model.values.color(\.muted)))
             }
         }
@@ -143,6 +150,13 @@ struct TabsView: View {
         }
         .statusBarHidden(fullScreen)
         .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
+        // Closed: it is not to start when the channel is opened again.
+        .onChange(of: tabs.chats.map(\.id)) {
+            if stream == nil {
+                watched = nil
+                fullScreen = false
+            }
+        }
         .onChange(of: fullScreen) { turnScreen() }
         .onChange(of: sideways) { if !sideways { fullScreen = false } }
         .sheet(isPresented: $adding) {
@@ -179,7 +193,7 @@ struct TabsView: View {
             ScrollViewReader { scroller in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
-                        ForEach(tabs.chats) { tab($0) }
+                        ForEach(tabs.chats) { TabButton(chat: $0, tabs: tabs).id($0.id) }
                     }
                     .padding(.horizontal, 8)
                 }
@@ -187,8 +201,10 @@ struct TabsView: View {
                     scroller.scrollTo(tabs.selected)
                 }
             }
-            if tabs.current != nil {
-                Button { watching.toggle() } label: {
+            if let chat = tabs.current {
+                // While another channel plays, this changes to the one shown.
+                let watching = stream == chat.id
+                Button { watched = watching ? nil : chat.id } label: {
                     Image(systemName: watching ? "play.rectangle.fill" : "play.rectangle").frame(width: 44, height: 44)
                 }
                 .accessibilityLabel(watching ? "Show only the chat" : "Watch the stream")
@@ -200,29 +216,42 @@ struct TabsView: View {
         }
         .frame(height: 44)
     }
+}
 
-    private func tab(_ chat: Chat) -> some View {
-        let selected = chat.id == tabs.selected
-        return Button { tabs.selected = chat.id } label: {
+private struct TabButton: View {
+    @ObservedObject var chat: Chat
+    @ObservedObject var tabs: Tabs
+    @ObservedObject private var model = PreferencesModel.shared
+
+    var body: some View {
+        let selected = chat.id == tabs.selected, mentioned = chat.mentioned && !selected
+        Button { tabs.selected = chat.id } label: {
             HStack(spacing: 5) {
                 if tabs.live.contains(chat.id) {
                     Circle().fill(.red).frame(width: 6, height: 6).accessibilityLabel("Live")
                 }
-                Text(chat.id)
+                name(selected: selected, mentioned: mentioned)
                     .font(.subheadline.weight(selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? .primary : .secondary)
             }
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .background(selected ? Color(model.values.color(\.field)) : .clear, in: .capsule)
-                .frame(height: 44)
-                .contentShape(.rect)
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .background(selected ? Color(model.values.color(\.field)) : .clear, in: .capsule)
+            .frame(height: 44)
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(mentioned ? Text("You were mentioned") : Text(verbatim: ""))
         .contextMenu {
             Button("Close", systemImage: "xmark", role: .destructive) { tabs.close(chat) }
         }
-        .id(chat.id)
+    }
+
+    @ViewBuilder private func name(selected: Bool, mentioned: Bool) -> some View {
+        if mentioned {
+            Text(chat.id).foregroundStyle(Color(model.values.color(\.red)))
+        } else {
+            Text(chat.id).foregroundStyle(selected ? .primary : .secondary)
+        }
     }
 }

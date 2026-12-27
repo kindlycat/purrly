@@ -32,6 +32,8 @@ final class Draft: ObservableObject {
     fileprivate func edited() {
         guard let field else { return }
         written = field.attributedText
+        // Emotes may have moved.
+        field.setNeedsLayout()
         let plain = written.plain
         if text != plain {
             text = plain
@@ -257,7 +259,7 @@ private struct EmoteImage: View {
     }
 }
 
-/// An emote in the message field, drawn in place of its name.
+/// Room for an emote in the message field, in place of its name.
 private final class WrittenEmote: NSTextAttachment {
     let name: String
     let picture: Picture
@@ -268,35 +270,20 @@ private final class WrittenEmote: NSTextAttachment {
         super.init(data: nil, ofType: nil)
         // As high as a line, so that the field does not grow.
         let font = MessageField.font, height = font.lineHeight.rounded()
-        let image = picture.frames[0]
-        let width = (height * CGFloat(image.width) / CGFloat(max(1, image.height))).rounded()
+        let first = picture.frames[0]
+        let width = (height * CGFloat(first.width) / CGFloat(max(1, first.height))).rounded()
         bounds = CGRect(x: 0, y: ((font.capHeight - height) / 2).rounded(), width: width, height: height)
+        // Without one, a document is drawn.
+        image = UIImage()
         accessibilityLabel = name
     }
 
     required init?(coder: NSCoder) { nil }
-
-    override func viewProvider(
-        for parentView: UIView?, location: NSTextLocation, textContainer: NSTextContainer?
-    ) -> NSTextAttachmentViewProvider? {
-        let provider = Provider(
-            textAttachment: self, parentView: parentView,
-            textLayoutManager: textContainer?.textLayoutManager, location: location)
-        provider.tracksTextAttachmentViewBounds = false
-        return provider
-    }
-
-    private final class Provider: NSTextAttachmentViewProvider {
-        override func loadView() {
-            guard let emote = textAttachment as? WrittenEmote else { return super.loadView() }
-            view = MainActor.assumeIsolated { PictureView(emote.picture) }
-        }
-    }
 }
 
 /// Shows a picture, and moves it while it is on screen.
 private final class PictureView: UIView {
-    private let picture: Picture
+    let picture: Picture
     private var link: CADisplayLink?
 
     init(_ picture: Picture) {
@@ -358,8 +345,36 @@ private extension NSAttributedString {
     }
 }
 
-/// Copies emotes as their names.
+/// Draws the emotes in its text, and copies them as their names.
 private final class EmoteTextView: UITextView {
+    private var pictures: [PictureView] = []
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        var old = pictures
+        pictures = []
+        let all = NSRange(location: 0, length: attributedText.length)
+        attributedText.enumerateAttribute(.attachment, in: all) { value, range, _ in
+            guard let emote = value as? WrittenEmote,
+                  let start = position(from: beginningOfDocument, offset: range.location),
+                  let end = position(from: start, offset: 1), let place = textRange(from: start, to: end)
+            else { return }
+            let room = firstRect(for: place)
+            guard !room.isNull, !room.isInfinite else { return }
+            let view: PictureView
+            if let index = old.firstIndex(where: { $0.picture === emote.picture }) {
+                view = old.remove(at: index)
+            } else {
+                view = PictureView(emote.picture)
+                addSubview(view)
+            }
+            let size = emote.bounds.size
+            view.frame = CGRect(x: room.minX, y: room.midY - size.height / 2, width: size.width, height: size.height)
+            pictures.append(view)
+        }
+        old.forEach { $0.removeFromSuperview() }
+    }
+
     override func copy(_ sender: Any?) {
         UIPasteboard.general.string = attributedText.attributedSubstring(from: selectedRange).plain
     }

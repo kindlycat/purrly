@@ -1,4 +1,5 @@
-//! The channels that the account follows and that are live.
+//! The channels that the account follows and that are live, and the search for
+//! others.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -7,6 +8,7 @@ use http_client::{HttpClient, http::StatusCode};
 use purrly_core::chat::names::NameStyle;
 use purrly_core::net::retry::StatusError;
 use purrly_core::twitch::FollowedStream;
+use purrly_core::twitch::FoundChannel;
 
 use crate::account::Account;
 
@@ -57,6 +59,66 @@ pub async fn live_among(
         .collect())
 }
 
+/// The sign-in may have ended if `error` says so, which the user should hear.
+fn check_sign_in(error: &anyhow::Error, account: &Arc<Account>, http: &Arc<dyn HttpClient>) {
+    let status = error.downcast_ref::<StatusError>().map(|e| e.status);
+    if status == Some(StatusCode::UNAUTHORIZED) {
+        let (account, http) = (account.clone(), http.clone());
+        smol::spawn(async move { account.check(&http).await }).detach();
+    }
+}
+
+/// A channel to suggest while its name is typed.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ChannelSuggestion {
+    pub login: String,
+    pub name: String,
+    /// What was streamed last. May be empty.
+    pub game: String,
+    pub live: bool,
+    /// The address of the channel's picture.
+    pub picture: String,
+}
+
+impl From<FoundChannel> for ChannelSuggestion {
+    fn from(channel: FoundChannel) -> Self {
+        Self {
+            name: NameStyle::current().full(&channel.display_name, &channel.broadcaster_login),
+            login: channel.broadcaster_login,
+            game: channel.game_name,
+            live: channel.is_live,
+            picture: channel.thumbnail_url,
+        }
+    }
+}
+
+/// Channels that fit `query`, the best first.
+pub async fn search(
+    account: &Arc<Account>,
+    http: &Arc<dyn HttpClient>,
+    query: &str,
+) -> Result<Vec<ChannelSuggestion>, FollowsError> {
+    let helix = account.helix(http).ok_or(FollowsError::Failed)?;
+    let mut found = helix.search_channels(query).await.map_err(|error| {
+        check_sign_in(&error, account, http);
+        FollowsError::Failed
+    })?;
+    sort_found(&mut found, query);
+    Ok(found.into_iter().map(ChannelSuggestion::from).collect())
+}
+
+/// Twitch also finds channels by their description, often before those whose
+/// name begins with what was typed.
+fn sort_found(found: &mut [FoundChannel], query: &str) {
+    let query = query.to_lowercase();
+    found.sort_by_key(|channel| {
+        let login = channel.broadcaster_login.to_lowercase();
+        let fits =
+            login.starts_with(&query) || channel.display_name.to_lowercase().starts_with(&query);
+        (login != query, !fits, !channel.is_live)
+    });
+}
+
 /// Of 100 channels each. More are not worth the wait.
 const MAX_PAGES: usize = 10;
 
@@ -76,12 +138,7 @@ pub async fn live(
         let page = match helix.followed_streams(&user, after.as_deref()).await {
             Ok(page) => page,
             Err(error) => {
-                let status = error.downcast_ref::<StatusError>().map(|e| e.status);
-                if status == Some(StatusCode::UNAUTHORIZED) {
-                    // The sign-in may have ended, which the user should hear.
-                    let (account, http) = (account.clone(), http.clone());
-                    smol::spawn(async move { account.check(&http).await }).detach();
-                }
+                check_sign_in(&error, account, http);
                 return Err(FollowsError::Failed);
             }
         };
@@ -94,4 +151,29 @@ pub async fn live(
     }
     channels.sort_by_key(|channel| std::cmp::Reverse(channel.viewers));
     Ok(channels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn found_channels_that_begin_with_the_query_come_first() {
+        let channel = |login: &str, is_live| FoundChannel {
+            broadcaster_login: login.into(),
+            display_name: login.into(),
+            game_name: String::new(),
+            is_live,
+            thumbnail_url: String::new(),
+        };
+        let mut found = vec![
+            channel("the_cat", true),
+            channel("cats", false),
+            channel("catlive", true),
+            channel("cat", false),
+        ];
+        sort_found(&mut found, "Cat");
+        let logins: Vec<_> = found.iter().map(|c| c.broadcaster_login.as_str()).collect();
+        assert_eq!(logins, ["cat", "catlive", "cats", "the_cat"]);
+    }
 }

@@ -25,7 +25,7 @@ A Twitch chat desktop app.
 
 - `session.rs`: runs an open channel and turns its state into updates
 - `account.rs`: signing in, and the tokens of the account
-- `follows.rs`: the followed channels that are live
+- `follows.rs`: the followed channels that are live, and the search for others
 - `options.rs`: the settings that the core needs
 - `preview.rs`: previews of links
 - `row.rs`: what is shown for a line of the chat

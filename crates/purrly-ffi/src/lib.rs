@@ -25,7 +25,7 @@ use purrly_core::{emotes, images::files, net, paths, twitch};
 pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
 pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
-pub use follows::{FollowsError, LiveChannel};
+pub use follows::{ChannelSuggestion, FollowsError, LiveChannel};
 pub use options::{Names, Options, is_proxy_address};
 pub use panel::{EmoteGroup, EmoteTab, PanelEmote};
 pub use preview::{ClipCard, LinkPreview, PreviewError};
@@ -152,6 +152,14 @@ impl Client {
     /// Which of the channels `logins` are live. Only known to an account.
     pub async fn live_among(&self, logins: Vec<String>) -> Result<Vec<String>, FollowsError> {
         follows::live_among(&self.account, &self.http, &logins).await
+    }
+
+    /// Channels to suggest for `query`. Only an account can search.
+    pub async fn search_channels(
+        &self,
+        query: String,
+    ) -> Result<Vec<ChannelSuggestion>, FollowsError> {
+        follows::search(&self.account, &self.http, &query).await
     }
 
     /// What to show for a link in a message; nothing for most. An image may

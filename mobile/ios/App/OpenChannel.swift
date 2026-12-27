@@ -38,7 +38,8 @@ final class LiveFollows: ObservableObject {
     }
 }
 
-/// Opens a channel by its name, or one of the followed ones that are live.
+/// Opens a channel by its name, one of those suggested for it, or one of the
+/// followed ones that are live.
 struct OpenChannelView: View {
     let tabs: Tabs
     /// The user wants to sign in. Called before the view closes.
@@ -47,6 +48,8 @@ struct OpenChannelView: View {
     @ObservedObject private var follows = LiveFollows.shared
     @State private var text = ""
     @State private var refused = false
+    /// What the search found, for what was typed last or shortly before.
+    @State private var found: [ChannelSuggestion] = []
     @Environment(\.dismiss) private var dismiss
 
     private var name: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -60,6 +63,22 @@ struct OpenChannelView: View {
         guard login != nil, let all = follows.channels else { return [] }
         guard !name.isEmpty else { return all }
         return all.filter { $0.login.localizedStandardContains(name) || $0.name.localizedStandardContains(name) }
+    }
+
+    /// Without those that are shown above them.
+    private var suggestions: [ChannelSuggestion] {
+        guard login != nil, !name.isEmpty else { return [] }
+        let shown = Set(channels.map(\.login))
+        return found.filter { !shown.contains($0.login) }
+    }
+
+    private func search() async {
+        // A link needs no search, and one letter fits too much.
+        guard login != nil, name.count > 1, !name.contains("/") else { return found = [] }
+        // Not at every letter.
+        do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+        let channels = try? await client.searchChannels(query: name)
+        if !Task.isCancelled { found = channels ?? [] }
     }
 
     var body: some View {
@@ -80,6 +99,7 @@ struct OpenChannelView: View {
         .task(id: login) {
             if let login { await follows.show(for: login) }
         }
+        .task(id: name) { await search() }
         // To make room for the alert that says so.
         .onChange(of: account.state) { if account.state == .expired { dismiss() } }
     }
@@ -101,6 +121,14 @@ struct OpenChannelView: View {
                     Text("Live channels you follow")
                 } footer: {
                     if follows.failed { Text("The list could not be updated. Pull down to try again.") }
+                }
+            }
+            if !suggestions.isEmpty {
+                Section("Channels") {
+                    ForEach(suggestions, id: \.login) { channel in
+                        Button { open(channel.login) } label: { SuggestionRow(channel: channel) }
+                            .buttonStyle(.plain)
+                    }
                 }
             }
         }
@@ -183,7 +211,32 @@ private struct LiveChannelRow: View {
     }
 }
 
-/// A recent picture of a stream. Not kept with the emotes: it changes every few
+private struct SuggestionRow: View {
+    let channel: ChannelSuggestion
+
+    var body: some View {
+        HStack(spacing: 12) {
+            StreamPicture(address: channel.picture)
+                .frame(width: 36, height: 36)
+                .clipShape(.circle)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: channel.name).font(.subheadline.weight(.semibold))
+                if channel.live, !channel.game.isEmpty {
+                    Text(verbatim: channel.game).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            Spacer(minLength: 4)
+            if channel.live {
+                Circle().fill(.red).frame(width: 6, height: 6).accessibilityLabel("Live")
+            }
+        }
+        .contentShape(.rect)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A recent picture of a stream, or that of a channel. Not kept with the emotes: it changes every few
 /// minutes.
 private struct StreamPicture: View {
     let address: String

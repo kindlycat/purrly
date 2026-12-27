@@ -7,6 +7,7 @@ mod effects;
 mod images;
 mod row;
 mod session;
+mod stream;
 mod suggest;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
 pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
 pub use row::{Part, Reply, Row, RowKind};
+pub use stream::{StreamError, StreamInfo, StreamPlaylist};
 pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote};
 
 uniffi::setup_scaffolding!();
@@ -107,5 +109,34 @@ impl Client {
     pub async fn image(&self, url: String) -> Option<String> {
         let path = self.images.file(url).await?;
         path.to_str().map(str::to_string)
+    }
+
+    /// The address of a channel's video, for a player. That and the addresses
+    /// in it lead to playlists, which the player has to get from
+    /// [`Self::stream_playlist`].
+    ///
+    /// `web_token` is the user's login on Twitch's website, if there is one: it
+    /// spares them the ads that they do not get there either.
+    pub async fn stream_address(
+        &self,
+        login: String,
+        web_token: Option<String>,
+    ) -> Result<String, StreamError> {
+        stream::address(&self.http, &login, web_token.as_deref()).await
+    }
+
+    /// The title of a channel's stream and how many watch it, or nothing if the
+    /// channel is not live.
+    pub async fn stream_info(&self, login: String) -> Result<Option<StreamInfo>, StreamError> {
+        Ok(stream::info(&self.http, &login).await?)
+    }
+
+    /// With video that is at most `height` high, if there is any.
+    pub async fn stream_playlist(
+        &self,
+        address: String,
+        height: u32,
+    ) -> Result<StreamPlaylist, StreamError> {
+        stream::playlist(&self.http, &address, height).await
     }
 }

@@ -52,6 +52,10 @@ struct TabsView: View {
     @State private var refused = false
     /// Whether the stream is shown too, not only the chat.
     @AppStorage("watching") private var watching = false
+    /// Whether only the stream is shown.
+    @State private var fullScreen = false
+    /// Whether the screen was turned for that, not the phone.
+    @State private var turned = false
     @Environment(\.verticalSizeClass) private var height
 
     /// The phone is held sideways.
@@ -63,25 +67,31 @@ struct TabsView: View {
         let layout = sideways ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
         layout {
             if watching, let chat = tabs.current {
-                PlayerView(channel: chat.id, fills: sideways)
+                PlayerView(channel: chat.id, fills: sideways || fullScreen, fullScreen: $fullScreen)
                     .ignoresSafeArea(.keyboard)
-                    .background { if sideways { Color.black.ignoresSafeArea() } }
+                    .background { if sideways || fullScreen { Color.black.ignoresSafeArea() } }
             }
-            VStack(spacing: 0) {
-                bar
-                Divider()
-                if let chat = tabs.current {
-                    ChatView(chat: chat).id(chat.id)
-                } else {
-                    ContentUnavailableView {
-                        Label("No channels", systemImage: "bubble.left.and.bubble.right")
-                    } actions: {
-                        Button("Open a channel") { adding = true }.buttonStyle(.borderedProminent)
+            if !fullScreen {
+                VStack(spacing: 0) {
+                    bar
+                    Divider()
+                    if let chat = tabs.current {
+                        ChatView(chat: chat).id(chat.id)
+                    } else {
+                        ContentUnavailableView {
+                            Label("No channels", systemImage: "bubble.left.and.bubble.right")
+                        } actions: {
+                            Button("Open a channel") { adding = true }.buttonStyle(.borderedProminent)
+                        }
                     }
                 }
+                .frame(width: sideways && watching && tabs.current != nil ? 300 : nil)
             }
-            .frame(width: sideways && watching && tabs.current != nil ? 300 : nil)
         }
+        .statusBarHidden(fullScreen)
+        .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
+        .onChange(of: fullScreen) { turnScreen() }
+        .onChange(of: sideways) { if !sideways { fullScreen = false } }
         .alert("Open a channel", isPresented: $adding) {
             TextField("Name or link", text: $name)
                 .textInputAutocapitalization(.never)
@@ -93,6 +103,26 @@ struct TabsView: View {
             }
         }
         .alert("That is not the name of a Twitch channel.", isPresented: $refused) {}
+    }
+
+    /// Turns the screen sideways for the full screen, and back after it unless the
+    /// phone is held that way by now.
+    private func turnScreen() {
+        let device = UIDevice.current
+        if fullScreen {
+            device.beginGeneratingDeviceOrientationNotifications()
+            turned = !sideways
+            if turned { turn(.landscapeRight) }
+        } else {
+            if turned, !device.orientation.isLandscape { turn(.portrait) }
+            turned = false
+            device.endGeneratingDeviceOrientationNotifications()
+        }
+    }
+
+    private func turn(_ orientation: UIInterfaceOrientationMask) {
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        scene?.requestGeometryUpdate(.iOS(interfaceOrientations: orientation))
     }
 
     private var bar: some View {

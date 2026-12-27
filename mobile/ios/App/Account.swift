@@ -68,6 +68,7 @@ struct AccountButton: View {
     @ObservedObject private var signIn = SignInModel.shared
     @ObservedObject private var player = PlayerAccount.shared
     @State private var expired = false
+    @State private var settings = false
 
     var body: some View {
         Group {
@@ -88,11 +89,15 @@ struct AccountButton: View {
                             Button("Sign in to the player", systemImage: "play.rectangle") { player.signingIn = true }
                         }
                     }
+                    settingsButton
                 } label: { icon("person.crop.circle.fill") }
                 .accessibilityLabel("Account: \(name)")
             } else {
-                Button { signIn.start() } label: { icon("person.crop.circle") }
-                    .accessibilityLabel("Sign in to Twitch")
+                Menu {
+                    Button("Sign in to Twitch", systemImage: "person.crop.circle") { signIn.start() }
+                    settingsButton
+                } label: { icon("person.crop.circle") }
+                .accessibilityLabel("Account and settings")
             }
         }
         .sheet(isPresented: $signIn.showsPage, onDismiss: signIn.pageClosed) {
@@ -103,6 +108,7 @@ struct AccountButton: View {
         .sheet(isPresented: $player.signingIn) {
             SignInPage(title: "Sign in to the player", address: PlayerAccount.signInPage)
         }
+        .sheet(isPresented: $settings) { SettingsView() }
         .alert("The sign-in was not completed", isPresented: $signIn.failed) {
             Button("Cancel", role: .cancel) {}
             Button("Try again") { signIn.start() }
@@ -114,6 +120,10 @@ struct AccountButton: View {
             Text("Twitch no longer accepts your sign-in.")
         }
         .onChange(of: account.state) { expired = account.state == .expired }
+    }
+
+    private var settingsButton: some View {
+        Button("Settings", systemImage: "gearshape") { settings = true }
     }
 
     private func icon(_ name: String) -> some View {
@@ -131,7 +141,7 @@ final class SignInModel: ObservableObject {
     private var signIn: SignIn?
 
     /// Shows Twitch's page in a web view of the app. The user is then also
-    /// logged in on Twitch's website, which the player needs to know that
+    /// logged in on Twitch's website, which the players need to know that
     /// someone is subscribed.
     func start() {
         guard !running else { return }

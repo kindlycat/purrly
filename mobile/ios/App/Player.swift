@@ -1,46 +1,89 @@
 import SwiftUI
 import WebKit
 
-/// The stream of a channel, in Twitch's own player. It takes a lot of memory,
-/// all of which is freed once this is no longer shown.
+/// What plays the streams.
+enum PlayerKind: String, CaseIterable {
+    /// Twitch's own, in a web view.
+    case twitch
+    /// The one of the system, see `NativePlayer`.
+    case native
+
+    /// Where the choice is kept.
+    static let key = "player"
+}
+
+enum StreamProblem {
+    case offline, failed
+}
+
+/// The stream of a channel. It takes a lot of memory, all of which is freed
+/// once this is no longer shown.
 struct PlayerView: View {
     let channel: String
     /// Whether it takes all the room there is, or as much as its width needs.
     let fills: Bool
+    /// Whether nothing else is shown. Twitch's player has a full screen of its own.
+    @Binding var fullScreen: Bool
+    @AppStorage(PlayerKind.key) private var kind = PlayerKind.twitch
+    @AppStorage(NativePlayer.qualityKey) private var quality = NativePlayer.defaultQuality
     @ObservedObject private var account = PlayerAccount.shared
-    @State private var failed = false
+    @State private var problem: StreamProblem?
     @State private var attempt = 0
+    @State private var muted = false
 
     var body: some View {
-        WebPlayer(channel: channel, fills: fills, failed: $failed)
-            .id([attempt, account.changes])
-            .overlay {
-                if failed {
-                    VStack {
-                        Text("The stream could not be loaded").foregroundStyle(.white)
-                        Button("Retry") {
-                            failed = false
-                            attempt += 1
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(.black)
-                }
+        Group {
+            switch kind {
+            case .twitch:
+                WebPlayer(channel: channel, fills: fills, problem: $problem)
+                    .id([attempt, account.changes])
+            case .native:
+                NativePlayer(
+                    channel: channel, fills: fills, quality: $quality, muted: $muted, fullScreen: $fullScreen,
+                    problem: $problem
+                )
+                .id([attempt, quality, account.changes])
             }
+        }
+        .overlay {
+            if let problem {
+                VStack {
+                    Text(problem == .offline ? "The channel is offline" : "The stream could not be loaded")
+                        .foregroundStyle(.white)
+                    Button("Retry") {
+                        self.problem = nil
+                        attempt += 1
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.black)
+            }
+        }
+        // The message covers the button to leave it.
+        .onChange(of: problem) { if problem != nil { fullScreen = false } }
+        .onChange(of: channel) { problem = nil }
+        .onChange(of: kind) { problem = nil }
+        .onChange(of: quality) { problem = nil }
     }
+}
+
+/// The size of a stream that is as wide as the screen.
+func streamSize(_ size: ProposedViewSize, fills: Bool) -> CGSize? {
+    guard !fills, let width = size.width, width.isFinite else { return nil }
+    return CGSize(width: width, height: (width * 9 / 16).rounded())
 }
 
 private struct WebPlayer: UIViewRepresentable {
     let channel: String
     let fills: Bool
-    @Binding var failed: Bool
+    @Binding var problem: StreamProblem?
 
     func makeCoordinator() -> Coordinator { Coordinator(channel) }
 
     func makeUIView(context: Context) -> WKWebView {
-        context.coordinator.failed = { failed = true }
+        context.coordinator.failed = { problem = .failed }
         return context.coordinator.web
     }
 
@@ -49,8 +92,7 @@ private struct WebPlayer: UIViewRepresentable {
     static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) { coordinator.close() }
 
     func sizeThatFits(_ size: ProposedViewSize, uiView: WKWebView, context: Context) -> CGSize? {
-        guard !fills, let width = size.width, width.isFinite else { return nil }
-        return CGSize(width: width, height: (width * 9 / 16).rounded())
+        streamSize(size, fills: fills)
     }
 
     @MainActor
@@ -214,7 +256,7 @@ private let lowDelay = """
     }
     """
 
-/// The user's login on Twitch's website, which the player uses. It comes from
+/// The user's login on Twitch's website, which the players use. It comes from
 /// signing in to the chat, and is kept by the web view.
 @MainActor
 final class PlayerAccount: NSObject, ObservableObject, WKHTTPCookieStoreObserver {

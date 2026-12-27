@@ -646,3 +646,34 @@ fn names_and_emotes_are_suggested_while_typing() {
     account.set(None);
     assert_eq!(chat.suggested(":kap").0, [""; 0]);
 }
+
+#[test]
+fn a_stream_can_be_watched_after_the_login_on_the_website_ended() {
+    let fake = Arc::new(FakeHttp::default());
+    let access = r#"{"data":{"streamPlaybackAccessToken":{"value":"{}","signature":"abc"}}}"#;
+    fake.answer("gql.twitch.tv", &[(401, "{}"), (200, access)]);
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let address = smol::block_on(crate::stream::address(&http, "chan", Some("old")));
+    assert!(address.unwrap().contains("/chan.m3u8?sig=abc&token=%7B%7D"));
+    assert_eq!(fake.times_asked("gql.twitch.tv"), 2);
+}
+
+#[test]
+fn the_title_and_viewers_of_a_stream_are_known_while_it_is_live() {
+    let fake = Arc::new(FakeHttp::default());
+    let live = r#"{"data":{"user":{"stream":{"title":"Hi","viewersCount":12}}}}"#;
+    let untitled = r#"{"data":{"user":{"stream":{"title":null,"viewersCount":null}}}}"#;
+    let offline = r#"{"data":{"user":{"stream":null}}}"#;
+    let unknown = r#"{"data":{"user":null}}"#;
+    fake.answer(
+        "gql.twitch.tv",
+        &[(200, live), (200, untitled), (200, offline), (200, unknown)],
+    );
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let info = || smol::block_on(crate::stream::info(&http, "chan")).unwrap();
+    let live = info().unwrap();
+    assert_eq!((live.title.as_str(), live.viewers), ("Hi", 12));
+    assert_eq!(info().unwrap().viewers, 0);
+    assert_eq!(info(), None);
+    assert_eq!(info(), None);
+}

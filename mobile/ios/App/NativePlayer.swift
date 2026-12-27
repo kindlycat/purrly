@@ -1,0 +1,287 @@
+import AVKit
+import SwiftUI
+
+/// The stream of a channel in the player of the system, with controls of our
+/// own. It is much closer to what is live than Twitch's player is on phones.
+struct NativePlayer: View {
+    let channel: String
+    let fills: Bool
+    /// The height of the video, at most. A new view is needed for another.
+    @Binding var quality: Int
+    @Binding var muted: Bool
+    @Binding var fullScreen: Bool
+    @Binding var problem: StreamProblem?
+    @StateObject private var stream: StreamPlayer
+    @State private var info: StreamInfo?
+
+    /// Where the choice of the quality is kept.
+    static let qualityKey = "quality"
+    /// Twitch gives more than 1080 only to those who are signed in.
+    static let qualities = [1440, 1080, 720, 480, 360, 160]
+    /// Enough for the width of an upright phone.
+    static let defaultQuality = 720
+
+    init(
+        channel: String, fills: Bool, quality: Binding<Int>, muted: Binding<Bool>, fullScreen: Binding<Bool>,
+        problem: Binding<StreamProblem?>
+    ) {
+        (self.channel, self.fills) = (channel, fills)
+        (_quality, _muted, _fullScreen, _problem) = (quality, muted, fullScreen, problem)
+        _stream = StateObject(wrappedValue: StreamPlayer(quality: quality.wrappedValue))
+    }
+
+    var body: some View {
+        Video(stream: stream, fills: fills)
+            .ignoresSafeArea(edges: fullScreen ? .all : [])
+            .overlay {
+                PlayerControls(
+                    stream: stream, info: info, quality: $quality, muted: $muted, fullScreen: $fullScreen)
+            }
+            .onChange(of: muted, initial: true) { stream.player.isMuted = muted }
+            .onChange(of: channel, initial: true) {
+                stream.report = { problem = $0 }
+                stream.show(channel)
+            }
+            .task(id: channel) {
+                info = nil
+                while !Task.isCancelled {
+                    // What is known stays when it cannot be loaded.
+                    if let new = try? await client.streamInfo(login: channel), !Task.isCancelled { info = new }
+                    try? await Task.sleep(for: .seconds(60))
+                }
+            }
+    }
+}
+
+private struct Video: UIViewRepresentable {
+    let stream: StreamPlayer
+    let fills: Bool
+
+    final class Layer: UIView {
+        override static var layerClass: AnyClass { AVPlayerLayer.self }
+    }
+
+    func makeCoordinator() -> StreamPlayer { stream }
+
+    func makeUIView(context: Context) -> Layer {
+        let view = Layer()
+        view.backgroundColor = .black
+        (view.layer as? AVPlayerLayer)?.player = stream.player
+        return view
+    }
+
+    func updateUIView(_ view: Layer, context: Context) {}
+
+    static func dismantleUIView(_ view: Layer, coordinator: StreamPlayer) { coordinator.close() }
+
+    func sizeThatFits(_ size: ProposedViewSize, uiView: Layer, context: Context) -> CGSize? {
+        streamSize(size, fills: fills)
+    }
+}
+
+/// Plays the stream of a channel, and keeps it going.
+@MainActor
+final class StreamPlayer: NSObject, ObservableObject {
+    enum State {
+        case loading, playing, paused
+    }
+
+    @Published private(set) var state = State.loading
+    /// How many seconds the user's pauses have put the stream behind.
+    @Published private(set) var delay: TimeInterval = 0
+    var behind: Bool { delay > 0 }
+    /// The heights of the video that the channel has, the best first. Empty until
+    /// they are known.
+    @Published private(set) var qualities: [Int] = []
+    /// The height of the video that is shown, chosen the way the core does.
+    var shownQuality: Int { qualities.first { $0 <= quality } ?? qualities.last ?? quality }
+    let player = AVPlayer()
+    var report: (StreamProblem?) -> Void = { _ in }
+    private let quality: Int
+    private var channel: String?
+    private var loading: Task<Void, Never>?
+    private var watching: Task<Void, Never>?
+    private var playlists: Playlists?
+    private var observed: [NSKeyValueObservation] = []
+    private var pausedAt: Date?
+    private var pausedByUser = false
+    /// Whether to go on playing when the app is back.
+    private var resumes = false
+
+    init(quality: Int) {
+        self.quality = quality
+        super.init()
+        // A TV could not load our playlists. It can show the screen of the phone.
+        player.allowsExternalPlayback = false
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(leaving), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(cameBack), name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(ended), name: AVPlayerItem.didPlayToEndTimeNotification, object: nil)
+        observed = [player.observe(\.timeControlStatus) { [weak self] _, _ in
+            Task { @MainActor in self?.statusChanged() }
+        }]
+    }
+
+    func show(_ channel: String) {
+        guard channel != self.channel else { return }
+        self.channel = channel
+        (qualities, playlists) = ([], nil)
+        load(channel)
+    }
+
+    func togglePlaying() {
+        if player.timeControlStatus == .paused {
+            player.play()
+        } else {
+            pausedByUser = true
+            player.pause()
+        }
+    }
+
+    /// Goes to the newest video.
+    func goLive() {
+        guard player.currentItem?.status == .readyToPlay else { return }
+        (delay, pausedAt, pausedByUser) = (0, nil, false)
+        player.seek(to: .positiveInfinity)
+        player.play()
+    }
+
+    func close() {
+        loading?.cancel()
+        watching?.cancel()
+        NotificationCenter.default.removeObserver(self)
+        observed = []
+        player.replaceCurrentItem(with: nil)
+        // Lets the music of another app go on.
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func load(_ channel: String) {
+        loading?.cancel()
+        watching?.cancel()
+        player.replaceCurrentItem(with: nil)
+        (pausedAt, pausedByUser, delay, state) = (nil, false, 0, .loading)
+        loading = Task {
+            do {
+                let address = try await client.streamAddress(
+                    login: channel, webToken: PlayerAccount.shared.token())
+                guard !Task.isCancelled, let url = URL(string: address) else { return }
+                play(url)
+            } catch {
+                if !Task.isCancelled { report(error as? StreamError == .Offline ? .offline : .failed) }
+            }
+        }
+    }
+
+    private func play(_ url: URL) {
+        let asset = AVURLAsset(url: url)
+        let playlists = Playlists(quality: quality)
+        self.playlists = playlists
+        playlists.found = { [weak self, weak playlists] in
+            if let self, playlists === self.playlists { self.qualities = $0 }
+        }
+        asset.resourceLoader.setDelegate(playlists, queue: .main)
+        let item = AVPlayerItem(asset: asset)
+        observed.removeSubrange(1...)
+        observed.append(item.observe(\.status) { [weak self, weak playlists] item, _ in
+            guard item.status == .failed else { return }
+            Task { @MainActor in
+                guard let self, item === self.player.currentItem else { return }
+                if item.currentTime().seconds > 0 {
+                    self.loadAgain()
+                } else {
+                    self.report(playlists?.offline == true ? .offline : .failed)
+                }
+            }
+        })
+        watching = Task { [weak self] in await self?.watch(item) }
+        // Heard also when the phone is set to silent.
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        player.replaceCurrentItem(with: item)
+        player.play()
+    }
+
+    /// Loads the stream again when it stops for long.
+    private func watch(_ item: AVPlayerItem) async {
+        var (last, stopped) = (item.currentTime(), 0)
+        while stopped < 8 {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            let now = item.currentTime()
+            stopped = now == last && player.timeControlStatus != .paused ? stopped + 1 : 0
+            last = now
+        }
+        loadAgain()
+    }
+
+    /// Tells also whether the channel is still live.
+    private func loadAgain() {
+        if let channel { load(channel) }
+    }
+
+    /// Twitch offers about the last half minute, of which the player is some
+    /// seconds behind already.
+    private static let longestDelay: TimeInterval = 15
+
+    private func statusChanged() {
+        let ready = player.currentItem?.status == .readyToPlay
+        guard player.timeControlStatus != .paused else {
+            // Not while another channel is loaded.
+            if ready { (pausedAt, state) = (pausedAt ?? Date(), .paused) }
+            return
+        }
+        state = player.timeControlStatus == .playing ? .playing : .loading
+        guard let since = pausedAt else { return }
+        let (pause, byUser) = (Date().timeIntervalSince(since), pausedByUser)
+        (pausedAt, pausedByUser) = (nil, false)
+        guard ready else { return }
+        if byUser, delay + pause < Self.longestDelay {
+            delay += pause
+        } else if byUser || pause > 2 {
+            goLive()
+        }
+    }
+
+    @objc private func leaving() { resumes = player.timeControlStatus != .paused }
+
+    /// The system pauses the stream while the app is in the background.
+    @objc private func cameBack() {
+        if resumes { player.play() }
+        resumes = false
+    }
+
+    @objc private func ended(_ notification: Notification) {
+        if notification.object as? AVPlayerItem === player.currentItem { loadAgain() }
+    }
+}
+
+/// Gives the player the playlists from the core. The player loads the video
+/// itself.
+private final class Playlists: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    /// Whether the channel turned out not to be live. Used on the main thread.
+    private(set) var offline = false
+    /// Told the qualities of the channel. Used on the main thread.
+    var found: ([Int]) -> Void = { _ in }
+    private let quality: Int
+
+    init(quality: Int) { self.quality = quality }
+
+    func resourceLoader(
+        _ loader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest
+    ) -> Bool {
+        guard let address = request.request.url?.absoluteString else { return false }
+        Task { @MainActor in
+            do {
+                let playlist = try await client.streamPlaylist(address: address, height: UInt32(quality))
+                if request.isCancelled { return }
+                if !playlist.qualities.isEmpty { found(playlist.qualities.map(Int.init)) }
+                request.contentInformationRequest?.contentType = "public.m3u-playlist"
+                request.dataRequest?.respond(with: Data(playlist.text.utf8))
+                request.finishLoading()
+            } catch {
+                if error as? StreamError == .Offline { offline = true }
+                if !request.isCancelled { request.finishLoading(with: error) }
+            }
+        }
+        return true
+    }
+}

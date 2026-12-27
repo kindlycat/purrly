@@ -214,16 +214,19 @@ private let lowDelay = """
     }
     """
 
-/// The user's login on Twitch's website, which the player uses. It has nothing
-/// to do with the account that the chat uses, and stays in the web view.
+/// The user's login on Twitch's website, which the player uses. It comes from
+/// signing in to the chat, and is kept by the web view.
 @MainActor
 final class PlayerAccount: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     static let shared = PlayerAccount()
+    static let signInPage = URL(string: "https://www.twitch.tv/login")!
     @Published private(set) var signedIn = false
     /// Counts sign-ins and sign-outs, after which the player has to load again.
     @Published private(set) var changes = 0
     @Published var signingIn = false
     private let store = WKWebsiteDataStore.default()
+    /// Whether it is known if the user was signed in when the app started.
+    private var known = false
 
     private override init() {
         super.init()
@@ -233,14 +236,18 @@ final class PlayerAccount: NSObject, ObservableObject, WKHTTPCookieStoreObserver
 
     nonisolated func cookiesDidChange(in cookies: WKHTTPCookieStore) {
         Task { @MainActor in
-            signedIn = await cookies.allCookies().contains {
-                $0.name == "auth-token" && ($0.domain == "twitch.tv" || $0.domain.hasSuffix(".twitch.tv"))
-            }
-            if signedIn, signingIn {
-                signingIn = false
-                changes += 1
-            }
+            let has = await token() != nil
+            if has, !signedIn, known { changes += 1 }
+            if has { signingIn = false }
+            (signedIn, known) = (has, true)
         }
+    }
+
+    /// What the website knows the user by. Only for requests to Twitch.
+    func token() async -> String? {
+        await store.httpCookieStore.allCookies().first {
+            $0.name == "auth-token" && ($0.domain == "twitch.tv" || $0.domain.hasSuffix(".twitch.tv"))
+        }?.value
     }
 
     func signOut() {
@@ -251,32 +258,5 @@ final class PlayerAccount: NSObject, ObservableObject, WKHTTPCookieStoreObserver
             signedIn = false
             changes += 1
         }
-    }
-}
-
-/// Twitch's own page to log in on.
-struct PlayerSignIn: View {
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            Page()
-                .ignoresSafeArea(edges: .bottom)
-                .navigationTitle("Sign in to the player")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                }
-        }
-    }
-
-    private struct Page: UIViewRepresentable {
-        func makeUIView(context: Context) -> WKWebView {
-            let web = WKWebView()
-            web.load(URLRequest(url: URL(string: "https://www.twitch.tv/login")!))
-            return web
-        }
-
-        func updateUIView(_ web: WKWebView, context: Context) {}
     }
 }

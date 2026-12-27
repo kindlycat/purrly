@@ -1,6 +1,6 @@
-import AuthenticationServices
 import OSLog
 import SwiftUI
+import WebKit
 
 /// The account in use, for the screens.
 @MainActor
@@ -95,7 +95,14 @@ struct AccountButton: View {
                     .accessibilityLabel("Sign in to Twitch")
             }
         }
-        .sheet(isPresented: $player.signingIn) { PlayerSignIn() }
+        .sheet(isPresented: $signIn.showsPage, onDismiss: signIn.pageClosed) {
+            if let address = signIn.address {
+                SignInPage(title: "Sign in to Twitch", address: address)
+            }
+        }
+        .sheet(isPresented: $player.signingIn) {
+            SignInPage(title: "Sign in to the player", address: PlayerAccount.signInPage)
+        }
         .alert("The sign-in was not completed", isPresented: $signIn.failed) {
             Button("Cancel", role: .cancel) {}
             Button("Try again") { signIn.start() }
@@ -115,37 +122,71 @@ struct AccountButton: View {
 }
 
 @MainActor
-final class SignInModel: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+final class SignInModel: ObservableObject {
     static let shared = SignInModel()
     @Published private(set) var running = false
     @Published var failed = false
+    @Published var showsPage = false
+    private(set) var address: URL?
+    private var signIn: SignIn?
 
-    /// Shows Twitch's page in a window of the system, which has the user's
-    /// Twitch login from Safari and keeps the password from us.
+    /// Shows Twitch's page in a web view of the app. The user is then also
+    /// logged in on Twitch's website, which the player needs to know that
+    /// someone is subscribed.
     func start() {
+        guard !running else { return }
         let signIn = client.signIn()
-        guard !running, let url = URL(string: signIn.address()) else { return }
-        running = true
-        // Twitch leads back to an address that the core answers, so the window
-        // itself waits for none. It only ends early when the user closes it.
-        let web = ASWebAuthenticationSession(url: url, callbackURLScheme: nil) { _, _ in signIn.cancel() }
-        web.presentationContextProvider = self
+        guard let url = URL(string: signIn.address()) else { return }
+        (self.signIn, address, running) = (signIn, url, true)
+        // Twitch leads back to an address that the core answers.
         Task {
             do {
                 try await signIn.approved()
-                web.cancel()
+                showsPage = false
                 try await signIn.finish()
             } catch {
-                web.cancel()
-                failed = error as? SignInError != .Cancelled
+                showsPage = false
+                if error as? SignInError != .Cancelled {
+                    // An alert is not shown while the page is still closing.
+                    try? await Task.sleep(for: .seconds(0.7))
+                    failed = true
+                }
             }
             running = false
         }
-        if !web.start() { signIn.cancel() }
+        showsPage = true
     }
 
-    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        return scenes.first { $0.activationState == .foregroundActive }?.keyWindow ?? ASPresentationAnchor()
+    func pageClosed() { signIn?.cancel() }
+}
+
+/// A page of Twitch to log in on.
+struct SignInPage: View {
+    let title: LocalizedStringKey
+    let address: URL
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Page(address: address)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                }
+        }
+    }
+
+    private struct Page: UIViewRepresentable {
+        let address: URL
+
+        func makeUIView(context: Context) -> WKWebView {
+            let web = WKWebView()
+            web.load(URLRequest(url: address))
+            return web
+        }
+
+        func updateUIView(_ web: WKWebView, context: Context) {}
     }
 }

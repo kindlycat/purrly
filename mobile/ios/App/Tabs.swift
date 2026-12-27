@@ -50,20 +50,37 @@ struct TabsView: View {
     @State private var adding = false
     @State private var name = ""
     @State private var refused = false
+    /// Whether the stream is shown too, not only the chat.
+    @AppStorage("watching") private var watching = false
+    @Environment(\.verticalSizeClass) private var height
+
+    /// The phone is held sideways.
+    private var sideways: Bool { height == .compact }
 
     var body: some View {
-        VStack(spacing: 0) {
-            bar
-            Divider()
-            if let chat = tabs.current {
-                ChatView(chat: chat).id(chat.id)
-            } else {
-                ContentUnavailableView {
-                    Label("No channels", systemImage: "bubble.left.and.bubble.right")
-                } actions: {
-                    Button("Open a channel") { adding = true }.buttonStyle(.borderedProminent)
+        // The same views in both, so that the stream goes on when the phone is
+        // turned.
+        let layout = sideways ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        layout {
+            if watching, let chat = tabs.current {
+                PlayerView(channel: chat.id, fills: sideways)
+                    .ignoresSafeArea(.keyboard)
+                    .background { if sideways { Color.black.ignoresSafeArea() } }
+            }
+            VStack(spacing: 0) {
+                bar
+                Divider()
+                if let chat = tabs.current {
+                    ChatView(chat: chat).id(chat.id)
+                } else {
+                    ContentUnavailableView {
+                        Label("No channels", systemImage: "bubble.left.and.bubble.right")
+                    } actions: {
+                        Button("Open a channel") { adding = true }.buttonStyle(.borderedProminent)
+                    }
                 }
             }
+            .frame(width: sideways && watching && tabs.current != nil ? 300 : nil)
         }
         .alert("Open a channel", isPresented: $adding) {
             TextField("Name or link", text: $name)
@@ -91,6 +108,12 @@ struct TabsView: View {
                 .onChange(of: tabs.selected, initial: true) {
                     scroller.scrollTo(tabs.selected)
                 }
+            }
+            if tabs.current != nil {
+                Button { watching.toggle() } label: {
+                    Image(systemName: watching ? "play.rectangle.fill" : "play.rectangle").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(watching ? "Show only the chat" : "Watch the stream")
             }
             Button { adding = true } label: {
                 Image(systemName: "plus").frame(width: 44, height: 44)

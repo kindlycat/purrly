@@ -39,6 +39,7 @@ A Twitch chat desktop app.
 `mobile/ios/App/` is the iOS app:
 
 - `Tabs.swift`, `Chat.swift`: the open channels and the screen of one
+- `Player.swift`: the stream, in Twitch's player
 - `Account.swift`: signing in, and the account in the Keychain
 - `Layouter.swift`: lays out messages, in the background
 - `ChatList.swift`: the list that shows them

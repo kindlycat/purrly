@@ -1,19 +1,14 @@
 //! A single chat channel tab: IRC connection, message log, emote/badge data.
 
-mod emote_sets;
-mod fragments;
-mod line;
-mod names;
-mod recent;
-mod sent_history;
 mod session;
-mod timestamp;
+
+use purrly_core::chat::{emote_sets, fragments, line, names, recent, sent_history, timestamp};
 
 pub use emote_sets::{
     AccountEmotes, AccountEmotesHandle, channel_emote_sets, global_registry, my_sub_emote_groups,
 };
 pub use fragments::{Fragment, build_fragments, emotes_with_codes, text_emotes};
-pub use line::{AutoModInfo, AutoModStatus, Line, ReplyRef, ReplyTarget, parse_color, plain_line};
+pub use line::{AutoModInfo, AutoModStatus, Line, ReplyRef, ReplyTarget, plain_line};
 pub use names::NameStyle;
 pub use session::{fetch_global_sets, global_sets_refreshed, start};
 pub use timestamp::{TimestampFormat, format_time_with};
@@ -36,6 +31,11 @@ use line::{
 };
 use recent::RecentMessages;
 use sent_history::SentHistory;
+
+/// The colour a user chose; `None` when malformed.
+pub fn parse_color(hex: &str) -> Option<Hsla> {
+    line::parse_color(hex).map(|rgb| gpui_kit::rgb(rgb).into())
+}
 
 /// Maximum number of chat lines kept per tab (older lines are dropped):
 /// the configured scrollback length.

@@ -8,10 +8,10 @@ use crate::twitch::EmoteRegistry;
 use crate::twitch::irc::{IrcEvent, handle_line};
 
 /// Parsed recent messages, oldest first, with the lines to show for them.
-pub(super) struct RecentMessages {
-    pub(super) events: Vec<(IrcEvent, Option<Line>)>,
+pub struct RecentMessages {
+    pub events: Vec<(IrcEvent, Option<Line>)>,
     /// When the API received the newest one, in unix ms.
-    pub(super) newest: Option<u64>,
+    pub newest: Option<u64>,
     /// What the lines were built with. Holding the registry makes a change to
     /// the tab's one a copy, so the two can be told apart.
     registry: Arc<EmoteRegistry>,
@@ -20,7 +20,7 @@ pub(super) struct RecentMessages {
 
 impl RecentMessages {
     /// Slow: not for the UI thread.
-    pub(super) fn prepare(raw_lines: &[String], registry: Arc<EmoteRegistry>) -> Self {
+    pub fn prepare(raw_lines: &[String], registry: Arc<EmoteRegistry>) -> Self {
         let emoji_version = crate::emotes::emoji::version();
         let events = raw_lines
             .iter()
@@ -43,7 +43,7 @@ impl RecentMessages {
 
     /// Whether the lines look as if they were built with `registry` now. The
     /// emotes may have been loaded in the meantime.
-    pub(super) fn is_current(&self, registry: &Arc<EmoteRegistry>) -> bool {
+    pub fn is_current(&self, registry: &Arc<EmoteRegistry>) -> bool {
         Arc::ptr_eq(&self.registry, registry)
             && self.emoji_version == crate::emotes::emoji::version()
     }

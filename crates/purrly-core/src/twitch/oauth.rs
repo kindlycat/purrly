@@ -264,9 +264,10 @@ fn result_page(result: Option<&Result<String, String>>) -> String {
     };
     let icon = format!(
         "data:image/svg+xml;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(include_bytes!("../../assets/icon.svg"))
+        base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("../../../../assets/icon.svg"))
     );
-    include_str!("../../assets/sign-in.html")
+    include_str!("../../../../assets/sign-in.html")
         .replace("{icon}", &icon)
         .replace("{class}", class)
         .replace("{title}", title)
@@ -380,6 +381,28 @@ pub fn exchange_code(client_id: &str, code: &str, verifier: &str) -> Result<Toke
     })
 }
 
+/// Where the app keeps the tokens of the signed-in user.
+pub trait TokenStore: Send + Sync {
+    /// The saved tokens; `None` when signed out. Tokens from a sign-in must be
+    /// here as soon as the app uses them.
+    fn load(&self) -> Option<Tokens>;
+
+    /// Saves `fresh`, obtained with the refresh token `used`, unless the saved
+    /// tokens are no longer the ones it replaces: the user signed out or
+    /// switched accounts during the request. Returns whether `fresh` is still
+    /// wanted.
+    ///
+    /// `used` no longer works, so `fresh` must not be lost.
+    fn replace(&self, used: &str, fresh: &Tokens) -> bool;
+}
+
+static TOKEN_STORE: std::sync::OnceLock<Box<dyn TokenStore>> = std::sync::OnceLock::new();
+
+/// Sets where the tokens are kept. Without it, none can be refreshed.
+pub fn set_token_store(store: impl TokenStore + 'static) {
+    let _ = TOKEN_STORE.set(Box::new(store));
+}
+
 /// Serializes refreshes process-wide: Twitch rotates the refresh token on
 /// every refresh, so two concurrent refreshes of the same saved token would
 /// race — the loser gets `Invalid refresh token` and, worse, may overwrite
@@ -436,11 +459,8 @@ fn refresh_saved_unless(
         return Err(TokenError::Failed("no client id".into()));
     }
     let _guard = refresh_lock().lock().unwrap_or_else(|e| e.into_inner());
-    // A sign-in or sign-out may still be on its way to the file.
-    crate::config::finish_saving();
-    let saved = crate::config::Config::read_file()
-        .tokens
-        .ok_or_else(changed)?;
+    let store = TOKEN_STORE.get().ok_or_else(changed)?;
+    let saved = store.load().ok_or_else(changed)?;
     if good(&saved) {
         return Ok(saved);
     }
@@ -452,30 +472,11 @@ fn refresh_saved_unless(
         sign_in,
         ..refresh(client_id, &used)?
     };
-    if store_refreshed(&crate::config::config_path(), &used, &fresh) {
+    if store.replace(&used, &fresh) {
         Ok(fresh)
     } else {
         Err(changed())
     }
-}
-
-/// Saves `fresh`, obtained with the refresh token `used`, unless the saved
-/// tokens are no longer the ones it replaces: the user signed out or switched
-/// accounts during the request. Returns whether `fresh` is still wanted.
-fn store_refreshed(path: &std::path::Path, used: &str, fresh: &Tokens) -> bool {
-    let mut wanted = None;
-    let _ = crate::config::Config::update_file(path, |config| {
-        let refreshed = config
-            .tokens
-            .as_mut()
-            .filter(|t| t.refresh_token.as_deref() == Some(used));
-        wanted = Some(refreshed.is_some());
-        if let Some(tokens) = refreshed {
-            *tokens = fresh.clone();
-        }
-    });
-    // Unknown when the file could not be read.
-    wanted.unwrap_or_else(|| crate::config::Config::keep_refreshed(path, used, fresh))
 }
 
 fn refresh(client_id: &str, refresh_token: &str) -> Result<Tokens, TokenError> {
@@ -499,17 +500,6 @@ fn refresh(client_id: &str, refresh_token: &str) -> Result<Tokens, TokenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
-
-    fn tokens(name: &str) -> Tokens {
-        Tokens {
-            access_token: format!("access-{name}"),
-            refresh_token: Some(name.to_string()),
-            expires_at: 0,
-            scopes: Vec::new(),
-            sign_in: 0,
-        }
-    }
 
     #[test]
     fn decodes_any_query_value() {
@@ -602,32 +592,6 @@ mod tests {
         // verifier (the last character holds padding bits).
         assert!(!a.verifier.starts_with(&a.state[..a.state.len() - 1]));
         assert!(!a.authorize_url().contains(&a.verifier));
-    }
-
-    #[test]
-    fn refresh_does_not_undo_a_sign_out_or_account_switch() {
-        let dir = std::env::temp_dir().join(format!("purrly-refresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("config.json");
-        let save = |t: Option<Tokens>| Config::update_file(&path, |c| c.tokens = t).unwrap();
-        let saved = || {
-            let bytes = std::fs::read(&path).unwrap();
-            let config: Config = serde_json::from_slice(&bytes).unwrap();
-            config.tokens.and_then(|t| t.refresh_token)
-        };
-
-        save(Some(tokens("old")));
-        assert!(store_refreshed(&path, "old", &tokens("new")));
-        assert_eq!(saved().as_deref(), Some("new"));
-
-        save(Some(tokens("other-account")));
-        assert!(!store_refreshed(&path, "old", &tokens("new")));
-        assert_eq!(saved().as_deref(), Some("other-account"));
-
-        save(None);
-        assert!(!store_refreshed(&path, "old", &tokens("new")));
-        assert_eq!(saved(), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

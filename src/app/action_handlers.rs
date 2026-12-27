@@ -131,6 +131,7 @@ pub(super) fn register_actions(cx: &mut Context<App>) {
         if let Some(app) = weak_resync.upgrade() {
             app.update(cx, |this, cx| {
                 crate::emotes::renew_all();
+                crate::images::preview::forget_failed();
                 this.reconnect_tabs(cx);
                 // Applies the account's emotes to every tab once they are there.
                 this.reload_account_emotes(cx);

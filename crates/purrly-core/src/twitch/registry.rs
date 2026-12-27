@@ -70,7 +70,7 @@ pub struct KnownEmote {
 impl KnownEmote {
     /// The image to show, the animated one if there is one.
     pub fn url(&self) -> Cow<'_, str> {
-        crate::images::cache::animated_url(&self.emote.images.url_2x)
+        crate::images::files::animated_url(&self.emote.images.url_2x)
     }
 
     /// The pixel size of the source image, for its aspect ratio. When the set
@@ -78,7 +78,7 @@ impl KnownEmote {
     /// until then.
     pub fn dims(&self) -> Option<(u32, u32)> {
         self.dims
-            .or_else(|| crate::images::cache::image_dims(&self.url()))
+            .or_else(|| crate::images::files::image_dims(&self.url()))
     }
 }
 

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
-use gpui_kit::http_client::{AsyncBody, HttpClient, Request, http};
+use http_client::{AsyncBody, HttpClient, Request, http};
 use serde::{Deserialize, Serialize};
 
 /// How long a cached emote/badge set is considered fresh before re-fetching.
@@ -117,13 +117,13 @@ struct CacheFile {
 
 /// Directory holding the cached emote sets (`*.json`) and images (`img/`).
 pub fn cache_dir() -> PathBuf {
-    crate::config::data_dir().join("Purrly").join("emotes")
+    crate::paths::app_dir().join("emotes")
 }
 
 /// Makes the next load of every emote set, badge set and image fetch it again.
 /// What is on disk is shown until something newer is there.
 pub fn renew_all() {
-    crate::images::cache::renew_images();
+    crate::images::files::renew_images();
     if let Ok(mut loaded) = LOADED_THIS_RUN.lock() {
         loaded.clear();
     }
@@ -155,7 +155,7 @@ fn write_cache(path: &std::path::Path, emotes: &[Emote]) {
         emotes: emotes.to_vec(),
     };
     if let Ok(bytes) = serde_json::to_vec(&file) {
-        let _ = crate::images::cache::write_whole(path, &bytes);
+        let _ = crate::images::files::write_whole(path, &bytes);
     }
 }
 
@@ -173,7 +173,7 @@ fn update_set_at(path: &PathBuf, f: impl FnOnce(&mut Vec<Emote>)) {
     };
     f(&mut cache.emotes);
     if let Ok(bytes) = serde_json::to_vec(&cache) {
-        let _ = crate::images::cache::write_whole(path, &bytes);
+        let _ = crate::images::files::write_whole(path, &bytes);
     }
 }
 
@@ -202,7 +202,7 @@ fn replace_cached_users(file_name: &str, users: &BTreeSet<u64>) {
         return;
     }
     if let Ok(bytes) = serde_json::to_vec(users) {
-        let _ = crate::images::cache::write_whole(&cache_dir().join(file_name), &bytes);
+        let _ = crate::images::files::write_whole(&cache_dir().join(file_name), &bytes);
         notify_cache_refreshed(file_name);
     }
 }
@@ -307,7 +307,7 @@ pub fn write_badges(file_name: &str, sets: &[crate::twitch::BadgeSet]) {
         sets: sets.to_vec(),
     };
     if let Ok(bytes) = serde_json::to_vec(&file) {
-        let _ = crate::images::cache::write_whole(&path, &bytes);
+        let _ = crate::images::files::write_whole(&path, &bytes);
     }
 }
 

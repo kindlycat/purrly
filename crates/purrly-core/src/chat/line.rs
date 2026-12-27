@@ -2,8 +2,6 @@
 
 use std::rc::Rc;
 
-use gpui_kit::*;
-
 use super::fragments::{Fragment, build_fragments, strip_reply_mention};
 use super::names::NameStyle;
 use crate::bounded::BoundedMap;
@@ -78,7 +76,7 @@ pub struct Line {
     pub automod: Option<AutoModInfo>,
     /// The original message, so the line can be re-rendered when the emote
     /// and badge registry finishes loading.
-    pub(super) source: ChatMessage,
+    pub source: ChatMessage,
 }
 
 /// The review state of a message held by AutoMod.
@@ -117,7 +115,8 @@ pub struct AutoModInfo {
     pub status: AutoModStatus,
 }
 
-pub fn parse_color(c: &str) -> Option<Hsla> {
+/// The colour `#rrggbb` as a number: `0xrrggbb`.
+pub fn parse_color(c: &str) -> Option<u32> {
     let hex = c.trim_start_matches('#');
     // Only then can it be cut anywhere.
     if hex.len() != 6 || !hex.is_ascii() {
@@ -126,9 +125,7 @@ pub fn parse_color(c: &str) -> Option<Hsla> {
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
     let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
     let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some(Hsla::from(gpui::rgb(
-        (r as u32) << 16 | (g as u32) << 8 | b as u32,
-    )))
+    Some((r as u32) << 16 | (g as u32) << 8 | b as u32)
 }
 
 pub fn to_line(msg: &ChatMessage, registry: &EmoteRegistry) -> Line {
@@ -192,7 +189,7 @@ pub fn plain_line(id: &str, display_name: &str, text: &str) -> Line {
 
 /// Whether `notice` is one gift of a mass gift whose summary was seen, and not
 /// a gift to us. Records the summaries in `batches`.
-pub(super) fn hidden_gift(
+pub fn hidden_gift(
     batches: &mut BoundedMap<String, ()>,
     notice: &UserNotice,
     me: Option<&str>,
@@ -217,7 +214,7 @@ pub(super) fn hidden_gift(
 
 /// Dims the message `msg_id` and returns the text of its notice; `None` when it
 /// is not among `lines`.
-pub(super) fn dim_message(lines: &mut [Rc<Line>], msg_id: &str) -> Option<String> {
+pub fn dim_message(lines: &mut [Rc<Line>], msg_id: &str) -> Option<String> {
     for line in lines.iter_mut() {
         if line.id == msg_id && !line.deleted {
             Rc::make_mut(line).deleted = true;
@@ -227,14 +224,14 @@ pub(super) fn dim_message(lines: &mut [Rc<Line>], msg_id: &str) -> Option<String
 }
 
 /// Whether the message `msg_id` is among `lines` and was deleted.
-pub(super) fn is_deleted(lines: &[Rc<Line>], msg_id: &str) -> bool {
+pub fn is_deleted(lines: &[Rc<Line>], msg_id: &str) -> bool {
     lines.iter().any(|line| line.id == msg_id && line.deleted)
 }
 
 /// Dims the messages a user (by id, or login when the id is unknown) sent up to
 /// `ts`, the time of their ban or timeout: the recent messages repeat old ones,
 /// after which the user may have written again. Returns the name to show.
-pub(super) fn dim_user(lines: &mut [Rc<Line>], login: &str, user_id: &str, ts: u64) -> String {
+pub fn dim_user(lines: &mut [Rc<Line>], login: &str, user_id: &str, ts: u64) -> String {
     let mut name = login.to_string();
     for line in lines {
         let same_user = if user_id.is_empty() {
@@ -257,7 +254,7 @@ pub(super) fn dim_user(lines: &mut [Rc<Line>], login: &str, user_id: &str, ts: u
 
 /// Dims every message sent up to `ts`, the time the chat was cleared. Notices
 /// and messages held by AutoMod are not part of the chat.
-pub(super) fn dim_all(lines: &mut [Rc<Line>], ts: u64) {
+pub fn dim_all(lines: &mut [Rc<Line>], ts: u64) {
     for line in lines {
         let sent = !line.system && line.automod.is_none() && (ts == 0 || line.ts <= ts);
         if sent && !line.deleted {
@@ -267,13 +264,13 @@ pub(super) fn dim_all(lines: &mut [Rc<Line>], ts: u64) {
 }
 
 /// The time of a live event: `ts`, or now when Twitch sent none.
-pub(super) fn or_now(ts: u64) -> u64 {
+pub fn or_now(ts: u64) -> u64 {
     if ts == 0 { crate::time::now_ms() } else { ts }
 }
 
 /// Whether the notice of an event sent at `ts` is already among `lines`: the
 /// recent messages fetched after a reconnect repeat events seen live.
-pub(super) fn notice_shown(lines: &[Rc<Line>], text: &str, ts: u64) -> bool {
+pub fn notice_shown(lines: &[Rc<Line>], text: &str, ts: u64) -> bool {
     ts != 0
         && lines
             .iter()
@@ -291,7 +288,7 @@ fn deleted_notice(lines: &[Rc<Line>], msg_id: &str) -> Option<String> {
 
 /// The notice text for a ban/timeout: `<name> has been timed out for 10m.`
 /// or `<name> has been permanently banned.`
-pub(super) fn moderation_notice(name: &str, duration_secs: Option<u64>) -> String {
+pub fn moderation_notice(name: &str, duration_secs: Option<u64>) -> String {
     match duration_secs {
         Some(secs) if secs > 0 => {
             format!("{name} has been timed out for {}.", format_duration(secs))
@@ -302,7 +299,7 @@ pub(super) fn moderation_notice(name: &str, duration_secs: Option<u64>) -> Strin
 
 /// The notice text for a stream that started or ended; `None` when the channel
 /// was already so, or `before` is unknown (the first check of a tab).
-pub(super) fn live_notice(login: &str, before: Option<bool>, live: bool) -> Option<String> {
+pub fn live_notice(login: &str, before: Option<bool>, live: bool) -> Option<String> {
     let state = if live { "live" } else { "offline" };
     (before? != live).then(|| format!("{login} is now {state}."))
 }
@@ -333,7 +330,7 @@ fn format_duration(total_secs: u64) -> String {
 /// Whether the message was sent by the signed-in account `me`, and whether it
 /// mentions that account. Our own messages are the ones Twitch echoed back,
 /// sent from this app or from another device.
-pub(super) fn own_or_mention(msg: &ChatMessage, me: Option<&str>) -> (bool, bool) {
+pub fn own_or_mention(msg: &ChatMessage, me: Option<&str>) -> (bool, bool) {
     let Some(me) = me else {
         return (false, false);
     };
@@ -343,7 +340,7 @@ pub(super) fn own_or_mention(msg: &ChatMessage, me: Option<&str>) -> (bool, bool
 
 /// Marks the messages of and mentions of `me`, who has just signed in, instead
 /// of those of the account before.
-pub(super) fn mark_lines_for(lines: &mut [Rc<Line>], me: Option<&str>) {
+pub fn mark_lines_for(lines: &mut [Rc<Line>], me: Option<&str>) {
     for line in lines {
         if line.system || line.automod.is_some() {
             continue;

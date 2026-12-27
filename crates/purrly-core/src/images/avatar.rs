@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::http_client::HttpClient;
+use http_client::HttpClient;
 
-use super::cache::{expired_files, fnv1a, write_whole};
 use super::fetch::download_image;
+use super::files::{expired_files, fnv1a, write_whole};
 use crate::twitch::Helix;
 
 /// How long an avatar is kept after its download.
@@ -17,7 +17,7 @@ const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_BYTES: usize = 5 * 1024 * 1024;
 
 fn dir() -> PathBuf {
-    crate::config::data_dir().join("Purrly").join("avatars")
+    crate::paths::app_dir().join("avatars")
 }
 
 /// The file with the avatar of `login`, downloaded unless it is there already.
@@ -48,7 +48,7 @@ async fn fetch_into(
 
 /// Deletes the avatars older than [`MAX_AGE`].
 pub fn prune() {
-    super::cache::prune_partial(&dir());
+    super::files::prune_partial(&dir());
     for path in expired_files(&dir(), MAX_AGE) {
         let _ = std::fs::remove_file(path);
     }
@@ -58,7 +58,7 @@ pub fn prune() {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url, http};
+    use http_client::{AsyncBody, HttpClient, Request, Response, Url, http};
 
     /// Answers like Twitch, and remembers what it was asked for.
     #[derive(Default)]

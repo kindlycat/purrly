@@ -68,7 +68,7 @@ pub struct TwitchEmoteSets {
 }
 
 /// Lets the tabs' registries use the same copy of the emotes.
-pub(super) fn share(emotes: Vec<Emote>) -> Vec<Arc<Emote>> {
+pub fn share(emotes: Vec<Emote>) -> Vec<Arc<Emote>> {
     emotes.into_iter().map(Arc::new).collect()
 }
 
@@ -123,7 +123,7 @@ fn cached_channel_third_party(broadcaster_id: &str) -> ThirdPartySets {
 }
 
 /// (FFZ, BTTV, 7TV) emote lists, lowest priority first.
-pub(super) type ThirdPartySets = (
+pub type ThirdPartySets = (
     Vec<crate::emotes::Emote>,
     Vec<crate::emotes::Emote>,
     Vec<crate::emotes::Emote>,
@@ -132,7 +132,7 @@ pub(super) type ThirdPartySets = (
 /// Replaces the third-party emotes with `sets` in the priority order (FFZ, BTTV,
 /// 7TV), each set list being its global list followed by its channel list. The
 /// Twitch emotes and the badges stay.
-pub(super) fn replace_third_party(registry: &mut EmoteRegistry, sets: ThirdPartySets) {
+pub fn replace_third_party(registry: &mut EmoteRegistry, sets: ThirdPartySets) {
     registry.remove_third_party_emotes();
     registry.insert_third_party(sets.0);
     registry.insert_third_party(sets.1);
@@ -140,15 +140,15 @@ pub(super) fn replace_third_party(registry: &mut EmoteRegistry, sets: ThirdParty
 }
 
 /// What is saved on disk for a channel.
-pub(super) struct CachedSets {
-    pub(super) emotes: ThirdPartySets,
+pub struct CachedSets {
+    pub emotes: ThirdPartySets,
     /// See [`crate::emotes::ffz::subscribers`].
-    pub(super) subscribers: std::collections::BTreeSet<u64>,
-    pub(super) badges: Vec<crate::twitch::BadgeSet>,
+    pub subscribers: std::collections::BTreeSet<u64>,
+    pub badges: Vec<crate::twitch::BadgeSet>,
 }
 
 /// Reads the sets of the channel, only the global ones if its id is not known.
-pub(super) fn cached_sets(broadcaster_id: Option<&str>) -> CachedSets {
+pub fn cached_sets(broadcaster_id: Option<&str>) -> CachedSets {
     CachedSets {
         emotes: cached_third_party(broadcaster_id),
         subscribers: crate::emotes::ffz::subscribers(),

@@ -18,6 +18,7 @@ use gpui_kit::*;
 
 use super::emote_image::EmoteImage;
 use crate::chat::NameStyle;
+pub use purrly_core::chat::fragments::emote_words;
 
 /// Heights of the rows. Each list has rows of one height, as it measures only
 /// one of them.
@@ -102,37 +103,6 @@ pub fn word_before_trailing_space(text: &str) -> Option<(Range<usize>, &str)> {
     let word_start = last_word_start(&text[..trimmed_len]);
     let word = &text[word_start..trimmed_len];
     (!word.is_empty()).then_some((word_start..trimmed_len, word))
-}
-
-/// Every whitespace-delimited word in `text` that names an emote (per
-/// `is_emote`), with its byte range: `"hi Kappa there Kappa"` →
-/// `(4..9, "Kappa")`, `(16..21, "Kappa")`. Used to turn pasted words into
-/// emote tokens.
-pub fn emote_words<'a>(
-    text: &'a str,
-    is_emote: &impl Fn(&str) -> bool,
-) -> Vec<(Range<usize>, &'a str)> {
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    for (i, c) in text.char_indices() {
-        if c.is_whitespace() {
-            if let Some(s) = start.take() {
-                let word = &text[s..i];
-                if is_emote(word) {
-                    out.push((s..i, word));
-                }
-            }
-        } else if start.is_none() {
-            start = Some(i);
-        }
-    }
-    if let Some(s) = start {
-        let word = &text[s..];
-        if is_emote(word) {
-            out.push((s..text.len(), word));
-        }
-    }
-    out
 }
 
 /// Every `@name` mention in `text` (a `@` followed by letters, digits or

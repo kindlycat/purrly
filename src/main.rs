@@ -4,19 +4,16 @@ mod actions;
 mod app;
 mod assets;
 mod chat;
-mod command;
 mod config;
-mod emotes;
 mod images;
 mod pasta;
 mod platform;
 mod settings;
 mod sound;
-mod twitch;
 mod ui;
 mod updater;
 
-use purrly_core::{bounded, net, time};
+use purrly_core::{bounded, command, emotes, net, time, twitch};
 
 use gpui_kit::*;
 
@@ -28,6 +25,7 @@ use ui::theme;
 
 fn main() {
     config::migrate_legacy_data();
+    twitch::oauth::set_token_store(config::SavedTokens);
     // Scan the emote image cache in the background so the first chat frame
     // does not stat the filesystem per emote (and decode them synchronously).
     images::cache::warm_image_cache();
@@ -110,7 +108,12 @@ fn main() {
             // rebound live — must run after `Config::load` fills them in.
             settings::init_shortcuts(cx);
             saved.settings.apply_proxy();
-            emotes::emoji::init(cx);
+            let http = http_client.clone();
+            cx.spawn(async move |cx| {
+                let repaint = || cx.update(|cx| cx.refresh_windows());
+                emotes::emoji::load(http, repaint).await;
+            })
+            .detach();
             images::cache::init_dims_reader(cx);
             // The chosen theme, loaded from the bundled theme files,
             // with any user colour overrides from the settings applied.

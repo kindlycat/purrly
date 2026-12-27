@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use gpui_kit::http_client::{AsyncBody, HttpClient, Request, http};
+use http_client::{AsyncBody, HttpClient, Request, http};
 use serde::Deserialize;
 
 use super::registry::{BadgeSet, Emote, EmoteImages};
@@ -142,7 +142,7 @@ pub struct User {
 impl User {
     /// The name to show for the user.
     pub fn shown_name(&self) -> String {
-        crate::chat::NameStyle::current().full(&self.display_name, &self.login)
+        crate::chat::names::NameStyle::current().full(&self.display_name, &self.login)
     }
 }
 
@@ -707,7 +707,7 @@ mod retry_tests {
             None
         }
 
-        fn proxy(&self) -> Option<&gpui_kit::http_client::Url> {
+        fn proxy(&self) -> Option<&http_client::Url> {
             None
         }
 

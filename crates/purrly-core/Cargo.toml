@@ -5,14 +5,26 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+# Sample data for the tests of other crates.
+test-support = []
+
 [dependencies]
 anyhow = "1"
 async-channel = "2.5.0"
+base64 = "0.23"
 futures = "0.3.34"
 futures-lite = "2"
+futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+getrandom = "0.4"
 gpui_http_client = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+jiff = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "multipart"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 smol = "2"
-tokio = { version = "1", features = ["net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["net", "sync", "rt-multi-thread", "time"] }
 tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+webpki-roots = "1"

@@ -25,6 +25,7 @@ struct PlayerView: View {
     /// Whether nothing else is shown. Twitch's player has a full screen of its own.
     @Binding var fullScreen: Bool
     @AppStorage(PlayerKind.key) private var kind = PlayerKind.twitch
+    @AppStorage(playerStyleKey) private var styled = false
     @AppStorage(NativePlayer.qualityKey) private var quality = NativePlayer.defaultQuality
     @ObservedObject private var account = PlayerAccount.shared
     @State private var problem: StreamProblem?
@@ -35,8 +36,8 @@ struct PlayerView: View {
         Group {
             switch kind {
             case .twitch:
-                WebPlayer(channel: channel, fills: fills, problem: $problem)
-                    .id([attempt, account.changes])
+                WebPlayer(channel: channel, fills: fills, styled: styled, problem: $problem)
+                    .id([attempt, account.changes, styled ? 1 : 0])
             case .native:
                 NativePlayer(
                     channel: channel, fills: fills, quality: $quality, muted: $muted, fullScreen: $fullScreen,
@@ -78,9 +79,10 @@ func streamSize(_ size: ProposedViewSize, fills: Bool) -> CGSize? {
 private struct WebPlayer: UIViewRepresentable {
     let channel: String
     let fills: Bool
+    let styled: Bool
     @Binding var problem: StreamProblem?
 
-    func makeCoordinator() -> Coordinator { Coordinator(channel) }
+    func makeCoordinator() -> Coordinator { Coordinator(channel, styled: styled) }
 
     func makeUIView(context: Context) -> WKWebView {
         context.coordinator.failed = { problem = .failed }
@@ -110,7 +112,7 @@ private struct WebPlayer: UIViewRepresentable {
         private let pictureButton = UIButton(configuration: .gray())
         private var hiding: Task<Void, Never>?
 
-        init(_ channel: String) {
+        init(_ channel: String, styled: Bool) {
             self.channel = channel
             let configuration = WKWebViewConfiguration()
             configuration.allowsInlineMediaPlayback = true
@@ -126,6 +128,11 @@ private struct WebPlayer: UIViewRepresentable {
                 """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             configuration.userContentController.addUserScript(
                 WKUserScript(source: lowDelay, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            if styled {
+                configuration.userContentController.addUserScript(
+                    WKUserScript(source: playerStyle, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+                pictureButton.configuration?.cornerStyle = .capsule
+            }
             web.navigationDelegate = self
             web.uiDelegate = self
             web.isOpaque = false

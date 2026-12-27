@@ -46,6 +46,7 @@ A Twitch chat desktop app.
 - `Tabs.swift`, `Chat.swift`: the open channels and the screen of one
 - `OpenChannel.swift`: opening a channel by its name, or from the followed ones that are live
 - `Player.swift`: the stream, in Twitch's player
+- `PlayerStyle.swift`: another look for that player
 - `NativePlayer.swift`, `PlayerControls.swift`: the stream in the player of the system, and our buttons over it
 - `Settings.swift`: the settings
 - `Preferences.swift`: what they are saved as, and the themes

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @AppStorage(PlayerKind.key) private var player = PlayerKind.twitch
+    @AppStorage(playerStyleKey) private var stylesPlayer = false
     @AppStorage(NativePlayer.qualityKey) private var quality = NativePlayer.defaultQuality
     @ObservedObject private var model = PreferencesModel.shared
     /// The address of the proxy as it is typed.
@@ -177,6 +178,13 @@ struct SettingsView: View {
             Text("Player")
         } footer: {
             Text("Twitch does not support the native player: it may stop working.")
+        }
+        if player == .twitch {
+            Section {
+                Toggle("Restyle Twitch's player", isOn: $stylesPlayer)
+            } footer: {
+                Text("Smaller texts, a large pause button in the middle, and no buttons to follow or subscribe over the video.")
+            }
         }
         if player == .native {
             Section {

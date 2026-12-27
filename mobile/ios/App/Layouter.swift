@@ -5,6 +5,8 @@ import UIKit
 final class LaidRow: @unchecked Sendable {
     struct Picture {
         let url: String
+        let effects: UInt32
+        /// With the room that a movement takes around the emote.
         let frame: CGRect
     }
 
@@ -37,11 +39,13 @@ final class LaidRow: @unchecked Sendable {
             let place = layout.location(forGlyphAt: glyph)
             // `place` is the lower left corner of the room, not on the baseline.
             // An emote and those over it are centred on each other.
-            let x = (picture.room.bounds.width - picture.size.width) / 2
+            let room = picture.room.bounds.size, size = picture.size
             let origin = CGPoint(
-                x: Self.padding.x + line.minX + place.x + x,
-                y: Self.padding.y + line.minY + place.y - picture.size.height)
-            pictures.append(Picture(url: picture.url, frame: CGRect(origin: origin, size: picture.size)))
+                x: Self.padding.x + line.minX + place.x + (room.width - size.width) / 2,
+                y: Self.padding.y + line.minY + place.y - (room.height + size.height) / 2)
+            let frame = CGRect(origin: origin, size: size)
+                .insetBy(dx: -picture.margin.width, dy: -picture.margin.height)
+            pictures.append(Picture(url: picture.url, effects: picture.effects, frame: frame))
         }
     }
 
@@ -66,7 +70,9 @@ private struct RowText {
     struct Picture {
         let at: Int
         let url: String
+        var effects: UInt32 = 0
         let size: CGSize
+        var margin = CGSize.zero
         /// Shared with the pictures drawn over it, and as wide as the widest.
         let room: NSTextAttachment
     }
@@ -123,15 +129,21 @@ private struct RowText {
             case .mention(let text, _, let mentioned):
                 add(text, bold, mentioned == nil ? color : nameColor(mentioned))
                 last = nil
-            case .emote(_, _, let url, let width, let height, let overlay, _, _):
+            case .emote(_, _, let url, let width, let height, let overlay, let effects, _):
                 let ratio = height > 0 ? CGFloat(width) / CGFloat(height) : 1
-                let size = CGSize(width: (emoteHeight * min(ratio, 6)).rounded(), height: emoteHeight)
+                let room = emoteSize(
+                    effects: effects, width: Float((emoteHeight * min(ratio, 6)).rounded()), height: Float(emoteHeight))
+                let size = CGSize(width: CGFloat(room.width), height: CGFloat(room.height))
+                let margin = CGSize(width: CGFloat(room.marginX), height: CGFloat(room.marginY))
                 if overlay, let last {
-                    last.room.bounds.size.width = max(last.room.bounds.width, size.width)
-                    pictures.append(Picture(at: last.at, url: url, size: size, room: last.room))
+                    let both = last.room.bounds.size
+                    last.room.bounds = centred(
+                        CGSize(width: max(both.width, size.width), height: max(both.height, size.height)))
+                    pictures.append(Picture(
+                        at: last.at, url: url, effects: effects, size: size, margin: margin, room: last.room))
                 } else {
                     let at = string.length
-                    last = (at, picture(url, size))
+                    last = (at, picture(url, size, effects, margin))
                 }
             }
         }
@@ -143,16 +155,24 @@ private struct RowText {
         string.append(NSAttributedString(string: text, attributes: attributes))
     }
 
-    /// Leaves room for a picture. It is centred on the capital letters.
+    /// Leaves room for a picture, which is centred on the capital letters.
     @discardableResult
-    private mutating func picture(_ url: String, _ size: CGSize) -> NSTextAttachment {
+    private mutating func picture(
+        _ url: String, _ size: CGSize, _ effects: UInt32 = 0, _ margin: CGSize = .zero
+    ) -> NSTextAttachment {
         let room = NSTextAttachment()
-        pictures.append(Picture(at: string.length, url: url, size: size, room: room))
+        pictures.append(Picture(
+            at: string.length, url: url, effects: effects, size: size, margin: margin, room: room))
         room.image = UIImage()
-        let below = ((size.height - font.capHeight) / 2).rounded()
-        room.bounds = CGRect(x: 0, y: -below, width: size.width, height: size.height)
+        room.bounds = centred(size)
         string.append(NSAttributedString(attachment: room))
         return room
+    }
+
+    /// Where a picture is, from the baseline.
+    private func centred(_ size: CGSize) -> CGRect {
+        let below = ((size.height - font.capHeight) / 2).rounded()
+        return CGRect(x: 0, y: -below, width: size.width, height: size.height)
     }
 
     private func shortened(_ text: String) -> String {

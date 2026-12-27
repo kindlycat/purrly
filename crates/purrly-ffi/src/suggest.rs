@@ -3,10 +3,13 @@
 use purrly_core::chat::completion::{
     TokenKind, bare_word, best_matches, emoji_matches, nickname_matches, token_prefix, token_range,
 };
-use purrly_core::chat::fragments::emote_words;
+use purrly_core::chat::fragments::{Fragment, written_emotes};
 use purrly_core::chat::state::ChatState;
+use purrly_core::emotes::effects::Effects;
 use purrly_core::emotes::emoji;
 use purrly_core::options;
+
+use crate::row::image_size;
 
 /// No more than are worth looking through.
 const MAX: usize = 25;
@@ -29,41 +32,63 @@ pub struct Suggestion {
     pub label: String,
     /// The image of an emote.
     pub image: Option<String>,
-    /// Whether it is drawn over an emote before it.
-    pub overlay: bool,
 }
 
-/// The name of an emote in a text. In UTF-16 units.
+/// An emote in a typed text, with its codes and the emotes drawn over it.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
-pub struct EmoteName {
+pub struct WrittenEmote {
+    /// Where all of that is written, in UTF-16 units.
     pub start: u32,
     pub length: u32,
-    pub name: String,
-    /// The image of the emote.
-    pub image: String,
-    /// Whether it is drawn over an emote before it.
-    pub overlay: bool,
+    /// The lowest first.
+    pub images: Vec<EmoteImage>,
 }
 
-/// The words of `text` that will be emotes when `user_id` sends it.
-pub fn emote_names(text: &str, state: &ChatState, user_id: Option<&str>) -> Vec<EmoteName> {
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct EmoteImage {
+    /// See `Client.image`.
+    pub url: String,
+    /// The size of the image in pixels; 0 when not known yet.
+    pub width: u32,
+    pub height: u32,
+    /// For `emote_size` and `draw_effects`; 0 for none.
+    pub effects: u32,
+}
+
+/// The emotes that `text` is shown as when `user_id` sends it.
+pub fn emotes_in(text: &str, state: &ChatState, user_id: Option<&str>) -> Vec<WrittenEmote> {
     let units = |text: &str| text.encode_utf16().count() as u32;
-    // The codes of effects are no emotes of their own.
-    let known = |word: &str| {
-        let known = state.registry.get_for(word, user_id);
-        known.filter(|known| known.effect.is_none())
+    let image = |emote: Fragment| match emote {
+        Fragment::Emote {
+            url,
+            width,
+            height,
+            effects,
+            effect,
+            ..
+        } if !url.is_empty() => {
+            let (width, height) = image_size(&url, width, height);
+            // The image of a code already shows what it does.
+            let effects = match effect {
+                Some(_) => Effects::default(),
+                None => effects.without(Effects::JOINED),
+            };
+            Some(EmoteImage {
+                url,
+                width,
+                height,
+                effects: effects.bits(),
+            })
+        }
+        _ => None,
     };
-    emote_words(text, &|word| known(word).is_some())
+    written_emotes(text, user_id.unwrap_or_default(), &state.registry)
         .into_iter()
-        .filter_map(|(range, name)| {
-            let known = known(name)?;
-            let image = known.url().into_owned();
-            (!image.is_empty()).then(|| EmoteName {
+        .filter_map(|(range, emotes)| {
+            Some(WrittenEmote {
                 start: units(&text[..range.start]),
-                length: units(name),
-                name: name.to_string(),
-                image,
-                overlay: known.zero_width,
+                length: units(&text[range]),
+                images: emotes.into_iter().map(image).collect::<Option<_>>()?,
             })
         })
         .collect()
@@ -93,7 +118,6 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
                 image: known
                     .map(|known| known.url().into_owned())
                     .filter(|url| !url.is_empty()),
-                overlay: known.is_some_and(|known| known.zero_width),
                 label: name.clone(),
                 text: name,
             }
@@ -108,7 +132,6 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
                 text: format!("@{name}"),
                 label,
                 image: None,
-                overlay: false,
             };
             names.into_iter().zip(labels).map(user).collect()
         }
@@ -123,7 +146,6 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
                     label: format!("{text} {code}"),
                     text,
                     image: None,
-                    overlay: false,
                 })
             });
             let emoji: Vec<_> = emoji.collect();

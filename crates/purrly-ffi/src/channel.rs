@@ -10,7 +10,7 @@ use purrly_core::twitch::irc::IrcClient;
 use crate::account::{Account, Member, Saved};
 use crate::row::Row;
 use crate::session::{Input, Session, forward};
-use crate::suggest::{EmoteName, Suggestions};
+use crate::suggest::{Suggestions, WrittenEmote};
 
 /// Told about the changes of a channel, at most every 100 ms, one after the
 /// other, and never on the main thread.
@@ -215,10 +215,10 @@ impl Channel {
         found.recv().await.unwrap_or_default()
     }
 
-    /// The words of a typed text that will be emotes once it is sent.
-    pub async fn emote_names(&self, text: String) -> Vec<EmoteName> {
+    /// The emotes that a typed text will be shown as once it is sent.
+    pub async fn emotes_in(&self, text: String) -> Vec<WrittenEmote> {
         let (answer, found) = async_channel::bounded(1);
-        let _ = self.inputs.try_send(Input::EmoteNames { text, answer });
+        let _ = self.inputs.try_send(Input::EmotesIn { text, answer });
         found.recv().await.unwrap_or_default()
     }
 

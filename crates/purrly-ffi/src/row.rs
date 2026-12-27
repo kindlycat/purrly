@@ -92,64 +92,17 @@ pub enum Part {
         height: u32,
         /// To be drawn over the emote before it.
         overlay: bool,
-        effects: Vec<Effect>,
+        /// For `emote_size` and `draw_effects`; 0 for none.
+        effects: u32,
         /// Where it comes from, such as `7TV`.
         origin: String,
     },
 }
 
-/// How an emote is to be changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum Effect {
-    FlipX,
-    FlipY,
-    /// Twice as wide.
-    Wide,
-    /// Four times as wide as high.
-    ExtraWide,
-    TurnLeft,
-    TurnRight,
-    Cursed,
-    Red,
-    Party,
-    Rainbow,
-    Shake,
-    /// Five times as fast.
-    FastShake,
-    Spin,
-    Slide,
-    Arrive,
-    Leave,
-    Jam,
-    Bounce,
-    /// Without a gap to the emote before.
-    Joined,
-}
-
-fn effects(effects: Effects) -> Vec<Effect> {
-    const ALL: [(Effects, Effect); 19] = [
-        (Effects::FLIP_X, Effect::FlipX),
-        (Effects::FLIP_Y, Effect::FlipY),
-        (Effects::WIDE, Effect::Wide),
-        (Effects::EXTRA_WIDE, Effect::ExtraWide),
-        (Effects::TURN_LEFT, Effect::TurnLeft),
-        (Effects::TURN_RIGHT, Effect::TurnRight),
-        (Effects::CURSED, Effect::Cursed),
-        (Effects::RED, Effect::Red),
-        (Effects::PARTY, Effect::Party),
-        (Effects::RAINBOW, Effect::Rainbow),
-        (Effects::SHAKE, Effect::Shake),
-        (Effects::FAST_SHAKE, Effect::FastShake),
-        (Effects::SPIN, Effect::Spin),
-        (Effects::SLIDE, Effect::Slide),
-        (Effects::ARRIVE, Effect::Arrive),
-        (Effects::LEAVE, Effect::Leave),
-        (Effects::JAM, Effect::Jam),
-        (Effects::BOUNCE, Effect::Bounce),
-        (Effects::JOINED, Effect::Joined),
-    ];
-    let known = ALL.into_iter().filter(|(flag, _)| effects.has(*flag));
-    known.map(|(_, effect)| effect).collect()
+/// The size in pixels of the image at `url` if it is known, or else 0.
+pub fn image_size(url: &str, width: u32, height: u32) -> (u32, u32) {
+    let known = (width > 0 && height > 0).then_some((width, height));
+    known.or_else(|| image_dims(url)).unwrap_or((0, 0))
 }
 
 /// `colors` are those of the users seen in the channel, by lowercase name.
@@ -227,8 +180,7 @@ fn parts(fragments: &[Fragment], colors: &HashMap<String, String>) -> Vec<Part> 
                 effects: on_it,
                 effect: _,
             } => {
-                let known = (*width > 0 && *height > 0).then_some((*width, *height));
-                let (width, height) = known.or_else(|| image_dims(url)).unwrap_or((0, 0));
+                let (width, height) = image_size(url, *width, *height);
                 Part::Emote {
                     name: name.clone(),
                     text: text.clone(),
@@ -236,7 +188,7 @@ fn parts(fragments: &[Fragment], colors: &HashMap<String, String>) -> Vec<Part> 
                     width,
                     height,
                     overlay: *zero_width,
-                    effects: effects(*on_it),
+                    effects: on_it.without(Effects::JOINED).bits(),
                     origin: source.label_with_scope(scope.as_ref()),
                 }
             }

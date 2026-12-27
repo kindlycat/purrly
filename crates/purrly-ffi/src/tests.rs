@@ -190,15 +190,17 @@ impl Chat {
         (texts, found.replaces)
     }
 
-    /// Where emotes are in `text`, and which.
+    /// Where emotes are in `text`, and their images.
     fn emotes_in(&self, text: &str) -> Vec<(u32, u32, String)> {
         let (answer, found) = async_channel::bounded(1);
         let text = text.into();
         self.inputs
-            .try_send(Input::EmoteNames { text, answer })
+            .try_send(Input::EmotesIn { text, answer })
             .unwrap();
         let found = found.recv_blocking().unwrap().into_iter();
-        found.map(|e| (e.start, e.length, e.name)).collect()
+        found
+            .map(|e| (e.start, e.length, e.images[0].url.clone()))
+            .collect()
     }
 
     fn receive(&self, raw: &str) {
@@ -635,7 +637,10 @@ fn names_and_emotes_are_suggested_while_typing() {
     // Only whole words, and as they are written.
     assert_eq!(
         chat.emotes_in("\u{1f600} Kappa kappa Kappas\nsadKap"),
-        [(3, 5, "Kappa".to_string()), (22, 6, "sadKap".to_string())]
+        [
+            (3, 5, "https://e/Kappa".to_string()),
+            (22, 6, "https://e/sadKap".to_string())
+        ]
     );
 
     account.set(None);

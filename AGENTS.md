@@ -26,6 +26,7 @@ A Twitch chat desktop app.
 - `session.rs`: runs an open channel and turns its state into updates
 - `account.rs`: signing in, and the tokens of the account
 - `row.rs`: what is shown for a line of the chat
+- `effects.rs`: emotes with the effects of BetterTTV and FrankerFaceZ
 
 `src/` is the desktop app:
 

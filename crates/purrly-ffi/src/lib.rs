@@ -3,6 +3,7 @@
 
 mod account;
 mod channel;
+mod effects;
 mod images;
 mod row;
 mod session;
@@ -18,8 +19,9 @@ use purrly_core::{emotes, images::files, net, paths, twitch};
 
 pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
-pub use row::{Effect, Part, Reply, Row, RowKind};
-pub use suggest::{EmoteName, Suggestion, Suggestions};
+pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
+pub use row::{Part, Reply, Row, RowKind};
+pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote};
 
 uniffi::setup_scaffolding!();
 

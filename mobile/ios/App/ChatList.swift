@@ -132,8 +132,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     }
 
     fileprivate func step() {
-        guard !ProcessInfo.processInfo.isLowPowerModeEnabled, !UIAccessibility.isReduceMotionEnabled else { return }
-        let now = CACurrentMediaTime()
+        let now = Pictures.now
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for case let cell as MessageCell in list.visibleCells { cell.step(now) }
@@ -198,6 +197,7 @@ final class MessageCell: UICollectionViewCell {
     private struct Shown {
         let layer: CALayer
         var url: String
+        var effects: UInt32 = 0
         var picture: Picture?
         var frame = -1
     }
@@ -246,9 +246,10 @@ final class MessageCell: UICollectionViewCell {
                 shown.append(Shown(layer: layer, url: ""))
             }
             shown[index].layer.frame = picture.frame
-            if shown[index].url != picture.url {
+            if shown[index].url != picture.url || shown[index].effects != picture.effects {
                 shown[index].layer.contents = nil
                 shown[index].url = picture.url
+                shown[index].effects = picture.effects
                 shown[index].picture = nil
                 shown[index].frame = -1
             }
@@ -260,9 +261,9 @@ final class MessageCell: UICollectionViewCell {
     /// Shows the pictures that are there by now, and asks for the others.
     func findPictures() {
         for index in shown.indices where shown[index].picture == nil {
-            guard let picture = Pictures.shared.picture(shown[index].url) else { continue }
+            guard let picture = Pictures.shared.picture(shown[index].url, effects: shown[index].effects) else { continue }
             shown[index].picture = picture
-            show(index, frame: picture.frame(at: CACurrentMediaTime()))
+            show(index, frame: picture.frame(at: Pictures.now))
         }
     }
 

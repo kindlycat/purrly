@@ -66,6 +66,7 @@ final class Keychain: AccountKeeper {
 struct AccountButton: View {
     @ObservedObject private var account = AccountModel.shared
     @ObservedObject private var signIn = SignInModel.shared
+    @ObservedObject private var player = PlayerAccount.shared
     @State private var expired = false
 
     var body: some View {
@@ -77,6 +78,14 @@ struct AccountButton: View {
                     Section("Signed in as \(name)") {
                         Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
                             client.signOut()
+                            player.signOut()
+                        }
+                    }
+                    Section("Stream") {
+                        if player.signedIn {
+                            Button("Sign out of the player", systemImage: "play.slash") { player.signOut() }
+                        } else {
+                            Button("Sign in to the player", systemImage: "play.rectangle") { player.signingIn = true }
                         }
                     }
                 } label: { icon("person.crop.circle.fill") }
@@ -86,6 +95,7 @@ struct AccountButton: View {
                     .accessibilityLabel("Sign in to Twitch")
             }
         }
+        .sheet(isPresented: $player.signingIn) { PlayerSignIn() }
         .alert("The sign-in was not completed", isPresented: $signIn.failed) {
             Button("Cancel", role: .cancel) {}
             Button("Try again") { signIn.start() }

@@ -1,23 +1,222 @@
 // !$*UTF8*$!
-{ archiveVersion = 1; objectVersion = 77; rootObject = A00000000000000000000001; objects = {
-A00000000000000000000001 = { isa = PBXProject; buildConfigurationList = A00000000000000000000002; mainGroup = A00000000000000000000003; productRefGroup = A00000000000000000000003; targets = (A00000000000000000000004); };
-A00000000000000000000003 = { isa = PBXGroup; children = (A00000000000000000000005, A0000000000000000000000D, A0000000000000000000000E, A0000000000000000000000F, A00000000000000000000006); sourceTree = "<group>"; };
-A00000000000000000000005 = { isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
-A00000000000000000000006 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = Purrly.app; sourceTree = BUILT_PRODUCTS_DIR; };
-A0000000000000000000000D = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Purrly.xcconfig; sourceTree = "<group>"; };
-/* Made by crates/purrly-ffi/build-ios.sh */
-A0000000000000000000000E = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PurrlyCore.swift; path = ../../target/ios/PurrlyCore.swift; sourceTree = "<group>"; };
-A0000000000000000000000F = { isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = PurrlyCore.xcframework; path = ../../target/ios/PurrlyCore.xcframework; sourceTree = "<group>"; };
-A00000000000000000000010 = { isa = PBXBuildFile; fileRef = A0000000000000000000000E; };
-A00000000000000000000011 = { isa = PBXBuildFile; fileRef = A0000000000000000000000F; };
-A00000000000000000000004 = { isa = PBXNativeTarget; name = Purrly; productName = Purrly; productType = "com.apple.product-type.application"; productReference = A00000000000000000000006; buildConfigurationList = A00000000000000000000007; buildPhases = (A00000000000000000000008, A00000000000000000000009, A0000000000000000000000A); buildRules = (); dependencies = (); fileSystemSynchronizedGroups = (A00000000000000000000005); };
-A00000000000000000000008 = { isa = PBXSourcesBuildPhase; files = (A00000000000000000000010); };
-A00000000000000000000009 = { isa = PBXFrameworksBuildPhase; files = (A00000000000000000000011); };
-A0000000000000000000000A = { isa = PBXResourcesBuildPhase; files = (); };
-A00000000000000000000002 = { isa = XCConfigurationList; buildConfigurations = (A0000000000000000000000B, A0000000000000000000000C); defaultConfigurationName = Release; };
-A00000000000000000000007 = { isa = XCConfigurationList; buildConfigurations = (A00000000000000000000012, A00000000000000000000013); defaultConfigurationName = Release; };
-A0000000000000000000000B = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; ENABLE_USER_SCRIPT_SANDBOXING = YES; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; ONLY_ACTIVE_ARCH = YES; ENABLE_TESTABILITY = YES; }; };
-A0000000000000000000000C = { isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; ENABLE_USER_SCRIPT_SANDBOXING = YES; SWIFT_OPTIMIZATION_LEVEL = "-O"; SWIFT_COMPILATION_MODE = wholemodule; }; };
-A00000000000000000000012 = { isa = XCBuildConfiguration; name = Debug; baseConfigurationReference = A0000000000000000000000D; buildSettings = { PRODUCT_NAME = Purrly; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = Info.plist; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; MARKETING_VERSION = 0.1.0; CURRENT_PROJECT_VERSION = 1; TARGETED_DEVICE_FAMILY = 1; ARCHS = arm64; OTHER_LDFLAGS = ("-framework", Security, "-framework", SystemConfiguration);  }; };
-A00000000000000000000013 = { isa = XCBuildConfiguration; name = Release; baseConfigurationReference = A0000000000000000000000D; buildSettings = { PRODUCT_NAME = Purrly; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = Info.plist; INFOPLIST_KEY_UILaunchScreen_Generation = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"; MARKETING_VERSION = 0.1.0; CURRENT_PROJECT_VERSION = 1; TARGETED_DEVICE_FAMILY = 1; ARCHS = arm64; OTHER_LDFLAGS = ("-framework", Security, "-framework", SystemConfiguration);  }; };
-}; }
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A00000000000000000000010 /* PurrlyCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000E /* PurrlyCore.swift */; };
+		A00000000000000000000011 /* PurrlyCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000F /* PurrlyCore.xcframework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A00000000000000000000006 /* Purrly.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Purrly.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A0000000000000000000000D /* Purrly.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Purrly.xcconfig; sourceTree = "<group>"; };
+		A0000000000000000000000E /* PurrlyCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PurrlyCore.swift; path = ../../target/ios/PurrlyCore.swift; sourceTree = "<group>"; };
+		A0000000000000000000000F /* PurrlyCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = PurrlyCore.xcframework; path = ../../target/ios/PurrlyCore.xcframework; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		A00000000000000000000005 /* App */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = App;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A00000000000000000000009 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000000000000000000011 /* PurrlyCore.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A00000000000000000000003 = {
+			isa = PBXGroup;
+			children = (
+				A00000000000000000000005 /* App */,
+				A0000000000000000000000D /* Purrly.xcconfig */,
+				A0000000000000000000000E /* PurrlyCore.swift */,
+				A0000000000000000000000F /* PurrlyCore.xcframework */,
+				A00000000000000000000006 /* Purrly.app */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A00000000000000000000004 /* Purrly */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000000000000000000007 /* Build configuration list for PBXNativeTarget "Purrly" */;
+			buildPhases = (
+				A00000000000000000000008 /* Sources */,
+				A00000000000000000000009 /* Frameworks */,
+				A0000000000000000000000A /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				A00000000000000000000005 /* App */,
+			);
+			name = Purrly;
+			productName = Purrly;
+			productReference = A00000000000000000000006 /* Purrly.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A00000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+			};
+			buildConfigurationList = A00000000000000000000002 /* Build configuration list for PBXProject "Purrly" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A00000000000000000000003;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A00000000000000000000003;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A00000000000000000000004 /* Purrly */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A0000000000000000000000A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A00000000000000000000008 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000000000000000000010 /* PurrlyCore.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A0000000000000000000000B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A0000000000000000000000C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A00000000000000000000012 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A0000000000000000000000D /* Purrly.xcconfig */;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = (
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+				);
+				PRODUCT_NAME = Purrly;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		A00000000000000000000013 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A0000000000000000000000D /* Purrly.xcconfig */;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = (
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+				);
+				PRODUCT_NAME = Purrly;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A00000000000000000000002 /* Build configuration list for PBXProject "Purrly" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A0000000000000000000000B /* Debug */,
+				A0000000000000000000000C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A00000000000000000000007 /* Build configuration list for PBXNativeTarget "Purrly" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A00000000000000000000012 /* Debug */,
+				A00000000000000000000013 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = A00000000000000000000001 /* Project object */;
+}

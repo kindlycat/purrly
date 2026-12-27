@@ -24,7 +24,7 @@ pub(super) struct ArchivePopup {
 pub(super) struct ArchiveView {
     /// (channel login, mention message), latest first.
     pub(super) rows: Rc<Vec<(String, LineRow)>>,
-    pub(super) user_colors: Rc<std::collections::HashMap<String, String>>,
+    pub(super) user_colors: std::sync::Arc<std::collections::HashMap<String, String>>,
     pub(super) scroll: gpui_kit::ScrollHandle,
 }
 
@@ -32,7 +32,7 @@ impl App {
     /// All recent mentions of the signed-in user across every tab, latest
     /// first: (channel login, message row).
     pub(super) fn mention_archive_rows(&self, cx: &gpui_kit::App) -> Vec<(String, LineRow)> {
-        let mut mentions: Vec<(u64, String, Rc<chat::Line>)> = Vec::new();
+        let mut mentions: Vec<(u64, String, std::sync::Arc<chat::Line>)> = Vec::new();
         for tab in &self.tabs {
             let t = tab.read(cx);
             for line in &t.lines {

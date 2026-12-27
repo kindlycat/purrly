@@ -507,7 +507,7 @@ fn render_message_list(
 /// the row's place in its list.
 #[derive(Clone)]
 pub(super) struct LineRow {
-    line: Rc<chat::Line>,
+    line: std::sync::Arc<chat::Line>,
     /// Position of the line in its list, stable while older lines are trimmed
     /// off the front (the chat transcript numbers from `ChatTab::line_base`):
     /// the alternating row background's stripe, the hovered-row match and the
@@ -525,13 +525,13 @@ impl std::ops::Deref for LineRow {
 }
 
 impl LineRow {
-    pub(super) fn new(line: Rc<chat::Line>, stream_ix: usize) -> Self {
+    pub(super) fn new(line: std::sync::Arc<chat::Line>, stream_ix: usize) -> Self {
         Self { line, stream_ix }
     }
 }
 
-impl From<Rc<chat::Line>> for LineRow {
-    fn from(line: Rc<chat::Line>) -> Self {
+impl From<std::sync::Arc<chat::Line>> for LineRow {
+    fn from(line: std::sync::Arc<chat::Line>) -> Self {
         Self::new(line, 0)
     }
 }

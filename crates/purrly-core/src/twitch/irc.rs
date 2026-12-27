@@ -114,6 +114,9 @@ pub enum IrcEvent {
         subscriber: Option<bool>,
         emote_sets: Option<Vec<String>>,
     },
+    /// The channel's Twitch id (from `ROOMSTATE`, which comes after joining),
+    /// known this way without signing in.
+    ChannelId(String),
     Disconnected(String),
     /// This message was not sent: there is no connection.
     Unsent(String),
@@ -959,6 +962,10 @@ pub fn handle_line(raw: &str) -> Option<IrcEvent> {
                 .unwrap_or_default();
             (!text.is_empty()).then_some(IrcEvent::Notice(text))
         }
+        "ROOMSTATE" => tags
+            .get("room-id")
+            .filter(|id| !id.is_empty())
+            .map(|id| IrcEvent::ChannelId(id.to_string())),
         "USERSTATE" | "GLOBALUSERSTATE" => Some(IrcEvent::SelfState {
             color: tags
                 .get("color")
@@ -1372,6 +1379,17 @@ mod clear_tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_room_state_tells_the_channel_id() {
+        let id = |raw| match handle_line(raw) {
+            Some(IrcEvent::ChannelId(id)) => Some(id),
+            _ => None,
+        };
+        let raw = "@emote-only=0;room-id=42;slow=0 :tmi.twitch.tv ROOMSTATE #chan";
+        assert_eq!(id(raw).as_deref(), Some("42"));
+        assert_eq!(id(":tmi.twitch.tv ROOMSTATE #chan"), None);
     }
 
     #[test]

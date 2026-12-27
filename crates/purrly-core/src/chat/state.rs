@@ -127,6 +127,8 @@ pub enum ChatEvent {
     RoleKnown,
     /// Chat can't be joined with this access token.
     AuthFailed(String),
+    /// Chat told the channel's Twitch id. It does so more than once.
+    ChannelId(String),
     /// Chat's copy of a whisper, with its emotes. Every channel gets it.
     Whisper(Box<ChatMessage>),
 }
@@ -338,6 +340,7 @@ impl ChatState {
                 self.unsent = true;
                 self.push_system(format!("Not sent: {text}"), crate::time::now_ms(), changes);
             }
+            IrcEvent::ChannelId(id) => changes.events.push(ChatEvent::ChannelId(id)),
             IrcEvent::Whisper(whisper) => {
                 changes.events.push(ChatEvent::Whisper(Box::new(whisper)))
             }

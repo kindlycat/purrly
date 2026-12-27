@@ -293,6 +293,8 @@ impl ChatTab {
                 ChatEvent::Disconnected => self.reconnected_task = None,
                 ChatEvent::RoleKnown => cx.emit(ChatTabEvent::RoleKnown),
                 ChatEvent::AuthFailed(token) => cx.emit(ChatTabEvent::AuthFailed(token)),
+                // Loaded with the rest of the channel, or remembered.
+                ChatEvent::ChannelId(_) => {}
                 ChatEvent::Whisper(whisper) => cx.emit(ChatTabEvent::Whisper(Rc::new(*whisper))),
             }
         }

@@ -9,9 +9,9 @@ final class Tabs: ObservableObject {
     }
 
     init() {
-        for name in UserDefaults.standard.stringArray(forKey: "channels") ?? [] {
-            try? open(name)
-        }
+        // Not with `open`, which selects each of them and saves that.
+        let names = UserDefaults.standard.stringArray(forKey: "channels") ?? []
+        chats = names.compactMap { try? Chat(name: $0) }
         let last = UserDefaults.standard.string(forKey: "selected")
         selected = chats.contains { $0.id == last } ? last : chats.first?.id
     }

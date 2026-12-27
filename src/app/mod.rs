@@ -62,7 +62,7 @@ use pasta_popup::{PastaPopup, PastaView, render_pasta_overlay};
 pub use system_notice::{
     refused as system_notifications_refused, supported as system_notifications_supported,
 };
-use tab_bar::{TitlebarState, popup_right};
+use tab_bar::{TitlebarState, popup_left, popup_right};
 use thread::{THREAD_ROW_OFFSET, ThreadPopup, ThreadView, render_thread_overlay};
 use update_notice::UpdateNotice;
 use whisper_notice::{WhisperEmotes, WhisperNotice};
@@ -341,8 +341,8 @@ impl App {
         app.reload_account_emotes(cx);
         app.load_blocked_users(cx);
 
-        // Silent check for a newer release; a notice pops up in the top-right
-        // corner only when one is available and not ignored.
+        // Silent check for a newer release; a notice pops up only
+        // when one is available and not ignored.
         app.check_updates_periodically(cx);
 
         // Bring the window above normal windows if it was pinned when last
@@ -702,8 +702,8 @@ impl App {
         popups
     }
 
-    /// The notices about an update, whispers and started streams, one below the other
-    /// where the side panels open.
+    /// The notices about an update, whispers and started streams, one below the
+    /// other where the settings say.
     fn render_notices(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let update = self.render_update_notice(cx);
         let whispers = self.render_whisper_notices(window, cx);
@@ -711,19 +711,52 @@ impl App {
         if update.is_none() && whispers.is_none() && live.is_none() {
             return None;
         }
-        Some(
-            v_flex()
-                .absolute()
-                .top(px(main_header_height()))
-                .right(popup_right())
-                .w(px(376.0))
-                .max_h(relative(0.7))
-                .gap(px(8.0))
-                .children(update)
-                .children(whispers)
-                .children(live)
-                .into_any_element(),
-        )
+        let settings = config::settings();
+        let at_bottom = settings.notifications_at_bottom();
+        let window_height = window.viewport_size().height;
+        let top = px(main_header_height());
+        let bottom = if at_bottom {
+            self.notices_bottom(window_height)
+        } else {
+            px(0.0)
+        };
+        let max_height = (window_height * 0.7).min(window_height - top - bottom);
+        let column = v_flex()
+            .w(px(376.0))
+            .max_h(max_height.max(px(0.0)))
+            .gap(px(8.0))
+            .children(update)
+            .children(whispers)
+            .children(live);
+        // Only places the column: clicks beside it reach the chat.
+        let area = div()
+            .absolute()
+            .left(popup_left())
+            .right(popup_right())
+            .flex()
+            .child(column);
+        let area = match settings.notification_position.as_str() {
+            "top_left" | "bottom_left" => area.justify_start(),
+            "top_center" | "bottom_center" => area.justify_center(),
+            _ => area.justify_end(),
+        };
+        let area = if at_bottom {
+            area.bottom(bottom)
+        } else {
+            area.top(top)
+        };
+        Some(area.into_any_element())
+    }
+
+    /// Distance of notices at the bottom from the bottom of the window: above
+    /// the message box, if a channel is open.
+    fn notices_bottom(&self, window_height: Pixels) -> Pixels {
+        let input = self.input_bounds.get();
+        // Not measured before the first frame.
+        if self.tabs.is_empty() || input.size.height <= px(0.0) {
+            return px(crate::ui::style::EDGE);
+        }
+        window_height - input.top() + px(8.0)
     }
 
     /// Esc: closes the topmost overlay, or cancels an active reply.

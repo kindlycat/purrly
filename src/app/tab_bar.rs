@@ -85,6 +85,17 @@ pub(super) fn popup_right() -> Pixels {
     px(sidebar + EDGE)
 }
 
+/// The same distance from the left edge.
+pub(super) fn popup_left() -> Pixels {
+    let settings = config::settings();
+    let sidebar = if settings.tab_bar_position == "left" {
+        settings.side_tab_width
+    } else {
+        0.0
+    };
+    px(sidebar + EDGE)
+}
+
 /// The payload carried while a tab is dragged along the strip: the dragged
 /// tab's entity id (and its label, for the drag preview).
 #[derive(Clone)]

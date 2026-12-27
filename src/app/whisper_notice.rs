@@ -511,8 +511,7 @@ impl App {
         )
     }
 
-    /// The emotes that complete what is typed in an answer. Below the field, to
-    /// leave the whispers in view.
+    /// The emotes that complete what is typed in an answer.
     pub(super) fn render_whisper_autocomplete(
         &self,
         window: &Window,
@@ -524,9 +523,19 @@ impl App {
         Some(render_autocomplete_popup(
             list,
             bounds,
-            Placement::Bottom,
+            completion_side(),
             cx,
         ))
+    }
+}
+
+/// The side of the field its emote list is on: below, to leave the whispers in
+/// view, but there is no room for it when the notices are at the bottom.
+fn completion_side() -> Placement {
+    if config::settings().notifications_at_bottom() {
+        Placement::Top
+    } else {
+        Placement::Bottom
     }
 }
 
@@ -685,6 +694,7 @@ fn render_reply_field(
     let user_id = notice.user_id.clone();
     let input = notice.reply.clone();
     let completing = notice.completing(window, cx);
+    let list_above = completion_side() == Placement::Top;
     let bounds = notice.reply_bounds.clone();
     let weak = cx.weak_entity();
     let field = div()
@@ -702,7 +712,10 @@ fn render_reply_field(
                 .small()
                 .bordered(false)
                 .rounded(px(8.0))
-                .when(completing, |el| el.rounded_b(px(0.0)))
+                .when(completing, |el| match list_above {
+                    true => el.rounded_t(px(0.0)),
+                    false => el.rounded_b(px(0.0)),
+                })
                 .bg(style::raised_bg(&colors))
                 .token({
                     let (input, weak) = (input.clone(), weak.clone());
@@ -729,9 +742,11 @@ fn render_reply_field(
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded_t(px(8.0))
                     .border_1()
-                    .border_b_0()
+                    .map(|el| match list_above {
+                        true => el.rounded_b(px(8.0)).border_t_0(),
+                        false => el.rounded_t(px(8.0)).border_b_0(),
+                    })
                     .border_color(joined_border(&colors)),
             )
         });

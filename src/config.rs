@@ -145,6 +145,9 @@ pub struct Settings {
     pub beta_updates: bool,
     /// Show notifications through the system instead of in the chat window.
     pub system_notifications: bool,
+    /// Where in the chat window notifications are shown: one of
+    /// [`NOTIFICATION_POSITIONS`].
+    pub notification_position: String,
     /// Notify when a stream starts in an open channel.
     pub notify_live: bool,
     /// Notify when somebody whispers to the user.
@@ -276,6 +279,21 @@ impl ThemeOverrides {
 pub const DEFAULT_MENTION_COLOR: &str = "#e78284";
 pub const DEFAULT_OWN_COLOR: &str = "#a6d189";
 
+/// The values of [`Settings::notification_position`] with their names: the top
+/// row, then the bottom row, each from left to right.
+pub const NOTIFICATION_POSITIONS: [[(&str, &str); 3]; 2] = [
+    [
+        ("top_left", "Top left"),
+        ("top_center", "Top center"),
+        ("top_right", "Top right"),
+    ],
+    [
+        ("bottom_left", "Bottom left"),
+        ("bottom_center", "Bottom center"),
+        ("bottom_right", "Bottom right"),
+    ],
+];
+
 /// The preview size limits that can be set, in MB.
 pub const PREVIEW_MB_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
 
@@ -345,6 +363,7 @@ impl Default for Settings {
             proxy_url: crate::net::proxy::DEFAULT_URL.to_string(),
             beta_updates: true,
             system_notifications: false,
+            notification_position: "top_right".to_string(),
             notify_live: true,
             notify_whispers: true,
             notify_updates: true,
@@ -363,6 +382,11 @@ impl Default for Settings {
 pub type RowLayout = (bool, bool, bool);
 
 impl Settings {
+    /// Whether notifications are shown at the bottom of the chat window.
+    pub fn notifications_at_bottom(&self) -> bool {
+        self.notification_position.starts_with("bottom")
+    }
+
     /// Sends the traffic of the emote services through the proxy, or not.
     pub fn apply_proxy(&self) {
         crate::net::proxy::apply(self.proxy_enabled, &self.proxy_url);
@@ -484,6 +508,7 @@ impl Settings {
         self.proxy_url = current.proxy_url.clone();
         self.beta_updates = current.beta_updates;
         self.system_notifications = current.system_notifications;
+        self.notification_position = current.notification_position.clone();
         self.notify_live = current.notify_live;
         self.notify_whispers = current.notify_whispers;
         self.notify_updates = current.notify_updates;
@@ -1537,12 +1562,14 @@ mod tests {
         config.settings.beta_updates = false;
         config.settings.notify_live = false;
         config.settings.notify_whispers = false;
+        config.settings.notification_position = "bottom_left".into();
         config.switch_preset(0);
         assert_eq!(config.settings.shortcut_next_preset, "f6");
         assert!(config.settings.proxy_enabled);
         assert!(!config.settings.beta_updates);
         assert!(!config.settings.notify_live);
         assert!(!config.settings.notify_whispers);
+        assert_eq!(config.settings.notification_position, "bottom_left");
     }
 
     #[test]

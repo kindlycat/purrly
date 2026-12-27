@@ -8,6 +8,7 @@ A Twitch chat desktop app.
 - Test: `cargo test --workspace --locked`
 - Format: `cargo fmt --check`
 - Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- Build the core for the iOS app: `crates/purrly-ffi/build-ios.sh`, into `target/ios/`
 
 ## Structure
 
@@ -18,6 +19,11 @@ A Twitch chat desktop app.
 - `emotes/`: 7TV, BTTV, FFZ, emoji
 - `images/`: image downloads and the files they are kept in
 - `net/`: HTTP, WebSocket, proxy, retries
+
+`crates/purrly-ffi/src/` is what the mobile apps see of the core, through UniFFI:
+
+- `session.rs`: runs an open channel and turns its state into updates
+- `row.rs`: what is shown for a line of the chat
 
 `src/` is the desktop app:
 

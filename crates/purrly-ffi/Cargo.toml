@@ -1,0 +1,31 @@
+[package]
+name = "purrly-ffi"
+description = "purrly-core for the mobile apps, in Swift and Kotlin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+# Static for iOS, dynamic for Android and for generating the bindings.
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[features]
+# The program that writes the Swift and Kotlin code.
+bindgen = ["uniffi/cli"]
+
+# An example, since a second binary would make `cargo run` ambiguous.
+[[example]]
+name = "uniffi-bindgen"
+required-features = ["bindgen"]
+
+[dependencies]
+purrly-core = { path = "../purrly-core" }
+async-channel = "2.5.0"
+futures = "0.3.34"
+gpui_http_client = "0.3"
+smol = "2"
+thiserror = "2"
+uniffi = "0.33"
+
+[dev-dependencies]
+anyhow = "1"

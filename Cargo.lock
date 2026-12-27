@@ -5458,6 +5458,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
+ "purrly-core",
  "raw-window-handle",
  "reqwest",
  "rodio",
@@ -5470,6 +5471,22 @@ dependencies = [
  "tungstenite",
  "webpki-roots 1.0.9",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "purrly-core"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "futures",
+ "futures-lite",
+ "gpui_http_client",
+ "reqwest",
+ "serde_json",
+ "smol",
+ "tokio",
+ "tungstenite",
 ]
 
 [[package]]

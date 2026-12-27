@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use futures_lite::io::AsyncReadExt as _;
-use gpui_kit::http_client::{
+use http_client::{
     AsyncBody, HttpClient, RedirectPolicy, Request, RequestTimeout, Response, Url, http,
 };
 

@@ -151,8 +151,13 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
 
     @objc private func tapped(_ tap: UITapGestureRecognizer) {
         let point = tap.location(in: list)
-        guard let index = list.indexPathForItem(at: point), let cell = list.cellForItem(at: index) else { return }
-        if let url = chat.rows[index.item].link(at: tap.location(in: cell)) { UIApplication.shared.open(url) }
+        if let index = list.indexPathForItem(at: point), let cell = list.cellForItem(at: index),
+           let url = chat.rows[index.item].link(at: tap.location(in: cell)) {
+            UIApplication.shared.open(url)
+        } else {
+            // Closes the keyboard.
+            window?.endEditing(true)
+        }
     }
 
     func collectionView(

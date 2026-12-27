@@ -68,7 +68,7 @@ final class Picture: @unchecked Sendable {
 @MainActor
 final class Pictures {
     static let shared = Pictures()
-    /// Posted when a picture arrived.
+    /// Posted when a picture arrived, or turned out to be missing.
     static let loaded = Notification.Name("purrly.picture")
 
     private let cache = NSCache<NSString, Picture>()
@@ -96,6 +96,8 @@ final class Pictures {
         return nil
     }
 
+    func isMissing(_ url: String) -> Bool { missing.contains(url) }
+
     private func load(_ url: String) async {
         let height = 32 * UITraitCollection.current.displayScale
         var picture: Picture?
@@ -107,6 +109,7 @@ final class Pictures {
         loading.remove(url)
         guard let picture else {
             missing.insert(url)
+            NotificationCenter.default.post(name: Self.loaded, object: nil)
             return
         }
         cache.setObject(picture, forKey: url as NSString, cost: picture.bytes)

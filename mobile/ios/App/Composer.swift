@@ -177,15 +177,23 @@ struct Composer: View {
             LazyHStack(spacing: 6) {
                 ForEach(draft.suggestions, id: \.self) { suggestion in
                     Button { draft.complete(suggestion) } label: {
-                        HStack(spacing: 6) {
-                            if let url = suggestion.image { EmoteImage(url: url) }
-                            Text(suggestion.label).font(.subheadline)
+                        Group {
+                            if let url = suggestion.image {
+                                EmoteImage(url: url, name: suggestion.label)
+                            } else {
+                                Text(suggestion.label).font(.subheadline)
+                            }
                         }
                         .padding(.horizontal, 10)
+                        .frame(minWidth: 44)
                         .frame(height: 36)
                         .background(Color(.secondarySystemFill), in: .capsule)
+                        .frame(height: 44)
+                        // The room around it can be tapped too.
+                        .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(suggestion.label)
                 }
             }
             .padding(.horizontal, 12)
@@ -194,24 +202,32 @@ struct Composer: View {
     }
 }
 
-/// An emote that stands still.
+/// An emote that stands still, or its name if there is no picture of it.
 private struct EmoteImage: View {
     let url: String
+    let name: String
     @State private var picture: Picture?
+    @State private var missing = false
 
     var body: some View {
         Group {
             if let picture {
                 Image(decorative: picture.frames[0], scale: 1).resizable().scaledToFit()
+            } else if missing {
+                Text(name).font(.subheadline)
             } else {
-                Color.clear.frame(width: 24)
+                Color.clear.frame(width: 28)
             }
         }
-        .frame(height: 24)
-        .onAppear { picture = Pictures.shared.picture(url) }
-        .onReceive(NotificationCenter.default.publisher(for: Pictures.loaded)) { _ in
-            if picture == nil { picture = Pictures.shared.picture(url) }
-        }
+        .frame(height: 28)
+        .onAppear(perform: find)
+        .onReceive(NotificationCenter.default.publisher(for: Pictures.loaded)) { _ in find() }
+    }
+
+    private func find() {
+        guard picture == nil else { return }
+        picture = Pictures.shared.picture(url)
+        missing = picture == nil && Pictures.shared.isMissing(url)
     }
 }
 
@@ -237,6 +253,9 @@ private struct MessageField: UIViewRepresentable {
         field.enablesReturnKeyAutomatically = true
         // The names of emotes depend on the case.
         field.autocapitalizationType = .none
+        // Its bubble above the word covers the suggestions, and takes the taps
+        // meant for them. It would change the names of emotes, too.
+        field.autocorrectionType = .no
         field.accessibilityLabel = String(localized: "Message")
         draft.field = field
         return field

@@ -103,6 +103,8 @@ private struct WebPlayer: UIViewRepresentable {
         private var playing = false
         /// Whether to go on playing when the app is back.
         private var resumes = false
+        /// When the app went to the background.
+        private var leftAt: Date?
         /// For picture in picture, which Twitch's player has no button for. Shown
         /// for a while after a tap, like the buttons of the player.
         private let pictureButton = UIButton(configuration: .gray())
@@ -133,6 +135,7 @@ private struct WebPlayer: UIViewRepresentable {
             addPictureButton()
             let center = NotificationCenter.default
             center.addObserver(self, selector: #selector(leaving), name: UIApplication.willResignActiveNotification, object: nil)
+            center.addObserver(self, selector: #selector(left), name: UIApplication.didEnterBackgroundNotification, object: nil)
             center.addObserver(self, selector: #selector(cameBack), name: UIApplication.didBecomeActiveNotification, object: nil)
             load()
         }
@@ -207,38 +210,33 @@ private struct WebPlayer: UIViewRepresentable {
             if let url = address.url { web.load(URLRequest(url: url)) }
         }
 
-        /// The app may only start picture in picture while it is still in front,
-        /// so also when something else than leaving it follows.
-        @objc private func leaving() {
-            resumes = playing
-            guard playing else { return }
-            web.evaluateJavaScript("""
-                (() => {
-                    const video = document.querySelector("video"), mode = "picture-in-picture"
-                    if (!video?.webkitSetPresentationMode || video.webkitPresentationMode === mode) return
-                    video.disablePictureInPicture = false
-                    video.startedOnLeaving = true
-                    video.webkitSetPresentationMode(mode)
-                })(); null
-                """)
+        // Picture in picture cannot be started here: the web view would take
+        // itself to be in it, but there is no window, and it stops taking taps.
+        @objc private func leaving() { (resumes, leftAt) = (playing, nil) }
+
+        @objc private func left() { leftAt = .now }
+
+        /// The web view pauses the video when the app goes to the background or
+        /// the phone is locked, but lets it be started again. Later pauses are
+        /// the user's.
+        private func pausedWhileAway() {
+            guard resumes else { return }
+            if let leftAt, -leftAt.timeIntervalSinceNow > 2 { resumes = false } else { resume() }
         }
 
-        /// The system pauses the stream while the app is in the background, unless
-        /// it is in a small window. There the user may have paused it. The
-        /// window closes if the user did not open it.
         @objc private func cameBack() {
-            if resumes {
-                web.evaluateJavaScript("""
-                    (() => {
-                        const video = document.querySelector("video")
-                        if (!video) return
-                        if (video.webkitPresentationMode !== "picture-in-picture") video.play()
-                        else if (video.startedOnLeaving) video.webkitSetPresentationMode("inline")
-                        video.startedOnLeaving = false
-                    })(); null
-                    """)
-            }
+            if resumes { resume() }
             resumes = false
+        }
+
+        /// Not in the small window, where the user may have paused it.
+        private func resume() {
+            web.evaluateJavaScript("""
+                (() => {
+                    const video = document.querySelector("video")
+                    if (video && video.webkitPresentationMode !== "picture-in-picture") video.play()
+                })(); null
+                """)
         }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -246,6 +244,7 @@ private struct WebPlayer: UIViewRepresentable {
             if event == "tap" { return showPictureButton() }
             if event == "playing", !playing { showPictureButton() }
             playing = event == "playing"
+            if event == "pause", UIApplication.shared.applicationState != .active { pausedWhileAway() }
         }
 
         func webView(_ web: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { ended(error) }

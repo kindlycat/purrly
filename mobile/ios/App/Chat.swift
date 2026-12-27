@@ -1,0 +1,109 @@
+import SwiftUI
+
+/// An open channel. Keeps its rows also while another one is shown.
+@MainActor
+final class Chat: ObservableObject, Identifiable {
+    nonisolated let id: String
+    @Published private(set) var connection = Connection.connecting
+    @Published private(set) var history = History.loading
+    /// Whether the newest message is out of view.
+    @Published var scrolledUp = false {
+        didSet { if scrolledUp != oldValue { channel.setScrolledUp(scrolledUp: scrolledUp) } }
+    }
+
+    private(set) var rows: [LaidRow] = []
+    let layouter: Layouter
+    private let channel: Channel
+    /// The list that shows the rows, while there is one.
+    weak var list: ChatList?
+
+    init(name: String) throws {
+        layouter = Layouter()
+        channel = try client.openChannel(name: name, listener: layouter)
+        id = channel.login()
+        layouter.deliver = { [weak self] step in self?.take(step) }
+    }
+
+    func close() { channel.close() }
+    func reconnect() { channel.reconnect() }
+    func retryHistory() { channel.retryHistory() }
+
+    private func take(_ step: Layouter.Step) {
+        switch step {
+        case .connection(let new): connection = new
+        case .history(let new): history = new
+        case .all(let all):
+            rows = all
+            list?.reload()
+        case .update(let added, let changed, let dropped):
+            guard let list else {
+                insert(added)
+                replace(changed)
+                rows.removeFirst(dropped)
+                return
+            }
+            list.update(added: added.map(\.0), changed: changed.map(\.0), dropped: dropped) { part in
+                switch part {
+                case .added: self.insert(added)
+                case .changed: self.replace(changed)
+                case .dropped: self.rows.removeFirst(dropped)
+                }
+            }
+        }
+    }
+
+    private func insert(_ added: [(Int, LaidRow)]) {
+        for (index, row) in added { rows.insert(row, at: index) }
+    }
+
+    private func replace(_ changed: [(Int, LaidRow)]) {
+        for (index, row) in changed { rows[index] = row }
+    }
+}
+
+struct ChatView: View {
+    @ObservedObject var chat: Chat
+
+    var body: some View {
+        ChatListView(chat: chat)
+            .overlay(alignment: .bottom) {
+                if chat.scrolledUp {
+                    Button("Newest messages", systemImage: "arrow.down") { chat.list?.scrollToEnd() }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .padding()
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) { status }
+    }
+
+    @ViewBuilder private var status: some View {
+        switch (chat.connection, chat.history) {
+        case (.disconnected, _):
+            notice("No connection to the chat", action: "Retry") { chat.reconnect() }
+        case (_, .failed):
+            notice("Earlier messages could not be loaded", action: "Retry") { chat.retryHistory() }
+        case (.connecting, _):
+            notice("Connecting…")
+        default: EmptyView()
+        }
+    }
+
+    private func notice(_ text: LocalizedStringKey, action: LocalizedStringKey? = nil, run: @escaping () -> Void = {}) -> some View {
+        HStack {
+            Text(text)
+            Spacer()
+            if let action { Button(action, action: run) }
+        }
+        .font(.footnote)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
+        .background(.bar)
+    }
+}
+
+private struct ChatListView: UIViewRepresentable {
+    let chat: Chat
+    func makeUIView(context: Context) -> ChatList { ChatList(chat: chat) }
+    func updateUIView(_ list: ChatList, context: Context) {}
+}

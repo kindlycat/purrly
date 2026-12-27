@@ -8,7 +8,8 @@ A Twitch chat desktop app.
 - Test: `cargo test --workspace --locked`
 - Format: `cargo fmt --check`
 - Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- Build the core for the iOS app: `crates/purrly-ffi/build-ios.sh`, into `target/ios/`
+- Build the core for the iOS app: `crates/purrly-ffi/build-ios.sh`, into `target/ios/`. Needed before the app is built, and after changes to the core.
+- Build the iOS app: open `mobile/ios/Purrly.xcodeproj`. For a phone, put `DEVELOPMENT_TEAM = <id>` into `mobile/ios/Local.xcconfig`.
 
 ## Structure
 
@@ -32,3 +33,10 @@ A Twitch chat desktop app.
 - `images/`: drawing images, previews, viewer, uploads
 - `ui/`: custom elements and theme
 - `platform/`: window and dock code that gpui has no API for
+
+`mobile/ios/App/` is the iOS app:
+
+- `Tabs.swift`, `Chat.swift`: the open channels and the screen of one
+- `Layouter.swift`: lays out messages, in the background
+- `ChatList.swift`: the list that shows them
+- `Pictures.swift`: decoded emotes and badges

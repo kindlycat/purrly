@@ -1,0 +1,5 @@
+PRODUCT_BUNDLE_IDENTIFIER = com.purrly.app
+
+// Not in the repository. To run the app on a phone it needs the id of your
+// team: DEVELOPMENT_TEAM = ...
+#include? "Local.xcconfig"

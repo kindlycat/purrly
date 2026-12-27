@@ -1,9 +1,11 @@
 //! Twitch OAuth (PKCE-enhanced Authorization Code Flow).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use futures_lite::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use http_client::{AsyncBody, HttpClient, Request, http};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use smol::net::{TcpListener, TcpStream};
@@ -21,6 +23,11 @@ pub const SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows u
 /// Those of [`SCOPES`] that receiving events from Twitch takes. Separate, so
 /// that these keep coming to who has yet to allow the others.
 pub const EVENT_SCOPES: &str = "user:read:follows channel:moderate moderator:manage:automod";
+
+/// Those of [`SCOPES`] that reading and writing in chat takes: all that the
+/// mobile apps ask for.
+pub const CHAT_SCOPES: &str =
+    "chat:read chat:edit user:read:chat user:read:follows user:read:emotes";
 
 /// Tokens obtained from Twitch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,14 +76,17 @@ fn scopes_of(v: Option<serde_json::Value>) -> Vec<String> {
     }
 }
 
+#[derive(Clone)]
 pub struct PendingAuth {
     pub state: String,
     pub verifier: String,
     pub client_id: String,
+    /// What the user is asked to allow.
+    scopes: &'static str,
 }
 
 impl PendingAuth {
-    pub fn new(client_id: String) -> Self {
+    pub fn new(client_id: String, scopes: &'static str) -> Self {
         // Separate values: the state is sent in the sign-in URL, the verifier
         // has to stay secret.
         let verifier = b64url(&random_bytes::<32>());
@@ -85,12 +95,13 @@ impl PendingAuth {
             state,
             verifier,
             client_id,
+            scopes,
         }
     }
 
     pub fn authorize_url(&self) -> String {
         let challenge = challenge_for(&self.verifier);
-        let scope = urlencode(SCOPES);
+        let scope = urlencode(self.scopes);
         format!(
             "https://id.twitch.tv/oauth2/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
             self.client_id,
@@ -172,9 +183,29 @@ async fn listen(addr: &str) -> std::io::Result<TcpListener> {
 /// `state`. Browsers open others too: for an icon, or in advance.
 async fn redirected_code(listener: TcpListener, state: &str) -> Result<String, String> {
     let (tx, rx) = async_channel::unbounded();
+    let changes = crate::net::online::changes();
     let accept = async {
+        let addr = listener.local_addr().map(|addr| addr.to_string());
+        let addr = addr.unwrap_or_else(|_| LISTEN_ADDR.into());
+        let mut listener = Some(listener);
         loop {
-            match listener.accept().await {
+            let Some(open) = &listener else {
+                listener = listen(&addr).await.ok();
+                if listener.is_none() {
+                    smol::Timer::after(Duration::from_millis(100)).await;
+                }
+                continue;
+            };
+            let accepted = smol::future::or(async { Some(open.accept().await) }, async {
+                let _ = changes.recv().await;
+                None
+            });
+            let Some(accepted) = accepted.await else {
+                // A phone may have closed it while the app was in the background.
+                listener = None;
+                continue;
+            };
+            match accepted {
                 Ok((stream, _)) => {
                     let (state, tx) = (state.to_string(), tx.clone());
                     // Side by side, so that a silent one holds up nothing.
@@ -349,10 +380,10 @@ impl std::fmt::Display for TokenError {
 fn post_form(url: &str, body: String) -> Result<TokenResponse, TokenError> {
     let full = format!("https://id.twitch.tv{url}");
     let (status, text) = crate::net::http::post_form(&full, body).map_err(TokenError::Failed)?;
-    parse_token_response(status, &text)
+    parse_answer(status, &text)
 }
 
-fn parse_token_response(status: u16, text: &str) -> Result<TokenResponse, TokenError> {
+fn parse_answer(status: u16, text: &str) -> Result<TokenResponse, TokenError> {
     match status {
         200..=299 => serde_json::from_str(text)
             .map_err(|e| TokenError::Failed(format!("token response: {e}"))),
@@ -361,17 +392,21 @@ fn parse_token_response(status: u16, text: &str) -> Result<TokenResponse, TokenE
     }
 }
 
-/// Gets the tokens for an authorization code. Blocks on the network: call it on
-/// a background thread.
-pub fn exchange_code(client_id: &str, code: &str, verifier: &str) -> Result<Tokens, String> {
+/// Gets the tokens for the authorization code of `pending`.
+pub async fn exchange_code(
+    http: &Arc<dyn HttpClient>,
+    pending: &PendingAuth,
+    code: &str,
+) -> Result<Tokens, TokenError> {
     let body = format!(
         "client_id={}&code={}&code_verifier={}&grant_type=authorization_code&redirect_uri={}",
-        urlencode(client_id),
+        urlencode(&pending.client_id),
         urlencode(code),
-        verifier,
+        pending.verifier,
         urlencode(REDIRECT_URI),
     );
-    let r = post_form("/oauth2/token", body).map_err(|e| e.to_string())?;
+    let (status, text) = send_form(http, "/oauth2/token", body).await?;
+    let r = parse_answer(status, &text)?;
     Ok(Tokens {
         access_token: r.access_token,
         refresh_token: r.refresh_token,
@@ -379,6 +414,49 @@ pub fn exchange_code(client_id: &str, code: &str, verifier: &str) -> Result<Toke
         scopes: scopes_of(r.scope),
         sign_in: crate::time::now_ms(),
     })
+}
+
+async fn send_form(
+    http: &Arc<dyn HttpClient>,
+    path: &str,
+    body: String,
+) -> Result<(u16, String), TokenError> {
+    let request = Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("https://id.twitch.tv{path}"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(AsyncBody::from(body));
+    answer(http, request).await
+}
+
+/// The status and body of the answer to `request`.
+async fn answer(
+    http: &Arc<dyn HttpClient>,
+    request: Result<Request<AsyncBody>, http::Error>,
+) -> Result<(u16, String), TokenError> {
+    let failed = |e: String| TokenError::Failed(e);
+    let request = request.map_err(|e| failed(e.to_string()))?;
+    let answer = http.send(request).await;
+    let answer = answer.map_err(|e| failed(format!("request: {e}")))?;
+    let status = answer.status().as_u16();
+    let mut text = String::new();
+    let read = answer.into_body().read_to_string(&mut text).await;
+    read.map_err(|e| failed(format!("read body: {e}")))?;
+    Ok((status, text))
+}
+
+/// Whether Twitch still accepts the access token `token`. Apps have to ask when
+/// they start and once an hour.
+pub async fn is_valid(http: &Arc<dyn HttpClient>, token: &str) -> Result<bool, TokenError> {
+    let request = Request::builder()
+        .uri("https://id.twitch.tv/oauth2/validate")
+        .header("Authorization", format!("OAuth {token}"))
+        .body(AsyncBody::empty());
+    match answer(http, request).await?.0 {
+        200..=299 => Ok(true),
+        401 => Ok(false),
+        status => Err(TokenError::Failed(format!("HTTP {status}"))),
+    }
 }
 
 /// Where the app keeps the tokens of the signed-in user.
@@ -440,7 +518,7 @@ pub fn replace_rejected(client_id: &str, rejected: &str) -> Result<Tokens, Token
 /// Replaces the access token a [`Helix`](crate::twitch::Helix) client uses once
 /// Twitch rejects it.
 pub fn refresher() -> crate::twitch::TokenRefresher {
-    std::sync::Arc::new(|rejected| {
+    Arc::new(|rejected| {
         let fresh = replace_rejected(CLIENT_ID, rejected).ok()?;
         Some(fresh.access_token)
     })
@@ -573,6 +651,19 @@ mod tests {
             assert!(icon.starts_with("HTTP/1.1 404"), "{icon}");
             assert!(done.starts_with("HTTP/1.1 200"), "{done}");
 
+            // Listens anew when the app comes back from the background.
+            let listener = listen(&addr.to_string()).await.unwrap();
+            let browser = smol::unblock(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                crate::net::online::announce();
+                std::thread::sleep(Duration::from_millis(200));
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                write!(stream, "GET /?code=later&state=s1 HTTP/1.1\r\n\r\n").unwrap();
+                let _ = stream.read_to_string(&mut String::new());
+            });
+            let (code, ()) = futures::join!(redirected_code(listener, "s1"), browser);
+            assert_eq!(code, Ok("later".into()));
+
             // A sign-in that is dropped lets the next one listen.
             let waiting = redirected_code(listen(&addr.to_string()).await.unwrap(), "s2");
             assert!(smol::future::poll_once(waiting).await.is_none());
@@ -582,8 +673,8 @@ mod tests {
 
     #[test]
     fn sign_in_secrets_are_random_and_unrelated() {
-        let a = PendingAuth::new("id".into());
-        let b = PendingAuth::new("id".into());
+        let a = PendingAuth::new("id".into(), SCOPES);
+        let b = PendingAuth::new("id".into(), SCOPES);
         assert_ne!(a.verifier, b.verifier);
         assert_ne!(a.state, b.state);
         // The shortest verifier PKCE allows is 43 characters.
@@ -599,13 +690,13 @@ mod tests {
         let refused = r#"{"status":400,"message":"Invalid refresh token"}"#;
         for status in [400, 401] {
             assert!(matches!(
-                parse_token_response(status, refused),
+                parse_answer(status, refused),
                 Err(TokenError::Rejected(_))
             ));
         }
         for status in [200, 429, 500, 503] {
             assert!(matches!(
-                parse_token_response(status, "<html>not json</html>"),
+                parse_answer(status, "<html>not json</html>"),
                 Err(TokenError::Failed(_))
             ));
         }

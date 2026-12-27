@@ -353,12 +353,9 @@ impl App {
 
     pub(super) fn start_auth(&mut self, cx: &mut Context<Self>) {
         self.popups.account_open = false;
-        let pending = PendingAuth::new(oauth::CLIENT_ID.to_string());
+        let pending = PendingAuth::new(oauth::CLIENT_ID.to_string(), oauth::SCOPES);
         let url = pending.authorize_url();
-        let state = pending.state.clone();
-        let verifier = pending.verifier.clone();
-        let client_id = pending.client_id.clone();
-        self.auth.pending = Some(pending);
+        self.auth.pending = Some(pending.clone());
         self.auth.notice = Some(AuthNotice::Waiting);
         cx.open_url(&url);
 
@@ -366,13 +363,13 @@ impl App {
         // Dropping an earlier attempt stops it waiting for the browser.
         self.auth.sign_in_task = Some(cx.spawn(async move |weak, cx| {
             let result = async {
-                let code = oauth::wait_for_code(&state).await?;
-                let id = client_id.clone();
-                let tokens =
-                    smol::unblock(move || oauth::exchange_code(&id, &code, &verifier)).await?;
+                let code = oauth::wait_for_code(&pending.state).await?;
+                let tokens = oauth::exchange_code(&http, &pending, &code).await;
+                let tokens = tokens.map_err(|e| e.to_string())?;
                 // Fetch the account login so the IRC connection can
                 // authenticate as this user and send messages.
-                let helix = crate::twitch::Helix::new(client_id, tokens.access_token.clone(), http);
+                let helix =
+                    crate::twitch::Helix::new(pending.client_id, tokens.access_token.clone(), http);
                 let user = helix.current_user().await.ok().flatten();
                 Ok::<_, String>((tokens, user))
             }

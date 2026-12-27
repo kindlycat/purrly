@@ -616,7 +616,7 @@ impl ChatTab {
         let newest = self.recent_newest;
         self.recent_catch_up = false;
         self.recent_task = Some(cx.spawn(async move |weak_tab, cx| {
-            let lines = loading::fetch_recent(&http, &channel, newest).await;
+            let lines = loading::fetch_recent(&http, &channel, newest, max_lines()).await;
             let registry = cx.update(|cx| {
                 let tab = weak_tab.upgrade()?;
                 Some(tab.read(cx).registry.clone())

@@ -90,7 +90,8 @@ struct OpenChannelView: View {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 }
         }
-        .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Name or link")
+        .keepsTitleWhileSearching()
+        .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search channels")
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .submitLabel(.go)
@@ -135,6 +136,9 @@ struct OpenChannelView: View {
         .listStyle(.plain)
         .refreshable { if login != nil { await follows.load() } }
         .overlay { if name.isEmpty { state } }
+        // Nothing moves when the keyboard opens. It closes to show what it covers.
+        .ignoresSafeArea(.keyboard)
+        .scrollDismissesKeyboard(.immediately)
     }
 
     /// What is shown while there are no channels.
@@ -175,6 +179,17 @@ struct OpenChannelView: View {
             dismiss()
         } catch {
             refused = true
+        }
+    }
+}
+
+private extension View {
+    /// Otherwise the list moves up when the search begins.
+    @ViewBuilder func keepsTitleWhileSearching() -> some View {
+        if #available(iOS 17.1, *) {
+            searchPresentationToolbarBehavior(.avoidHidingContent)
+        } else {
+            self
         }
     }
 }

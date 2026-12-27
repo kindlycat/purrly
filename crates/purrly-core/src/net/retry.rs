@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use gpui_kit::http_client::http::StatusCode;
+use http_client::http::StatusCode;
 
 const MAX_DELAY_SECS: u64 = 60;
 

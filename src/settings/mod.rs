@@ -483,7 +483,7 @@ impl SettingsWindow {
         let address = self.controls.proxy_input.read(cx).value().to_string();
         if address != config::settings().proxy_url {
             config::update_settings(|s| s.proxy_url = address);
-            crate::net::proxy::apply(&config::settings());
+            config::settings().apply_proxy();
         }
     }
 
@@ -529,7 +529,7 @@ impl SettingsWindow {
             let cx_app: &mut App = cx;
             cx_app.defer(reload_controls);
         }
-        crate::net::proxy::apply(&after);
+        after.apply_proxy();
         // Re-render this window (controls are controlled: they show the
         // values read back from the settings) and the chat windows.
         cx.notify();

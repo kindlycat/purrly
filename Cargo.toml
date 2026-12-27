@@ -1,9 +1,18 @@
-[package]
-name = "purrly"
+[workspace]
+members = ["crates/*"]
+
+# The version of Purrly. The release workflow reads the first `version` line.
+[workspace.package]
 version = "0.5.0"
 edition = "2024"
 
+[package]
+name = "purrly"
+version.workspace = true
+edition.workspace = true
+
 [dependencies]
+purrly-core = { path = "crates/purrly-core" }
 gpui-kit = "1"
 smol = "2"
 futures-lite = "2"

@@ -13,8 +13,6 @@
 
 use std::sync::{OnceLock, RwLock};
 
-use crate::config::Settings;
-
 /// Default proxy base (the same mirror the `/pasta` command uses).
 pub const DEFAULT_URL: &str = "https://ext.rte.net.ru:8443";
 
@@ -47,9 +45,9 @@ pub fn base() -> Option<String> {
 }
 
 /// Applies the proxy settings: enabled + a valid address turns proxying on.
-pub fn apply(settings: &Settings) {
-    let base = if settings.proxy_enabled && is_valid_base(&settings.proxy_url) {
-        Some(normalize_base(&settings.proxy_url))
+pub fn apply(enabled: bool, address: &str) {
+    let base = if enabled && is_valid_base(address) {
+        Some(normalize_base(address))
     } else {
         None
     };
@@ -236,19 +234,11 @@ mod tests {
     #[test]
     fn apply_respects_enabled_and_validity() {
         let _guard = base_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = Settings {
-            proxy_enabled: true,
-            proxy_url: "https://ext.rte.net.ru:8443/".into(),
-            ..Default::default()
-        };
-        apply(&s);
+        apply(true, "https://ext.rte.net.ru:8443/");
         assert_eq!(base().as_deref(), Some("https://ext.rte.net.ru:8443"));
-        s.proxy_enabled = false;
-        apply(&s);
+        apply(false, "https://ext.rte.net.ru:8443/");
         assert_eq!(base(), None);
-        s.proxy_enabled = true;
-        s.proxy_url = "not a url".into();
-        apply(&s);
+        apply(true, "not a url");
         assert_eq!(base(), None);
     }
 }

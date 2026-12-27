@@ -3,27 +3,26 @@
 mod actions;
 mod app;
 mod assets;
-mod bounded;
 mod chat;
 mod command;
 mod config;
 mod emotes;
 mod images;
-mod net;
 mod pasta;
 mod platform;
 mod settings;
 mod sound;
-mod time;
 mod twitch;
 mod ui;
 mod updater;
+
+use purrly_core::{bounded, net, time};
 
 use gpui_kit::*;
 
 use actions::{Copy, Cut, IgnoreTab, Paste, Quit, SelectAll};
 use assets::AppAssets;
-use net::{http, online, proxy};
+use net::{http, online};
 use platform::{dock_icon::set_dock_icon, window_place};
 use ui::theme;
 
@@ -110,7 +109,7 @@ fn main() {
             // pin, tab switching) are bound from the loaded settings and
             // rebound live — must run after `Config::load` fills them in.
             settings::init_shortcuts(cx);
-            proxy::apply(&saved.settings);
+            saved.settings.apply_proxy();
             emotes::emoji::init(cx);
             images::cache::init_dims_reader(cx);
             // The chosen theme, loaded from the bundled theme files,

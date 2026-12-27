@@ -362,6 +362,11 @@ impl Default for Settings {
 pub type RowLayout = (bool, bool, bool);
 
 impl Settings {
+    /// Sends the traffic of the emote services through the proxy, or not.
+    pub fn apply_proxy(&self) {
+        crate::net::proxy::apply(self.proxy_enabled, &self.proxy_url);
+    }
+
     pub fn row_layout(&self) -> RowLayout {
         (
             self.edge_to_edge,

@@ -29,6 +29,8 @@ pub struct Suggestion {
     pub label: String,
     /// The image of an emote.
     pub image: Option<String>,
+    /// Whether it is drawn over an emote before it.
+    pub overlay: bool,
 }
 
 /// The name of an emote in a text. In UTF-16 units.
@@ -39,21 +41,29 @@ pub struct EmoteName {
     pub name: String,
     /// The image of the emote.
     pub image: String,
+    /// Whether it is drawn over an emote before it.
+    pub overlay: bool,
 }
 
 /// The words of `text` that will be emotes when `user_id` sends it.
 pub fn emote_names(text: &str, state: &ChatState, user_id: Option<&str>) -> Vec<EmoteName> {
     let units = |text: &str| text.encode_utf16().count() as u32;
-    let known = |word: &str| state.registry.get_for(word, user_id);
+    // The codes of effects are no emotes of their own.
+    let known = |word: &str| {
+        let known = state.registry.get_for(word, user_id);
+        known.filter(|known| known.effect.is_none())
+    };
     emote_words(text, &|word| known(word).is_some())
         .into_iter()
         .filter_map(|(range, name)| {
-            let image = known(name)?.url().into_owned();
+            let known = known(name)?;
+            let image = known.url().into_owned();
             (!image.is_empty()).then(|| EmoteName {
                 start: units(&text[..range.start]),
                 length: units(name),
                 name: name.to_string(),
                 image,
+                overlay: known.zero_width,
             })
         })
         .collect()
@@ -77,14 +87,16 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
             let prefix = prefix.to_lowercase();
             names.retain(|name| name.to_lowercase().starts_with(&prefix));
         }
-        let emote = |name: String| Suggestion {
-            image: state
-                .registry
-                .get(&name)
-                .map(|known| known.url().into_owned())
-                .filter(|url| !url.is_empty()),
-            label: name.clone(),
-            text: name,
+        let emote = |name: String| {
+            let known = state.registry.get(&name);
+            Suggestion {
+                image: known
+                    .map(|known| known.url().into_owned())
+                    .filter(|url| !url.is_empty()),
+                overlay: known.is_some_and(|known| known.zero_width),
+                label: name.clone(),
+                text: name,
+            }
         };
         names.into_iter().map(emote).collect::<Vec<_>>()
     };
@@ -96,6 +108,7 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
                 text: format!("@{name}"),
                 label,
                 image: None,
+                overlay: false,
             };
             names.into_iter().zip(labels).map(user).collect()
         }
@@ -110,6 +123,7 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
                     label: format!("{text} {code}"),
                     text,
                     image: None,
+                    overlay: false,
                 })
             });
             let emoji: Vec<_> = emoji.collect();

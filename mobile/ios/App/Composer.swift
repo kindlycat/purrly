@@ -18,7 +18,7 @@ final class Draft: ObservableObject {
     /// What the suggestions were asked for, and how much of it they replace.
     private var asked = ""
     private var replaces = 0
-    /// Emotes that were pasted, by name, until their pictures are there.
+    /// Emotes that are to be shown, by name, until their pictures are there.
     private var awaited: Set<String> = []
     private var loaded: AnyCancellable?
 
@@ -27,7 +27,7 @@ final class Draft: ObservableObject {
         loaded = NotificationCenter.default.publisher(for: Pictures.loaded).sink { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.awaited.isEmpty else { return }
-                Task { await self.showEmotes(self.awaited) }
+                Task { await self.showEmotes() }
             }
         }
     }
@@ -55,6 +55,7 @@ final class Draft: ObservableObject {
         let selected = field.selectedRange
         let complete = selected.length == 0 && field.markedTextRange == nil
         let before = complete ? written.wordsBefore(selected.location) : ""
+        if field.markedTextRange == nil { Task { await showEmotes() } }
         guard before != asked else { return }
         asked = before
         Task {
@@ -68,63 +69,60 @@ final class Draft: ObservableObject {
     func complete(_ suggestion: Suggestion) {
         guard let field, field.selectedRange.location >= replaces else { return }
         let end = field.selectedRange.location
-        let all = NSMutableAttributedString(attributedString: field.attributedText)
+        var change = Change(field)
         // In the middle of a message there may be a space already.
-        let spaced = end < all.length && (all.string as NSString).character(at: end) == 32
+        let spaced = end < change.text.length && (change.text.string as NSString).character(at: end) == 32
         let new = NSMutableAttributedString()
         if let url = suggestion.image, let picture = Pictures.shared.picture(url) {
-            new.append(NSAttributedString(attachment: WrittenEmote(suggestion.text, picture)))
+            let part = WrittenEmote.Part(name: suggestion.text, picture: picture, overlay: suggestion.overlay)
+            new.append(NSAttributedString(attachment: WrittenEmote([part])))
         } else {
             new.append(NSAttributedString(string: suggestion.text))
         }
         if !spaced { new.append(NSAttributedString(string: " ")) }
-        new.addAttributes(MessageField.look, range: NSRange(location: 0, length: new.length))
-        all.replaceCharacters(in: NSRange(location: end - replaces, length: replaces), with: new)
-        field.attributedText = all
-        let cursor = end - replaces + new.length + (spaced ? 1 : 0)
-        field.selectedRange = NSRange(location: cursor, length: 0)
-        field.typingAttributes = MessageField.look
+        change.replace(NSRange(location: end - replaces, length: replaces), with: new)
+        if spaced { change.moveCursor(by: 1) }
+        change.stackEmotes()
+        change.apply(to: field)
         suggestions = []
         edited()
     }
 
-    /// Something was pasted: shows the emotes in the text as pictures.
+    /// Something was pasted: shows all emotes in the text as pictures.
     fileprivate func pasted() {
-        Task { await showEmotes(nil) }
+        Task { await showEmotes(all: true) }
     }
 
-    /// Only those with these names, if given. Those without a picture yet
-    /// follow when it is there.
-    private func showEmotes(_ names: Set<String>?) async {
-        guard let field, let text = field.text else { return }
-        let found = await channel.emoteNames(text: text).filter { names?.contains($0.name) ?? true }
+    /// Shows the emotes that were written as pictures, once there is a space
+    /// after them. Those without a picture yet follow when it is there.
+    private func showEmotes(all: Bool = false) async {
+        guard let field, field.markedTextRange == nil, let text = field.text else { return }
+        let names = await channel.emoteNames(text: text)
         // Something was typed in the meantime.
-        guard field.text == text else { return await showEmotes(names) }
+        guard field.text == text else { return await showEmotes(all: all) }
+        guard field.markedTextRange == nil else { return }
+        let units = text as NSString, cursor = field.selectedRange
+        let wanted = names.filter { emote in
+            let start = Int(emote.start), end = start + Int(emote.length)
+            let writing = cursor.location <= end && start <= NSMaxRange(cursor)
+            return all || awaited.contains(emote.name) || (end < units.length && !writing)
+        }
         awaited = []
-        let all = NSMutableAttributedString(attributedString: field.attributedText)
-        var (start, end) = (field.selectedRange.lowerBound, field.selectedRange.upperBound)
-        var changed = false
+        var change = Change(field)
         // From the end, so that the places of the others stay right.
-        for emote in found.reversed() {
+        for emote in wanted.reversed() {
             guard let picture = Pictures.shared.picture(emote.image) else {
                 if !Pictures.shared.isMissing(emote.image) { awaited.insert(emote.name) }
                 continue
             }
-            let range = NSRange(location: Int(emote.start), length: Int(emote.length))
-            let new = NSMutableAttributedString(attachment: WrittenEmote(emote.name, picture))
-            new.addAttributes(MessageField.look, range: NSRange(location: 0, length: new.length))
-            all.replaceCharacters(in: range, with: new)
-            func moved(_ place: Int) -> Int {
-                if place >= range.upperBound { return place - range.length + 1 }
-                return place > range.lowerBound ? range.lowerBound + 1 : place
-            }
-            (start, end) = (moved(start), moved(end))
-            changed = true
+            let part = WrittenEmote.Part(name: emote.name, picture: picture, overlay: emote.overlay)
+            change.replace(
+                NSRange(location: Int(emote.start), length: Int(emote.length)),
+                with: NSAttributedString(attachment: WrittenEmote([part])))
         }
-        guard changed else { return }
-        field.attributedText = all
-        field.selectedRange = NSRange(location: start, length: end - start)
-        field.typingAttributes = MessageField.look
+        change.stackEmotes()
+        guard change.changed else { return }
+        change.apply(to: field)
         suggestions = []
         edited()
     }
@@ -312,19 +310,31 @@ private struct EmoteImage: View {
     }
 }
 
-/// Room for an emote in the message field, in place of its name.
+/// Room for an emote in the message field, in place of its name, and for those
+/// drawn over it.
 private final class WrittenEmote: NSTextAttachment {
-    let name: String
-    let picture: Picture
+    struct Part {
+        let name: String
+        let picture: Picture
+        /// Whether it goes over an emote before it.
+        let overlay: Bool
 
-    init(_ name: String, _ picture: Picture) {
-        self.name = name
-        self.picture = picture
+        func size(_ height: CGFloat) -> CGSize {
+            let first = picture.frames[0]
+            let width = (height * CGFloat(first.width) / CGFloat(max(1, first.height))).rounded()
+            return CGSize(width: width, height: height)
+        }
+    }
+
+    let parts: [Part]
+    var name: String { parts.map(\.name).joined(separator: " ") }
+
+    init(_ parts: [Part]) {
+        self.parts = parts
         super.init(data: nil, ofType: nil)
         // As high as a line, so that the field does not grow.
         let font = MessageField.font, height = font.lineHeight.rounded()
-        let first = picture.frames[0]
-        let width = (height * CGFloat(first.width) / CGFloat(max(1, first.height))).rounded()
+        let width = parts.map { $0.size(height).width }.max() ?? 0
         bounds = CGRect(x: 0, y: ((font.capHeight - height) / 2).rounded(), width: width, height: height)
         // Without one, a document is drawn.
         image = UIImage()
@@ -332,6 +342,63 @@ private final class WrittenEmote: NSTextAttachment {
     }
 
     required init?(coder: NSCoder) { nil }
+}
+
+/// A change of the text in the field that keeps the cursor where it belongs.
+@MainActor
+private struct Change {
+    private(set) var text: NSMutableAttributedString
+    private(set) var changed = false
+    private var start: Int, end: Int
+
+    init(_ field: UITextView) {
+        text = NSMutableAttributedString(attributedString: field.attributedText)
+        (start, end) = (field.selectedRange.lowerBound, field.selectedRange.upperBound)
+    }
+
+    mutating func replace(_ range: NSRange, with new: NSAttributedString) {
+        let new = NSMutableAttributedString(attributedString: new)
+        new.addAttributes(MessageField.look, range: NSRange(location: 0, length: new.length))
+        text.replaceCharacters(in: range, with: new)
+        func moved(_ place: Int) -> Int {
+            if place >= range.upperBound { return place - range.length + new.length }
+            return place > range.lowerBound ? range.lowerBound + new.length : place
+        }
+        (start, end) = (moved(start), moved(end))
+        changed = true
+    }
+
+    mutating func moveCursor(by units: Int) {
+        start += units
+        end += units
+    }
+
+    /// Puts overlays onto the emote before them, as the chat does. Not while
+    /// the cursor is between the two.
+    mutating func stackEmotes() {
+        var at = 1
+        while at < text.length {
+            defer { at += 1 }
+            guard let over = emote(at), over.parts[0].overlay else { continue }
+            var gap = at
+            while gap > 0, [32, 9, 10, 13].contains((text.string as NSString).character(at: gap - 1)) { gap -= 1 }
+            guard gap > 0, let under = emote(gap - 1), end < gap || start > at else { continue }
+            replace(
+                NSRange(location: gap - 1, length: at - gap + 2),
+                with: NSAttributedString(attachment: WrittenEmote(under.parts + over.parts)))
+            at = gap - 1
+        }
+    }
+
+    private func emote(_ at: Int) -> WrittenEmote? {
+        text.attribute(.attachment, at: at, effectiveRange: nil) as? WrittenEmote
+    }
+
+    func apply(to field: UITextView) {
+        field.attributedText = text
+        field.selectedRange = NSRange(location: start, length: end - start)
+        field.typingAttributes = MessageField.look
+    }
 }
 
 /// Shows a picture, and moves it while it is on screen.
@@ -415,18 +482,38 @@ private final class EmoteTextView: UITextView {
             else { return }
             let room = firstRect(for: place)
             guard !room.isNull, !room.isInfinite else { return }
-            let view: PictureView
-            if let index = old.firstIndex(where: { $0.picture === emote.picture }) {
-                view = old.remove(at: index)
-            } else {
-                view = PictureView(emote.picture)
-                addSubview(view)
+            for (index, part) in emote.parts.enumerated() {
+                let view: PictureView
+                if let index = old.firstIndex(where: { $0.picture === part.picture }) {
+                    view = old.remove(at: index)
+                } else {
+                    view = PictureView(part.picture)
+                    addSubview(view)
+                }
+                let size = part.size(emote.bounds.height)
+                view.layer.zPosition = CGFloat(index)
+                view.frame = CGRect(
+                    x: room.minX + (emote.bounds.width - size.width) / 2, y: room.midY - size.height / 2,
+                    width: size.width, height: size.height)
+                pictures.append(view)
             }
-            let size = emote.bounds.size
-            view.frame = CGRect(x: room.minX, y: room.midY - size.height / 2, width: size.width, height: size.height)
-            pictures.append(view)
         }
         old.forEach { $0.removeFromSuperview() }
+    }
+
+    /// Of an emote with others over it, only the last one is deleted.
+    override func deleteBackward() {
+        let cursor = selectedRange
+        guard cursor.length == 0, cursor.location > 0, markedTextRange == nil,
+              let emote = attributedText.attribute(.attachment, at: cursor.location - 1, effectiveRange: nil)
+                as? WrittenEmote, emote.parts.count > 1
+        else { return super.deleteBackward() }
+        var change = Change(self)
+        change.replace(
+            NSRange(location: cursor.location - 1, length: 1),
+            with: NSAttributedString(attachment: WrittenEmote(emote.parts.dropLast())))
+        change.apply(to: self)
+        delegate?.textViewDidChange?(self)
     }
 
     override func paste(_ sender: Any?) {

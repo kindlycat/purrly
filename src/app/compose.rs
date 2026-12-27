@@ -6,6 +6,7 @@ use gpui_kit::*;
 use super::App;
 use crate::chat::{self, ChatTab, ReplyTarget};
 use crate::ui::autocomplete::MentionItem;
+use purrly_core::chat::outgoing::{MAX_MESSAGE_CHARS, chars_left, single_line};
 
 /// Image uploads.
 #[derive(Default)]
@@ -16,32 +17,6 @@ pub(super) struct Uploads {
     pub(super) next_id: u64,
     /// Last upload error, shown in the status bar until dismissed.
     pub(super) error: Option<String>,
-}
-
-/// The longest message Twitch accepts, in characters.
-pub(super) const MAX_MESSAGE_CHARS: usize = 500;
-
-/// How many more characters fit into the message `typed` in the message box
-/// (negative: how many are too many), as [`App::send_text`] would send it.
-/// `None` for a command that sends no message.
-pub(super) fn chars_left(typed: &str) -> Option<isize> {
-    let sent =
-        crate::emotes::emoji::replace_shortcodes(typed, crate::config::settings().emoji_tone);
-    let chars = match crate::command::parse_command(sent.trim()) {
-        None => sent.trim().chars().count(),
-        Some(crate::command::ChatCommand::Me(text)) => text.chars().count(),
-        Some(_) => return None,
-    };
-    Some(MAX_MESSAGE_CHARS as isize - chars as isize)
-}
-
-/// `text` with its lines joined by spaces: a Twitch message has no line breaks.
-pub(super) fn single_line(text: &str) -> String {
-    let lines: Vec<&str> = text
-        .split(['\r', '\n'])
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    lines.join(" ")
 }
 
 /// Sends `text` as a chat message in `tab`, as a reply when a reply target is
@@ -568,28 +543,5 @@ impl App {
                 let _ = input.set_tokens(content, cx);
             });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{chars_left, single_line};
-
-    #[test]
-    fn line_breaks_become_single_spaces() {
-        assert_eq!(single_line("one\ntwo\r\n\r\nthree\n"), "one two three");
-        assert_eq!(single_line("\r\n"), "");
-        assert_eq!(single_line(" as  is "), " as  is ");
-    }
-
-    #[test]
-    fn counts_the_characters_that_are_sent() {
-        assert_eq!(chars_left(""), Some(500));
-        assert_eq!(chars_left(" hi \n"), Some(498));
-        assert_eq!(chars_left(&"é".repeat(501)), Some(-1));
-        assert_eq!(chars_left("/me waves"), Some(495));
-        assert_eq!(chars_left("/ban bob"), None);
-        crate::emotes::emoji::ensure_test_catalogue();
-        assert_eq!(chars_left(":point_right:"), Some(499));
     }
 }

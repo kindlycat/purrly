@@ -16,6 +16,7 @@ use crate::twitch::EmoteRegistry;
 use crate::twitch::irc::{Announcement, ChatMessage, IrcEvent, UserNotice};
 
 /// Somebody who wrote in the channel.
+#[derive(Clone, Debug)]
 pub struct Sender {
     pub display_name: String,
     pub login: String,

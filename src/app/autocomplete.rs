@@ -17,8 +17,7 @@ use crate::chat;
 use crate::twitch::EmoteRegistry;
 use crate::ui::autocomplete::{
     Candidates, CandidatesFn, EmotePreview, EmotePreviewFn, MentionItem, MentionPickedFn,
-    MentionRowFn, NickDelegate, Nickname, NicknamesFn, SentPickedFn, text_before,
-    word_before_trailing_space,
+    MentionRowFn, NickDelegate, NicknamesFn, SentPickedFn, text_before, word_before_trailing_space,
 };
 use crate::ui::emote_image::{Animate, EmoteImage};
 
@@ -158,18 +157,8 @@ impl App {
                     return Vec::new();
                 };
                 let this = entity.read(cx);
-                this.tabs
-                    .get(this.active)
-                    .map(|tab| {
-                        let senders = &tab.read(cx).senders;
-                        senders
-                            .iter()
-                            .map(|s| Nickname {
-                                display_name: s.display_name.clone(),
-                                login: s.login.clone(),
-                            })
-                            .collect()
-                    })
+                let tab = this.tabs.get(this.active);
+                tab.map(|tab| tab.read(cx).senders.clone())
                     .unwrap_or_default()
             })
         };

@@ -3,11 +3,14 @@
 use std::sync::{Arc, Mutex};
 
 use http_client::HttpClient;
+use purrly_core::chat::emote_sets::AccountEmotes;
+use purrly_core::chat::outgoing;
 use purrly_core::twitch::irc::IrcClient;
 
 use crate::account::{Account, Member, Saved};
 use crate::row::Row;
 use crate::session::{Input, Session, forward};
+use crate::suggest::Suggestions;
 
 /// Told about the changes of a channel, at most every 100 ms, one after the
 /// other, and never on the main thread.
@@ -57,6 +60,30 @@ pub enum History {
     Loaded,
     /// See `Channel.retry_history`.
     Failed,
+}
+
+/// Why a message was not sent. It should stay where it was typed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+pub enum SendError {
+    #[error("not signed in")]
+    SignedOut,
+    #[error("no connection to the chat")]
+    NotConnected,
+    #[error("nothing to send")]
+    Empty,
+    #[error("too long by {by} characters")]
+    TooLong { by: u32 },
+    #[error("commands are not supported")]
+    Command,
+    #[error("the message replied to was deleted")]
+    ReplyToDeleted,
+}
+
+/// How many more characters fit into the message `typed`; negative when there
+/// are too many. `None` for a command.
+#[uniffi::export]
+pub fn chars_left(typed: String) -> Option<i32> {
+    outgoing::chars_left(&typed).map(|left| left as i32)
 }
 
 /// An open channel.
@@ -124,6 +151,10 @@ impl Member for Channel {
             irc,
         });
     }
+
+    fn use_emotes(&self, emotes: Option<Arc<AccountEmotes>>) {
+        let _ = self.inputs.try_send(Input::AccountEmotes(emotes));
+    }
 }
 
 #[uniffi::export]
@@ -150,6 +181,38 @@ impl Channel {
     /// Loads the history again after it failed.
     pub fn retry_history(&self) {
         let _ = self.inputs.try_send(Input::RetryHistory);
+    }
+
+    /// Sends a chat message, as a reply if `reply_to` is the id of a message. It
+    /// comes back like those of others, and only then is there a row for it.
+    pub async fn send(&self, text: String, reply_to: Option<String>) -> Result<(), SendError> {
+        let (answer, checked) = async_channel::bounded(1);
+        let input = Input::Send {
+            text,
+            reply_to: reply_to.clone(),
+            answer,
+        };
+        let _ = self.inputs.try_send(input);
+        let text = checked
+            .recv()
+            .await
+            .unwrap_or(Err(SendError::NotConnected))?;
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let connected = open.as_ref().and_then(|open| open.connection.as_ref());
+        let irc = &connected.ok_or(SendError::NotConnected)?.irc;
+        match reply_to {
+            Some(id) => irc.send_reply(text, id),
+            None => irc.send(text),
+        }
+        Ok(())
+    }
+
+    /// What the word may become that is being typed at the end of `text`, which
+    /// is what is before the cursor.
+    pub async fn suggestions(&self, text: String) -> Suggestions {
+        let (answer, found) = async_channel::bounded(1);
+        let _ = self.inputs.try_send(Input::Suggest { text, answer });
+        found.recv().await.unwrap_or_default()
     }
 
     /// Leaves the channel. An update that is under way may still arrive.

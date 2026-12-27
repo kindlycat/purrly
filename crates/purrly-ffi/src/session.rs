@@ -7,22 +7,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_channel::{Receiver, Sender};
 use http_client::HttpClient;
-use purrly_core::chat::emote_sets::{CachedSets, TwitchEmoteSets, cached_sets};
+use purrly_core::chat::emote_sets::{AccountEmotes, CachedSets, TwitchEmoteSets, cached_sets};
 use purrly_core::chat::line::Line;
 use purrly_core::chat::loading::{
     ChannelData, EVENTS_INTERVAL, ThirdParty, all_there, fetch_recent, next_batch, shown_in_channel,
 };
+use purrly_core::chat::outgoing::{chars_left, single_line};
 use purrly_core::chat::recent::RecentMessages;
 use purrly_core::chat::state::{Changes, ChatEvent, ChatState, ConnectionState};
+use purrly_core::command::{ChatCommand, parse_command};
 use purrly_core::emotes::seventv::{self, SetUpdate, Topic};
 use purrly_core::emotes::{emoji, on_cache_refreshed};
 use purrly_core::net::retry::retry;
+use purrly_core::options;
 use purrly_core::twitch::Helix;
 use purrly_core::twitch::irc::IrcEvent;
 
 use crate::account::Account;
-use crate::channel::{Changed, ChannelListener, Connection, History, Update};
+use crate::channel::{Changed, ChannelListener, Connection, History, SendError, Update};
 use crate::row::row;
+use crate::suggest::{Suggestions, suggestions};
 
 /// How many rows are kept.
 pub const MAX_ROWS: usize = 1000;
@@ -31,6 +35,17 @@ pub enum Input {
     Irc(Box<IrcEvent>),
     /// A new connection is made with this account, or none.
     Account(Option<String>),
+    AccountEmotes(Option<Arc<AccountEmotes>>),
+    /// Asks for what is to be sent for a typed message.
+    Send {
+        text: String,
+        reply_to: Option<String>,
+        answer: Sender<Result<String, SendError>>,
+    },
+    Suggest {
+        text: String,
+        answer: Sender<Suggestions>,
+    },
     ScrolledUp(bool),
     RetryHistory,
     /// The raw messages; `None` when they could not be loaded.
@@ -65,6 +80,7 @@ pub struct Session {
     state: ChatState,
     http: Arc<dyn HttpClient>,
     account: Arc<Account>,
+    account_emotes: Option<Arc<AccountEmotes>>,
     listener: Arc<dyn ChannelListener>,
     inputs: Receiver<Input>,
     /// For the tasks below, which end with the session.
@@ -114,6 +130,7 @@ impl Session {
             state: ChatState::new(login),
             http,
             account,
+            account_emotes: None,
             listener,
             inputs,
             tx: tx.clone(),
@@ -167,6 +184,24 @@ impl Session {
                 }
                 return;
             }
+            Input::AccountEmotes(emotes) => {
+                self.account_emotes = emotes;
+                self.state
+                    .apply_account_emotes(self.account_emotes.as_deref())
+            }
+            Input::Send {
+                text,
+                reply_to,
+                answer,
+            } => {
+                let _ = answer.try_send(self.outgoing(&text, reply_to.as_deref()));
+                return;
+            }
+            Input::Suggest { text, answer } => {
+                let id = self.account.current().map(|account| account.id);
+                let _ = answer.try_send(suggestions(&text, &self.state, id.as_deref()));
+                return;
+            }
             Input::ScrolledUp(scrolled_up) => {
                 self.scrolled_up = scrolled_up;
                 return;
@@ -192,7 +227,8 @@ impl Session {
             }
             Input::Sets(sets) => {
                 self.sets_task = None;
-                self.state.install_sets(sets, None)
+                self.state
+                    .install_sets(sets, self.account_emotes.as_deref())
             }
             Input::Loaded(found) => {
                 if let Some(emotes) = found.twitch {
@@ -242,6 +278,39 @@ impl Session {
                 | ChatEvent::Disconnected => {}
             }
         }
+    }
+
+    /// What to send for the typed `text`, as a reply to the message `reply_to`.
+    fn outgoing(&mut self, text: &str, reply_to: Option<&str>) -> Result<String, SendError> {
+        if self.account.current().is_none() {
+            return Err(SendError::SignedOut);
+        }
+        if !self.state.connection.is_up() {
+            return Err(SendError::NotConnected);
+        }
+        let text = emoji::replace_shortcodes(&single_line(text), options::get().emoji_tone);
+        let text = text.trim();
+        let (text, message) = match parse_command(text) {
+            None => (text.to_string(), text.to_string()),
+            Some(ChatCommand::Me(message)) => (format!("/me {message}"), message),
+            Some(_) => return Err(SendError::Command),
+        };
+        if message.is_empty() {
+            return Err(SendError::Empty);
+        }
+        // Twitch would drop these two without a word.
+        if let Some(left) = chars_left(&text).filter(|left| *left < 0) {
+            let by = left.unsigned_abs() as u32;
+            return Err(SendError::TooLong { by });
+        }
+        let deleted = |id| {
+            let mut lines = self.state.lines.iter().rev();
+            lines.any(|line| line.id == id && line.deleted)
+        };
+        if reply_to.is_some_and(deleted) {
+            return Err(SendError::ReplyToDeleted);
+        }
+        Ok(self.state.outgoing(&text, true))
     }
 
     /// Fetches the messages since the last fetch, once more if one is running.

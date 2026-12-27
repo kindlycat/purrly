@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use http_client::{AsyncBody, HttpClient, Request, Response, Url, http};
+use purrly_core::chat::emote_sets::AccountEmotes;
 use purrly_core::twitch::irc::{IrcEvent, handle_line};
 use purrly_core::twitch::oauth::{TokenError, Tokens};
 
 use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn, SignInError};
-use crate::channel::{ChannelListener, Connection, History, Update};
+use crate::channel::{ChannelListener, Connection, History, SendError, Update};
 use crate::row::{Part, Row, RowKind};
 use crate::session::{Input, MAX_ROWS, Session, forward};
 
@@ -165,6 +166,30 @@ fn chat_as(recent: Vec<Vec<String>>, account: Arc<Account>) -> Chat {
 }
 
 impl Chat {
+    /// What would be sent for `text`.
+    fn outgoing(&self, text: &str, reply_to: Option<&str>) -> Result<String, SendError> {
+        let (answer, sent) = async_channel::bounded(1);
+        let input = Input::Send {
+            text: text.into(),
+            reply_to: reply_to.map(String::from),
+            answer,
+        };
+        self.inputs.try_send(input).unwrap();
+        sent.recv_blocking().unwrap()
+    }
+
+    /// What is suggested for the end of `text`, and how much it replaces.
+    fn suggested(&self, text: &str) -> (Vec<String>, u32) {
+        let (answer, found) = async_channel::bounded(1);
+        let text = text.into();
+        self.inputs
+            .try_send(Input::Suggest { text, answer })
+            .unwrap();
+        let found = found.recv_blocking().unwrap();
+        let texts = found.found.into_iter().map(|s| s.text).collect();
+        (texts, found.replaces)
+    }
+
     fn receive(&self, raw: &str) {
         let event = handle_line(raw).expect(raw);
         self.irc.try_send(event).unwrap();
@@ -365,6 +390,8 @@ impl Member for Told {
         let account = account.map(|a| (a.login, a.tokens.access_token));
         self.0.lock().unwrap().push(account);
     }
+
+    fn use_emotes(&self, _: Option<Arc<AccountEmotes>>) {}
 }
 
 fn saved(token: &str) -> Saved {
@@ -521,4 +548,79 @@ fn chat_that_refuses_the_token_gets_another() {
     let refused = IrcEvent::TokenRejected("old".into());
     chat.irc.try_send(refused).unwrap();
     assert_eq!(asked.recv_blocking().unwrap(), "old");
+}
+
+#[test]
+fn only_what_twitch_would_take_is_sent() {
+    let chat = chat(vec![vec![]]);
+    assert_eq!(chat.outgoing("hi", None), Err(SendError::SignedOut));
+
+    let account = Keeper::default().account(never);
+    account.set(Some(saved("good")));
+    let chat = chat_as(vec![vec![]], account);
+    assert_eq!(chat.outgoing("hi", None), Err(SendError::NotConnected));
+    chat.irc.try_send(IrcEvent::Connected).unwrap();
+    chat.receive(&message("a", 1000, "one"));
+    chat.receive("@login=ann;target-msg-id=a;tmi-sent-ts=4000 :t.tv CLEARMSG #chan :one");
+    chat.app.wait("deleted", |app| {
+        app.rows
+            .lock()
+            .unwrap()
+            .first()
+            .is_some_and(|row| row.deleted)
+    });
+    let sent = |text: &str| chat.outgoing(text, None);
+    assert_eq!(sent(" two\nlines "), Ok("two lines".into()));
+    // Twitch drops an immediate repeat.
+    assert_ne!(sent("two lines"), Ok("two lines".into()));
+    assert_eq!(sent("/me  waves"), Ok("/me waves".into()));
+    assert_eq!(sent("/ban bob"), Err(SendError::Command));
+    assert_eq!(sent(" \n"), Err(SendError::Empty));
+    assert_eq!(sent(&"é".repeat(502)), Err(SendError::TooLong { by: 2 }));
+    assert_eq!(chat.outgoing("hi", Some("b")), Ok("hi".into()));
+    let gone = chat.outgoing("hi", Some("a"));
+    assert_eq!(gone, Err(SendError::ReplyToDeleted));
+}
+
+#[test]
+fn names_and_emotes_are_suggested_while_typing() {
+    let account = Keeper::default().account(never);
+    account.set(Some(saved("good")));
+    let chat = chat_as(vec![vec![]], account.clone());
+    let http = Arc::new(FakeHttp::default());
+    let emote = |name: &str| {
+        format!(r#"{{"id":"{name}","name":"{name}","images":{{"url_2x":"https://e/{name}"}}}}"#)
+    };
+    let global = format!(r#"{{"data":[{},{}]}}"#, emote("Kappa"), emote("sadKap"));
+    http.answer("emotes/global", &[(200, &global)]);
+    http.answer("emotes/user", &[(200, r#"{"data":[],"template":""}"#)]);
+
+    /// Passes the emotes on to a session, as a channel does.
+    struct ToSession(async_channel::Sender<Input>);
+    impl Member for ToSession {
+        fn use_account(&self, _: Option<Saved>) {}
+        fn use_emotes(&self, emotes: Option<Arc<AccountEmotes>>) {
+            self.0.try_send(Input::AccountEmotes(emotes)).unwrap();
+        }
+    }
+    let member: Arc<dyn Member> = Arc::new(ToSession(chat.inputs.clone()));
+    account.join(Arc::downgrade(&member));
+    smol::block_on(account.clone().load_emotes(http));
+    chat.receive(&message("a", 1000, "one"));
+    chat.app.wait("a message", |app| app.texts().len() == 1);
+
+    let found =
+        |texts: &[&str], replaces| (texts.iter().map(|t| t.to_string()).collect(), replaces);
+    // In UTF-16, where this emoji takes two.
+    assert_eq!(chat.suggested("\u{1f600} @a"), found(&["@Ann"], 2));
+    assert_eq!(chat.suggested("hi :kap"), found(&["Kappa", "sadKap"], 4));
+    assert_eq!(chat.suggested("hi kap"), found(&["Kappa"], 3));
+    for text in ["", "k", "Kappa ", "/kap", ":"] {
+        assert_eq!(chat.suggested(text).0, [""; 0], "{text}");
+    }
+    // Nothing more to complete.
+    assert_eq!(chat.suggested("Kappa").0, [""; 0]);
+
+    account.set(None);
+    assert_eq!(chat.suggested(":kap").0, [""; 0]);
 }

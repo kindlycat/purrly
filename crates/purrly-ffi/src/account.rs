@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use http_client::HttpClient;
+use purrly_core::chat::emote_sets::AccountEmotes;
 use purrly_core::net::{online, retry::retry};
 use purrly_core::time::now_secs;
 use purrly_core::twitch::Helix;
@@ -60,6 +61,10 @@ pub struct Saved {
 pub trait Member: Send + Sync {
     /// Uses `account` from now on. Also called with new tokens of the same one.
     fn use_account(&self, account: Option<Saved>);
+
+    /// The account can write these Twitch emotes. `None` when they are not
+    /// known (yet).
+    fn use_emotes(&self, emotes: Option<Arc<AccountEmotes>>);
 }
 
 /// Gets new tokens instead of a refused access token.
@@ -73,6 +78,8 @@ pub struct Account {
     /// Locked while the members are told about a change, so that they hear of
     /// changes in order.
     members: Mutex<Vec<Weak<dyn Member>>>,
+    /// With the id of the account that they belong to.
+    emotes: Mutex<Option<(String, Arc<AccountEmotes>)>>,
     replace: Replace,
 }
 
@@ -119,6 +126,7 @@ impl Account {
             keeper,
             saved: Mutex::new(saved),
             members: Mutex::default(),
+            emotes: Mutex::default(),
             replace,
         })
     }
@@ -150,6 +158,7 @@ impl Account {
         members.retain(|member| member.strong_count() > 0);
         if let Some(member) = member.upgrade() {
             member.use_account(self.current());
+            member.use_emotes(self.emotes());
         }
         members.push(member);
     }
@@ -162,6 +171,42 @@ impl Account {
         }
     }
 
+    /// The Twitch emotes of the current account.
+    fn emotes(&self) -> Option<Arc<AccountEmotes>> {
+        let id = self.current()?.id;
+        let emotes = lock(&self.emotes);
+        let (of, emotes) = emotes.as_ref()?;
+        (*of == id).then(|| emotes.clone())
+    }
+
+    fn tell_emotes(&self) {
+        let members = lock(&self.members);
+        let emotes = self.emotes();
+        for member in members.iter().filter_map(Weak::upgrade) {
+            member.use_emotes(emotes.clone());
+        }
+    }
+
+    /// Loads the Twitch emotes that the account can write.
+    pub async fn load_emotes(self: Arc<Self>, http: Arc<dyn HttpClient>) {
+        let Some(id) = self.current().map(|account| account.id) else {
+            return;
+        };
+        let same = || self.current().is_some_and(|account| account.id == id);
+        let load = || async {
+            // Each time anew: its token may have been replaced.
+            let helix = self.helix(&http);
+            let helix = helix.ok_or_else(|| anyhow::anyhow!("signed out"))?;
+            AccountEmotes::load(&helix, &id).await
+        };
+        if let Some(emotes) = retry(load, same).await
+            && same()
+        {
+            *lock(&self.emotes) = Some((id.clone(), Arc::new(emotes)));
+            self.tell_emotes();
+        }
+    }
+
     /// Uses `account` instead of the current one, or none.
     pub fn set(&self, account: Option<Saved>) {
         {
@@ -171,6 +216,8 @@ impl Account {
         }
         self.keeper.changed(self.state());
         self.tell_members();
+        // Those of the previous account no longer count.
+        self.tell_emotes();
     }
 
     /// Twitch refused the access token `refused`. Gets new tokens for it, unless
@@ -195,6 +242,7 @@ impl Account {
                 }
                 self.keeper.changed(AccountState::Expired);
                 self.tell_members();
+                self.tell_emotes();
             }
         }
     }
@@ -290,6 +338,7 @@ impl SignIn {
         };
         let account = self.account.clone();
         smol::unblock(move || account.set(Some(saved))).await;
+        smol::spawn(self.account.clone().load_emotes(self.http.clone())).detach();
         Ok(())
     }
 }

@@ -13,6 +13,8 @@ final class Chat: ObservableObject, Identifiable {
 
     private(set) var rows: [LaidRow] = []
     let layouter: Layouter
+    /// The message being written. Stays when another channel is shown.
+    let draft: Draft
     private let channel: Channel
     /// The list that shows the rows, while there is one.
     weak var list: ChatList?
@@ -20,6 +22,7 @@ final class Chat: ObservableObject, Identifiable {
     init(name: String) throws {
         layouter = Layouter()
         channel = try client.openChannel(name: name, listener: layouter)
+        draft = Draft(channel)
         id = channel.login()
         layouter.deliver = { [weak self] step in self?.take(step) }
     }
@@ -74,7 +77,13 @@ struct ChatView: View {
                         .padding()
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) { status }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    status
+                    Composer(draft: chat.draft) { chat.list?.scrollToEnd() }
+                }
+                .background(.bar)
+            }
     }
 
     @ViewBuilder private var status: some View {
@@ -98,7 +107,6 @@ struct ChatView: View {
         .font(.footnote)
         .padding(.horizontal, 12)
         .frame(minHeight: 44)
-        .background(.bar)
     }
 }
 

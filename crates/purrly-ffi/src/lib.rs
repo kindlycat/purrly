@@ -6,6 +6,7 @@ mod channel;
 mod images;
 mod row;
 mod session;
+mod suggest;
 #[cfg(test)]
 mod tests;
 
@@ -16,8 +17,9 @@ use http_client::HttpClient;
 use purrly_core::{emotes, images::files, net, paths, twitch};
 
 pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
-pub use channel::{Changed, Channel, ChannelListener, Connection, History, Update};
+pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
 pub use row::{Effect, Part, Reply, Row, RowKind};
+pub use suggest::{Suggestion, Suggestions};
 
 uniffi::setup_scaffolding!();
 
@@ -49,6 +51,7 @@ impl Client {
         net::online::watch();
         let account = account::Account::restore(keeper);
         smol::spawn(account.clone().keep_checking(http.clone())).detach();
+        smol::spawn(account.clone().load_emotes(http.clone())).detach();
         Arc::new(Self {
             images: images::Images::new(http.clone()),
             http,

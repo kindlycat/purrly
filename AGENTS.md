@@ -41,4 +41,5 @@ A Twitch chat desktop app.
 - `Account.swift`: signing in, and the account in the Keychain
 - `Layouter.swift`: lays out messages, in the background
 - `ChatList.swift`: the list that shows them
+- `Composer.swift`: the message field, with replies and suggestions
 - `Pictures.swift`: decoded emotes and badges

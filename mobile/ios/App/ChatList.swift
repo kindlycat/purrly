@@ -18,6 +18,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         list.dataSource = self
         list.delegate = self
         list.alwaysBounceVertical = true
+        list.keyboardDismissMode = .interactive
         list.register(MessageCell.self, forCellWithReuseIdentifier: "message")
         list.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
         addSubview(list)
@@ -152,6 +153,26 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         let point = tap.location(in: list)
         guard let index = list.indexPathForItem(at: point), let cell = list.cellForItem(at: index) else { return }
         if let url = chat.rows[index.item].link(at: tap.location(in: cell)) { UIApplication.shared.open(url) }
+    }
+
+    func collectionView(
+        _ view: UICollectionView, contextMenuConfigurationForItemsAt indexes: [IndexPath], point: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let index = indexes.first else { return nil }
+        let row = chat.rows[index.item].row
+        var actions: [UIAction] = []
+        if case .signedIn = AccountModel.shared.state, !row.id.isEmpty, !row.deleted {
+            actions.append(UIAction(title: String(localized: "Reply"), image: UIImage(systemName: "arrowshape.turn.up.left")) { [chat] _ in
+                chat.draft.reply(to: row)
+            })
+        }
+        if !row.text.isEmpty {
+            actions.append(UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { _ in
+                UIPasteboard.general.string = row.text
+            })
+        }
+        guard !actions.isEmpty else { return nil }
+        return UIContextMenuConfiguration(actionProvider: { _ in UIMenu(children: actions) })
     }
 
     func collectionView(_ view: UICollectionView, numberOfItemsInSection section: Int) -> Int { chat.rows.count }

@@ -65,7 +65,7 @@ final class Keychain: AccountKeeper {
 /// Signs in, or shows who is signed in.
 struct AccountButton: View {
     @ObservedObject private var account = AccountModel.shared
-    @StateObject private var signIn = SignInModel()
+    @ObservedObject private var signIn = SignInModel.shared
     @State private var expired = false
 
     var body: some View {
@@ -105,7 +105,8 @@ struct AccountButton: View {
 }
 
 @MainActor
-private final class SignInModel: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+final class SignInModel: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+    static let shared = SignInModel()
     @Published private(set) var running = false
     @Published var failed = false
 

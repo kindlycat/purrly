@@ -174,6 +174,20 @@ pub struct LiveStream {
     pub title: String,
 }
 
+/// A channel that a search found.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FoundChannel {
+    pub broadcaster_login: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub game_name: String,
+    #[serde(default)]
+    pub is_live: bool,
+    /// The picture of the channel, not of the stream.
+    #[serde(default)]
+    pub thumbnail_url: String,
+}
+
 /// A followed channel, live or offline (Helix `/streams/followed`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct FollowedStream {
@@ -540,6 +554,16 @@ impl Helix {
             streams: data.data,
             cursor: data.pagination.cursor.filter(|c| !c.is_empty()),
         })
+    }
+
+    /// The channels whose name or description fits `query`, live or not.
+    pub async fn search_channels(&self, query: &str) -> Result<Vec<FoundChannel>> {
+        let url = format!(
+            "{API}/search/channels?first=20&query={}",
+            crate::twitch::oauth::urlencode(query)
+        );
+        let found: Data<Vec<FoundChannel>> = self.get_json(&url).await?;
+        Ok(found.data)
     }
 
     pub async fn user_by_login(&self, login: &str) -> Result<Option<User>> {

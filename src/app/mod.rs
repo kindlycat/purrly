@@ -114,7 +114,7 @@ pub struct App {
     live_events: LiveEvents,
     /// The notice about a new version, while it is shown.
     update_notice: Option<UpdateNotice>,
-    /// The release the last system notification was about.
+    /// The release the user was last notified about.
     announced_update: Option<crate::updater::Release>,
     /// The channels in the notice about streams that started.
     live_notices: Vec<LiveNotice>,

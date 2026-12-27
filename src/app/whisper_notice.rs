@@ -222,6 +222,7 @@ impl App {
             return;
         }
         notice.scroll.scroll_to_bottom();
+        crate::sound::play_for(config::SoundEvent::Whisper);
         self.show_whisper_emotes(cx);
         if !self.window.active {
             cx.spawn(async move |_, cx| {

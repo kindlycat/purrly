@@ -10,8 +10,9 @@ use gpui_kit::*;
 
 use super::tab_bar::live_dot;
 use super::{App, system_notice};
-use crate::config;
+use crate::config::{self, SoundEvent};
 use crate::images::{avatar, decoded};
+use crate::sound;
 use crate::twitch::LiveStream;
 use crate::ui::style::{self, notice_button, pill_button};
 
@@ -85,6 +86,7 @@ impl App {
                 let _ = weak.update(cx, |this, cx| {
                     if let Some(notice) = this.live_notices.iter().find(|n| n.login == login) {
                         system_notice::show_live(&login, &notice.stream, cx);
+                        sound::play_for(SoundEvent::Live);
                     }
                     this.close_live_notice(&login, cx);
                 });
@@ -109,6 +111,7 @@ impl App {
                 if let Some(notice) = this.live_notices.iter_mut().find(|n| n.login == login) {
                     notice.avatar = avatar;
                     notice.shown = true;
+                    sound::play_for(SoundEvent::Live);
                     this.changed(cx);
                 }
             });

@@ -174,7 +174,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
             if !row.login.isEmpty {
                 // As it is shown, unless that is no name to mention.
                 let name = row.name.lowercased() == row.login.lowercased() ? row.name : row.login
-                actions.append(UIAction(title: String(localized: "Mention @\(name)"), image: UIImage(systemName: "at")) { [chat] _ in
+                actions.append(UIAction(title: String(localized: "Mention"), image: UIImage(systemName: "at")) { [chat] _ in
                     chat.draft.mention(name)
                 })
             }

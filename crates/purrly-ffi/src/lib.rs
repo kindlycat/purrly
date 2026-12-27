@@ -19,7 +19,7 @@ use purrly_core::{emotes, images::files, net, paths, twitch};
 pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
 pub use row::{Effect, Part, Reply, Row, RowKind};
-pub use suggest::{Suggestion, Suggestions};
+pub use suggest::{EmoteName, Suggestion, Suggestions};
 
 uniffi::setup_scaffolding!();
 

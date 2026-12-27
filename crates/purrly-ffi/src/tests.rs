@@ -190,6 +190,17 @@ impl Chat {
         (texts, found.replaces)
     }
 
+    /// Where emotes are in `text`, and which.
+    fn emotes_in(&self, text: &str) -> Vec<(u32, u32, String)> {
+        let (answer, found) = async_channel::bounded(1);
+        let text = text.into();
+        self.inputs
+            .try_send(Input::EmoteNames { text, answer })
+            .unwrap();
+        let found = found.recv_blocking().unwrap().into_iter();
+        found.map(|e| (e.start, e.length, e.name)).collect()
+    }
+
     fn receive(&self, raw: &str) {
         let event = handle_line(raw).expect(raw);
         self.irc.try_send(event).unwrap();
@@ -620,6 +631,12 @@ fn names_and_emotes_are_suggested_while_typing() {
     }
     // Nothing more to complete.
     assert_eq!(chat.suggested("Kappa").0, [""; 0]);
+
+    // Only whole words, and as they are written.
+    assert_eq!(
+        chat.emotes_in("\u{1f600} Kappa kappa Kappas\nsadKap"),
+        [(3, 5, "Kappa".to_string()), (22, 6, "sadKap".to_string())]
+    );
 
     account.set(None);
     assert_eq!(chat.suggested(":kap").0, [""; 0]);

@@ -3,6 +3,7 @@
 use purrly_core::chat::completion::{
     TokenKind, bare_word, best_matches, emoji_matches, nickname_matches, token_prefix, token_range,
 };
+use purrly_core::chat::fragments::emote_words;
 use purrly_core::chat::state::ChatState;
 use purrly_core::emotes::emoji;
 use purrly_core::options;
@@ -28,6 +29,34 @@ pub struct Suggestion {
     pub label: String,
     /// The image of an emote.
     pub image: Option<String>,
+}
+
+/// The name of an emote in a text. In UTF-16 units.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct EmoteName {
+    pub start: u32,
+    pub length: u32,
+    pub name: String,
+    /// The image of the emote.
+    pub image: String,
+}
+
+/// The words of `text` that will be emotes when `user_id` sends it.
+pub fn emote_names(text: &str, state: &ChatState, user_id: Option<&str>) -> Vec<EmoteName> {
+    let units = |text: &str| text.encode_utf16().count() as u32;
+    let known = |word: &str| state.registry.get_for(word, user_id);
+    emote_words(text, &|word| known(word).is_some())
+        .into_iter()
+        .filter_map(|(range, name)| {
+            let image = known(name)?.url().into_owned();
+            (!image.is_empty()).then(|| EmoteName {
+                start: units(&text[..range.start]),
+                length: units(name),
+                name: name.to_string(),
+                image,
+            })
+        })
+        .collect()
 }
 
 /// For the end of `text`, when `user_id` writes it.

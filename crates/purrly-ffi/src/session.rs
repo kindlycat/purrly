@@ -26,7 +26,7 @@ use purrly_core::twitch::irc::IrcEvent;
 use crate::account::Account;
 use crate::channel::{Changed, ChannelListener, Connection, History, SendError, Update};
 use crate::row::row;
-use crate::suggest::{Suggestions, suggestions};
+use crate::suggest::{EmoteName, Suggestions, emote_names, suggestions};
 
 /// How many rows are kept.
 pub const MAX_ROWS: usize = 1000;
@@ -45,6 +45,10 @@ pub enum Input {
     Suggest {
         text: String,
         answer: Sender<Suggestions>,
+    },
+    EmoteNames {
+        text: String,
+        answer: Sender<Vec<EmoteName>>,
     },
     ScrolledUp(bool),
     RetryHistory,
@@ -200,6 +204,11 @@ impl Session {
             Input::Suggest { text, answer } => {
                 let id = self.account.current().map(|account| account.id);
                 let _ = answer.try_send(suggestions(&text, &self.state, id.as_deref()));
+                return;
+            }
+            Input::EmoteNames { text, answer } => {
+                let id = self.account.current().map(|account| account.id);
+                let _ = answer.try_send(emote_names(&text, &self.state, id.as_deref()));
                 return;
             }
             Input::ScrolledUp(scrolled_up) => {

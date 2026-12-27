@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// A message being written in a channel.
@@ -17,8 +18,19 @@ final class Draft: ObservableObject {
     /// What the suggestions were asked for, and how much of it they replace.
     private var asked = ""
     private var replaces = 0
+    /// Emotes that were pasted, by name, until their pictures are there.
+    private var awaited: Set<String> = []
+    private var loaded: AnyCancellable?
 
-    init(_ channel: Channel) { self.channel = channel }
+    init(_ channel: Channel) {
+        self.channel = channel
+        loaded = NotificationCenter.default.publisher(for: Pictures.loaded).sink { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.awaited.isEmpty else { return }
+                Task { await self.showEmotes(self.awaited) }
+            }
+        }
+    }
 
     var isEmpty: Bool { text.allSatisfy(\.isWhitespace) }
 
@@ -71,6 +83,47 @@ final class Draft: ObservableObject {
         field.attributedText = all
         let cursor = end - replaces + new.length + (spaced ? 1 : 0)
         field.selectedRange = NSRange(location: cursor, length: 0)
+        field.typingAttributes = MessageField.look
+        suggestions = []
+        edited()
+    }
+
+    /// Something was pasted: shows the emotes in the text as pictures.
+    fileprivate func pasted() {
+        Task { await showEmotes(nil) }
+    }
+
+    /// Only those with these names, if given. Those without a picture yet
+    /// follow when it is there.
+    private func showEmotes(_ names: Set<String>?) async {
+        guard let field, let text = field.text else { return }
+        let found = await channel.emoteNames(text: text).filter { names?.contains($0.name) ?? true }
+        // Something was typed in the meantime.
+        guard field.text == text else { return await showEmotes(names) }
+        awaited = []
+        let all = NSMutableAttributedString(attributedString: field.attributedText)
+        var (start, end) = (field.selectedRange.lowerBound, field.selectedRange.upperBound)
+        var changed = false
+        // From the end, so that the places of the others stay right.
+        for emote in found.reversed() {
+            guard let picture = Pictures.shared.picture(emote.image) else {
+                if !Pictures.shared.isMissing(emote.image) { awaited.insert(emote.name) }
+                continue
+            }
+            let range = NSRange(location: Int(emote.start), length: Int(emote.length))
+            let new = NSMutableAttributedString(attachment: WrittenEmote(emote.name, picture))
+            new.addAttributes(MessageField.look, range: NSRange(location: 0, length: new.length))
+            all.replaceCharacters(in: range, with: new)
+            func moved(_ place: Int) -> Int {
+                if place >= range.upperBound { return place - range.length + 1 }
+                return place > range.lowerBound ? range.lowerBound + 1 : place
+            }
+            (start, end) = (moved(start), moved(end))
+            changed = true
+        }
+        guard changed else { return }
+        field.attributedText = all
+        field.selectedRange = NSRange(location: start, length: end - start)
         field.typingAttributes = MessageField.look
         suggestions = []
         edited()
@@ -347,6 +400,7 @@ private extension NSAttributedString {
 
 /// Draws the emotes in its text, and copies them as their names.
 private final class EmoteTextView: UITextView {
+    var pasted: () -> Void = {}
     private var pictures: [PictureView] = []
 
     override func layoutSubviews() {
@@ -373,6 +427,15 @@ private final class EmoteTextView: UITextView {
             pictures.append(view)
         }
         old.forEach { $0.removeFromSuperview() }
+    }
+
+    override func paste(_ sender: Any?) {
+        guard let text = UIPasteboard.general.string else { return }
+        // A message is a single line.
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard !lines.isEmpty else { return }
+        insertText(lines.joined(separator: " "))
+        pasted()
     }
 
     override func copy(_ sender: Any?) {
@@ -416,6 +479,7 @@ private struct MessageField: UIViewRepresentable {
         // meant for them. It would change the names of emotes, too.
         field.autocorrectionType = .no
         field.accessibilityLabel = String(localized: "Message")
+        field.pasted = { [weak draft] in draft?.pasted() }
         draft.field = field
         return field
     }

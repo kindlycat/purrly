@@ -1,6 +1,8 @@
 //! The transparent border around every decoded image, which keeps the renderer
 //! from sampling the images next to it.
 
+use purrly_core::images::effects::{premultiply, unpremultiply};
+
 /// Builds a copy of `image` that is safe to sample at its edges and between
 /// transparent and visible texels. Pixels stay in straight (not
 /// premultiplied) alpha, which is what GPUI's renderer blends.
@@ -85,29 +87,6 @@ pub(super) fn pad_frame(data: &[u8], w: u32, h: u32) -> image::RgbaImage {
     bleed_colour(&mut padded, padded_w);
     image::RgbaImage::from_raw(w + 2 * IMAGE_PAD, h + 2 * IMAGE_PAD, padded)
         .expect("the buffer has the declared dimensions")
-}
-
-/// Multiplies the colour of every BGRA pixel by its alpha.
-pub(super) fn premultiply(data: &mut [u8]) {
-    for px in data.as_chunks_mut::<4>().0 {
-        let a = px[3] as u32;
-        for c in &mut px[..3] {
-            *c = ((*c as u32 * a + 127) / 255) as u8;
-        }
-    }
-}
-
-/// Reverses [`premultiply`].
-pub(super) fn unpremultiply(data: &mut [u8]) {
-    for px in data.as_chunks_mut::<4>().0 {
-        let a = px[3] as u32;
-        if a == 0 {
-            continue;
-        }
-        for c in &mut px[..3] {
-            *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-        }
-    }
 }
 
 /// Gives every fully transparent pixel the average colour of its visible

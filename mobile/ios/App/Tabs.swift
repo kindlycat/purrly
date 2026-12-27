@@ -4,7 +4,7 @@ import SwiftUI
 @MainActor
 final class Tabs: ObservableObject {
     @Published private(set) var chats: [Chat] = []
-    /// The names of those that are live, as far as that is asked for.
+    /// The names of those that are live, which is only known to an account.
     @Published private(set) var live: Set<String> = []
     @Published var selected: String? {
         didSet {
@@ -46,15 +46,16 @@ final class Tabs: ObservableObject {
         save()
     }
 
-    /// Keeps the live channels first until it is cancelled. The others keep their
-    /// order, and one that changes moves to the end of the live ones.
-    func keepLiveFirst() async {
+    /// Keeps track of who is live until it is cancelled. If `sorts`, live channels
+    /// come first: the others keep their order, and one that changes moves to the
+    /// end of the live ones.
+    func followLive(sorts: Bool) async {
         while !Task.isCancelled {
             let names = chats.map(\.id)
             // What is known stays when it cannot be loaded.
             if !names.isEmpty, let found = try? await client.liveAmong(logins: names), !Task.isCancelled {
                 let now = Set(found), changed = now.symmetricDifference(live)
-                live = now
+                if live != now { live = now }
                 let place = { (chat: Chat) in
                     switch (now.contains(chat.id), changed.contains(chat.id)) {
                     case (true, false): 0
@@ -64,7 +65,7 @@ final class Tabs: ObservableObject {
                     }
                 }
                 let sorted = (0...3).flatMap { group in chats.filter { place($0) == group } }
-                if sorted.map(\.id) != chats.map(\.id) {
+                if sorts, sorted.map(\.id) != chats.map(\.id) {
                     chats = sorted
                     save()
                 }
@@ -98,13 +99,14 @@ struct TabsView: View {
 
     /// When any of it changes, it is asked anew who is live.
     private struct LiveCheck: Equatable {
-        let wanted: Bool, active: Bool, names: Set<String>
+        let signedIn: Bool, sorts: Bool, active: Bool, names: Set<String>
     }
 
     private var liveCheck: LiveCheck {
         var signedIn: Bool { if case .signedIn = account.state { true } else { false } }
         return LiveCheck(
-            wanted: model.values.liveFirst && signedIn, active: phase == .active, names: Set(tabs.chats.map(\.id)))
+            signedIn: signedIn, sorts: model.values.liveFirst, active: phase == .active,
+            names: Set(tabs.chats.map(\.id)))
     }
 
     /// The channel to play, if it is still open.
@@ -145,8 +147,8 @@ struct TabsView: View {
         .tint(Color(model.values.color(\.link)))
         .onAppear { model.applyScheme() }
         .task(id: liveCheck) {
-            if !liveCheck.wanted { tabs.forgetLive() }
-            if liveCheck.wanted, liveCheck.active { await tabs.keepLiveFirst() }
+            if !liveCheck.signedIn { tabs.forgetLive() }
+            if liveCheck.signedIn, liveCheck.active { await tabs.followLive(sorts: liveCheck.sorts) }
         }
         .statusBarHidden(fullScreen)
         .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
@@ -227,11 +229,11 @@ private struct TabButton: View {
         let selected = chat.id == tabs.selected, mentioned = chat.mentioned && !selected
         Button { tabs.selected = chat.id } label: {
             HStack(spacing: 5) {
+                name(selected: selected, mentioned: mentioned)
+                    .font(.subheadline.weight(selected ? .semibold : .regular))
                 if tabs.live.contains(chat.id) {
                     Circle().fill(.red).frame(width: 6, height: 6).accessibilityLabel("Live")
                 }
-                name(selected: selected, mentioned: mentioned)
-                    .font(.subheadline.weight(selected ? .semibold : .regular))
             }
             .padding(.horizontal, 12)
             .frame(height: 32)

@@ -13,7 +13,7 @@ use super::{App, system_notice};
 use crate::config;
 use crate::images::{avatar, decoded};
 use crate::twitch::LiveStream;
-use crate::ui::style::{self, pill_button};
+use crate::ui::style::{self, notice_button, pill_button};
 
 /// How long a channel stays in the notice.
 const SHOWN_FOR: Duration = Duration::from_secs(10);
@@ -149,7 +149,7 @@ impl App {
         }
         let colors = cx.theme().colors;
         Some(
-            style::popup(&colors)
+            style::notice(&colors)
                 .id("live-notice")
                 .min_h_0()
                 .overflow_y_scroll()
@@ -191,7 +191,7 @@ impl App {
                     .on_click(cx.listener(move |this, _, _, cx| this.select_channel(&chat, cx))),
             )
             .child(
-                pill_button(("live-stream", i), "Watch").on_click(cx.listener(
+                notice_button(("live-stream", i), "Watch", cx).on_click(cx.listener(
                     move |this, _, _, cx| {
                         cx.open_url(&format!("https://www.twitch.tv/{watch}"));
                         this.close_live_notice(&watch, cx);
@@ -229,7 +229,7 @@ impl App {
                     .child(buttons),
             )
             .child(
-                style::close_button(("live-close", i), cx)
+                style::notice_close_button(("live-close", i), cx)
                     .tooltip("Close")
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.close_live_notice(&close, cx)),
@@ -259,7 +259,7 @@ pub(super) fn render_avatar(file: Option<&Path>, login: &str, cx: &mut Context<A
         .justify_center()
         .size(AVATAR_SIZE)
         .rounded_full()
-        .bg(colors.muted)
+        .bg(style::notice_control_bg(&colors))
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colors.muted_foreground)

@@ -8,7 +8,7 @@ use gpui_kit::*;
 use super::contrast::readable_on;
 use super::{App, system_notice};
 use crate::config;
-use crate::ui::style::{self, pill_button};
+use crate::ui::style::{self, notice_button, pill_button};
 use crate::updater::{Release, UpdateState};
 
 /// Size of the app icon in the notice.
@@ -178,13 +178,15 @@ impl App {
             UpdateState::Available(release) => {
                 let version = release.version.clone();
                 buttons.push(install_button("Update", cx));
-                buttons.push(release_page_button("Release notes", release));
-                buttons.push(pill_button("update-skip", "Skip this version").on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        ignore_update_version(&version);
-                        this.close_update_notice(cx);
-                    }),
-                ));
+                buttons.push(release_page_button("Release notes", release, cx));
+                buttons.push(
+                    notice_button("update-skip", "Skip this version", cx).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            ignore_update_version(&version);
+                            this.close_update_notice(cx);
+                        },
+                    )),
+                );
                 (
                     format!("Purrly {} is available", release.version),
                     concat!("You have ", env!("CARGO_PKG_VERSION")).to_string(),
@@ -202,16 +204,20 @@ impl App {
                 crate::updater::after_install_note(*restart).to_string(),
             ),
             UpdateState::Error(error) => {
-                detail_color = readable_on(colors.danger, colors.background);
+                detail_color = readable_on(colors.danger, style::notice_bg(&colors));
                 buttons.push(install_button("Try again", cx));
-                buttons.push(release_page_button("Open release page", &notice.release));
+                buttons.push(release_page_button(
+                    "Open release page",
+                    &notice.release,
+                    cx,
+                ));
                 ("Update failed".to_string(), error.clone())
             }
             UpdateState::Idle | UpdateState::Checking | UpdateState::UpToDate => return None,
         };
         let close = (!notice.installing()).then(|| {
             div().self_start().child(
-                style::close_button("update-close", cx)
+                style::notice_close_button("update-close", cx)
                     .tooltip("Close")
                     .on_click(cx.listener(|this, _, _, cx| this.close_update_notice(cx))),
             )
@@ -252,7 +258,7 @@ impl App {
         let buttons =
             (!buttons.is_empty()).then(|| h_flex().mt(px(10.0)).gap(px(6.0)).children(buttons));
         Some(
-            style::popup(&colors)
+            style::notice(&colors)
                 .flex_none()
                 .child(
                     h_flex()
@@ -280,9 +286,9 @@ fn install_button(label: &'static str, cx: &mut Context<App>) -> Button {
         .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
 }
 
-fn release_page_button(label: &'static str, release: &Release) -> Button {
+fn release_page_button(label: &'static str, release: &Release, cx: &gpui_kit::App) -> Button {
     let url = release.html_url.clone();
-    pill_button("update-release-page", label).on_click(move |_, _, cx| cx.open_url(&url))
+    notice_button("update-release-page", label, cx).on_click(move |_, _, cx| cx.open_url(&url))
 }
 
 /// Remembers `version` as ignored so the notice is not shown for it again.

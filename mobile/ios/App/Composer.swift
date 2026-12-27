@@ -3,6 +3,7 @@ import SwiftUI
 /// A message being written in a channel.
 @MainActor
 final class Draft: ObservableObject {
+    /// As it is sent, with the names of emotes.
     @Published private(set) var text = ""
     @Published private(set) var suggestions: [Suggestion] = []
     @Published private(set) var replyTo: Row?
@@ -10,6 +11,8 @@ final class Draft: ObservableObject {
     @Published private(set) var sending = false
     /// The field it is written in, while there is one.
     fileprivate weak var field: UITextView?
+    /// As it is in the field, with the pictures of emotes.
+    fileprivate private(set) var written = NSAttributedString()
     private let channel: Channel
     /// What the suggestions were asked for, and how much of it they replace.
     private var asked = ""
@@ -28,14 +31,16 @@ final class Draft: ObservableObject {
     /// The text in the field or its cursor changed.
     fileprivate func edited() {
         guard let field else { return }
-        if text != field.text {
-            text = field.text
+        written = field.attributedText
+        let plain = written.plain
+        if text != plain {
+            text = plain
             problem = nil
         }
         // Not amid a character that is being composed from several keys.
         let selected = field.selectedRange
         let complete = selected.length == 0 && field.markedTextRange == nil
-        let before = complete ? (text as NSString).substring(to: selected.location) : ""
+        let before = complete ? written.wordsBefore(selected.location) : ""
         guard before != asked else { return }
         asked = before
         Task {
@@ -49,13 +54,22 @@ final class Draft: ObservableObject {
     func complete(_ suggestion: Suggestion) {
         guard let field, field.selectedRange.location >= replaces else { return }
         let end = field.selectedRange.location
-        let text = field.text as NSString
+        let all = NSMutableAttributedString(attributedString: field.attributedText)
         // In the middle of a message there may be a space already.
-        let spaced = end < text.length && text.character(at: end) == 32
-        let new = suggestion.text + (spaced ? "" : " ")
-        field.text = text.replacingCharacters(in: NSRange(location: end - replaces, length: replaces), with: new)
-        let cursor = end - replaces + (new as NSString).length + (spaced ? 1 : 0)
+        let spaced = end < all.length && (all.string as NSString).character(at: end) == 32
+        let new = NSMutableAttributedString()
+        if let url = suggestion.image, let picture = Pictures.shared.picture(url) {
+            new.append(NSAttributedString(attachment: WrittenEmote(suggestion.text, picture)))
+        } else {
+            new.append(NSAttributedString(string: suggestion.text))
+        }
+        if !spaced { new.append(NSAttributedString(string: " ")) }
+        new.addAttributes(MessageField.look, range: NSRange(location: 0, length: new.length))
+        all.replaceCharacters(in: NSRange(location: end - replaces, length: replaces), with: new)
+        field.attributedText = all
+        let cursor = end - replaces + new.length + (spaced ? 1 : 0)
         field.selectedRange = NSRange(location: cursor, length: 0)
+        field.typingAttributes = MessageField.look
         suggestions = []
         edited()
     }
@@ -75,7 +89,13 @@ final class Draft: ObservableObject {
         problem = nil
         // Unless something else was written in the meantime.
         if text == sent.text {
-            if let field { field.text = "" } else { text = "" }
+            written = NSAttributedString()
+            if let field {
+                field.attributedText = written
+                field.typingAttributes = MessageField.look
+            } else {
+                text = ""
+            }
             edited()
         }
         if replyTo?.key == sent.replyTo?.key { replyTo = nil }
@@ -174,13 +194,12 @@ struct Composer: View {
 
     private var suggestions: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 6) {
+            LazyHStack(spacing: 4) {
                 ForEach(draft.suggestions, id: \.self) { suggestion in
                     Button { draft.complete(suggestion) } label: {
                         Group {
                             if let url = suggestion.image {
                                 EmoteImage(url: url, name: suggestion.label)
-                                    .padding(.horizontal, 4)
                             } else {
                                 Text(suggestion.label).font(.subheadline)
                                     .padding(.horizontal, 10)
@@ -189,7 +208,6 @@ struct Composer: View {
                                     .background(Color(.secondarySystemFill), in: .capsule)
                             }
                         }
-                        .frame(minWidth: 44)
                         .frame(height: 44)
                         // The room around it can be tapped too.
                         .contentShape(.rect)
@@ -204,17 +222,23 @@ struct Composer: View {
     }
 }
 
-/// An emote that stands still, or its name if there is no picture of it.
+/// An emote, or its name if there is no picture of it.
 private struct EmoteImage: View {
     let url: String
     let name: String
     @State private var picture: Picture?
     @State private var missing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
             if let picture {
-                Image(decorative: picture.frames[0], scale: 1).resizable().scaledToFit()
+                let still = !picture.isAnimated || reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
+                TimelineView(.animation(minimumInterval: 1 / 30, paused: still)) { _ in
+                    // The same clock as in the chat.
+                    let frame = still ? 0 : picture.frame(at: CACurrentMediaTime())
+                    Image(decorative: picture.frames[frame], scale: 1).resizable().scaledToFit()
+                }
             } else if missing {
                 Text(name).font(.subheadline)
             } else {
@@ -233,19 +257,137 @@ private struct EmoteImage: View {
     }
 }
 
+/// An emote in the message field, drawn in place of its name.
+private final class WrittenEmote: NSTextAttachment {
+    let name: String
+    let picture: Picture
+
+    init(_ name: String, _ picture: Picture) {
+        self.name = name
+        self.picture = picture
+        super.init(data: nil, ofType: nil)
+        // As high as a line, so that the field does not grow.
+        let font = MessageField.font, height = font.lineHeight.rounded()
+        let image = picture.frames[0]
+        let width = (height * CGFloat(image.width) / CGFloat(max(1, image.height))).rounded()
+        bounds = CGRect(x: 0, y: ((font.capHeight - height) / 2).rounded(), width: width, height: height)
+        accessibilityLabel = name
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewProvider(
+        for parentView: UIView?, location: NSTextLocation, textContainer: NSTextContainer?
+    ) -> NSTextAttachmentViewProvider? {
+        let provider = Provider(
+            textAttachment: self, parentView: parentView,
+            textLayoutManager: textContainer?.textLayoutManager, location: location)
+        provider.tracksTextAttachmentViewBounds = false
+        return provider
+    }
+
+    private final class Provider: NSTextAttachmentViewProvider {
+        override func loadView() {
+            guard let emote = textAttachment as? WrittenEmote else { return super.loadView() }
+            view = MainActor.assumeIsolated { PictureView(emote.picture) }
+        }
+    }
+}
+
+/// Shows a picture, and moves it while it is on screen.
+private final class PictureView: UIView {
+    private let picture: Picture
+    private var link: CADisplayLink?
+
+    init(_ picture: Picture) {
+        self.picture = picture
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        layer.contentsGravity = .resizeAspect
+        layer.contents = picture.frames[0]
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        link?.invalidate()
+        link = nil
+        guard window != nil, picture.isAnimated else { return }
+        // It keeps the view, but only until the view leaves the window.
+        let link = CADisplayLink(target: self, selector: #selector(step))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    @objc private func step() {
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled, !UIAccessibility.isReduceMotionEnabled else { return }
+        layer.contents = picture.frames[picture.frame(at: CACurrentMediaTime())]
+    }
+}
+
+private extension NSAttributedString {
+    /// With the names of the emotes, which are kept apart from other words.
+    var plain: String {
+        var plain = "", afterEmote = false
+        enumerateAttribute(.attachment, in: NSRange(location: 0, length: length)) { value, range, _ in
+            if let emote = value as? WrittenEmote {
+                // The same emote twice in a row may be one range.
+                for _ in 0..<range.length {
+                    if let last = plain.last, !last.isWhitespace { plain += " " }
+                    plain += emote.name
+                }
+                afterEmote = true
+            } else {
+                let text = (string as NSString).substring(with: range).replacingOccurrences(of: "\u{FFFC}", with: "")
+                guard let first = text.first else { return }
+                if afterEmote, !first.isWhitespace { plain += " " }
+                plain += text
+                afterEmote = false
+            }
+        }
+        return plain
+    }
+
+    /// The text before `end`, back to the last emote.
+    func wordsBefore(_ end: Int) -> String {
+        let before = (string as NSString).substring(to: end) as NSString
+        let emote = before.range(of: "\u{FFFC}", options: .backwards)
+        return emote.location == NSNotFound ? before as String : before.substring(from: NSMaxRange(emote))
+    }
+}
+
+/// Copies emotes as their names.
+private final class EmoteTextView: UITextView {
+    override func copy(_ sender: Any?) {
+        UIPasteboard.general.string = attributedText.attributedSubstring(from: selectedRange).plain
+    }
+
+    override func cut(_ sender: Any?) {
+        copy(sender)
+        if let selectedTextRange { replace(selectedTextRange, withText: "") }
+    }
+}
+
 /// The text field. SwiftUI's own does not tell where the cursor is.
 private struct MessageField: UIViewRepresentable {
     static let padding = EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
+    static var font: UIFont { .preferredFont(forTextStyle: .body) }
+    static var look: [NSAttributedString.Key: Any] { [.font: font, .foregroundColor: UIColor.label] }
     let draft: Draft
     let send: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(draft) }
 
     func makeUIView(context: Context) -> UITextView {
-        let field = UITextView()
+        let field = EmoteTextView()
         field.delegate = context.coordinator
-        field.text = draft.text
-        field.font = .preferredFont(forTextStyle: .body)
+        field.font = Self.font
+        field.attributedText = draft.written
+        field.typingAttributes = Self.look
+        // Dragged text would lose its emotes.
+        field.textDragInteraction?.isEnabled = false
         field.adjustsFontForContentSizeCategory = true
         field.backgroundColor = .clear
         field.textContainerInset = UIEdgeInsets(
@@ -271,7 +413,7 @@ private struct MessageField: UIViewRepresentable {
     func sizeThatFits(_ size: ProposedViewSize, uiView field: UITextView, context: Context) -> CGSize? {
         guard let width = size.width, width.isFinite, width > 0 else { return nil }
         let needed = field.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        let most = 5 * (field.font?.lineHeight ?? 20) + Self.padding.top + Self.padding.bottom
+        let most = 5 * Self.font.lineHeight + Self.padding.top + Self.padding.bottom
         return CGSize(width: width, height: ceil(min(needed, most)))
     }
 
@@ -282,7 +424,11 @@ private struct MessageField: UIViewRepresentable {
         init(_ draft: Draft) { self.draft = draft }
 
         func textViewDidChange(_ field: UITextView) { draft.edited() }
-        func textViewDidChangeSelection(_ field: UITextView) { draft.edited() }
+        func textViewDidChangeSelection(_ field: UITextView) {
+            // Next to an emote, too, text is to look like text.
+            if field.markedTextRange == nil { field.typingAttributes = MessageField.look }
+            draft.edited()
+        }
 
         func textView(_ field: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
             guard text == "\n" else { return true }

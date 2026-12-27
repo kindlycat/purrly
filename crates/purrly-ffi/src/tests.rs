@@ -15,7 +15,8 @@ use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn
 use crate::channel::{ChannelListener, Connection, History, SendError, Update};
 use crate::follows::{self, FollowsError};
 use crate::options::{MAX_ROWS, Names, Options};
-use crate::preview::{LinkPreview, PreviewError, preview};
+use crate::panel::{EmoteTab, emote_groups};
+use crate::preview::{LinkPreview, PreviewError, is_image_link, preview};
 use crate::row::{Part, Row, RowKind};
 use crate::session::{Input, Session, forward};
 
@@ -646,6 +647,14 @@ fn names_and_emotes_are_suggested_while_typing() {
         ]
     );
 
+    let (answer, whose) = async_channel::bounded(1);
+    chat.inputs.try_send(Input::Panel(answer)).unwrap();
+    let groups = emote_groups(&whose.recv_blocking().unwrap());
+    let twitch = groups.iter().find(|group| group.title == "Twitch").unwrap();
+    assert_eq!(twitch.tab, EmoteTab::Global);
+    let names: Vec<_> = twitch.emotes.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(names, ["Kappa", "sadKap"]);
+
     account.set(None);
     assert_eq!(chat.suggested(":kap").0, [""; 0]);
 }
@@ -841,4 +850,17 @@ fn links_to_images_and_clips_have_previews() {
     };
     assert_eq!((clip.title.as_str(), clip.channel.as_str()), ("Wow", "Bob"));
     assert_eq!((clip.views, clip.picture), (7, None));
+}
+
+#[test]
+fn links_to_images_are_told_from_pages() {
+    for (url, is_image) in [
+        ("https://example.com/cat.png?x=1", true),
+        ("https://imgur.com/abc", true),
+        ("https://cdn.7tv.app/emote/1/4x.webp", true),
+        ("https://7tv.app/emotes/1", false),
+        ("https://example.com/page", false),
+    ] {
+        assert_eq!(is_image_link(url.into()), is_image, "{url}");
+    }
 }

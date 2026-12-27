@@ -1,0 +1,272 @@
+import SwiftUI
+
+/// The emotes to choose from, in place of the keyboard.
+struct EmotePanel: View {
+    let draft: Draft
+    /// `nil` until they are read.
+    @State private var groups: [EmoteGroup]?
+    @State private var search = ""
+    @AppStorage("emoteTab") private var tab = 0
+    @FocusState private var searching: Bool
+    @Environment(\.verticalSizeClass) private var room
+    @ObservedObject private var preferences = PreferencesModel.shared
+
+    private static let tabs: [(tab: EmoteTab, name: LocalizedStringKey)] = [
+        (.channel, "Channel"), (.mine, "My emotes"), (.global, "Global"), (.effects, "Fx"), (.emoji, "Emoji"),
+    ]
+
+    /// Those of the tab, or all that are searched for.
+    private var shown: [EmoteGroup] {
+        let word = search.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !word.isEmpty else {
+            let tab = Self.tabs[min(max(tab, 0), Self.tabs.count - 1)].tab
+            return (groups ?? []).filter { $0.tab == tab }
+        }
+        return (groups ?? []).compactMap { group in
+            let found = group.emotes.filter { $0.search.contains(word) }
+            return found.isEmpty ? nil : EmoteGroup(tab: group.tab, title: group.title, emotes: found)
+        }
+    }
+
+    /// There is little left above the keyboard.
+    private var height: CGFloat {
+        let low = room == .compact
+        return searching ? (low ? 60 : 140) : (low ? 120 : 250)
+    }
+
+    var body: some View {
+        let shown = shown
+        VStack(spacing: 6) {
+            HStack(spacing: 0) {
+                TextField("Search emotes", text: $search)
+                    .focused($searching)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 10))
+                if !search.isEmpty {
+                    button("Clear the search", "xmark.circle.fill") { search = "" }
+                }
+                button("Delete", "delete.left", run: draft.deleteBackward).buttonRepeatBehavior(.enabled)
+            }
+            .padding(.leading, 12)
+            if search.isEmpty, !searching {
+                Picker("Emotes", selection: $tab) {
+                    ForEach(Self.tabs.indices, id: \.self) { Text(Self.tabs[$0].name).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 12)
+            }
+            EmoteGrid(groups: shown, preferences: preferences.values, pick: draft.insert)
+                .overlay {
+                    if groups == nil {
+                        ProgressView()
+                    } else if shown.isEmpty {
+                        Text(search.isEmpty ? "No emotes here" : "Nothing found").foregroundStyle(.secondary)
+                    }
+                }
+                .frame(height: height)
+        }
+        .task { groups = await draft.emotes() }
+    }
+
+    private func button(_ name: LocalizedStringKey, _ image: String, run: @escaping () -> Void) -> some View {
+        Button(action: run) { Image(systemName: image).frame(width: 44, height: 36) }
+            .accessibilityLabel(name)
+    }
+}
+
+/// There may be thousands, so only those in view exist.
+private struct EmoteGrid: UIViewRepresentable {
+    let groups: [EmoteGroup]
+    let preferences: Preferences
+    let pick: (PanelEmote) -> Void
+
+    func makeUIView(context: Context) -> EmoteGridView { EmoteGridView() }
+
+    func updateUIView(_ grid: EmoteGridView, context: Context) {
+        grid.pick = pick
+        grid.show(groups, titles: preferences.color(\.muted))
+    }
+}
+
+private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+    var pick: (PanelEmote) -> Void = { _ in }
+    private var groups: [EmoteGroup] = []
+    private var titles = UIColor.secondaryLabel
+    private let layout = UICollectionViewFlowLayout()
+    private let list: UICollectionView
+    private var link: CADisplayLink?
+
+    init() {
+        layout.minimumInteritemSpacing = 0
+        layout.minimumLineSpacing = 0
+        layout.sectionInset = UIEdgeInsets(top: 0, left: 8, bottom: 4, right: 8)
+        list = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        super.init(frame: .zero)
+        list.backgroundColor = .clear
+        list.dataSource = self
+        list.delegate = self
+        list.register(EmoteCell.self, forCellWithReuseIdentifier: "emote")
+        list.register(
+            UICollectionViewListCell.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
+            withReuseIdentifier: "title")
+        addSubview(list)
+        NotificationCenter.default.addObserver(self, selector: #selector(pictureLoaded), name: Pictures.loaded, object: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show(_ groups: [EmoteGroup], titles: UIColor) {
+        self.titles = titles
+        guard groups != self.groups else { return }
+        self.groups = groups
+        list.reloadData()
+        list.contentOffset = .zero
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard list.frame != bounds else { return }
+        list.frame = bounds
+        let width = bounds.width - layout.sectionInset.left - layout.sectionInset.right
+        guard width > 44 else { return }
+        layout.itemSize = CGSize(width: (width / (width / 46).rounded(.down)).rounded(.down), height: 44)
+        layout.headerReferenceSize = CGSize(width: bounds.width, height: 28)
+    }
+
+    // The link keeps its target, so it only exists while this is shown.
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        link?.invalidate()
+        link = nil
+        guard window != nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(step))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    @objc private func step() {
+        let now = Pictures.now
+        for case let cell as EmoteCell in list.visibleCells { cell.step(now) }
+    }
+
+    @objc private func pictureLoaded() {
+        for case let cell as EmoteCell in list.visibleCells { cell.find() }
+    }
+
+    func numberOfSections(in view: UICollectionView) -> Int { groups.count }
+
+    func collectionView(_ view: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+        groups[section].emotes.count
+    }
+
+    func collectionView(_ view: UICollectionView, cellForItemAt index: IndexPath) -> UICollectionViewCell {
+        let cell = view.dequeueReusableCell(withReuseIdentifier: "emote", for: index)
+        (cell as? EmoteCell)?.show(groups[index.section].emotes[index.item])
+        return cell
+    }
+
+    func collectionView(
+        _ view: UICollectionView, viewForSupplementaryElementOfKind kind: String, at index: IndexPath
+    ) -> UICollectionReusableView {
+        let title = view.dequeueReusableSupplementaryView(ofKind: kind, withReuseIdentifier: "title", for: index)
+        if let title = title as? UICollectionViewListCell {
+            var content = UIListContentConfiguration.plainHeader()
+            content.text = groups[index.section].title
+            content.textProperties.font = .preferredFont(forTextStyle: .caption1)
+            content.textProperties.color = titles
+            content.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12)
+            title.contentConfiguration = content
+            title.backgroundConfiguration = .clear()
+        }
+        return title
+    }
+
+    func collectionView(_ view: UICollectionView, didSelectItemAt index: IndexPath) {
+        view.deselectItem(at: index, animated: false)
+        pick(groups[index.section].emotes[index.item])
+    }
+
+    /// Tells the name.
+    func collectionView(
+        _ view: UICollectionView, contextMenuConfigurationForItemsAt indexes: [IndexPath], point: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let index = indexes.first else { return nil }
+        let text = groups[index.section].emotes[index.item].text
+        return UIContextMenuConfiguration(actionProvider: { _ in
+            UIMenu(title: text, children: [
+                UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { _ in
+                    UIPasteboard.general.string = text
+                },
+            ])
+        })
+    }
+}
+
+private final class EmoteCell: UICollectionViewCell {
+    private let picture = UIView()
+    private let label = UILabel()
+    private var emote: PanelEmote?
+    private var shown: Picture?
+    private var frameShown = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        picture.layer.contentsGravity = .resizeAspect
+        picture.frame = contentView.bounds.insetBy(dx: 3, dy: 6)
+        picture.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        label.textAlignment = .center
+        label.adjustsFontSizeToFitWidth = true
+        label.minimumScaleFactor = 0.3
+        label.frame = contentView.bounds.insetBy(dx: 2, dy: 2)
+        label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        contentView.addSubview(picture)
+        contentView.addSubview(label)
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show(_ emote: PanelEmote) {
+        self.emote = emote
+        accessibilityLabel = emote.text
+        shown = nil
+        picture.layer.contents = nil
+        label.text = emote.image == nil ? emote.text : nil
+        label.font = .systemFont(ofSize: 28)
+        find()
+    }
+
+    func find() {
+        guard shown == nil, let emote, let url = emote.image else { return }
+        shown = Pictures.shared.picture(url)
+        if let shown {
+            label.text = nil
+            frameShown = shown.frame(at: Pictures.now)
+            setFrame(shown.frames[frameShown])
+        } else if Pictures.shared.isMissing(url) {
+            label.font = .preferredFont(forTextStyle: .caption2)
+            label.text = emote.text
+        }
+    }
+
+    func step(_ now: CFTimeInterval) {
+        guard let shown, shown.isAnimated else { return }
+        let frame = shown.frame(at: now)
+        guard frame != frameShown else { return }
+        frameShown = frame
+        setFrame(shown.frames[frame])
+    }
+
+    private func setFrame(_ image: CGImage) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        picture.layer.contents = image
+        CATransaction.commit()
+    }
+}

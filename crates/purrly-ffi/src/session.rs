@@ -26,6 +26,7 @@ use purrly_core::twitch::irc::IrcEvent;
 use crate::account::Account;
 use crate::channel::{Changed, ChannelListener, Connection, History, SendError, Update};
 use crate::options;
+use crate::panel::PanelFor;
 use crate::row::row;
 use crate::suggest::{Suggestions, WrittenEmote, emotes_in, suggestions};
 
@@ -48,6 +49,8 @@ pub enum Input {
         text: String,
         answer: Sender<Vec<WrittenEmote>>,
     },
+    /// Asks whose emotes the panel is to list.
+    Panel(Sender<PanelFor>),
     ScrolledUp(bool),
     RetryHistory,
     /// The raw messages; `None` when they could not be loaded.
@@ -214,6 +217,15 @@ impl Session {
             Input::EmotesIn { text, answer } => {
                 let id = self.account.current().map(|account| account.id);
                 let _ = answer.try_send(emotes_in(&text, &self.state, id.as_deref()));
+                return;
+            }
+            Input::Panel(answer) => {
+                let _ = answer.try_send(PanelFor {
+                    login: self.state.login.clone(),
+                    broadcaster_id: self.state.broadcaster_id.clone(),
+                    user_id: self.account.current().map(|account| account.id),
+                    account: self.account_emotes.clone(),
+                });
                 return;
             }
             Input::ScrolledUp(scrolled_up) => {

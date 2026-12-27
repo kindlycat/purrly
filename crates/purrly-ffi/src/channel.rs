@@ -8,6 +8,7 @@ use purrly_core::chat::outgoing;
 use purrly_core::twitch::irc::IrcClient;
 
 use crate::account::{Account, Member, Saved};
+use crate::panel::{EmoteGroup, emote_groups};
 use crate::row::Row;
 use crate::session::{Input, Session, forward};
 use crate::suggest::{Suggestions, WrittenEmote};
@@ -226,6 +227,16 @@ impl Channel {
         let (answer, found) = async_channel::bounded(1);
         let _ = self.inputs.try_send(Input::EmotesIn { text, answer });
         found.recv().await.unwrap_or_default()
+    }
+
+    /// What the emote panel lists.
+    pub async fn emotes(&self) -> Vec<EmoteGroup> {
+        let (answer, whose) = async_channel::bounded(1);
+        let _ = self.inputs.try_send(Input::Panel(answer));
+        let Ok(whose) = whose.recv().await else {
+            return Vec::new();
+        };
+        smol::unblock(move || emote_groups(&whose)).await
     }
 
     /// Leaves the channel. An update that is under way may still arrive.

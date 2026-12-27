@@ -10,6 +10,8 @@ final class Draft: ObservableObject {
     @Published private(set) var replyTo: Row?
     @Published private(set) var problem: LocalizedStringKey?
     @Published private(set) var sending = false
+    /// Whether the emote panel is open.
+    @Published var showsEmotes = false
     /// The field it is written in, while there is one.
     fileprivate weak var field: UITextView?
     /// As it is in the field, with the pictures of emotes.
@@ -83,21 +85,62 @@ final class Draft: ObservableObject {
         var change = Change(field)
         // In the middle of a message there may be a space already.
         let spaced = end < change.text.length && (change.text.string as NSString).character(at: end) == 32
-        let new = NSMutableAttributedString()
-        if let url = suggestion.image, let picture = Pictures.shared.picture(url) {
-            let first = picture.frames[0]
-            let part = EmoteRoom.Part(
-                url: url, effects: 0, picture: picture, ratio: CGFloat(first.width) / CGFloat(max(1, first.height)))
-            new.append(NSAttributedString(attachment: EmoteRoom([suggestion.text], [part])))
-        } else {
-            new.append(NSAttributedString(string: suggestion.text))
-        }
+        let new = NSMutableAttributedString(attributedString: written(suggestion.text, image: suggestion.image))
         if !spaced { new.append(NSAttributedString(string: " ")) }
         change.replace(NSRange(location: end - replaces, length: replaces), with: new)
         if spaced { change.moveCursor(by: 1) }
         change.apply(to: field)
         suggestions = []
         edited()
+    }
+
+    func emotes() async -> [EmoteGroup] { await channel.emotes() }
+
+    /// Closes the emote panel for the keyboard, or the other way round.
+    func toggleEmotes() {
+        if showsEmotes {
+            // This closes the panel.
+            field?.becomeFirstResponder()
+        } else {
+            showsEmotes = true
+            field?.resignFirstResponder()
+        }
+    }
+
+    /// Writes an emote or emoji from the panel where the cursor is.
+    func insert(_ emote: PanelEmote) {
+        guard let field else { return }
+        field.unmarkText()
+        let selected = field.selectedRange
+        var change = Change(field)
+        let new = NSMutableAttributedString(attributedString: written(emote.text, image: emote.image))
+        if emote.image != nil {
+            let text = change.text.string as NSString
+            if selected.location > 0, ![9, 10, 32].contains(text.character(at: selected.location - 1)) {
+                new.insert(NSAttributedString(string: " "), at: 0)
+            }
+            new.append(NSAttributedString(string: " "))
+        }
+        change.replace(selected, with: new)
+        change.apply(to: field)
+        field.selectedRange = NSRange(location: selected.location + new.length, length: 0)
+        edited()
+    }
+
+    func deleteBackward() {
+        field?.deleteBackward()
+        edited()
+    }
+
+    /// An emote as it is in the field: its picture, or its name until that is there.
+    private func written(_ text: String, image: String?) -> NSAttributedString {
+        if let url = image, let picture = Pictures.shared.picture(url) {
+            let first = picture.frames[0]
+            let part = EmoteRoom.Part(
+                url: url, effects: 0, picture: picture, ratio: CGFloat(first.width) / CGFloat(max(1, first.height)))
+            return NSAttributedString(attachment: EmoteRoom([text], [part]))
+        }
+        return NSAttributedString(string: text)
     }
 
     /// Shows all emotes in the text as pictures, also what may still be
@@ -215,6 +258,7 @@ struct Composer: View {
                         .padding(.top, 6)
                 }
                 field
+                if draft.showsEmotes { EmotePanel(draft: draft) }
             }
         } else {
             Button("Sign in to chat") { signIn.start() }
@@ -238,6 +282,12 @@ struct Composer: View {
                 .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 19))
                 .padding(.vertical, 6)
                 .padding(.leading, 12)
+            Button(action: draft.toggleEmotes) {
+                Image(systemName: draft.showsEmotes ? "keyboard" : "face.smiling")
+                    .font(.title2)
+                    .frame(width: 44, height: 50)
+            }
+            .accessibilityLabel(draft.showsEmotes ? "Show the keyboard" : "Show emotes")
             VStack(spacing: 0) {
                 // Only when it matters.
                 if let left = charsLeft(typed: draft.text), left < 50 {
@@ -247,7 +297,7 @@ struct Composer: View {
                         .accessibilityLabel("\(Int(left)) characters left")
                 }
                 Button(action: send) {
-                    Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 52, height: 50)
+                    Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 46, height: 50)
                 }
                 .disabled(draft.isEmpty || draft.sending)
                 .accessibilityLabel("Send")
@@ -641,6 +691,7 @@ private struct MessageField: UIViewRepresentable {
 
         init(_ draft: Draft) { self.draft = draft }
 
+        func textViewDidBeginEditing(_ field: UITextView) { draft.showsEmotes = false }
         func textViewDidChange(_ field: UITextView) { draft.edited() }
         func textViewDidChangeSelection(_ field: UITextView) {
             // Next to an emote, too, text is to look like text.

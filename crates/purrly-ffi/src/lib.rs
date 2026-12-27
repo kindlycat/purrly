@@ -7,6 +7,7 @@ mod effects;
 mod follows;
 mod images;
 mod options;
+mod panel;
 mod preview;
 mod row;
 mod session;
@@ -26,6 +27,7 @@ pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendEr
 pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
 pub use follows::{FollowsError, LiveChannel};
 pub use options::{Names, Options, is_proxy_address};
+pub use panel::{EmoteGroup, EmoteTab, PanelEmote};
 pub use preview::{ClipCard, LinkPreview, PreviewError};
 pub use row::{Part, Reply, Row, RowKind};
 pub use stream::{StreamError, StreamInfo, StreamPlaylist};

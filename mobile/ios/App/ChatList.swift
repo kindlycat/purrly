@@ -181,6 +181,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         }
         // Closes the keyboard.
         window?.endEditing(true)
+        chat.draft.showsEmotes = false
     }
 
     private func show(_ viewer: ImageViewer) {

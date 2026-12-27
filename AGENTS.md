@@ -29,6 +29,7 @@ A Twitch chat desktop app.
 - `options.rs`: the settings that the core needs
 - `preview.rs`: previews of links
 - `row.rs`: what is shown for a line of the chat
+- `panel.rs`: what the emote panel lists
 - `effects.rs`: emotes with the effects of BetterTTV and FrankerFaceZ
 - `stream.rs`: the video of a live channel, for a player of our own
 
@@ -49,9 +50,11 @@ A Twitch chat desktop app.
 - `Settings.swift`: the settings
 - `Preferences.swift`: what they are saved as, and the themes
 - `Previews.swift`: images and clips below messages
+- `ImageViewer.swift`: an image on the whole screen
 - `MentionSound.swift`: the sound for mentions
 - `Account.swift`: signing in, and the account in the Keychain
 - `Layouter.swift`: lays out messages, in the background
 - `ChatList.swift`: the list that shows them
 - `Composer.swift`: the message field, with replies and suggestions
+- `EmotePanel.swift`: the emotes to choose from
 - `Pictures.swift`: decoded emotes and badges

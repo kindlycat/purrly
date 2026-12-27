@@ -75,6 +75,8 @@ private struct WebPlayer: UIViewRepresentable {
                 for (const event of ["playing", "pause", "ended", "emptied"])
                     document.addEventListener(event, () => webkit.messageHandlers.player.postMessage(event), true)
                 """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            configuration.userContentController.addUserScript(
+                WKUserScript(source: lowDelay, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             web.navigationDelegate = self
             web.uiDelegate = self
             web.isOpaque = false
@@ -166,6 +168,51 @@ private struct WebPlayer: UIViewRepresentable {
         }
     }
 }
+
+/// Brings Twitch's player closer to what is live, from about 16 seconds to 4.
+///
+/// On phones it leaves the video to the system, which stays far behind: it can
+/// only load video itself with `MediaSource`, which iPhones have under another
+/// name, and only for videos that cannot be sent to a TV. The player then loads
+/// the newest video, but keeps the distance it started with, so the video is
+/// moved forward to near the end of what is loaded.
+///
+/// Some streams do not play this way. Those are left to the system.
+private let lowDelay = """
+    const unplayable = "unplayable" + location.search
+    if (window.ManagedMediaSource && !window.MediaSource && !sessionStorage.getItem(unplayable)) {
+        window.MediaSource = ManagedMediaSource
+        window.SourceBuffer ??= window.ManagedSourceBuffer
+        const create = document.createElement
+        document.createElement = function (name, ...rest) {
+            const element = create.call(this, name, ...rest)
+            if (element instanceof HTMLVideoElement) element.disableRemotePlayback = true
+            return element
+        }
+        // Twitch's player tries again by itself, but not for long.
+        let errors = 0
+        document.addEventListener("error", event => {
+            if (!(event.target instanceof HTMLVideoElement) || ++errors < 2) return
+            sessionStorage.setItem(unplayable, "yes")
+            location.reload()
+        }, true)
+        // The seconds to keep in reserve. More after each interruption.
+        let reserve = 2, moved = 0
+        document.addEventListener("waiting", () => {
+            if (Date.now() - moved > 3000) reserve = Math.min(reserve + 1, 8)
+        }, true)
+        setInterval(() => {
+            const video = document.querySelector("video")
+            if (!video || video.paused || video.seeking || !video.buffered.length) return
+            // Ads are shown in full.
+            if (document.querySelector('[data-a-target^="video-ad"]')) return
+            const end = video.buffered.end(video.buffered.length - 1)
+            if (end - video.currentTime < reserve + 2 || Date.now() - moved < 5000) return
+            moved = Date.now()
+            video.currentTime = end - reserve
+        }, 1000)
+    }
+    """
 
 /// The user's login on Twitch's website, which the player uses. It has nothing
 /// to do with the account that the chat uses, and stays in the web view.

@@ -12,6 +12,8 @@ final class Chat: ObservableObject, Identifiable {
     }
 
     private(set) var rows: [LaidRow] = []
+    /// How many rows were dropped so far.
+    private var dropped = 0
     let layouter: Layouter
     /// The message being written. Stays when another channel is shown.
     let draft: Draft
@@ -35,6 +37,10 @@ final class Chat: ObservableObject, Identifiable {
         switch step {
         case .connection(let new): connection = new
         case .history(let new): history = new
+        case .mentioned:
+            // Who sees it needs no sound.
+            let seen = list?.window != nil && UIApplication.shared.applicationState == .active
+            if !seen { MentionSound.play() }
         case .all(let all):
             rows = all
             list?.reload()
@@ -42,17 +48,26 @@ final class Chat: ObservableObject, Identifiable {
             guard let list else {
                 insert(added)
                 replace(changed)
-                rows.removeFirst(dropped)
+                drop(dropped)
                 return
             }
             list.update(added: added.map(\.0), changed: changed.map(\.0), dropped: dropped) { part in
                 switch part {
                 case .added: self.insert(added)
                 case .changed: self.replace(changed)
-                case .dropped: self.rows.removeFirst(dropped)
+                case .dropped: self.drop(dropped)
                 }
             }
         }
+    }
+
+    /// Whether the row has the other background, if they alternate. Does not
+    /// change when older rows are dropped.
+    func isOdd(_ index: Int) -> Bool { (index + dropped) % 2 == 1 }
+
+    private func drop(_ count: Int) {
+        rows.removeFirst(count)
+        dropped += count
     }
 
     private func insert(_ added: [(Int, LaidRow)]) {
@@ -66,6 +81,7 @@ final class Chat: ObservableObject, Identifiable {
 
 struct ChatView: View {
     @ObservedObject var chat: Chat
+    @ObservedObject private var preferences = PreferencesModel.shared
 
     var body: some View {
         ChatListView(chat: chat)
@@ -82,7 +98,7 @@ struct ChatView: View {
                     status
                     Composer(draft: chat.draft) { chat.list?.scrollToEnd() }
                 }
-                .background(.bar)
+                .background(Color(preferences.values.color(\.bar)))
             }
     }
 

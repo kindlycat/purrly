@@ -120,7 +120,7 @@ final class Pictures {
     /// The time that decides which frame is shown. It stands still, at a frame
     /// with the emote in view, when nothing should move.
     static var now: CFTimeInterval {
-        let still = ProcessInfo.processInfo.isLowPowerModeEnabled || UIAccessibility.isReduceMotionEnabled
+        let still = !PreferencesModel.shared.values.animatesEmotes || ProcessInfo.processInfo.isLowPowerModeEnabled || UIAccessibility.isReduceMotionEnabled
         return still ? 0 : CACurrentMediaTime()
     }
 
@@ -151,6 +151,12 @@ final class Pictures {
     }
 
     func isMissing(_ url: String, effects: UInt32 = 0) -> Bool { missing.contains(Self.key(url, effects)) }
+
+    /// What could not be loaded may be there now.
+    func tryMissingAgain() {
+        missing.removeAll()
+        NotificationCenter.default.post(name: Self.loaded, object: nil)
+    }
 
     private static func key(_ url: String, _ effects: UInt32) -> String {
         effects == 0 ? url : "\(effects) \(url)"

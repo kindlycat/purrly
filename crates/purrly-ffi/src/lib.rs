@@ -6,6 +6,8 @@ mod channel;
 mod effects;
 mod follows;
 mod images;
+mod options;
+mod preview;
 mod row;
 mod session;
 mod stream;
@@ -23,6 +25,8 @@ pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
 pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
 pub use follows::{FollowsError, LiveChannel};
+pub use options::{Names, Options, is_proxy_address};
+pub use preview::{ClipCard, LinkPreview, PreviewError};
 pub use row::{Part, Reply, Row, RowKind};
 pub use stream::{StreamError, StreamInfo, StreamPlaylist};
 pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote};
@@ -48,8 +52,11 @@ impl Client {
     /// `folder` is where the app may keep its files. Asks `keeper` for the
     /// account at once.
     #[uniffi::constructor]
-    pub fn new(folder: String, keeper: Arc<dyn AccountKeeper>) -> Arc<Self> {
+    pub fn new(folder: String, keeper: Arc<dyn AccountKeeper>, options: Options) -> Arc<Self> {
         paths::set_app_dir(PathBuf::from(folder));
+        // Before anything is loaded: it may have to go through the proxy.
+        options.apply();
+        smol::unblock(preview::prune).detach();
         files::warm_image_cache();
         let http: Arc<dyn HttpClient> = net::http::new();
         // Tells the open channels itself (see `emoji::on_catalogue_loaded`).
@@ -97,6 +104,17 @@ impl Client {
         smol::unblock(move || account.set(None)).detach();
     }
 
+    /// Uses these options from now on, also for the rows that are there.
+    pub fn set_options(&self, options: Options) {
+        let proxy = net::proxy::base();
+        options.apply();
+        self.account.tell_options();
+        if net::proxy::base() != proxy {
+            // What could not be loaded so far is tried again.
+            net::online::announce();
+        }
+    }
+
     /// To be called when the app is shown again: checks the connections, which
     /// the system may have ended meanwhile. Channels then load what they missed.
     pub fn came_to_foreground(&self) {
@@ -117,6 +135,22 @@ impl Client {
     /// most viewers first.
     pub async fn live_follows(&self) -> Result<Vec<LiveChannel>, FollowsError> {
         follows::live(&self.account, &self.http).await
+    }
+
+    /// Which of the channels `logins` are live. Only known to an account.
+    pub async fn live_among(&self, logins: Vec<String>) -> Result<Vec<String>, FollowsError> {
+        follows::live_among(&self.account, &self.http, &logins).await
+    }
+
+    /// What to show for a link in a message; nothing for most. An image may
+    /// have `max_megabytes`. This asks the site of the link, which then sees
+    /// the user's IP address.
+    pub async fn preview(
+        &self,
+        url: String,
+        max_megabytes: u32,
+    ) -> Result<Option<LinkPreview>, PreviewError> {
+        preview::preview(&self.account, &self.http, &url, max_megabytes).await
     }
 
     /// The address of a channel's video, for a player. That and the addresses

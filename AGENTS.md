@@ -26,6 +26,8 @@ A Twitch chat desktop app.
 - `session.rs`: runs an open channel and turns its state into updates
 - `account.rs`: signing in, and the tokens of the account
 - `follows.rs`: the followed channels that are live
+- `options.rs`: the settings that the core needs
+- `preview.rs`: previews of links
 - `row.rs`: what is shown for a line of the chat
 - `effects.rs`: emotes with the effects of BetterTTV and FrankerFaceZ
 - `stream.rs`: the video of a live channel, for a player of our own
@@ -45,6 +47,9 @@ A Twitch chat desktop app.
 - `Player.swift`: the stream, in Twitch's player
 - `NativePlayer.swift`, `PlayerControls.swift`: the stream in the player of the system, and our buttons over it
 - `Settings.swift`: the settings
+- `Preferences.swift`: what they are saved as, and the themes
+- `Previews.swift`: images and clips below messages
+- `MentionSound.swift`: the sound for mentions
 - `Account.swift`: signing in, and the account in the Keychain
 - `Layouter.swift`: lays out messages, in the background
 - `ChatList.swift`: the list that shows them

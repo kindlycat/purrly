@@ -65,6 +65,9 @@ pub trait Member: Send + Sync {
     /// The account can write these Twitch emotes. `None` when they are not
     /// known (yet).
     fn use_emotes(&self, emotes: Option<Arc<AccountEmotes>>);
+
+    /// The options changed in a way that rows may look different.
+    fn use_options(&self) {}
 }
 
 /// Gets new tokens instead of a refused access token.
@@ -177,6 +180,14 @@ impl Account {
         let emotes = lock(&self.emotes);
         let (of, emotes) = emotes.as_ref()?;
         (*of == id).then(|| emotes.clone())
+    }
+
+    pub fn tell_options(&self) {
+        let members = lock(&self.members);
+        members
+            .iter()
+            .filter_map(Weak::upgrade)
+            .for_each(|member| member.use_options());
     }
 
     fn tell_emotes(&self) {

@@ -108,7 +108,7 @@ struct AccountButton: View {
         .sheet(isPresented: $player.signingIn) {
             SignInPage(title: "Sign in to the player", address: PlayerAccount.signInPage)
         }
-        .sheet(isPresented: $settings) { SettingsView() }
+        .fullScreenCover(isPresented: $settings) { SettingsView() }
         .alert("The sign-in was not completed", isPresented: $signIn.failed) {
             Button("Cancel", role: .cancel) {}
             Button("Try again") { signIn.start() }

@@ -14,8 +14,10 @@ use purrly_core::twitch::oauth::{TokenError, Tokens};
 use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn, SignInError};
 use crate::channel::{ChannelListener, Connection, History, SendError, Update};
 use crate::follows::{self, FollowsError};
+use crate::options::{MAX_ROWS, Names, Options};
+use crate::preview::{LinkPreview, PreviewError, preview};
 use crate::row::{Part, Row, RowKind};
-use crate::session::{Input, MAX_ROWS, Session, forward};
+use crate::session::{Input, Session, forward};
 
 /// A status and a body.
 type Answer = (u16, String);
@@ -733,4 +735,110 @@ fn a_sign_in_that_ended_is_noticed_when_loading_followed_channels() {
         assert!(start.elapsed().as_secs() < 10);
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn rows_are_made_again_when_the_options_change() {
+    let chat = chat(vec![vec![]]);
+    let raw = message("a", 1_000, "hi").replace("display-name=", "display-name=太郎;x=");
+    chat.receive(&raw);
+    chat.app.wait("a row", |app| app.texts().len() == 1);
+    let name = |app: &App| app.rows.lock().unwrap()[0].name.clone();
+    let login = chat.app.rows.lock().unwrap()[0].login.clone();
+    assert_eq!(name(&chat.app), format!("太郎 ({login})"));
+    let options = |names| Options {
+        names,
+        max_rows: MAX_ROWS as u32,
+        allow_duplicates: true,
+        proxy: None,
+    };
+    options(Names::Login).apply();
+    chat.inputs.try_send(Input::Options).unwrap();
+    chat.app.wait("the other name", |app| name(app) == login);
+    options(Names::Both).apply();
+}
+
+#[test]
+fn the_app_hears_of_new_mentions_only() {
+    let account = Keeper::default().account(never);
+    let chat = chat_as(vec![vec![message("a", 1_000, "@ann old")]], account);
+    chat.inputs
+        .try_send(Input::Account(Some("ann".into())))
+        .unwrap();
+    chat.app.wait("the history", |app| app.texts().len() == 1);
+    let mentions = |app: &App| {
+        let updates = app.updates.lock().unwrap();
+        updates
+            .iter()
+            .filter(|(_, update)| update.mentioned)
+            .count()
+    };
+    assert_eq!(mentions(&chat.app), 0);
+    chat.receive(&message("b", 2_000, "@ann new").replace("ann!ann@ann", "bob!bob@bob"));
+    chat.app.wait("the mention", |app| app.texts().len() == 2);
+    assert_eq!(mentions(&chat.app), 1);
+}
+
+#[test]
+fn open_channels_that_are_live_are_known() {
+    let fake = Arc::new(FakeHttp::default());
+    fake.answer(
+        "helix/streams?",
+        &[(200, &live_page(&[("bob", 5)], "")), (503, "")],
+    );
+    let http: Arc<dyn HttpClient> = fake;
+    let account = Keeper::default().account(never);
+    account.set(Some(saved("good")));
+    let logins = ["bob".to_string(), "cat".to_string()];
+    let live = || smol::block_on(follows::live_among(&account, &http, &logins));
+    assert_eq!(live(), Ok(vec!["bob".to_string()]));
+    assert_eq!(live(), Err(FollowsError::Failed));
+}
+
+#[test]
+fn links_to_images_and_clips_have_previews() {
+    let dir = std::env::temp_dir().join(format!("purrly-ffi-{}", std::process::id()));
+    purrly_core::paths::set_app_dir(dir);
+    let fake = Arc::new(FakeHttp::default());
+    // Three by two pixels.
+    let bmp = [
+        "BM\u{4e}\0\0\0\0\0\0\0\u{36}\0\0\0\u{28}\0\0\0\u{3}\0\0\0\u{2}\0\0\0\u{1}\0\u{18}\0",
+        &"\0".repeat(48),
+    ]
+    .concat();
+    fake.answer("cat.bmp", &[(503, ""), (200, &bmp), (404, "")]);
+    fake.answer("page", &[(200, "text")]);
+    let clip = r#"{"data":[{"title":"Wow","broadcaster_name":"Bob","creator_name":"Cat",
+        "game_id":"","view_count":7,"created_at":"2026-12-18T11:52:59Z","thumbnail_url":"https://x/none.png"}]}"#;
+    fake.answer("helix/clips", &[(200, clip)]);
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let account = Keeper::default().account(never);
+    let found = |url: &str| smol::block_on(preview(&account, &http, url, 1));
+
+    let image = "https://example.com/cat.bmp";
+    assert_eq!(found(image), Err(PreviewError::TryLater));
+    // The second time from the file.
+    for _ in 0..2 {
+        let Ok(Some(LinkPreview::Image {
+            file,
+            width,
+            height,
+        })) = found(image)
+        else {
+            panic!("no image");
+        };
+        assert_eq!((width, height), (3, 2));
+        assert_eq!(std::fs::read(file).unwrap(), bmp.as_bytes());
+    }
+    assert_eq!(fake.times_asked("cat.bmp"), 2);
+    assert_eq!(found("https://example.com/page"), Ok(None));
+
+    let link = "https://clips.twitch.tv/Some-Clip";
+    assert_eq!(found(link), Err(PreviewError::TryLater));
+    account.set(Some(saved("good")));
+    let Ok(Some(LinkPreview::Clip { clip })) = found(link) else {
+        panic!("no clip");
+    };
+    assert_eq!((clip.title.as_str(), clip.channel.as_str()), ("Wow", "Bob"));
+    assert_eq!((clip.views, clip.picture), (7, None));
 }

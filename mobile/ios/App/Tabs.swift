@@ -4,6 +4,8 @@ import SwiftUI
 @MainActor
 final class Tabs: ObservableObject {
     @Published private(set) var chats: [Chat] = []
+    /// The names of those that are live, as far as that is asked for.
+    @Published private(set) var live: Set<String> = []
     @Published var selected: String? {
         didSet { UserDefaults.standard.set(selected, forKey: "selected") }
     }
@@ -40,6 +42,35 @@ final class Tabs: ObservableObject {
         save()
     }
 
+    /// Keeps the live channels first until it is cancelled. The others keep their
+    /// order, and one that changes moves to the end of the live ones.
+    func keepLiveFirst() async {
+        while !Task.isCancelled {
+            let names = chats.map(\.id)
+            // What is known stays when it cannot be loaded.
+            if !names.isEmpty, let found = try? await client.liveAmong(logins: names), !Task.isCancelled {
+                let now = Set(found), changed = now.symmetricDifference(live)
+                live = now
+                let place = { (chat: Chat) in
+                    switch (now.contains(chat.id), changed.contains(chat.id)) {
+                    case (true, false): 0
+                    case (true, true): 1
+                    case (false, true): 2
+                    case (false, false): 3
+                    }
+                }
+                let sorted = (0...3).flatMap { group in chats.filter { place($0) == group } }
+                if sorted.map(\.id) != chats.map(\.id) {
+                    chats = sorted
+                    save()
+                }
+            }
+            try? await Task.sleep(for: .seconds(30))
+        }
+    }
+
+    func forgetLive() { if !live.isEmpty { live = [] } }
+
     private func save() {
         UserDefaults.standard.set(chats.map(\.id), forKey: "channels")
     }
@@ -57,6 +88,20 @@ struct TabsView: View {
     /// Whether the screen was turned for that, not the phone.
     @State private var turned = false
     @Environment(\.verticalSizeClass) private var height
+    @Environment(\.scenePhase) private var phase
+    @ObservedObject private var model = PreferencesModel.shared
+    @ObservedObject private var account = AccountModel.shared
+
+    /// When any of it changes, it is asked anew who is live.
+    private struct LiveCheck: Equatable {
+        let wanted: Bool, active: Bool, names: Set<String>
+    }
+
+    private var liveCheck: LiveCheck {
+        var signedIn: Bool { if case .signedIn = account.state { true } else { false } }
+        return LiveCheck(
+            wanted: model.values.liveFirst && signedIn, active: phase == .active, names: Set(tabs.chats.map(\.id)))
+    }
 
     /// The phone is held sideways.
     private var sideways: Bool { height == .compact }
@@ -86,7 +131,15 @@ struct TabsView: View {
                     }
                 }
                 .frame(width: sideways && watching && tabs.current != nil ? 300 : nil)
+                .foregroundStyle(Color(model.values.color(\.text)), Color(model.values.color(\.muted)))
             }
+        }
+        .background(Color(model.values.color(\.bar)).ignoresSafeArea())
+        .tint(Color(model.values.color(\.link)))
+        .onAppear { model.applyScheme() }
+        .task(id: liveCheck) {
+            if !liveCheck.wanted { tabs.forgetLive() }
+            if liveCheck.wanted, liveCheck.active { await tabs.keepLiveFirst() }
         }
         .statusBarHidden(fullScreen)
         .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
@@ -151,12 +204,17 @@ struct TabsView: View {
     private func tab(_ chat: Chat) -> some View {
         let selected = chat.id == tabs.selected
         return Button { tabs.selected = chat.id } label: {
-            Text(chat.id)
-                .font(.subheadline.weight(selected ? .semibold : .regular))
-                .foregroundStyle(selected ? .primary : .secondary)
+            HStack(spacing: 5) {
+                if tabs.live.contains(chat.id) {
+                    Circle().fill(.red).frame(width: 6, height: 6).accessibilityLabel("Live")
+                }
+                Text(chat.id)
+                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? .primary : .secondary)
+            }
                 .padding(.horizontal, 12)
                 .frame(height: 32)
-                .background(selected ? Color(.secondarySystemFill) : .clear, in: .capsule)
+                .background(selected ? Color(model.values.color(\.field)) : .clear, in: .capsule)
                 .frame(height: 44)
                 .contentShape(.rect)
         }

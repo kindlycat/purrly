@@ -1,3 +1,4 @@
+import Combine
 import UIKit
 
 /// The list of messages. Follows the newest one unless the user scrolls up.
@@ -8,13 +9,13 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     private let stack = Stack()
     private let list: UICollectionView
     private var link: CADisplayLink?
+    private var preferences: AnyCancellable?
 
     init(chat: Chat) {
         self.chat = chat
         list = UICollectionView(frame: .zero, collectionViewLayout: stack)
         super.init(frame: .zero)
         stack.heights = { [unowned chat] in chat.rows.map(\.height) }
-        list.backgroundColor = .systemBackground
         list.dataSource = self
         list.delegate = self
         list.alwaysBounceVertical = true
@@ -25,6 +26,14 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         chat.list = self
         chat.scrolledUp = false
         NotificationCenter.default.addObserver(self, selector: #selector(pictureLoaded), name: Pictures.loaded, object: nil)
+        // Told before it has changed, so not at once.
+        preferences = PreferencesModel.shared.$values.receive(on: DispatchQueue.main).sink { [weak self] values in
+            MainActor.assumeIsolated {
+                self?.list.backgroundColor = values.color(\.background)
+                self?.setNeedsLayout()
+            }
+        }
+        list.backgroundColor = PreferencesModel.shared.values.color(\.background)
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (list: ChatList, _) in list.setNeedsLayout() }
     }
 
@@ -35,8 +44,12 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         guard bounds.width > 0 else { return }
         let follows = !chat.scrolledUp
         list.frame = bounds
-        let font = UIFont.preferredFont(forTextStyle: .subheadline, compatibleWith: traitCollection)
-        chat.layouter.set(width: bounds.width, fontSize: font.pointSize)
+        let preferences = PreferencesModel.shared.values
+        // Follows the text size of the phone, too.
+        let fontSize = UIFontMetrics(forTextStyle: .subheadline)
+            .scaledValue(for: preferences.fontSize, compatibleWith: traitCollection)
+        chat.layouter.set(
+            width: bounds.width, look: Look(preferences: preferences, fontSize: fontSize))
         if follows { scrollToEnd() }
     }
 
@@ -61,6 +74,12 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
 
     /// Applies an update; `apply` makes the change to the rows that is named.
     func update(added: [Int], changed: [Int], dropped: Int, apply: @escaping (Part) -> Void) {
+        defer {
+            // Rows between others make those below them odd or even.
+            for index in list.indexPathsForVisibleItems where index.item < chat.rows.count {
+                (list.cellForItem(at: index) as? MessageCell)?.setOdd(chat.isOdd(index.item))
+            }
+        }
         keepPlace {
             // One by one is slower for many rows, such as the history.
             if added.count + dropped > 100 {
@@ -80,7 +99,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
                 stack.invalidateLayout()
                 for index in changed {
                     let cell = list.cellForItem(at: IndexPath(item: index, section: 0)) as? MessageCell
-                    cell?.show(chat.rows[index])
+                    cell?.show(chat.rows[index], odd: chat.isOdd(index))
                 }
             }
             if dropped > 0 {
@@ -150,13 +169,14 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
 
     @objc private func tapped(_ tap: UITapGestureRecognizer) {
         let point = tap.location(in: list)
-        if let index = list.indexPathForItem(at: point), let cell = list.cellForItem(at: index),
-           let url = chat.rows[index.item].link(at: tap.location(in: cell)) {
-            UIApplication.shared.open(url)
-        } else {
-            // Closes the keyboard.
-            window?.endEditing(true)
+        if let index = list.indexPathForItem(at: point), let cell = list.cellForItem(at: index) {
+            let row = chat.rows[index.item], point = tap.location(in: cell)
+            let block = row.blocks.first { $0.frame.insetBy(dx: 0, dy: -4).contains(point) }
+            if case .button(let links) = block?.kind { return Previews.shared.ask(links) }
+            if let url = block?.url ?? row.link(at: point) { return UIApplication.shared.open(url) }
         }
+        // Closes the keyboard.
+        window?.endEditing(true)
     }
 
     func collectionView(
@@ -192,7 +212,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
 
     func collectionView(_ view: UICollectionView, cellForItemAt index: IndexPath) -> UICollectionViewCell {
         let cell = view.dequeueReusableCell(withReuseIdentifier: "message", for: index)
-        (cell as? MessageCell)?.show(chat.rows[index.item])
+        (cell as? MessageCell)?.show(chat.rows[index.item], odd: chat.isOdd(index.item))
         return cell
     }
 }
@@ -211,19 +231,15 @@ final class MessageCell: UICollectionViewCell {
         var frame = -1
     }
 
-    /// Behind messages that mention the user. Opaque, which is quicker to draw.
-    private static let marked = UIColor {
-        $0.userInterfaceStyle == .dark
-            ? UIColor(red: 0.24, green: 0.18, blue: 0.06, alpha: 1) : UIColor(red: 1, green: 0.95, blue: 0.8, alpha: 1)
-    }
-
     private let text = TextView()
     private let stripe = UIView()
+    private let line = UIView()
+    private var blocks: [PreviewView] = []
+    private var odd = false
     private var shown: [Shown] = []
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        text.backgroundColor = .systemBackground
         text.contentMode = .redraw
         text.frame = contentView.bounds
         text.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -231,15 +247,37 @@ final class MessageCell: UICollectionViewCell {
         stripe.autoresizingMask = .flexibleHeight
         contentView.addSubview(text)
         contentView.addSubview(stripe)
+        let thin = 1 / traitCollection.displayScale
+        line.frame = CGRect(x: 0, y: contentView.bounds.height - thin, width: contentView.bounds.width, height: thin)
+        line.autoresizingMask = [.flexibleWidth, .flexibleTopMargin]
+        contentView.addSubview(line)
         isAccessibilityElement = true
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (cell: MessageCell, _) in cell.text.setNeedsDisplay() }
     }
 
     required init?(coder: NSCoder) { nil }
 
-    func show(_ row: LaidRow) {
+    func setOdd(_ odd: Bool) {
+        guard odd != self.odd, let row = text.row, row.preferences.alternates else { return }
+        self.odd = odd
+        text.backgroundColor = row.preferences.background(of: row.row, odd: odd)
+    }
+
+    func show(_ row: LaidRow, odd: Bool) {
         text.row = row
-        text.backgroundColor = row.row.mentionsMe ? Self.marked : .systemBackground
+        self.odd = odd
+        text.backgroundColor = row.preferences.background(of: row.row, odd: odd)
+        line.backgroundColor = row.preferences.color(\.border)
+        line.isHidden = !row.preferences.lines
+        while blocks.count > row.blocks.count { blocks.removeLast().removeFromSuperview() }
+        for (index, block) in row.blocks.enumerated() {
+            if index == blocks.count {
+                blocks.append(PreviewView())
+                contentView.addSubview(blocks[index])
+            }
+            blocks[index].show(block, row.preferences)
+        }
+        for link in row.links { Previews.shared.load(link, maxSize: row.preferences.maxImageSize) }
         text.setNeedsDisplay()
         stripe.backgroundColor = row.stripe
         contentView.alpha = row.row.deleted ? 0.4 : 1

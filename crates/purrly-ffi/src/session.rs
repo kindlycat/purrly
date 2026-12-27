@@ -19,17 +19,15 @@ use purrly_core::command::{ChatCommand, parse_command};
 use purrly_core::emotes::seventv::{self, SetUpdate, Topic};
 use purrly_core::emotes::{emoji, on_cache_refreshed};
 use purrly_core::net::retry::retry;
-use purrly_core::options;
+use purrly_core::options as core_options;
 use purrly_core::twitch::Helix;
 use purrly_core::twitch::irc::IrcEvent;
 
 use crate::account::Account;
 use crate::channel::{Changed, ChannelListener, Connection, History, SendError, Update};
+use crate::options;
 use crate::row::row;
 use crate::suggest::{Suggestions, WrittenEmote, emotes_in, suggestions};
-
-/// How many rows are kept.
-pub const MAX_ROWS: usize = 1000;
 
 pub enum Input {
     Irc(Box<IrcEvent>),
@@ -62,6 +60,8 @@ pub enum Input {
     Refreshed(String),
     SevenTv(Arc<SetUpdate>),
     EmojiLoaded,
+    /// The options changed, and with them maybe the look of all rows.
+    Options,
 }
 
 pub struct Found {
@@ -96,6 +96,9 @@ pub struct Session {
     history: History,
     shown_history: Option<History>,
     scrolled_up: bool,
+    /// All rows are to be made again.
+    renew_rows: bool,
+    mentioned: bool,
 
     history_task: Option<smol::Task<()>>,
     /// Messages may have been missed since the running task asked for them.
@@ -144,6 +147,8 @@ impl Session {
             history: History::Loading,
             shown_history: None,
             scrolled_up: false,
+            renew_rows: false,
+            mentioned: false,
             history_task: None,
             history_again: false,
             sets_task: None,
@@ -261,6 +266,10 @@ impl Session {
                 self.state.apply_seventv_update(&update)
             }
             Input::EmojiLoaded => self.state.emoji_loaded(),
+            Input::Options => {
+                self.renew_rows = true;
+                return;
+            }
         };
         self.act_on(changes);
     }
@@ -281,10 +290,8 @@ impl Session {
                     let account = self.account.clone();
                     smol::unblock(move || account.refused(&token)).detach();
                 }
-                ChatEvent::Mention
-                | ChatEvent::RoleKnown
-                | ChatEvent::Whisper(_)
-                | ChatEvent::Disconnected => {}
+                ChatEvent::Mention => self.mentioned = true,
+                ChatEvent::RoleKnown | ChatEvent::Whisper(_) | ChatEvent::Disconnected => {}
             }
         }
     }
@@ -297,7 +304,7 @@ impl Session {
         if !self.state.connection.is_up() {
             return Err(SendError::NotConnected);
         }
-        let text = emoji::replace_shortcodes(&single_line(text), options::get().emoji_tone);
+        let text = emoji::replace_shortcodes(&single_line(text), core_options::get().emoji_tone);
         let text = text.trim();
         let (text, message) = match parse_command(text) {
             None => (text.to_string(), text.to_string()),
@@ -319,7 +326,7 @@ impl Session {
         if reply_to.is_some_and(deleted) {
             return Err(SendError::ReplyToDeleted);
         }
-        Ok(self.state.outgoing(&text, true))
+        Ok(self.state.outgoing(&text, options::allow_duplicates()))
     }
 
     /// Fetches the messages since the last fetch, once more if one is running.
@@ -399,9 +406,12 @@ impl Session {
 
     /// Tells the app what is different since the last time, if anything is.
     fn tell(&mut self) {
-        let mut update = Update::default();
+        let mut update = Update {
+            mentioned: std::mem::take(&mut self.mentioned),
+            ..Update::default()
+        };
         self.compare_rows(&mut update);
-        let dropped = self.state.trim_lines(MAX_ROWS, self.scrolled_up);
+        let dropped = self.state.trim_lines(options::max_rows(), self.scrolled_up);
         self.shown.drain(..dropped);
         update.dropped = dropped as u32;
 
@@ -429,6 +439,7 @@ impl Session {
     /// and only [`Self::tell`] drops any.
     fn compare_rows(&mut self, update: &mut Update) {
         let colors = &self.state.user_colors;
+        let renew = std::mem::take(&mut self.renew_rows);
         let mut before = std::mem::take(&mut self.shown).into_iter().peekable();
         self.shown.reserve(self.state.lines.len());
         // As many lines as are not among those shown were added.
@@ -447,7 +458,7 @@ impl Session {
                 }
             };
             match known {
-                Some(shown) if Arc::ptr_eq(&shown.line, line) => {}
+                Some(shown) if !renew && Arc::ptr_eq(&shown.line, line) => {}
                 Some(_) => {
                     let row = row(key, line, colors);
                     update.changed.push(Changed { index, row });

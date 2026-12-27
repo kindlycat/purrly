@@ -199,6 +199,7 @@ struct Composer: View {
     let sent: () -> Void
     @ObservedObject private var account = AccountModel.shared
     @ObservedObject private var signIn = SignInModel.shared
+    @ObservedObject private var preferences = PreferencesModel.shared
 
     var body: some View {
         if case .signedIn = account.state {
@@ -234,7 +235,7 @@ struct Composer: View {
                             .accessibilityHidden(true)
                     }
                 }
-                .background(Color(.secondarySystemFill), in: .rect(cornerRadius: 19))
+                .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 19))
                 .padding(.vertical, 6)
                 .padding(.leading, 12)
             VStack(spacing: 0) {
@@ -285,7 +286,7 @@ struct Composer: View {
                                     .padding(.horizontal, 10)
                                     .frame(minWidth: 44)
                                     .frame(height: 36)
-                                    .background(Color(.secondarySystemFill), in: .capsule)
+                                    .background(Color(preferences.values.color(\.field)), in: .capsule)
                             }
                         }
                         .frame(height: 44)

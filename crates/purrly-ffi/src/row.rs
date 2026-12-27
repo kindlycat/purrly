@@ -8,6 +8,7 @@ use purrly_core::chat::names::NameStyle;
 use purrly_core::emotes::effects::Effects;
 use purrly_core::emotes::emoji;
 use purrly_core::images::files::image_dims;
+use purrly_core::images::preview::clip_slug;
 
 /// A line of the chat.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -74,6 +75,8 @@ pub enum Part {
     Link {
         text: String,
         url: String,
+        /// It leads to a Twitch clip.
+        clip: bool,
     },
     /// `color` is the mentioned user's, as `0xrrggbb`, if they were seen here.
     Mention {
@@ -162,6 +165,7 @@ fn parts(fragments: &[Fragment], colors: &HashMap<String, String>) -> Vec<Part> 
             Fragment::Link { url, text } => Part::Link {
                 text: text.clone(),
                 url: url.clone(),
+                clip: clip_slug(url).is_some(),
             },
             Fragment::Mention { text, login } => Part::Mention {
                 text: text.clone(),

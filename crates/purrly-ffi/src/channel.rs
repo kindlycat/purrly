@@ -34,6 +34,8 @@ pub struct Update {
     pub connection: Option<Connection>,
     /// Set when it changed.
     pub history: Option<History>,
+    /// Somebody mentioned the user just now.
+    pub mentioned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -154,6 +156,10 @@ impl Member for Channel {
 
     fn use_emotes(&self, emotes: Option<Arc<AccountEmotes>>) {
         let _ = self.inputs.try_send(Input::AccountEmotes(emotes));
+    }
+
+    fn use_options(&self) {
+        let _ = self.inputs.try_send(Input::Options);
     }
 }
 

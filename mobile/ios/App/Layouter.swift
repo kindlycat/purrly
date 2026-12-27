@@ -1,5 +1,11 @@
 import UIKit
 
+/// What the rows look like.
+struct Look: Equatable {
+    var preferences: Preferences
+    var fontSize: CGFloat
+}
+
 /// A row of the chat with its text laid out, so that showing it is quick.
 /// Not changed after it was made, so it can be handed to the main thread.
 final class LaidRow: @unchecked Sendable {
@@ -11,28 +17,40 @@ final class LaidRow: @unchecked Sendable {
     }
 
     let row: Row
+    let preferences: Preferences
     let height: CGFloat
     private(set) var pictures: [Picture] = []
     /// The colour of the stripe at its side.
     let stripe: UIColor?
+    /// Below the text.
+    let blocks: [PreviewBlock]
+    /// To be looked up when the row is shown.
+    let links: [String]
     private let storage: NSTextStorage
     private let layout = NSLayoutManager()
     private let container: NSTextContainer
-    private static let padding = CGPoint(x: 4, y: 4)
+    private let padding: CGPoint
 
-    init(_ row: Row, width: CGFloat, fontSize: CGFloat) {
+    init(_ row: Row, width: CGFloat, look: Look) {
         self.row = row
-        var text = RowText(fontSize: fontSize)
+        preferences = look.preferences
+        let padding = CGPoint(x: 4, y: preferences.compact ? 1 : 4)
+        self.padding = padding
+        var text = RowText(look)
         text.add(row)
         stripe = text.stripe
         storage = NSTextStorage(attributedString: text.string)
-        let size = CGSize(width: max(1, width - 2 * Self.padding.x), height: .greatestFiniteMagnitude)
+        let size = CGSize(width: max(1, width - 2 * padding.x), height: .greatestFiniteMagnitude)
         container = NSTextContainer(size: size)
         container.lineFragmentPadding = 0
         layout.addTextContainer(container)
         storage.addLayoutManager(layout)
         layout.ensureLayout(for: container)
-        height = ceil(layout.usedRect(for: container).height) + 2 * Self.padding.y
+        let end = padding.y + ceil(layout.usedRect(for: container).height)
+        // Clear of the stripe.
+        (blocks, links) = PreviewBlock.blocks(
+            for: row, preferences, left: padding.x + 2, top: end, width: max(1, width - 2 * padding.x - 2))
+        height = (blocks.last.map { $0.frame.maxY + 2 } ?? end) + padding.y
         for picture in text.pictures {
             let glyph = layout.glyphIndexForCharacter(at: picture.at)
             let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
@@ -41,8 +59,8 @@ final class LaidRow: @unchecked Sendable {
             // An emote and those over it are centred on each other.
             let room = picture.room.bounds.size, size = picture.size
             let origin = CGPoint(
-                x: Self.padding.x + line.minX + place.x + (room.width - size.width) / 2,
-                y: Self.padding.y + line.minY + place.y - (room.height + size.height) / 2)
+                x: padding.x + line.minX + place.x + (room.width - size.width) / 2,
+                y: padding.y + line.minY + place.y - (room.height + size.height) / 2)
             let frame = CGRect(origin: origin, size: size)
                 .insetBy(dx: -picture.margin.width, dy: -picture.margin.height)
             pictures.append(Picture(url: picture.url, effects: picture.effects, frame: frame))
@@ -50,11 +68,11 @@ final class LaidRow: @unchecked Sendable {
     }
 
     func draw() {
-        layout.drawGlyphs(forGlyphRange: layout.glyphRange(for: container), at: Self.padding)
+        layout.drawGlyphs(forGlyphRange: layout.glyphRange(for: container), at: padding)
     }
 
     func link(at point: CGPoint) -> URL? {
-        let point = CGPoint(x: point.x - Self.padding.x, y: point.y - Self.padding.y)
+        let point = CGPoint(x: point.x - padding.x, y: point.y - padding.y)
         let glyph = layout.glyphIndex(for: point, in: container)
         let bounds = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
         guard bounds.insetBy(dx: -8, dy: -4).contains(point) else { return nil }
@@ -82,8 +100,14 @@ private struct RowText {
     var stripe: UIColor?
     private let font: UIFont, bold: UIFont, small: UIFont
     private let emoteHeight: CGFloat
+    private let preferences: Preferences
+    private let normal: UIColor, muted: UIColor
 
-    init(fontSize: CGFloat) {
+    init(_ look: Look) {
+        let fontSize = look.fontSize
+        preferences = look.preferences
+        normal = preferences.color(\.text)
+        muted = preferences.color(\.muted)
         font = .systemFont(ofSize: fontSize)
         bold = .boldSystemFont(ofSize: fontSize)
         small = .systemFont(ofSize: fontSize * 0.85)
@@ -91,16 +115,24 @@ private struct RowText {
     }
 
     mutating func add(_ row: Row) {
-        if let reply = row.reply { add("↪\u{FE0E} \(reply.name): \(shortened(reply.text))\n", small, .secondaryLabel) }
-        var color = UIColor.label
+        if let reply = row.reply { add("↪\u{FE0E} \(reply.name): \(shortened(reply.text))\n", small, muted) }
+        if let time = preferences.time.text(row.time) {
+            add(time + " ", .monospacedDigitSystemFont(ofSize: small.pointSize, weight: .regular), muted)
+        }
+        var color = normal
         switch row.kind {
-        case .notice: color = .secondaryLabel
+        case .notice: color = muted
         case .event(let text, let raid):
-            stripe = raid ? .systemOrange : .systemPurple
-            add(text + (row.text.isEmpty ? "" : "\n"), small, .secondaryLabel)
+            stripe = preferences.color(raid ? \.orange : \.purple)
+            add(text + (row.text.isEmpty ? "" : "\n"), small, muted)
             if row.text.isEmpty { return }
         case .announcement(let name):
-            stripe = announcementColor(name)
+            stripe = switch name {
+            case "BLUE": preferences.color(\.blue)
+            case "GREEN": preferences.color(\.green)
+            case "ORANGE": preferences.color(\.orange)
+            default: preferences.color(\.purple)
+            }
         case .action: color = nameColor(row.color)
         case .message: break
         }
@@ -123,11 +155,11 @@ private struct RowText {
             case .text(let text):
                 add(text, font, color)
                 if !text.allSatisfy(\.isWhitespace) { last = nil }
-            case .link(let text, let url):
-                add(text, font, .link, url: URL(string: url))
+            case .link(let text, let url, _):
+                add(text, font, preferences.color(\.link), url: URL(string: url))
                 last = nil
             case .mention(let text, _, let mentioned):
-                add(text, bold, mentioned == nil ? color : nameColor(mentioned))
+                add(text, bold, mentioned == nil || !preferences.colorsMentions ? color : nameColor(mentioned))
                 last = nil
             case .emote(_, _, let url, let width, let height, let overlay, let effects, _):
                 let ratio = height > 0 ? CGFloat(width) / CGFloat(height) : 1
@@ -175,42 +207,15 @@ private struct RowText {
         return CGRect(x: 0, y: -below, width: size.width, height: size.height)
     }
 
+    /// The colour of a name, made readable if that is wanted.
+    private func nameColor(_ rgb: UInt32?) -> UIColor {
+        guard let rgb = rgb.map(RGB.init) else { return muted }
+        return preferences.adjustsNames ? preferences.color { rgb.readable(on: $0.background) } : rgb.color
+    }
+
     private func shortened(_ text: String) -> String {
         text.count > 80 ? text.prefix(80) + "…" : text
     }
-}
-
-private func announcementColor(_ name: String) -> UIColor {
-    switch name {
-    case "BLUE": .systemBlue
-    case "GREEN": .systemGreen
-    case "ORANGE": .systemOrange
-    default: .systemPurple
-    }
-}
-
-/// The colour of a name, made readable on the background.
-private func nameColor(_ rgb: UInt32?) -> UIColor {
-    guard let rgb else { return .secondaryLabel }
-    let parts = [16, 8, 0].map { CGFloat(rgb >> $0 & 255) / 255 }
-    func luminance(_ c: [CGFloat]) -> CGFloat {
-        let l = c.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
-        return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
-    }
-    /// Mixed with white or black until the contrast is 4.5.
-    func readable(dark: Bool) -> UIColor {
-        for step in 0...20 {
-            let mix = CGFloat(step) / 20
-            let c = parts.map { $0 + ((dark ? 1 : 0) - $0) * mix }
-            let l = luminance(c)
-            if dark ? (l + 0.05) / 0.05 >= 4.5 : 1.05 / (l + 0.05) >= 4.5 {
-                return UIColor(red: c[0], green: c[1], blue: c[2], alpha: 1)
-            }
-        }
-        return .label
-    }
-    let onDark = readable(dark: true), onLight = readable(dark: false)
-    return UIColor { $0.userInterfaceStyle == .dark ? onDark : onLight }
 }
 
 /// Lays out the rows of a channel in the background, and hands them to the
@@ -219,6 +224,8 @@ final class Layouter: ChannelListener, @unchecked Sendable {
     enum Step {
         case connection(Connection)
         case history(History)
+        /// Somebody mentioned the user.
+        case mentioned
         case all([LaidRow])
         case update(added: [(Int, LaidRow)], changed: [(Int, LaidRow)], dropped: Int)
     }
@@ -229,13 +236,44 @@ final class Layouter: ChannelListener, @unchecked Sendable {
     private let queue = DispatchQueue(label: "purrly.layout", qos: .userInitiated)
     private var rows: [Row] = []
     /// `nil` until it is known how wide the list is: nothing is laid out before.
-    private var size: (width: CGFloat, font: CGFloat)?
+    private var size: (width: CGFloat, look: Look)?
+    private var observer: (any NSObjectProtocol)?
+    /// For `newest`, which counts the calls of `set`.
+    private let lock = NSLock()
+    private var newest = 0
 
-    func set(width: CGFloat, fontSize: CGFloat) {
+    init() {
+        observer = NotificationCenter.default.addObserver(forName: Previews.changed, object: nil, queue: nil) { [weak self] in
+            if let url = $0.object as? String { self?.previewChanged(url) }
+        }
+    }
+
+    deinit { observer.map(NotificationCenter.default.removeObserver) }
+
+    func set(width: CGFloat, look: Look) {
+        let number = lock.withLock {
+            newest += 1
+            return newest
+        }
         queue.async { [self] in
-            if let size, size == (width, fontSize) { return }
-            size = (width, fontSize)
-            send(.all(rows.map { LaidRow($0, width: width, fontSize: fontSize) }))
+            // Such as while a colour is being chosen: only the last one counts.
+            guard lock.withLock({ number == newest }) else { return }
+            if let size, size == (width, look) { return }
+            size = (width, look)
+            send(.all(rows.map { LaidRow($0, width: width, look: look) }))
+        }
+    }
+
+    /// Lays out the rows with this link again.
+    private func previewChanged(_ url: String) {
+        queue.async { [self] in
+            guard let size else { return }
+            let changed = rows.enumerated().filter { _, row in
+                row.parts.contains { if case .link(_, url, _) = $0 { true } else { false } }
+            }
+            guard !changed.isEmpty else { return }
+            let laid = changed.map { ($0.offset, LaidRow($0.element, width: size.width, look: size.look)) }
+            send(.update(added: [], changed: laid, dropped: 0))
         }
     }
 
@@ -251,10 +289,11 @@ final class Layouter: ChannelListener, @unchecked Sendable {
         rows.removeFirst(Int(update.dropped))
         if let size, !update.added.isEmpty || !update.changed.isEmpty || update.dropped > 0 {
             let lay = { (changed: Changed) in
-                (Int(changed.index), LaidRow(changed.row, width: size.width, fontSize: size.font))
+                (Int(changed.index), LaidRow(changed.row, width: size.width, look: size.look))
             }
             send(.update(added: update.added.map(lay), changed: update.changed.map(lay), dropped: Int(update.dropped)))
         }
+        if update.mentioned { send(.mentioned) }
         if let connection = update.connection { send(.connection(connection)) }
         if let history = update.history { send(.history(history)) }
     }

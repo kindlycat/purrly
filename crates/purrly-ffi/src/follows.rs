@@ -24,7 +24,7 @@ pub struct LiveChannel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum FollowsError {
-    #[error("the followed channels could not be loaded")]
+    #[error("the channels could not be loaded")]
     Failed,
 }
 
@@ -40,6 +40,21 @@ impl From<FollowedStream> for LiveChannel {
             picture: picture.replace("{height}", "180"),
         }
     }
+}
+
+/// Which of the channels `logins` are live.
+pub async fn live_among(
+    account: &Arc<Account>,
+    http: &Arc<dyn HttpClient>,
+    logins: &[String],
+) -> Result<Vec<String>, FollowsError> {
+    let helix = account.helix(http).ok_or(FollowsError::Failed)?;
+    let live = helix.live_streams(logins).await;
+    let live = live.map_err(|_| FollowsError::Failed)?;
+    Ok(live
+        .into_iter()
+        .map(|s| s.user_login.to_lowercase())
+        .collect())
 }
 
 /// Of 100 channels each. More are not worth the wait.

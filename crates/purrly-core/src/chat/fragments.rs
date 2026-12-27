@@ -251,6 +251,68 @@ pub fn emotes_with_codes(
     user_id: &str,
     registry: &EmoteRegistry,
 ) -> Vec<std::ops::Range<usize>> {
+    located_emotes(text, words, user_id, registry)
+        .into_iter()
+        .filter(|(_, emote)| match emote {
+            Fragment::Emote { name, text, .. } => text.trim() != name,
+            _ => false,
+        })
+        .map(|(range, _)| range)
+        .collect()
+}
+
+/// The emotes that `text` is shown as when `user_id` writes it, by where they
+/// are written with their codes. Those drawn over each other are together, the
+/// lowest first. Codes without an emote are there as well.
+pub fn written_emotes(
+    text: &str,
+    user_id: &str,
+    registry: &EmoteRegistry,
+) -> Vec<(std::ops::Range<usize>, Vec<Fragment>)> {
+    let known = |word: &str| registry.get_for(word, Some(user_id)).is_some();
+    let words = emote_words(text, &known);
+    let words: Vec<_> = words.into_iter().map(|(range, _)| range).collect();
+    let mut out: Vec<(std::ops::Range<usize>, Vec<Fragment>)> = Vec::new();
+    for (range, emote) in located_emotes(text, &words, user_id, registry) {
+        let over = matches!(
+            emote,
+            Fragment::Emote {
+                zero_width: true,
+                ..
+            }
+        );
+        match out.last_mut() {
+            Some((below, emotes)) if over => {
+                below.end = range.end;
+                emotes.push(emote);
+            }
+            _ => out.push((range, vec![emote])),
+        }
+    }
+    // Codes that wait for an emote: text once they are sent, but while writing
+    // it shows that they are known.
+    for word in words {
+        let covers = |(range, _): &(std::ops::Range<usize>, _)| {
+            range.start < word.end && word.start < range.end
+        };
+        if !out.iter().any(covers) {
+            let mut code = Vec::new();
+            split_text_emotes(&text[word.clone()], user_id, registry, &mut code);
+            out.push((word, code));
+        }
+    }
+    out.sort_by_key(|(range, _)| range.start);
+    out
+}
+
+/// The emotes in `text` and where they are written with their codes, of what
+/// lies in `words` (see [`emotes_with_codes`]).
+fn located_emotes(
+    text: &str,
+    words: &[std::ops::Range<usize>],
+    user_id: &str,
+    registry: &EmoteRegistry,
+) -> Vec<(std::ops::Range<usize>, Fragment)> {
     // Words with nothing but spaces in between.
     let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
     for word in words {
@@ -275,10 +337,7 @@ pub fn emotes_with_codes(
             match fragment {
                 Fragment::Text(text) => at += text.len(),
                 Fragment::Emote {
-                    name,
-                    text,
-                    effects,
-                    ..
+                    ref text, effects, ..
                 } => {
                     let end = at + text.len();
                     // The space before a joined emote is not shown.
@@ -287,9 +346,7 @@ pub fn emotes_with_codes(
                     } else {
                         end - text.trim_start().len()
                     };
-                    if text.trim() != name {
-                        found.push(start..end);
-                    }
+                    found.push((start..end, fragment));
                     at = end;
                 }
                 // Not an emote any more: another channel, or signed out.
@@ -775,6 +832,26 @@ mod tests {
         // As they are once they are combined.
         let again = super::emotes_with_codes("w! A X", &[0..4, 5..6], "7", &registry);
         assert_eq!(again, vec![0..6; 1]);
+
+        // With what is drawn over them, and where the text of each is.
+        let together = |text: &str| -> Vec<(String, usize)> {
+            super::written_emotes(text, "7", &registry)
+                .into_iter()
+                .map(|(range, emotes)| (text[range].to_string(), emotes.len()))
+                .collect()
+        };
+        let expected = |all: &[(&str, usize)]| -> Vec<_> {
+            all.iter().map(|(t, n)| (t.to_string(), *n)).collect()
+        };
+        assert_eq!(
+            together("hi w! A  Rain X you A z! A a Rain"),
+            expected(&[("w! A  Rain X", 2), ("A", 1), (" z! A", 1), ("Rain", 1)])
+        );
+        // Also codes that have no emote yet, or none any more.
+        assert_eq!(
+            together("w! hi z! w! A X\nh X"),
+            expected(&[("w!", 1), ("z! w! A X", 1), ("X", 1)])
+        );
 
         let mut combined = |text: &str, subscribers: &[u64]| -> Vec<(String, u32)> {
             registry.set_subscribers(subscribers.iter().copied().collect());

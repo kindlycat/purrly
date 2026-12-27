@@ -126,6 +126,16 @@ impl Client {
 
 #[uniffi::export]
 impl Client {
+    /// The files with the images at `urls` that were downloaded before, in the
+    /// same order.
+    pub fn saved_images(&self, urls: Vec<String>) -> Vec<Option<String>> {
+        let file = |url: &String| {
+            let path = files::cached_image_path(url).filter(|_| files::is_cached(url))?;
+            Some(path.to_string_lossy().into_owned())
+        };
+        urls.iter().map(file).collect()
+    }
+
     /// The file with the image at `url`, downloaded if necessary. `None` when
     /// there is none to be had.
     pub async fn image(&self, url: String) -> Option<String> {

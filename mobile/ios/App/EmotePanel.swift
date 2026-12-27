@@ -102,6 +102,10 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
     private let layout = UICollectionViewFlowLayout()
     private let list: UICollectionView
     private var link: CADisplayLink?
+    /// Where the list was at the last step, and when.
+    private var last: (y: CGFloat, at: CFTimeInterval) = (0, 0)
+    /// Whether emotes go by too fast to load all of them.
+    private var flies = false
 
     init() {
         layout.minimumInteritemSpacing = 0
@@ -128,6 +132,12 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
         self.groups = groups
         list.reloadData()
         list.contentOffset = .zero
+        loadStills()
+    }
+
+    private func loadStills() {
+        guard window != nil else { return }
+        Stills.shared.load(groups.flatMap { $0.emotes.compactMap(\.image) }) { [weak self] in self?.pictureLoaded() }
     }
 
     override func layoutSubviews() {
@@ -145,7 +155,8 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
         super.didMoveToWindow()
         link?.invalidate()
         link = nil
-        guard window != nil else { return }
+        guard window != nil else { return Stills.shared.stop() }
+        loadStills()
         let link = CADisplayLink(target: self, selector: #selector(step))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
         link.add(to: .main, forMode: .common)
@@ -154,11 +165,19 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
 
     @objc private func step() {
         let now = Pictures.now
-        for case let cell as EmoteCell in list.visibleCells { cell.step(now) }
+        let time = CACurrentMediaTime(), y = list.contentOffset.y
+        // Points per second: more than three times the height of the panel.
+        let flew = flies
+        flies = abs(y - last.y) / max(time - last.at, 0.001) > 800
+        last = (y, time)
+        for case let cell as EmoteCell in list.visibleCells {
+            if flew, !flies { cell.find() }
+            cell.step(now)
+        }
     }
 
     @objc private func pictureLoaded() {
-        for case let cell as EmoteCell in list.visibleCells { cell.find() }
+        for case let cell as EmoteCell in list.visibleCells { cell.find(loads: !flies) }
     }
 
     func numberOfSections(in view: UICollectionView) -> Int { groups.count }
@@ -169,8 +188,13 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
 
     func collectionView(_ view: UICollectionView, cellForItemAt index: IndexPath) -> UICollectionViewCell {
         let cell = view.dequeueReusableCell(withReuseIdentifier: "emote", for: index)
-        (cell as? EmoteCell)?.show(groups[index.section].emotes[index.item])
+        (cell as? EmoteCell)?.show(groups[index.section].emotes[index.item], loads: !flies)
         return cell
+    }
+
+    /// Cells are made ahead, and miss what arrives before they are in view.
+    func collectionView(_ view: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt index: IndexPath) {
+        (cell as? EmoteCell)?.find(loads: !flies)
     }
 
     func collectionView(
@@ -235,23 +259,26 @@ private final class EmoteCell: UICollectionViewCell {
 
     required init?(coder: NSCoder) { nil }
 
-    func show(_ emote: PanelEmote) {
+    func show(_ emote: PanelEmote, loads: Bool) {
         self.emote = emote
         accessibilityLabel = emote.text
         shown = nil
         picture.layer.contents = nil
         label.text = emote.image == nil ? emote.text : nil
         label.font = .systemFont(ofSize: 28)
-        find()
+        find(loads: loads)
     }
 
-    func find() {
+    /// Shows the first frame until all is there, which is loaded if `loads`.
+    func find(loads: Bool = true) {
         guard shown == nil, let emote, let url = emote.image else { return }
-        shown = Pictures.shared.picture(url)
+        shown = Pictures.shared.picture(url, loads: loads)
         if let shown {
             label.text = nil
             frameShown = shown.frame(at: Pictures.now)
             setFrame(shown.frames[frameShown])
+        } else if let still = Stills.shared.still(url) {
+            setFrame(still)
         } else if Pictures.shared.isMissing(url) {
             label.font = .preferredFont(forTextStyle: .caption2)
             label.text = emote.text

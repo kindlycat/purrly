@@ -128,23 +128,21 @@ final class Pictures {
     private var loading: Set<String> = []
     /// Not asked for again: there is none, or it can't be read.
     private var missing: Set<String> = []
-    private let decoding: OperationQueue = {
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 2
-        queue.qualityOfService = .userInitiated
-        return queue
-    }()
+    /// What is still to be decoded, two at a time. The latest comes first: it is
+    /// in view, while others may have been scrolled past.
+    private var waiting: [() async -> Void] = []
+    private var decoding = 0
 
     private init() {
         // What is on screen is kept by the cells in any case.
         cache.totalCostLimit = 48 * 1024 * 1024
     }
 
-    /// The picture at `url` if it is there. Otherwise it is loaded.
-    func picture(_ url: String, effects: UInt32 = 0) -> Picture? {
+    /// The picture at `url` if it is there. Otherwise it is loaded, if `loads`.
+    func picture(_ url: String, effects: UInt32 = 0, loads: Bool = true) -> Picture? {
         let key = Self.key(url, effects)
         if let picture = cache.object(forKey: key as NSString) { return picture }
-        if !missing.contains(key), loading.insert(key).inserted {
+        if loads, !missing.contains(key), loading.insert(key).inserted {
             Task { await load(url, effects) }
         }
         return nil
@@ -162,15 +160,29 @@ final class Pictures {
         effects == 0 ? url : "\(effects) \(url)"
     }
 
+    private func decodeNext() {
+        guard decoding < 2, let next = waiting.popLast() else { return }
+        decoding += 1
+        Task {
+            await next()
+            decoding -= 1
+            decodeNext()
+        }
+    }
+
     private func load(_ url: String, _ effects: UInt32) async {
         let key = Self.key(url, effects)
         let height = 32 * UITraitCollection.current.displayScale
         var picture: Picture?
         if let file = await client.image(url: url) {
+            Stills.shared.arrived(url, file)
             picture = await withCheckedContinuation { done in
-                decoding.addOperation {
-                    done.resume(returning: Picture.load(file: file, height: height, effects: effects))
+                waiting.append {
+                    done.resume(returning: await Task.detached(priority: .userInitiated) {
+                        Picture.load(file: file, height: height, effects: effects)
+                    }.value)
                 }
+                decodeNext()
             }
         }
         loading.remove(key)
@@ -180,5 +192,83 @@ final class Pictures {
             missing.insert(key)
         }
         NotificationCenter.default.post(name: Self.loaded, object: nil)
+    }
+}
+
+/// The first frames of the emotes that the panel lists, a bit smaller. They are
+/// shown until the rest is decoded, so that nothing is blank while scrolling.
+@MainActor
+final class Stills {
+    static let shared = Stills()
+    private let cache = NSCache<NSString, CGImage>()
+    private var loading: Task<Void, Never>?
+    /// What the open panel lists, and what to call when some of it is there.
+    private var listed: Set<String> = []
+    private var ready: @MainActor () -> Void = {}
+
+    // About 1,500 emotes.
+    private init() { cache.totalCostLimit = 32 * 1024 * 1024 }
+
+    func still(_ url: String) -> CGImage? { cache.object(forKey: url as NSString) }
+
+    /// Decodes those of `urls` that are downloaded, and stops with others that it
+    /// was asked for before. Calls `ready` each time some are there.
+    func load(_ urls: [String], ready: @escaping @MainActor () -> Void) {
+        loading?.cancel()
+        (listed, self.ready) = (Set(urls), ready)
+        let missing = urls.prefix(1500).filter { still($0) == nil }
+        guard !missing.isEmpty else { return }
+        loading = Task {
+            let files = await Task.detached { client.savedImages(urls: missing) }.value
+            let found = zip(missing, files).compactMap { url, file in file.map { (url, $0) } }
+            await withTaskGroup(of: [(String, CGImage)].self) { group in
+                var rest = found[...]
+                func next() {
+                    let batch = Array(rest.prefix(24))
+                    rest = rest.dropFirst(24)
+                    guard !batch.isEmpty, !Task.isCancelled else { return }
+                    group.addTask(priority: .userInitiated) {
+                        batch.compactMap { url, file in Self.decode(file).map { (url, $0) } }
+                    }
+                }
+                for _ in 0..<3 { next() }
+                for await images in group {
+                    for (url, image) in images {
+                        cache.setObject(image, forKey: url as NSString, cost: image.bytesPerRow * image.height)
+                    }
+                    if !Task.isCancelled { ready() }
+                    next()
+                }
+            }
+        }
+    }
+
+    /// For an emote that was not downloaded before: its first frame need not wait
+    /// for the rest either.
+    func arrived(_ url: String, _ file: String) {
+        guard listed.contains(url), still(url) == nil else { return }
+        Task {
+            let image = await Task.detached(priority: .userInitiated) { Self.decode(file) }.value
+            guard let image else { return }
+            cache.setObject(image, forKey: url as NSString, cost: image.bytesPerRow * image.height)
+            ready()
+        }
+    }
+
+    /// When the panel closes. What is decoded is kept for the next time.
+    func stop() {
+        loading?.cancel()
+        (listed, ready) = ([], {})
+    }
+
+    private nonisolated static func decode(_ file: String) -> CGImage? {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        let small = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 72,
+            kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(URL(filePath: file) as CFURL, options) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, small)
     }
 }

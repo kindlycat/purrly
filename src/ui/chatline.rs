@@ -420,6 +420,8 @@ pub struct TextPlacement {
 
 pub struct AtomPlacement {
     pub item_ix: usize,
+    /// Drawn over the atom before it.
+    pub over: bool,
     pub x: Pixels,
     pub y: Pixels,
     pub width: Pixels,
@@ -686,6 +688,7 @@ impl ChatLineElement {
                             let (base_x, base_y) = (base.x, base.y);
                             atoms.push(AtomPlacement {
                                 item_ix: ix,
+                                over: true,
                                 x: (base_x + (base_w - *width) / 2.0).round(),
                                 y: (base_y + base_h - *height).round(),
                                 width: *width,
@@ -700,6 +703,7 @@ impl ChatLineElement {
                         let slot = slot_widths[ix];
                         atoms.push(AtomPlacement {
                             item_ix: ix,
+                            over: false,
                             x: (x + (slot - *width) / 2.0).round(),
                             y: (line_y + (row_height - *height) / 2.0).round(),
                             width: *width,
@@ -1088,19 +1092,30 @@ impl Element for ChatLineElement {
         // them before the element paint pass, so a request made while
         // painting would be a frame late.
         let tooltips: Rc<Vec<crate::ui::emote_tip::TipTarget>> = Rc::new(
-            atoms
-                .iter()
-                .filter_map(|atom| {
-                    let LineItem::Atom {
-                        tooltip: Some(tip), ..
-                    } = self.items.get(atom.item_ix)?
-                    else {
-                        return None;
-                    };
-                    Some(crate::ui::emote_tip::TipTarget {
-                        bounds: atom.bounds,
-                        tip: tip.clone(),
-                    })
+            layout
+                .atoms
+                .chunk_by(|_, next| next.over)
+                .filter_map(|stack| {
+                    // Emotes drawn over each other share one tooltip, which is
+                    // up while the pointer is anywhere over them.
+                    let tips =
+                        stack
+                            .iter()
+                            .filter_map(|atom| match self.items.get(atom.item_ix)? {
+                                LineItem::Atom { tooltip, .. } => tooltip.clone(),
+                                LineItem::Text { .. } => None,
+                            });
+                    let tip = crate::ui::emote_tip::EmoteTip::stacked(tips)?;
+                    let bounds = stack
+                        .iter()
+                        .map(|atom| {
+                            Bounds::new(
+                                point(origin.x + atom.x, origin.y + atom.y),
+                                size(atom.width, atom.height),
+                            )
+                        })
+                        .reduce(|all, bounds| all.union(&bounds))?;
+                    Some(crate::ui::emote_tip::TipTarget { bounds, tip })
                 })
                 .collect(),
         );

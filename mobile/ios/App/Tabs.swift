@@ -195,11 +195,22 @@ struct TabsView: View {
             ScrollViewReader { scroller in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
-                        ForEach(tabs.chats) { TabButton(chat: $0, tabs: tabs).id($0.id) }
+                        ForEach(tabs.chats) { chat in
+                            TabButton(chat: chat, tabs: tabs)
+                                .id(chat.id)
+                                // Also when it is new, or gets wider.
+                                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
+                                    if chat.id == tabs.selected { scroller.scrollTo(chat.id) }
+                                }
+                        }
                     }
                     .padding(.horizontal, 8)
                 }
                 .onChange(of: tabs.selected, initial: true) {
+                    scroller.scrollTo(tabs.selected)
+                }
+                // The button to watch takes room once there is a channel.
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
                     scroller.scrollTo(tabs.selected)
                 }
             }

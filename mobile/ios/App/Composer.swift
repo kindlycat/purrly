@@ -180,14 +180,16 @@ struct Composer: View {
                         Group {
                             if let url = suggestion.image {
                                 EmoteImage(url: url, name: suggestion.label)
+                                    .padding(.horizontal, 4)
                             } else {
                                 Text(suggestion.label).font(.subheadline)
+                                    .padding(.horizontal, 10)
+                                    .frame(minWidth: 44)
+                                    .frame(height: 36)
+                                    .background(Color(.secondarySystemFill), in: .capsule)
                             }
                         }
-                        .padding(.horizontal, 10)
                         .frame(minWidth: 44)
-                        .frame(height: 36)
-                        .background(Color(.secondarySystemFill), in: .capsule)
                         .frame(height: 44)
                         // The room around it can be tapped too.
                         .contentShape(.rect)

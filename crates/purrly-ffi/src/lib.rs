@@ -4,6 +4,7 @@
 mod account;
 mod channel;
 mod effects;
+mod follows;
 mod images;
 mod row;
 mod session;
@@ -21,6 +22,7 @@ use purrly_core::{emotes, images::files, net, paths, twitch};
 pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
 pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
+pub use follows::{FollowsError, LiveChannel};
 pub use row::{Part, Reply, Row, RowKind};
 pub use stream::{StreamError, StreamInfo, StreamPlaylist};
 pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote};
@@ -109,6 +111,12 @@ impl Client {
     pub async fn image(&self, url: String) -> Option<String> {
         let path = self.images.file(url).await?;
         path.to_str().map(str::to_string)
+    }
+
+    /// The channels that the account follows and that are live, those with the
+    /// most viewers first.
+    pub async fn live_follows(&self) -> Result<Vec<LiveChannel>, FollowsError> {
+        follows::live(&self.account, &self.http).await
     }
 
     /// The address of a channel's video, for a player. That and the addresses

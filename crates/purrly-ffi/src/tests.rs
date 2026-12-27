@@ -13,6 +13,7 @@ use purrly_core::twitch::oauth::{TokenError, Tokens};
 
 use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn, SignInError};
 use crate::channel::{ChannelListener, Connection, History, SendError, Update};
+use crate::follows::{self, FollowsError};
 use crate::row::{Part, Row, RowKind};
 use crate::session::{Input, MAX_ROWS, Session, forward};
 
@@ -676,4 +677,60 @@ fn the_title_and_viewers_of_a_stream_are_known_while_it_is_live() {
     assert_eq!(info().unwrap().viewers, 0);
     assert_eq!(info(), None);
     assert_eq!(info(), None);
+}
+
+/// A page of followed channels that are live, given with their viewers.
+fn live_page(channels: &[(&str, u32)], cursor: &str) -> String {
+    let streams = channels.iter().map(|(login, viewers)| {
+        serde_json::json!({
+            "user_login": login, "user_name": login.to_uppercase(), "game_name": "Chess",
+            "title": "Hi", "viewer_count": viewers,
+            "thumbnail_url": format!("https://img/{login}-{{width}}x{{height}}.jpg"),
+        })
+    });
+    let streams: Vec<_> = streams.collect();
+    serde_json::json!({ "data": streams, "pagination": { "cursor": cursor } }).to_string()
+}
+
+#[test]
+fn all_pages_of_live_followed_channels_are_loaded() {
+    let fake = Arc::new(FakeHttp::default());
+    let first = live_page(&[("bob", 50), ("cat", 20)], "next");
+    // One has moved to the second page meanwhile, and one has grown.
+    let second = live_page(&[("cat", 19), ("dan", 30)], "");
+    fake.answer("streams/followed", &[(200, &first), (200, &second)]);
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let account = Keeper::default().account(never);
+    let live = || smol::block_on(follows::live(&account, &http));
+    assert_eq!(live(), Err(FollowsError::Failed));
+    assert_eq!(fake.times_asked("streams/followed"), 0);
+
+    account.set(Some(saved("good")));
+    let live = live().unwrap();
+    let found: Vec<_> = live.iter().map(|c| (c.login.as_str(), c.viewers)).collect();
+    assert_eq!(found, [("bob", 50), ("dan", 30), ("cat", 20)]);
+    assert_eq!(
+        (live[0].name.as_str(), live[0].game.as_str()),
+        ("BOB", "Chess")
+    );
+    assert_eq!(live[0].picture, "https://img/bob-320x180.jpg");
+    assert_eq!(fake.times_asked("user_id=7&first=100"), 2);
+    assert_eq!(fake.times_asked("after=next"), 1);
+}
+
+#[test]
+fn a_sign_in_that_ended_is_noticed_when_loading_followed_channels() {
+    let fake = Arc::new(FakeHttp::default());
+    fake.answer("streams/followed", &[(401, "{}")]);
+    fake.answer("oauth2/validate", &[(401, "{}")]);
+    let http: Arc<dyn HttpClient> = fake;
+    let account = Keeper::default().account(|_| Err(TokenError::Rejected("".into())));
+    account.set(Some(saved("old")));
+    let live = smol::block_on(follows::live(&account, &http));
+    assert_eq!(live, Err(FollowsError::Failed));
+    let start = Instant::now();
+    while account.state() != AccountState::SignedOut {
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

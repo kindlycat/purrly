@@ -48,8 +48,8 @@ final class Tabs: ObservableObject {
 struct TabsView: View {
     @ObservedObject var tabs: Tabs
     @State private var adding = false
-    @State private var name = ""
-    @State private var refused = false
+    /// The user wants to sign in once the sheet has closed.
+    @State private var signsIn = false
     /// Whether the stream is shown too, not only the chat.
     @AppStorage("watching") private var watching = false
     /// Whether only the stream is shown.
@@ -92,17 +92,12 @@ struct TabsView: View {
         .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
         .onChange(of: fullScreen) { turnScreen() }
         .onChange(of: sideways) { if !sideways { fullScreen = false } }
-        .alert("Open a channel", isPresented: $adding) {
-            TextField("Name or link", text: $name)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("Cancel", role: .cancel) { name = "" }
-            Button("Open") {
-                do { try tabs.open(name) } catch { refused = true }
-                name = ""
-            }
+        .sheet(isPresented: $adding) {
+            if signsIn { SignInModel.shared.start() }
+            signsIn = false
+        } content: {
+            OpenChannelView(tabs: tabs) { signsIn = true }
         }
-        .alert("That is not the name of a Twitch channel.", isPresented: $refused) {}
     }
 
     /// Turns the screen sideways for the full screen, and back after it unless the

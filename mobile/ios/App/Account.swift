@@ -119,7 +119,13 @@ struct AccountButton: View {
         } message: {
             Text("Twitch no longer accepts your sign-in.")
         }
-        .onChange(of: account.state) { expired = account.state == .expired }
+        .onChange(of: account.state) {
+            Task {
+                // An alert is not shown while the list of live channels still closes.
+                if account.state == .expired { try? await Task.sleep(for: .seconds(0.7)) }
+                expired = account.state == .expired
+            }
+        }
     }
 
     private var settingsButton: some View {

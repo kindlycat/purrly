@@ -200,14 +200,16 @@ impl ChannelData {
     }
 }
 
-/// Fetches the raw recent messages of `channel` that came after `newest`. Tries
-/// a few times: right after a reconnect the network may not be fully back.
+/// Fetches the raw recent messages of `channel` that came after `newest`, the
+/// latest `limit` at most. Tries a few times: right after a reconnect the
+/// network may not be fully back.
 pub async fn fetch_recent(
     http: &Arc<dyn HttpClient>,
     channel: &str,
     newest: Option<u64>,
+    limit: usize,
 ) -> Option<Vec<String>> {
-    let attempt = || crate::twitch::recent::fetch(http, channel, newest);
+    let attempt = || crate::twitch::recent::fetch(http, channel, newest, limit);
     try_a_few_times(attempt, &RECENT_RETRY_DELAYS).await
 }
 

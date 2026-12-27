@@ -1,4 +1,5 @@
 import AVKit
+import MediaPlayer
 import SwiftUI
 
 /// The stream of a channel in the player of the system, with controls of our
@@ -42,6 +43,7 @@ struct NativePlayer: View {
                 stream.report = { problem = $0 }
                 stream.show(channel)
             }
+            .onChange(of: info?.title, initial: true) { stream.title = info?.title }
             .task(id: channel) {
                 info = nil
                 while !Task.isCancelled {
@@ -103,6 +105,9 @@ final class StreamPlayer: NSObject, ObservableObject {
     @Published private(set) var inPicture = false
     static let hasPictureInPicture = AVPictureInPictureController.isPictureInPictureSupported()
     private var picture: AVPictureInPictureController?
+    /// For the lock screen.
+    var title: String? { didSet { if title != oldValue { showOnLockScreen() } } }
+    private var commands: [(command: MPRemoteCommand, target: Any)] = []
     var report: (StreamProblem?) -> Void = { _ in }
     private let quality: Int
     private var channel: String?
@@ -120,6 +125,9 @@ final class StreamPlayer: NSObject, ObservableObject {
         super.init()
         // A TV could not load our playlists. It can show the screen of the phone.
         player.allowsExternalPlayback = false
+        // It can still be heard while the phone is locked.
+        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        takeCommands()
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(leaving), name: UIApplication.willResignActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(cameBack), name: UIApplication.didBecomeActiveNotification, object: nil)
@@ -150,6 +158,32 @@ final class StreamPlayer: NSObject, ObservableObject {
         if inPicture { picture?.stopPictureInPicture() } else { picture?.startPictureInPicture() }
     }
 
+    /// The buttons of the lock screen and of headphones.
+    private func takeCommands() {
+        func take(_ command: MPRemoteCommand, _ run: @escaping @MainActor (StreamPlayer) -> Void) {
+            let target = command.addTarget { [weak self] _ in
+                Task { @MainActor in if let self { run(self) } }
+                return .success
+            }
+            commands.append((command, target))
+        }
+        let center = MPRemoteCommandCenter.shared()
+        take(center.playCommand) { if $0.player.timeControlStatus == .paused { $0.togglePlaying() } }
+        take(center.pauseCommand) { if $0.player.timeControlStatus != .paused { $0.togglePlaying() } }
+        take(center.togglePlayPauseCommand) { $0.togglePlaying() }
+    }
+
+    private func showOnLockScreen() {
+        guard let channel, player.currentItem != nil else { return }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: title ?? channel,
+            MPMediaItemPropertyArtist: channel,
+            MPNowPlayingInfoPropertyIsLiveStream: true,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
+            MPNowPlayingInfoPropertyPlaybackRate: player.timeControlStatus == .paused ? 0.0 : 1.0,
+        ]
+    }
+
     func togglePlaying() {
         if player.timeControlStatus == .paused {
             player.play()
@@ -174,6 +208,9 @@ final class StreamPlayer: NSObject, ObservableObject {
         observed = []
         picture?.stopPictureInPicture()
         picture = nil
+        for (command, target) in commands { command.removeTarget(target) }
+        commands = []
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         player.replaceCurrentItem(with: nil)
         // Lets the music of another app go on.
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -246,6 +283,7 @@ final class StreamPlayer: NSObject, ObservableObject {
     private static let longestDelay: TimeInterval = 15
 
     private func statusChanged() {
+        showOnLockScreen()
         let ready = player.currentItem?.status == .readyToPlay
         guard player.timeControlStatus != .paused else {
             // Not while another channel is loaded.
@@ -266,10 +304,10 @@ final class StreamPlayer: NSObject, ObservableObject {
 
     @objc private func leaving() { resumes = player.timeControlStatus != .paused }
 
-    /// The system pauses the stream while the app is in the background, unless
-    /// it is in a small window. There the user may have paused it.
+    /// The system may have paused the stream meanwhile, such as for a call. The
+    /// user may have, too, in the small window or on the lock screen.
     @objc private func cameBack() {
-        if resumes, !inPicture { player.play() }
+        if resumes, !inPicture, !pausedByUser { player.play() }
         resumes = false
     }
 

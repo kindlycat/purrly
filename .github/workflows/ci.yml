@@ -65,3 +65,9 @@ jobs:
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # The mobile apps are to use the core without the desktop's UI.
+      - name: Check that the core does not use gpui
+        run: |
+          tree="$(cargo tree -p purrly-core -e normal --prefix none --locked)"
+          ! grep -E '^gpui' <<< "$tree" | grep -v '^gpui_http_client '

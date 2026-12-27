@@ -36,8 +36,8 @@ final class LaidRow: @unchecked Sendable {
             let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
             let place = layout.location(forGlyphAt: glyph)
             // `place` is the lower left corner of the room, not on the baseline.
-            // An overlay is centred on the emote it belongs to.
-            let x = picture.over.map { ($0 - picture.size.width) / 2 } ?? 0
+            // An emote and those over it are centred on each other.
+            let x = (picture.room.bounds.width - picture.size.width) / 2
             let origin = CGPoint(
                 x: Self.padding.x + line.minX + place.x + x,
                 y: Self.padding.y + line.minY + place.y - picture.size.height)
@@ -67,8 +67,8 @@ private struct RowText {
         let at: Int
         let url: String
         let size: CGSize
-        /// The width of the emote it is drawn over, if it is.
-        let over: CGFloat?
+        /// Shared with the pictures drawn over it, and as wide as the widest.
+        let room: NSTextAttachment
     }
 
     let string = NSMutableAttributedString()
@@ -110,8 +110,8 @@ private struct RowText {
     }
 
     private mutating func add(_ parts: [Part], _ color: UIColor) {
-        // Where the last emote is and how wide, for overlays.
-        var last: (at: Int, width: CGFloat)?
+        // Where the last emote is, for overlays.
+        var last: (at: Int, room: NSTextAttachment)?
         for part in parts {
             switch part {
             case .text(let text):
@@ -127,10 +127,11 @@ private struct RowText {
                 let ratio = height > 0 ? CGFloat(width) / CGFloat(height) : 1
                 let size = CGSize(width: (emoteHeight * min(ratio, 6)).rounded(), height: emoteHeight)
                 if overlay, let last {
-                    pictures.append(Picture(at: last.at, url: url, size: size, over: last.width))
+                    last.room.bounds.size.width = max(last.room.bounds.width, size.width)
+                    pictures.append(Picture(at: last.at, url: url, size: size, room: last.room))
                 } else {
-                    last = (string.length, size.width)
-                    picture(url, size)
+                    let at = string.length
+                    last = (at, picture(url, size))
                 }
             }
         }
@@ -143,13 +144,15 @@ private struct RowText {
     }
 
     /// Leaves room for a picture. It is centred on the capital letters.
-    private mutating func picture(_ url: String, _ size: CGSize) {
-        pictures.append(Picture(at: string.length, url: url, size: size, over: nil))
+    @discardableResult
+    private mutating func picture(_ url: String, _ size: CGSize) -> NSTextAttachment {
         let room = NSTextAttachment()
+        pictures.append(Picture(at: string.length, url: url, size: size, room: room))
         room.image = UIImage()
         let below = ((size.height - font.capHeight) / 2).rounded()
         room.bounds = CGRect(x: 0, y: -below, width: size.width, height: size.height)
         string.append(NSAttributedString(attachment: room))
+        return room
     }
 
     private func shortened(_ text: String) -> String {

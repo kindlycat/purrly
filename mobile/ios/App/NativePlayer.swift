@@ -66,7 +66,10 @@ private struct Video: UIViewRepresentable {
     func makeUIView(context: Context) -> Layer {
         let view = Layer()
         view.backgroundColor = .black
-        (view.layer as? AVPlayerLayer)?.player = stream.player
+        if let layer = view.layer as? AVPlayerLayer {
+            layer.player = stream.player
+            stream.allowPictureInPicture(of: layer)
+        }
         return view
     }
 
@@ -96,6 +99,10 @@ final class StreamPlayer: NSObject, ObservableObject {
     /// The height of the video that is shown, chosen the way the core does.
     var shownQuality: Int { qualities.first { $0 <= quality } ?? qualities.last ?? quality }
     let player = AVPlayer()
+    /// Whether the video is in a small window over other apps.
+    @Published private(set) var inPicture = false
+    static let hasPictureInPicture = AVPictureInPictureController.isPictureInPictureSupported()
+    private var picture: AVPictureInPictureController?
     var report: (StreamProblem?) -> Void = { _ in }
     private let quality: Int
     private var channel: String?
@@ -129,6 +136,20 @@ final class StreamPlayer: NSObject, ObservableObject {
         load(channel)
     }
 
+    func allowPictureInPicture(of layer: AVPlayerLayer) {
+        guard Self.hasPictureInPicture, let picture = AVPictureInPictureController(playerLayer: layer) else { return }
+        // Also when the user leaves the app.
+        picture.canStartPictureInPictureAutomaticallyFromInline = true
+        // There is nothing to skip to.
+        picture.requiresLinearPlayback = true
+        picture.delegate = self
+        self.picture = picture
+    }
+
+    func togglePicture() {
+        if inPicture { picture?.stopPictureInPicture() } else { picture?.startPictureInPicture() }
+    }
+
     func togglePlaying() {
         if player.timeControlStatus == .paused {
             player.play()
@@ -151,6 +172,8 @@ final class StreamPlayer: NSObject, ObservableObject {
         watching?.cancel()
         NotificationCenter.default.removeObserver(self)
         observed = []
+        picture?.stopPictureInPicture()
+        picture = nil
         player.replaceCurrentItem(with: nil)
         // Lets the music of another app go on.
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -243,14 +266,33 @@ final class StreamPlayer: NSObject, ObservableObject {
 
     @objc private func leaving() { resumes = player.timeControlStatus != .paused }
 
-    /// The system pauses the stream while the app is in the background.
+    /// The system pauses the stream while the app is in the background, unless
+    /// it is in a small window. There the user may have paused it.
     @objc private func cameBack() {
-        if resumes { player.play() }
+        if resumes, !inPicture { player.play() }
         resumes = false
     }
 
     @objc private func ended(_ notification: Notification) {
         if notification.object as? AVPlayerItem === player.currentItem { loadAgain() }
+    }
+}
+
+extension StreamPlayer: AVPictureInPictureControllerDelegate {
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        Task { @MainActor in inPicture = true }
+    }
+
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        Task { @MainActor in inPicture = false }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ controller: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler done: @escaping (Bool) -> Void
+    ) {
+        // The place of the video is still there.
+        done(true)
     }
 }
 

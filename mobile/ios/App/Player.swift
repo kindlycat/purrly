@@ -103,6 +103,10 @@ private struct WebPlayer: UIViewRepresentable {
         private var playing = false
         /// Whether to go on playing when the app is back.
         private var resumes = false
+        /// For picture in picture, which Twitch's player has no button for. Shown
+        /// for a while after a tap, like the buttons of the player.
+        private let pictureButton = UIButton(configuration: .gray())
+        private var hiding: Task<Void, Never>?
 
         init(_ channel: String) {
             self.channel = channel
@@ -116,6 +120,7 @@ private struct WebPlayer: UIViewRepresentable {
             configuration.userContentController.addUserScript(WKUserScript(source: """
                 for (const event of ["playing", "pause", "ended", "emptied"])
                     document.addEventListener(event, () => webkit.messageHandlers.player.postMessage(event), true)
+                document.addEventListener("touchend", () => webkit.messageHandlers.player.postMessage("tap"), true)
                 """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             configuration.userContentController.addUserScript(
                 WKUserScript(source: lowDelay, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -125,10 +130,50 @@ private struct WebPlayer: UIViewRepresentable {
             web.backgroundColor = .black
             web.scrollView.isScrollEnabled = false
             web.scrollView.contentInsetAdjustmentBehavior = .never
+            addPictureButton()
             let center = NotificationCenter.default
             center.addObserver(self, selector: #selector(leaving), name: UIApplication.willResignActiveNotification, object: nil)
             center.addObserver(self, selector: #selector(cameBack), name: UIApplication.didBecomeActiveNotification, object: nil)
             load()
+        }
+
+        private func addPictureButton() {
+            pictureButton.configuration?.image = UIImage(systemName: "pip.enter")
+            pictureButton.configuration?.baseForegroundColor = .white
+            pictureButton.configuration?.background.backgroundColor = .black.withAlphaComponent(0.5)
+            pictureButton.accessibilityLabel = String(localized: "Picture in picture")
+            pictureButton.addAction(UIAction { [weak self] _ in self?.togglePicture() }, for: .touchUpInside)
+            pictureButton.translatesAutoresizingMaskIntoConstraints = false
+            pictureButton.alpha = 0
+            web.addSubview(pictureButton)
+            NSLayoutConstraint.activate([
+                pictureButton.topAnchor.constraint(equalTo: web.safeAreaLayoutGuide.topAnchor, constant: 8),
+                pictureButton.trailingAnchor.constraint(equalTo: web.safeAreaLayoutGuide.trailingAnchor, constant: -8),
+                pictureButton.widthAnchor.constraint(equalToConstant: 44),
+                pictureButton.heightAnchor.constraint(equalToConstant: 44),
+            ])
+        }
+
+        private func showPictureButton() {
+            hiding?.cancel()
+            UIView.animate(withDuration: 0.2) { self.pictureButton.alpha = 1 }
+            guard !UIAccessibility.isVoiceOverRunning else { return }
+            hiding = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                UIView.animate(withDuration: 0.3) { self?.pictureButton.alpha = 0 }
+            }
+        }
+
+        private func togglePicture() {
+            showPictureButton()
+            web.evaluateJavaScript("""
+                (() => {
+                    const video = document.querySelector("video"), mode = "picture-in-picture"
+                    if (!video?.webkitSetPresentationMode) return
+                    video.disablePictureInPicture = false
+                    video.webkitSetPresentationMode(video.webkitPresentationMode === mode ? "inline" : mode)
+                })(); null
+                """)
         }
 
         func show(_ channel: String) {
@@ -138,6 +183,7 @@ private struct WebPlayer: UIViewRepresentable {
         }
 
         func close() {
+            hiding?.cancel()
             NotificationCenter.default.removeObserver(self)
             // It keeps this object, which keeps the view.
             web.configuration.userContentController.removeAllScriptMessageHandlers()
@@ -163,14 +209,25 @@ private struct WebPlayer: UIViewRepresentable {
 
         @objc private func leaving() { resumes = playing }
 
-        /// The system pauses the stream while the app is in the background.
+        /// The system pauses the stream while the app is in the background, unless
+        /// it is in a small window. There the user may have paused it.
         @objc private func cameBack() {
-            if resumes { web.evaluateJavaScript("document.querySelector('video')?.play(); null") }
+            if resumes {
+                web.evaluateJavaScript("""
+                    (() => {
+                        const video = document.querySelector("video")
+                        if (video && video.webkitPresentationMode !== "picture-in-picture") video.play()
+                    })(); null
+                    """)
+            }
             resumes = false
         }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-            playing = message.body as? String == "playing"
+            let event = message.body as? String
+            if event == "tap" { return showPictureButton() }
+            if event == "playing", !playing { showPictureButton() }
+            playing = event == "playing"
         }
 
         func webView(_ web: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { ended(error) }

@@ -77,6 +77,12 @@ struct PlayerControls: View {
                 .disabled(stream.qualities.isEmpty)
                 .accessibilityLabel("Quality")
                 .accessibilityValue(Text(verbatim: "\(stream.shownQuality)p"))
+                if StreamPlayer.hasPictureInPicture {
+                    button(
+                        stream.inPicture ? "pip.exit" : "pip.enter",
+                        stream.inPicture ? "Leave picture in picture" : "Picture in picture"
+                    ) { stream.togglePicture() }
+                }
                 button(
                     fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                     fullScreen ? "Leave full screen" : "Full screen"

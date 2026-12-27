@@ -87,6 +87,17 @@ final class Chat: ObservableObject, Identifiable {
 struct ChatView: View {
     @ObservedObject var chat: Chat
     @ObservedObject private var preferences = PreferencesModel.shared
+    @State private var keyboard = false
+    /// Changes when the phone is turned, and with it the room below.
+    @Environment(\.verticalSizeClass) private var height
+
+    /// How far the message field reaches into the room that the system keeps free
+    /// at the bottom: to just above the line for the home gesture.
+    private var lowered: CGFloat {
+        _ = height
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        return keyboard ? 0 : max(0, (scene?.keyWindow?.safeAreaInsets.bottom ?? 0) - 10)
+    }
 
     var body: some View {
         ChatListView(chat: chat)
@@ -103,7 +114,14 @@ struct ChatView: View {
                     status
                     Composer(draft: chat.draft) { chat.list?.scrollToEnd() }
                 }
+                .padding(.bottom, -lowered)
                 .background(Color(preferences.values.color(\.bar)))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                keyboard = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                keyboard = false
             }
     }
 

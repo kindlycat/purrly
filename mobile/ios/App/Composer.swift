@@ -258,7 +258,7 @@ struct Composer: View {
                         .padding(.top, 6)
                 }
                 field
-                if draft.showsEmotes { EmotePanel(draft: draft) }
+                if draft.showsEmotes { EmotePanel(draft: draft, send: send) }
             }
         } else {
             Button("Sign in to chat") { signIn.start() }
@@ -279,30 +279,25 @@ struct Composer: View {
                             .accessibilityHidden(true)
                     }
                 }
-                .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 19))
-                .padding(.vertical, 6)
-                .padding(.leading, 12)
+            // Only when it matters.
+            if let left = charsLeft(typed: draft.text), left < 50 {
+                Text(verbatim: "\(left)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(left < 0 ? .red : .secondary)
+                    .frame(height: 38)
+                    .accessibilityLabel("\(Int(left)) characters left")
+            }
             Button(action: draft.toggleEmotes) {
                 Image(systemName: draft.showsEmotes ? "keyboard" : "face.smiling")
-                    .font(.title2)
-                    .frame(width: 44, height: 50)
+                    .font(.title3)
+                    .frame(width: 44, height: 38)
+                    .contentShape(.rect)
             }
             .accessibilityLabel(draft.showsEmotes ? "Show the keyboard" : "Show emotes")
-            VStack(spacing: 0) {
-                // Only when it matters.
-                if let left = charsLeft(typed: draft.text), left < 50 {
-                    Text(verbatim: "\(left)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(left < 0 ? .red : .secondary)
-                        .accessibilityLabel("\(Int(left)) characters left")
-                }
-                Button(action: send) {
-                    Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 46, height: 50)
-                }
-                .disabled(draft.isEmpty || draft.sending)
-                .accessibilityLabel("Send")
-            }
         }
+        .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 19))
+        .padding(.vertical, 6)
+        .padding(.horizontal, 12)
     }
 
     private func send() {

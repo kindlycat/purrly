@@ -2,7 +2,8 @@ import SwiftUI
 
 /// The emotes to choose from, in place of the keyboard.
 struct EmotePanel: View {
-    let draft: Draft
+    @ObservedObject var draft: Draft
+    let send: () -> Void
     /// `nil` until they are read.
     @State private var groups: [EmoteGroup]?
     @State private var search = ""
@@ -50,6 +51,8 @@ struct EmotePanel: View {
                     button("Clear the search", "xmark.circle.fill") { search = "" }
                 }
                 button("Delete", "delete.left", run: draft.deleteBackward).buttonRepeatBehavior(.enabled)
+                // The keyboard, which has this too, is hidden.
+                button("Send", "paperplane.fill", run: send).disabled(draft.isEmpty || draft.sending)
             }
             .padding(.leading, 12)
             if search.isEmpty, !searching {

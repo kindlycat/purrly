@@ -570,6 +570,13 @@ pub(crate) mod tests {
                 ("text on the message box", text, raised),
                 ("text on a popup", text, colors.background),
                 ("text on a button", text, colors.secondary),
+                ("text on a notice", text, style::notice_bg(&colors)),
+                ("grey text on a notice", muted, style::notice_bg(&colors)),
+                (
+                    "text on a notice's button",
+                    text,
+                    style::notice_control_bg(&colors),
+                ),
                 ("grey text on the chat", muted, chat),
                 ("grey text on a card", muted, card),
                 ("grey text on the message box", muted, raised),

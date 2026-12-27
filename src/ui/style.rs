@@ -174,6 +174,54 @@ pub fn popup(colors: &ThemeColor) -> Div {
         .text_color(colors.foreground)
 }
 
+/// The panel of a notice over the chat. It appears by itself, so it has to
+/// stand out more than a [`popup`] that the user opens.
+pub fn notice(colors: &ThemeColor) -> Div {
+    popup(colors)
+        .bg(notice_bg(colors))
+        .border_color(notice_bg(colors).blend(notice_tint(colors).opacity(0.6)))
+}
+
+/// The colour that tints a [`notice`]: the accent colour, or yellow on a warm
+/// background, where a cold accent would give a dull grey.
+fn notice_tint(colors: &ThemeColor) -> Hsla {
+    let background = colors.background;
+    let warm = background.s > 0.1 && (background.h < 0.17 || background.h > 0.92);
+    if warm { colors.yellow } else { colors.primary }
+}
+
+/// Background of a [`notice`]: a popup's with a light tint.
+pub fn notice_bg(colors: &ThemeColor) -> Hsla {
+    let tint = if colors.background.l > 0.5 { 0.1 } else { 0.12 };
+    colors.background.blend(notice_tint(colors).opacity(tint))
+}
+
+/// Background of the buttons and avatars in a [`notice`].
+pub fn notice_control_bg(colors: &ThemeColor) -> Hsla {
+    notice_bg(colors).blend(notice_tint(colors).opacity(0.16))
+}
+
+/// A [`pill_button`] in a [`notice`].
+pub fn notice_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
+    let colors = cx.theme().colors;
+    let hover = notice_bg(&colors).blend(notice_tint(&colors).opacity(0.28));
+    pill_button(id, label)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(colors.foreground)
+                .hover(hover)
+                .hover_foreground(colors.foreground)
+                .active(hover),
+        )
+        // The variant's own colour would be drawn almost transparent.
+        .bg(notice_control_bg(&colors))
+}
+
+/// The [`close_button`] of a [`notice`].
+pub fn notice_close_button(id: impl Into<ElementId>, cx: &App) -> Button {
+    close_button(id, cx).bg(notice_control_bg(&cx.theme().colors))
+}
+
 /// The title row of a popup, with its close button if it has one.
 pub fn popup_heading(title: impl Into<SharedString>, close: Option<Button>) -> Div {
     h_flex()

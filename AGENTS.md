@@ -24,6 +24,7 @@ A Twitch chat desktop app.
 `crates/purrly-ffi/src/` is what the mobile apps see of the core, through UniFFI:
 
 - `session.rs`: runs an open channel and turns its state into updates
+- `account.rs`: signing in, and the tokens of the account
 - `row.rs`: what is shown for a line of the chat
 
 `src/` is the desktop app:
@@ -37,6 +38,7 @@ A Twitch chat desktop app.
 `mobile/ios/App/` is the iOS app:
 
 - `Tabs.swift`, `Chat.swift`: the open channels and the screen of one
+- `Account.swift`: signing in, and the account in the Keychain
 - `Layouter.swift`: lays out messages, in the background
 - `ChatList.swift`: the list that shows them
 - `Pictures.swift`: decoded emotes and badges

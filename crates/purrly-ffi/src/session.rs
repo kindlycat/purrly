@@ -7,18 +7,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_channel::{Receiver, Sender};
 use http_client::HttpClient;
-use purrly_core::chat::emote_sets::{CachedSets, cached_sets};
+use purrly_core::chat::emote_sets::{CachedSets, TwitchEmoteSets, cached_sets};
 use purrly_core::chat::line::Line;
 use purrly_core::chat::loading::{
-    EVENTS_INTERVAL, ThirdParty, all_there, fetch_recent, next_batch, shown_in_channel,
+    ChannelData, EVENTS_INTERVAL, ThirdParty, all_there, fetch_recent, next_batch, shown_in_channel,
 };
 use purrly_core::chat::recent::RecentMessages;
 use purrly_core::chat::state::{Changes, ChatEvent, ChatState, ConnectionState};
 use purrly_core::emotes::seventv::{self, SetUpdate, Topic};
 use purrly_core::emotes::{emoji, on_cache_refreshed};
 use purrly_core::net::retry::retry;
+use purrly_core::twitch::Helix;
 use purrly_core::twitch::irc::IrcEvent;
 
+use crate::account::Account;
 use crate::channel::{Changed, ChannelListener, Connection, History, Update};
 use crate::row::row;
 
@@ -27,18 +29,28 @@ pub const MAX_ROWS: usize = 1000;
 
 pub enum Input {
     Irc(Box<IrcEvent>),
+    /// A new connection is made with this account, or none.
+    Account(Option<String>),
     ScrolledUp(bool),
     RetryHistory,
     /// The raw messages; `None` when they could not be loaded.
     History(Option<Vec<String>>),
     /// The third-party emotes saved on disk.
     Sets(CachedSets),
-    /// Emotes were saved on disk, and this is what to follow on 7TV.
-    Loaded(Vec<(Topic, String)>),
+    /// Emotes and badges were saved on disk.
+    Loaded(Found),
     /// These files with emotes changed on disk.
     Refreshed(String),
     SevenTv(Arc<SetUpdate>),
     EmojiLoaded,
+}
+
+pub struct Found {
+    /// The channel's Twitch emotes; `None` when signed out or not loaded.
+    twitch: Option<TwitchEmoteSets>,
+    seven_topics: Vec<(Topic, String)>,
+    /// How many more may come.
+    missing: usize,
 }
 
 /// A line that the app was told about.
@@ -52,6 +64,7 @@ struct Shown {
 pub struct Session {
     state: ChatState,
     http: Arc<dyn HttpClient>,
+    account: Arc<Account>,
     listener: Arc<dyn ChannelListener>,
     inputs: Receiver<Input>,
     /// For the tasks below, which end with the session.
@@ -74,7 +87,7 @@ pub struct Session {
 }
 
 /// Passes what comes from `from` on to the session.
-fn forward<T: Send + 'static>(
+pub fn forward<T: Send + 'static>(
     from: Receiver<T>,
     to: &Sender<Input>,
     input: impl Fn(T) -> Input + Send + 'static,
@@ -93,12 +106,14 @@ impl Session {
     pub fn new(
         login: String,
         http: Arc<dyn HttpClient>,
+        account: Arc<Account>,
         listener: Arc<dyn ChannelListener>,
     ) -> (Self, Sender<Input>) {
         let (tx, inputs) = async_channel::unbounded();
         let session = Self {
             state: ChatState::new(login),
             http,
+            account,
             listener,
             inputs,
             tx: tx.clone(),
@@ -118,10 +133,9 @@ impl Session {
         (session, tx)
     }
 
-    /// Runs until it is dropped. `events` are those of the chat connection.
-    pub async fn run(mut self, events: Receiver<IrcEvent>) {
+    /// Runs until it is dropped.
+    pub async fn run(mut self) {
         let _forwarded = [
-            forward(events, &self.tx, |event| Input::Irc(Box::new(event))),
             forward(on_cache_refreshed(), &self.tx, Input::Refreshed),
             forward(emoji::on_catalogue_loaded(), &self.tx, |_| {
                 Input::EmojiLoaded
@@ -146,6 +160,13 @@ impl Session {
         // The rows are compared as a whole, so where they changed is not needed.
         let changes = match input {
             Input::Irc(event) => self.state.apply(*event, &HashSet::new()),
+            Input::Account(me) => {
+                self.state.connection = ConnectionState::Connecting;
+                if self.state.set_me(me.as_deref()) {
+                    self.load_emotes();
+                }
+                return;
+            }
             Input::ScrolledUp(scrolled_up) => {
                 self.scrolled_up = scrolled_up;
                 return;
@@ -173,9 +194,12 @@ impl Session {
                 self.sets_task = None;
                 self.state.install_sets(sets, None)
             }
-            Input::Loaded(topics) => {
+            Input::Loaded(found) => {
+                if let Some(emotes) = found.twitch {
+                    self.state.twitch_emotes = emotes;
+                }
                 self.read_sets();
-                self.follow(topics);
+                self.follow(found.seven_topics);
                 return;
             }
             Input::Refreshed(file) => {
@@ -208,10 +232,12 @@ impl Session {
                         self.load_emotes();
                     }
                 }
-                // For an account.
+                ChatEvent::AuthFailed(token) => {
+                    let account = self.account.clone();
+                    smol::unblock(move || account.refused(&token)).detach();
+                }
                 ChatEvent::Mention
                 | ChatEvent::RoleKnown
-                | ChatEvent::AuthFailed(_)
                 | ChatEvent::Whisper(_)
                 | ChatEvent::Disconnected => {}
             }
@@ -244,23 +270,27 @@ impl Session {
         }));
     }
 
-    /// Loads the third-party emotes, again as long as some are missing for a
-    /// reason that may pass.
+    /// Loads the emotes and badges, again as long as some are missing for a
+    /// reason that may pass. Those of Twitch only come to an account.
     fn load_emotes(&mut self) {
         let (http, tx) = (self.http.clone(), self.tx.clone());
         let id = self.state.broadcaster_id.clone();
+        let account = self.account.clone();
         self.load_task = Some(smol::spawn(async move {
             let missing = Arc::new(AtomicUsize::new(usize::MAX));
             let load = || {
                 let (http, tx) = (http.clone(), tx.clone());
                 let (id, missing) = (id.clone(), missing.clone());
+                // Each time anew: its token may have been replaced.
+                let helix = account.helix(&http);
                 async move {
-                    let found = ThirdParty::fetch(&http, id.as_deref()).await;
+                    let found = find(&http, helix, id).await;
+                    let still_missing = found.missing;
                     // Shown at once, and then whenever there is more.
-                    if found.missing < missing.swap(found.missing, Ordering::Relaxed) {
-                        let _ = tx.send(Input::Loaded(found.seven_topics)).await;
+                    if still_missing < missing.swap(still_missing, Ordering::Relaxed) {
+                        let _ = tx.send(Input::Loaded(found)).await;
                     }
-                    all_there(found.missing)
+                    all_there(still_missing)
                 }
             };
             retry(load, || true).await;
@@ -354,6 +384,25 @@ impl Session {
                 line: line.clone(),
             });
         }
+    }
+}
+
+/// Loads the global emotes and badges, and those of the channel `id` if it is
+/// known.
+async fn find(http: &Arc<dyn HttpClient>, helix: Option<Helix>, id: Option<String>) -> Found {
+    if let (Some(helix), Some(id)) = (helix, id.clone()) {
+        let data = ChannelData::fetch(&helix, http, id).await;
+        return Found {
+            twitch: data.twitch_emotes,
+            seven_topics: data.seven_topics,
+            missing: data.missing,
+        };
+    }
+    let found = ThirdParty::fetch(http, id.as_deref()).await;
+    Found {
+        twitch: None,
+        seven_topics: found.seven_topics,
+        missing: found.missing,
     }
 }
 

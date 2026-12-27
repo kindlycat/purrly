@@ -176,6 +176,12 @@ final class MessageCell: UICollectionViewCell {
         var frame = -1
     }
 
+    /// Behind messages that mention the user. Opaque, which is quicker to draw.
+    private static let marked = UIColor {
+        $0.userInterfaceStyle == .dark
+            ? UIColor(red: 0.24, green: 0.18, blue: 0.06, alpha: 1) : UIColor(red: 1, green: 0.95, blue: 0.8, alpha: 1)
+    }
+
     private let text = TextView()
     private let stripe = UIView()
     private var shown: [Shown] = []
@@ -198,6 +204,7 @@ final class MessageCell: UICollectionViewCell {
 
     func show(_ row: LaidRow) {
         text.row = row
+        text.backgroundColor = row.row.mentionsMe ? Self.marked : .systemBackground
         text.setNeedsDisplay()
         stripe.backgroundColor = row.stripe
         contentView.alpha = row.row.deleted ? 0.4 : 1

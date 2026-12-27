@@ -1,0 +1,331 @@
+//! The signed-in account: signing in, keeping its tokens, and replacing them
+//! when they no longer work.
+
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+
+use http_client::HttpClient;
+use purrly_core::net::{online, retry::retry};
+use purrly_core::time::now_secs;
+use purrly_core::twitch::Helix;
+use purrly_core::twitch::oauth::{self, CHAT_SCOPES, CLIENT_ID, PendingAuth, TokenError, Tokens};
+use serde::{Deserialize, Serialize};
+
+/// What the app does for the account. Only `load` may be called on the main
+/// thread, when the `Client` is made.
+#[uniffi::export(with_foreign)]
+pub trait AccountKeeper: Send + Sync {
+    /// What was last saved.
+    fn load(&self) -> Option<String>;
+
+    /// Saves the account where only this app can read it: it holds the tokens.
+    /// `None` when signed out. Must be done when it returns, and must not call
+    /// the `Client`.
+    fn save(&self, account: Option<String>);
+
+    /// Another account is used now, or none.
+    fn changed(&self, account: AccountState);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum AccountState {
+    SignedOut,
+    /// Twitch no longer accepts the sign-in, so the user has to sign in again.
+    Expired,
+    SignedIn {
+        login: String,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+pub enum SignInError {
+    /// The user refused it or took too long, or Twitch could not be reached.
+    #[error("the sign-in was not completed")]
+    NotCompleted,
+    #[error("the sign-in was cancelled")]
+    Cancelled,
+}
+
+/// The account as it is saved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Saved {
+    pub tokens: Tokens,
+    pub id: String,
+    pub login: String,
+    pub name: String,
+}
+
+/// Something that uses the account, such as an open channel.
+pub trait Member: Send + Sync {
+    /// Uses `account` from now on. Also called with new tokens of the same one.
+    fn use_account(&self, account: Option<Saved>);
+}
+
+/// Gets new tokens instead of a refused access token.
+type Replace = Box<dyn Fn(&str) -> Result<Tokens, TokenError> + Send + Sync>;
+
+pub struct Account {
+    keeper: Arc<dyn AccountKeeper>,
+    /// `None` when signed out. Saved while it is locked, so that the last change
+    /// is also the last one saved.
+    saved: Mutex<Option<Saved>>,
+    /// Locked while the members are told about a change, so that they hear of
+    /// changes in order.
+    members: Mutex<Vec<Weak<dyn Member>>>,
+    replace: Replace,
+}
+
+/// Lets the core refresh the tokens.
+struct Store(Arc<Account>);
+
+impl oauth::TokenStore for Store {
+    fn load(&self) -> Option<Tokens> {
+        self.0.current().map(|account| account.tokens)
+    }
+
+    fn replace(&self, used: &str, fresh: &Tokens) -> bool {
+        let mut saved = lock(&self.0.saved);
+        let current = saved
+            .as_mut()
+            .filter(|account| account.tokens.refresh_token.as_deref() == Some(used));
+        let Some(account) = current else {
+            return false;
+        };
+        account.tokens = fresh.clone();
+        self.0.save(&saved);
+        true
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Account {
+    /// The account that was used last, if any.
+    pub fn restore(keeper: Arc<dyn AccountKeeper>) -> Arc<Self> {
+        let replace = |refused: &str| oauth::replace_rejected(CLIENT_ID, refused);
+        let account = Self::with(keeper, Box::new(replace));
+        oauth::set_token_store(Store(account.clone()));
+        account
+    }
+
+    pub(crate) fn with(keeper: Arc<dyn AccountKeeper>, replace: Replace) -> Arc<Self> {
+        let saved = keeper
+            .load()
+            .and_then(|account| serde_json::from_str(&account).ok());
+        Arc::new(Self {
+            keeper,
+            saved: Mutex::new(saved),
+            members: Mutex::default(),
+            replace,
+        })
+    }
+
+    pub fn current(&self) -> Option<Saved> {
+        lock(&self.saved).clone()
+    }
+
+    pub fn state(&self) -> AccountState {
+        match self.current() {
+            Some(account) => AccountState::SignedIn {
+                login: account.login,
+                name: account.name,
+            },
+            None => AccountState::SignedOut,
+        }
+    }
+
+    fn save(&self, account: &Option<Saved>) {
+        let text = account
+            .as_ref()
+            .and_then(|account| serde_json::to_string(account).ok());
+        self.keeper.save(text);
+    }
+
+    /// Tells `member` about the account now, and about every change.
+    pub fn join(&self, member: Weak<dyn Member>) {
+        let mut members = lock(&self.members);
+        members.retain(|member| member.strong_count() > 0);
+        if let Some(member) = member.upgrade() {
+            member.use_account(self.current());
+        }
+        members.push(member);
+    }
+
+    fn tell_members(&self) {
+        let members = lock(&self.members);
+        let account = self.current();
+        for member in members.iter().filter_map(Weak::upgrade) {
+            member.use_account(account.clone());
+        }
+    }
+
+    /// Uses `account` instead of the current one, or none.
+    pub fn set(&self, account: Option<Saved>) {
+        {
+            let mut saved = lock(&self.saved);
+            *saved = account;
+            self.save(&saved);
+        }
+        self.keeper.changed(self.state());
+        self.tell_members();
+    }
+
+    /// Twitch refused the access token `refused`. Gets new tokens for it, unless
+    /// that already happened. Signs out if Twitch does not give any; after other
+    /// failures, such as no network, the account is kept. Blocks.
+    pub fn refused(&self, refused: &str) {
+        match (self.replace)(refused) {
+            Ok(_) => self.tell_members(),
+            Err(TokenError::Failed(_)) => {}
+            Err(TokenError::Rejected(_)) => {
+                {
+                    let mut saved = lock(&self.saved);
+                    // The user may have signed in again meanwhile.
+                    if saved
+                        .as_ref()
+                        .is_none_or(|account| account.tokens.access_token != refused)
+                    {
+                        return;
+                    }
+                    *saved = None;
+                    self.save(&saved);
+                }
+                self.keeper.changed(AccountState::Expired);
+                self.tell_members();
+            }
+        }
+    }
+
+    /// Twitch's API as this account. `None` when signed out.
+    pub fn helix(self: &Arc<Self>, http: &Arc<dyn HttpClient>) -> Option<Helix> {
+        let token = self.current()?.tokens.access_token;
+        let account = Arc::downgrade(self);
+        let refresher = move |refused: &str| {
+            let fresh = (account.upgrade()?.replace)(refused).ok()?;
+            Some(fresh.access_token)
+        };
+        Some(Helix::new(CLIENT_ID, token, http.clone()).with_refresher(Arc::new(refresher)))
+    }
+
+    /// Asks Twitch at once and then every hour whether the sign-in is still
+    /// good, which it requires of all apps.
+    pub async fn keep_checking(self: Arc<Self>, http: Arc<dyn HttpClient>) {
+        let changes = online::changes();
+        loop {
+            self.clone().check(&http).await;
+            // By the clock: timers stand still while the phone sleeps.
+            let next = now_secs() + CHECK_INTERVAL.as_secs();
+            while let Some(left) = next.checked_sub(now_secs()).filter(|left| *left > 0) {
+                online::sleep(Duration::from_secs(left), &changes).await;
+            }
+        }
+    }
+
+    pub(crate) async fn check(self: Arc<Self>, http: &Arc<dyn HttpClient>) {
+        let Some(account) = self.current() else {
+            return;
+        };
+        let token = account.tokens.access_token;
+        let same = || {
+            let current = self.current();
+            current.is_some_and(|account| account.tokens.access_token == token)
+        };
+        let valid = retry(|| oauth::is_valid(http, &token), same).await;
+        if valid == Some(false) {
+            let account = self.clone();
+            smol::unblock(move || account.refused(&token)).await;
+        }
+    }
+}
+
+const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// A sign-in on Twitch's website, which leads the user back to an address that
+/// the app itself answers.
+#[derive(uniffi::Object)]
+pub struct SignIn {
+    pending: PendingAuth,
+    http: Arc<dyn HttpClient>,
+    account: Arc<Account>,
+    /// What Twitch gave after the user approved.
+    code: Mutex<Option<String>>,
+    /// Closed when the sign-in is cancelled.
+    cancel: async_channel::Sender<()>,
+    cancelled: async_channel::Receiver<()>,
+}
+
+/// How long to try to finish a sign-in without a network.
+const FINISH_SECS: u64 = 30;
+
+impl SignIn {
+    pub(crate) fn new(http: Arc<dyn HttpClient>, account: Arc<Account>) -> Arc<Self> {
+        let (cancel, cancelled) = async_channel::bounded(1);
+        Arc::new(Self {
+            pending: PendingAuth::new(CLIENT_ID.to_string(), CHAT_SCOPES),
+            http,
+            account,
+            code: Mutex::default(),
+            cancel,
+            cancelled,
+        })
+    }
+
+    pub(crate) async fn use_code(&self, code: &str) -> Result<(), SignInError> {
+        let ends = now_secs() + FINISH_SECS;
+        let in_time = || now_secs() < ends;
+        let exchange = || oauth::exchange_code(&self.http, &self.pending, code);
+        let tokens = retry(exchange, in_time).await;
+        let tokens = tokens.ok_or(SignInError::NotCompleted)?;
+        let helix = Helix::new(CLIENT_ID, tokens.access_token.clone(), self.http.clone());
+        let user = retry(|| helix.current_user(), in_time).await.flatten();
+        let user = user.ok_or(SignInError::NotCompleted)?;
+        let saved = Saved {
+            tokens,
+            name: user.shown_name(),
+            id: user.id,
+            login: user.login,
+        };
+        let account = self.account.clone();
+        smol::unblock(move || account.set(Some(saved))).await;
+        Ok(())
+    }
+}
+
+#[uniffi::export]
+impl SignIn {
+    /// The address of Twitch's page. To be opened once `approved` is waiting.
+    pub fn address(&self) -> String {
+        self.pending.authorize_url()
+    }
+
+    /// Waits until the user has approved the sign-in. The page is not needed
+    /// any more then.
+    pub async fn approved(&self) -> Result<(), SignInError> {
+        let cancelled = async {
+            let _ = self.cancelled.recv().await;
+            Err(SignInError::Cancelled)
+        };
+        let approved = async {
+            let code = oauth::wait_for_code(&self.pending.state).await;
+            code.map_err(|_| SignInError::NotCompleted)
+        };
+        let code = smol::future::or(cancelled, approved).await?;
+        *lock(&self.code) = Some(code);
+        Ok(())
+    }
+
+    /// Uses the account, after `approved`.
+    pub async fn finish(&self) -> Result<(), SignInError> {
+        let code = lock(&self.code).take();
+        let code = code.ok_or(SignInError::NotCompleted)?;
+        self.use_code(&code).await
+    }
+
+    /// Makes `approved` stop waiting.
+    pub fn cancel(&self) {
+        self.cancel.close();
+    }
+}

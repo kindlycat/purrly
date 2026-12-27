@@ -3,7 +3,7 @@ import SwiftUI
 /// The core, which the whole app shares.
 let client: Client = {
     let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-    return Client(folder: folder.appending(path: "Purrly").path)
+    return Client(folder: folder.appending(path: "Purrly").path, keeper: Keychain())
 }()
 
 @main

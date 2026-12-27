@@ -5680,6 +5680,8 @@ dependencies = [
  "futures",
  "gpui_http_client",
  "purrly-core",
+ "serde",
+ "serde_json",
  "smol",
  "thiserror 2.0.21",
  "uniffi",

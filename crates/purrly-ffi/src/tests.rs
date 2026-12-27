@@ -8,17 +8,40 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use http_client::{AsyncBody, HttpClient, Request, Response, Url, http};
 use purrly_core::twitch::irc::{IrcEvent, handle_line};
+use purrly_core::twitch::oauth::{TokenError, Tokens};
 
+use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn, SignInError};
 use crate::channel::{ChannelListener, Connection, History, Update};
 use crate::row::{Part, Row, RowKind};
-use crate::session::{Input, MAX_ROWS, Session};
+use crate::session::{Input, MAX_ROWS, Session, forward};
 
-/// Answers with the recent messages it was given, and has nothing else.
+/// A status and a body.
+type Answer = (u16, String);
+
+/// Answers with what it was given, and has nothing else.
 #[derive(Default)]
 struct FakeHttp {
     /// The answers to one request after the other.
     recent: Mutex<Vec<Vec<String>>>,
     asked: Mutex<Vec<String>>,
+    /// The answers to addresses that contain a text. The last one stays.
+    answers: Mutex<Vec<(&'static str, Vec<Answer>)>>,
+}
+
+impl FakeHttp {
+    fn answer(&self, address: &'static str, answers: &[(u16, &str)]) {
+        let answers = answers
+            .iter()
+            .map(|(status, body)| (*status, body.to_string()));
+        let mut all = self.answers.lock().unwrap();
+        all.retain(|(of, _)| *of != address);
+        all.push((address, answers.collect()));
+    }
+
+    fn times_asked(&self, address: &str) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|url| url.contains(address)).count()
+    }
 }
 
 impl HttpClient for FakeHttp {
@@ -38,12 +61,19 @@ impl HttpClient for FakeHttp {
         let mut recent = self.recent.lock().unwrap();
         let is_recent = url.contains("recent-messages");
         let answer = (is_recent && !recent.is_empty()).then(|| recent.remove(0));
+        let answer = answer.map(|lines| (200, format!("{{\"messages\":{lines:?}}}")));
+        let mut answers = self.answers.lock().unwrap();
+        let given = answers.iter_mut().find(|(of, _)| url.contains(of));
+        let answer = answer.or_else(|| {
+            let (_, answers) = given?;
+            Some(match answers.len() {
+                1 => answers[0].clone(),
+                _ => answers.remove(0),
+            })
+        });
         self.asked.lock().unwrap().push(url);
         Box::pin(async move {
-            let (status, body) = match answer {
-                Some(lines) => (200, format!("{{\"messages\":{lines:?}}}")),
-                None => (404, "{}".to_string()),
-            };
+            let (status, body) = answer.unwrap_or((404, "{}".to_string()));
             let body = AsyncBody::from(body);
             Ok(Response::builder().status(status).body(body)?)
         })
@@ -102,11 +132,16 @@ struct Chat {
     http: Arc<FakeHttp>,
     irc: async_channel::Sender<IrcEvent>,
     inputs: async_channel::Sender<Input>,
-    _session: smol::Task<()>,
+    _tasks: [smol::Task<()>; 2],
 }
 
 /// A channel with these recent messages, for one request after the other.
 fn chat(recent: Vec<Vec<String>>) -> Chat {
+    let account = Keeper::default().account(|_| Err(TokenError::Failed("".into())));
+    chat_as(recent, account)
+}
+
+fn chat_as(recent: Vec<Vec<String>>, account: Arc<Account>) -> Chat {
     // Not the folder of the desktop app.
     let dir = std::env::temp_dir().join(format!("purrly-ffi-{}", std::process::id()));
     purrly_core::paths::set_app_dir(dir);
@@ -115,14 +150,17 @@ fn chat(recent: Vec<Vec<String>>) -> Chat {
         recent: Mutex::new(recent),
         ..FakeHttp::default()
     });
-    let (session, inputs) = Session::new("chan".into(), http.clone(), app.clone());
+    let (session, inputs) = Session::new("chan".into(), http.clone(), account, app.clone());
     let (irc, events) = async_channel::unbounded();
     Chat {
         app,
         http,
         irc,
+        _tasks: [
+            smol::spawn(session.run()),
+            forward(events, &inputs, |event| Input::Irc(Box::new(event))),
+        ],
         inputs,
-        _session: smol::spawn(session.run(events)),
     }
 }
 
@@ -286,4 +324,201 @@ fn the_channel_id_from_chat_loads_its_emotes() {
             of_service.any(|url| url.contains("4242"))
         })
     });
+}
+
+/// The part of an app that keeps the account.
+#[derive(Default)]
+struct Keeper {
+    saved: Mutex<Option<String>>,
+    told: Mutex<Vec<AccountState>>,
+}
+
+impl AccountKeeper for Keeper {
+    fn load(&self) -> Option<String> {
+        self.saved.lock().unwrap().clone()
+    }
+
+    fn save(&self, account: Option<String>) {
+        *self.saved.lock().unwrap() = account;
+    }
+
+    fn changed(&self, account: AccountState) {
+        self.told.lock().unwrap().push(account);
+    }
+}
+
+impl Keeper {
+    fn account(
+        self,
+        replace: impl Fn(&str) -> Result<Tokens, TokenError> + Send + Sync + 'static,
+    ) -> Arc<Account> {
+        Account::with(Arc::new(self), Box::new(replace))
+    }
+}
+
+/// An open channel, which notes the names and tokens it was told to use.
+#[derive(Default)]
+struct Told(Mutex<Vec<Option<(String, String)>>>);
+
+impl Member for Told {
+    fn use_account(&self, account: Option<Saved>) {
+        let account = account.map(|a| (a.login, a.tokens.access_token));
+        self.0.lock().unwrap().push(account);
+    }
+}
+
+fn saved(token: &str) -> Saved {
+    Saved {
+        tokens: Tokens {
+            access_token: token.into(),
+            refresh_token: Some("refresh".into()),
+            expires_at: u64::MAX,
+            scopes: Vec::new(),
+            sign_in: 1,
+        },
+        id: "7".into(),
+        login: "ann".into(),
+        name: "Ann".into(),
+    }
+}
+
+fn ann() -> AccountState {
+    AccountState::SignedIn {
+        login: "ann".into(),
+        name: "Ann".into(),
+    }
+}
+
+/// A Twitch that answers these when asked for tokens.
+fn twitch(tokens: &[(u16, &str)]) -> Arc<FakeHttp> {
+    let http = Arc::new(FakeHttp::default());
+    http.answer("oauth2/token", tokens);
+    let ann = r#"{"data":[{"id":"7","login":"ann","display_name":"Ann"}]}"#;
+    http.answer("helix/users", &[(200, ann)]);
+    http
+}
+
+const TOKENS: (u16, &str) = (
+    200,
+    r#"{"access_token":"new","refresh_token":"r","expires_in":14000,"scope":["chat:read"]}"#,
+);
+
+fn never(_: &str) -> Result<Tokens, TokenError> {
+    panic!("the tokens are good")
+}
+
+#[test]
+fn signing_in_is_kept() {
+    let keeper = Arc::new(Keeper::default());
+    let account = Account::with(keeper.clone(), Box::new(never));
+    let channel = Arc::new(Told::default());
+    let member: Arc<dyn Member> = channel.clone();
+    account.join(Arc::downgrade(&member));
+    // A hiccup must not end it.
+    let http = twitch(&[(503, ""), TOKENS]);
+    let sign_in = SignIn::new(http.clone(), account.clone());
+    let address = sign_in.address();
+    assert!(address.starts_with("https://id.twitch.tv/oauth2/authorize?"));
+    assert!(address.contains("chat%3Aedit") && !address.contains("moderat"));
+    smol::block_on(sign_in.use_code("code")).unwrap();
+    assert_eq!(http.times_asked("oauth2/token"), 2);
+    assert_eq!(*keeper.told.lock().unwrap(), [ann()]);
+    let used = Some(("ann".to_string(), "new".to_string()));
+    assert_eq!(*channel.0.lock().unwrap(), [None, used]);
+
+    // The next start of the app.
+    let again = Account::with(keeper.clone(), Box::new(never));
+    assert_eq!(again.state(), ann());
+    let tokens = again.current().unwrap().tokens;
+    assert_eq!(tokens.refresh_token.as_deref(), Some("r"));
+    again.set(None);
+    assert_eq!(*keeper.saved.lock().unwrap(), None);
+}
+
+#[test]
+fn a_sign_in_can_fail_or_be_cancelled() {
+    let account = Keeper::default().account(never);
+    let refused = twitch(&[(400, r#"{"status":400,"message":"Invalid code"}"#)]);
+    let sign_in = SignIn::new(refused, account.clone());
+    smol::block_on(async {
+        let used = sign_in.use_code("code").await;
+        assert_eq!(used, Err(SignInError::NotCompleted));
+        // Never approved.
+        assert_eq!(sign_in.finish().await, Err(SignInError::NotCompleted));
+        sign_in.cancel();
+        assert_eq!(sign_in.approved().await, Err(SignInError::Cancelled));
+    });
+    assert_eq!(account.state(), AccountState::SignedOut);
+}
+
+#[test]
+fn refused_tokens_are_replaced_or_the_account_is_signed_out() {
+    let http = Arc::new(FakeHttp::default());
+    http.answer("oauth2/validate", &[(401, "{}")]);
+    let http: Arc<dyn HttpClient> = http;
+    let after = |result: fn() -> Result<Tokens, TokenError>| {
+        let keeper = Arc::new(Keeper::default());
+        let account = Account::with(
+            keeper.clone(),
+            Box::new(move |refused| {
+                assert_eq!(refused, "old");
+                result()
+            }),
+        );
+        account.set(Some(saved("old")));
+        smol::block_on(account.clone().check(&http));
+        let told = keeper.told.lock().unwrap().last().cloned();
+        (account.state(), told, keeper.load().is_some())
+    };
+    let kept = (ann(), Some(ann()), true);
+    assert_eq!(after(|| Ok(saved("new").tokens)), kept);
+    // Such as no network: the account may still be good.
+    assert_eq!(after(|| Err(TokenError::Failed("".into()))), kept);
+    let gone = (AccountState::SignedOut, Some(AccountState::Expired), false);
+    assert_eq!(after(|| Err(TokenError::Rejected("".into()))), gone);
+}
+
+#[test]
+fn a_new_sign_in_survives_the_refusal_of_the_old_one() {
+    let account = Keeper::default().account(|_| Err(TokenError::Rejected("".into())));
+    account.set(Some(saved("new")));
+    account.refused("old");
+    assert_eq!(account.state(), ann());
+}
+
+#[test]
+fn an_account_gets_badges_and_mentions() {
+    let account = Keeper::default().account(never);
+    account.set(Some(saved("good")));
+    let chat = chat_as(vec![vec![]], account);
+    let badges = r#"{"data":[{"set_id":"vip","versions":[{"id":"1",
+        "image_url_1x":"https://b/1","image_url_2x":"https://b/2","image_url_4x":"https://b/4",
+        "title":"VIP","description":"VIP"}]}]}"#;
+    chat.http.answer("chat/badges", &[(200, badges)]);
+    chat.http.answer("chat/emotes", &[(200, r#"{"data":[]}"#)]);
+    let me = Some("ann".to_string());
+    chat.inputs.try_send(Input::Account(me)).unwrap();
+    // Not one that another test loads without an account.
+    chat.receive("@emote-only=0;room-id=5151 :tmi.twitch.tv ROOMSTATE #chan");
+    let text = message("a", 1000, "hello @ann").replace("@color", "@badges=vip/1;color");
+    chat.receive(&text.replace(":ann!ann@ann", ":bob!bob@bob"));
+    chat.app.wait("the badge", |app| {
+        let rows = app.rows.lock().unwrap();
+        rows.first().is_some_and(|row| !row.badges.is_empty())
+    });
+    assert!(chat.app.rows.lock().unwrap()[0].mentions_me);
+}
+
+#[test]
+fn chat_that_refuses_the_token_gets_another() {
+    let (tx, asked) = async_channel::unbounded();
+    let account = Keeper::default().account(move |refused| {
+        tx.try_send(refused.to_string()).unwrap();
+        Ok(saved("new").tokens)
+    });
+    account.set(Some(saved("old")));
+    let chat = chat_as(vec![vec![]], account);
+    let refused = IrcEvent::TokenRejected("old".into());
+    chat.irc.try_send(refused).unwrap();
+    assert_eq!(asked.recv_blocking().unwrap(), "old");
 }

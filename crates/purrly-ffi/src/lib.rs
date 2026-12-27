@@ -1,6 +1,7 @@
 //! `purrly-core` for the mobile apps. UniFFI makes Swift and Kotlin code from
 //! what is exported here.
 
+mod account;
 mod channel;
 mod images;
 mod row;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use http_client::HttpClient;
 use purrly_core::{emotes, images::files, net, paths, twitch};
 
+pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, Update};
 pub use row::{Effect, Part, Reply, Row, RowKind};
 
@@ -24,6 +26,7 @@ uniffi::setup_scaffolding!();
 pub struct Client {
     http: Arc<dyn HttpClient>,
     images: images::Images,
+    account: Arc<account::Account>,
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -34,18 +37,22 @@ pub enum OpenError {
 
 #[uniffi::export]
 impl Client {
-    /// `folder` is where the app may keep its files.
+    /// `folder` is where the app may keep its files. Asks `keeper` for the
+    /// account at once.
     #[uniffi::constructor]
-    pub fn new(folder: String) -> Arc<Self> {
+    pub fn new(folder: String, keeper: Arc<dyn AccountKeeper>) -> Arc<Self> {
         paths::set_app_dir(PathBuf::from(folder));
         files::warm_image_cache();
         let http: Arc<dyn HttpClient> = net::http::new();
         // Tells the open channels itself (see `emoji::on_catalogue_loaded`).
         smol::spawn(emotes::emoji::load(http.clone(), || {})).detach();
         net::online::watch();
+        let account = account::Account::restore(keeper);
+        smol::spawn(account.clone().keep_checking(http.clone())).detach();
         Arc::new(Self {
             images: images::Images::new(http.clone()),
             http,
+            account,
         })
     }
 
@@ -57,7 +64,28 @@ impl Client {
         listener: Arc<dyn ChannelListener>,
     ) -> Result<Arc<Channel>, OpenError> {
         let login = twitch::channel_login(&name).ok_or(OpenError::InvalidName)?;
-        Ok(Channel::open(login, self.http.clone(), listener))
+        Ok(Channel::open(
+            login,
+            self.http.clone(),
+            self.account.clone(),
+            listener,
+        ))
+    }
+
+    pub fn account(&self) -> AccountState {
+        self.account.state()
+    }
+
+    /// Starts to sign in.
+    pub fn sign_in(&self) -> Arc<SignIn> {
+        SignIn::new(self.http.clone(), self.account.clone())
+    }
+
+    /// Forgets the account. The channels stay open for reading.
+    pub fn sign_out(&self) {
+        // Saving may take a moment, and calls the app.
+        let account = self.account.clone();
+        smol::unblock(move || account.set(None)).detach();
     }
 
     /// To be called when the app is shown again: checks the connections, which

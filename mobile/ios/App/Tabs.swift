@@ -80,6 +80,7 @@ struct TabsView: View {
 
     private var bar: some View {
         HStack(spacing: 0) {
+            AccountButton()
             ScrollViewReader { scroller in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {

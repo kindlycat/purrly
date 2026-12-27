@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use http_client::HttpClient;
 use purrly_core::twitch::irc::IrcClient;
 
+use crate::account::{Account, Member, Saved};
 use crate::row::Row;
-use crate::session::{Input, Session};
+use crate::session::{Input, Session, forward};
 
 /// Told about the changes of a channel, at most every 100 ms, one after the
 /// other, and never on the main thread.
@@ -68,27 +69,60 @@ pub struct Channel {
 }
 
 struct Open {
-    irc: IrcClient,
+    /// `None` until the account is known, right after opening.
+    connection: Option<Connected>,
     _session: smol::Task<()>,
+}
+
+/// The connection to the chat, and what passes its events on to the session.
+struct Connected {
+    irc: IrcClient,
+    _events: smol::Task<()>,
 }
 
 impl Channel {
     pub(crate) fn open(
         login: String,
         http: Arc<dyn HttpClient>,
+        account: Arc<Account>,
         listener: Arc<dyn ChannelListener>,
     ) -> Arc<Self> {
-        let irc = IrcClient::connect(login.clone(), None, None);
-        let (session, inputs) = Session::new(login.clone(), http, listener);
-        let session = smol::spawn(session.run(irc.events.clone()));
-        Arc::new(Self {
+        let (session, inputs) = Session::new(login.clone(), http, account.clone(), listener);
+        let channel = Arc::new(Self {
             login,
             inputs,
             open: Mutex::new(Some(Open {
-                irc,
-                _session: session,
+                connection: None,
+                _session: smol::spawn(session.run()),
             })),
-        })
+        });
+        let member: Arc<dyn Member> = channel.clone();
+        account.join(Arc::downgrade(&member));
+        channel
+    }
+}
+
+impl Member for Channel {
+    fn use_account(&self, account: Option<Saved>) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(open) = open.as_mut() else { return };
+        let token = account.as_ref().map(|a| a.tokens.access_token.as_str());
+        // Told about tokens that another channel had replaced.
+        if let (Some(connected), Some(token)) = (&open.connection, token)
+            && connected.irc.uses_token(token)
+        {
+            return;
+        }
+        let (tokens, me) = account.map(|a| (a.tokens, a.login)).unzip();
+        // First, so that nothing of the previous account comes after it.
+        open.connection = None;
+        let _ = self.inputs.try_send(Input::Account(me.clone()));
+        let irc = IrcClient::connect(self.login.clone(), tokens, me);
+        let to_input = |event| Input::Irc(Box::new(event));
+        open.connection = Some(Connected {
+            _events: forward(irc.events.clone(), &self.inputs, to_input),
+            irc,
+        });
     }
 }
 
@@ -108,8 +142,8 @@ impl Channel {
     /// Connects at once if it is waiting to.
     pub fn reconnect(&self) {
         let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(open) = open.as_ref() {
-            open.irc.reconnect();
+        if let Some(connected) = open.as_ref().and_then(|open| open.connection.as_ref()) {
+            connected.irc.reconnect();
         }
     }
 

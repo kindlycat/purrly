@@ -165,10 +165,19 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         guard let index = indexes.first else { return nil }
         let row = chat.rows[index.item].row
         var actions: [UIAction] = []
-        if case .signedIn = AccountModel.shared.state, !row.id.isEmpty, !row.deleted {
-            actions.append(UIAction(title: String(localized: "Reply"), image: UIImage(systemName: "arrowshape.turn.up.left")) { [chat] _ in
-                chat.draft.reply(to: row)
-            })
+        if case .signedIn = AccountModel.shared.state {
+            if !row.id.isEmpty, !row.deleted {
+                actions.append(UIAction(title: String(localized: "Reply"), image: UIImage(systemName: "arrowshape.turn.up.left")) { [chat] _ in
+                    chat.draft.reply(to: row)
+                })
+            }
+            if !row.login.isEmpty {
+                // As it is shown, unless that is no name to mention.
+                let name = row.name.lowercased() == row.login.lowercased() ? row.name : row.login
+                actions.append(UIAction(title: String(localized: "Mention @\(name)"), image: UIImage(systemName: "at")) { [chat] _ in
+                    chat.draft.mention(name)
+                })
+            }
         }
         if !row.text.isEmpty {
             actions.append(UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { _ in

@@ -40,6 +40,17 @@ final class Draft: ObservableObject {
         if row != nil { field?.becomeFirstResponder() }
     }
 
+    /// Writes `@name` where the cursor is.
+    func mention(_ name: String) {
+        guard let field else { return }
+        field.becomeFirstResponder()
+        let text = field.text as NSString, cursor = field.selectedRange
+        let isSpace = { (at: Int) in [9, 10, 32].contains(text.character(at: at)) }
+        let before = cursor.location == 0 || isSpace(cursor.location - 1) ? "" : " "
+        let after = cursor.upperBound < text.length && isSpace(cursor.upperBound) ? "" : " "
+        field.insertText(before + "@" + name + after)
+    }
+
     /// The text in the field or its cursor changed.
     fileprivate func edited() {
         guard let field else { return }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The open channels, remembered for the next start.
 @MainActor
@@ -46,6 +47,16 @@ final class Tabs: ObservableObject {
         save()
     }
 
+    /// Moves the tab `id` to the place of `other`. While live channels are kept
+    /// first, only among those that are live, or among the others.
+    func move(_ id: String, to other: String) {
+        guard id != other, let from = chats.firstIndex(where: { $0.id == id }),
+              let to = chats.firstIndex(where: { $0.id == other }) else { return }
+        if PreferencesModel.shared.values.liveFirst, live.contains(id) != live.contains(other) { return }
+        chats.insert(chats.remove(at: from), at: to)
+        save()
+    }
+
     /// Keeps track of who is live until it is cancelled. If `sorts`, live channels
     /// come first: the others keep their order, and one that changes moves to the
     /// end of the live ones.
@@ -84,6 +95,8 @@ final class Tabs: ObservableObject {
 struct TabsView: View {
     @ObservedObject var tabs: Tabs
     @State private var adding = false
+    /// The tab that is dragged to another place, or was the last one.
+    @State private var dragged: String?
     /// The user wants to sign in once the sheet has closed.
     @State private var signsIn = false
     /// The channel whose stream is shown. It stays when another tab is selected.
@@ -202,6 +215,18 @@ struct TabsView: View {
                                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
                                     if chat.id == tabs.selected { scroller.scrollTo(chat.id) }
                                 }
+                                .onDrag {
+                                    dragged = chat.id
+                                    // Not as text, which the message field would take.
+                                    let item = NSItemProvider()
+                                    item.registerDataRepresentation(for: .data, visibility: .ownProcess) { done in
+                                        done(Data(chat.id.utf8), nil)
+                                        return nil
+                                    }
+                                    return item
+                                }
+                                .onDrop(of: [.data], delegate: TabDrop(
+                                    tab: chat.id, tabs: tabs, dragged: $dragged, show: { scroller.scrollTo($0) }))
                         }
                     }
                     .padding(.horizontal, 8)
@@ -231,6 +256,34 @@ struct TabsView: View {
     }
 }
 
+/// Moves the dragged tab to the place of the one that it is over.
+private struct TabDrop: DropDelegate {
+    let tab: String
+    let tabs: Tabs
+    @Binding var dragged: String?
+    let show: (String) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool { dragged != nil }
+
+    func dropEntered(info: DropInfo) {
+        guard let dragged, dragged != tab, let before = tabs.chats.firstIndex(where: { $0.id == dragged }) else { return }
+        withAnimation(.snappy) {
+            tabs.move(dragged, to: tab)
+            // Brings the next one into view, to be able to drag further.
+            guard let now = tabs.chats.firstIndex(where: { $0.id == dragged }), now != before else { return }
+            let next = now > before ? now + 1 : now - 1
+            show(tabs.chats.indices.contains(next) ? tabs.chats[next].id : dragged)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragged = nil
+        return true
+    }
+}
+
 private struct TabButton: View {
     @ObservedObject var chat: Chat
     @ObservedObject var tabs: Tabs
@@ -249,6 +302,7 @@ private struct TabButton: View {
             .padding(.horizontal, 12)
             .frame(height: 32)
             .background(selected ? Color(model.values.color(\.field)) : .clear, in: .capsule)
+            .contentShape([.dragPreview, .contextMenuPreview], .capsule)
             .frame(height: 44)
             .contentShape(.rect)
         }

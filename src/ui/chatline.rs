@@ -39,8 +39,6 @@ pub enum LineItem {
         /// A 7TV zero-width emote: drawn over the preceding emote (same box)
         /// instead of taking its own space.
         overlay: bool,
-        /// Without a gap to the image before it.
-        joined: bool,
         /// The text the atom copies as when selected (an emote's name); `None`
         /// for images that copy as nothing (badges, previews).
         text: Option<SharedString>,
@@ -438,18 +436,16 @@ pub struct LineLayout {
 /// each atom takes one placeholder position (`ATOM_LEN` bytes).
 const ATOM_LEN: usize = 1;
 
-/// Horizontal gap carved out after each inline image atom, separating badges
-/// from each other and from the nickname / text around them.
-const ATOM_GAP: Pixels = px(4.0);
+/// Horizontal gap after each badge, separating badges from each other and from
+/// the nickname.
+const BADGE_GAP: Pixels = px(4.0);
 
-/// The gap after the image `items[ix]`: none if the next one is joined to it.
-fn gap_after(items: &[LineItem], ix: usize) -> Pixels {
-    let next = items[ix + 1..]
-        .iter()
-        .find(|item| !matches!(item, LineItem::Atom { overlay: true, .. }));
-    match next {
-        Some(LineItem::Atom { joined: true, .. }) => Pixels::ZERO,
-        _ => ATOM_GAP,
+/// The gap after an image that copies as `text`: none after an emote, which has
+/// only the spaces of its message around it.
+fn gap_after(text: &Option<SharedString>) -> Pixels {
+    match text {
+        Some(_) => Pixels::ZERO,
+        None => BADGE_GAP,
     }
 }
 
@@ -568,9 +564,9 @@ impl ChatLineElement {
                 LineItem::Atom { overlay: true, .. } => {
                     fragments.push(LineFragment::element(px(0.0), ATOM_LEN));
                 }
-                LineItem::Atom { .. } => {
+                LineItem::Atom { text, .. } => {
                     fragments.push(LineFragment::element(
-                        slot_widths[ix] + gap_after(items, ix),
+                        slot_widths[ix] + gap_after(text),
                         ATOM_LEN,
                     ));
                 }
@@ -676,6 +672,7 @@ impl ChatLineElement {
                         width,
                         height,
                         overlay,
+                        text,
                         ..
                     } => {
                         if *overlay && let Some(base_ix) = base_atom {
@@ -709,7 +706,7 @@ impl ChatLineElement {
                             height: *height,
                         });
                         base_atom = Some(atoms.len() - 1);
-                        x += slot + gap_after(items, ix);
+                        x += slot + gap_after(text);
                     }
                 }
             }
@@ -748,7 +745,7 @@ enum LayoutItem {
         width: Pixels,
         height: Pixels,
         overlay: bool,
-        joined: bool,
+        gap: Pixels,
     },
 }
 
@@ -791,13 +788,13 @@ fn layout_key(
                     width,
                     height,
                     overlay,
-                    joined,
+                    text,
                     ..
                 } => LayoutItem::Atom {
                     width: *width,
                     height: *height,
                     overlay: *overlay,
-                    joined: *joined,
+                    gap: gap_after(text),
                 },
             })
             .collect(),

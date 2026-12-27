@@ -16,7 +16,7 @@ final class LaidRow: @unchecked Sendable {
     private let storage: NSTextStorage
     private let layout = NSLayoutManager()
     private let container: NSTextContainer
-    private static let padding = CGPoint(x: 12, y: 4)
+    private static let padding = CGPoint(x: 4, y: 4)
 
     init(_ row: Row, width: CGFloat, fontSize: CGFloat) {
         self.row = row
@@ -76,15 +76,12 @@ private struct RowText {
     var stripe: UIColor?
     private let font: UIFont, bold: UIFont, small: UIFont
     private let emoteHeight: CGFloat
-    /// How far pictures reach below the text's baseline, negative.
-    private let descent: CGFloat
 
     init(fontSize: CGFloat) {
         font = .systemFont(ofSize: fontSize)
         bold = .boldSystemFont(ofSize: fontSize)
         small = .systemFont(ofSize: fontSize * 0.85)
         emoteHeight = (fontSize * 28 / 15).rounded()
-        descent = -((emoteHeight - font.capHeight) / 2).rounded()
     }
 
     mutating func add(_ row: Row) {
@@ -150,7 +147,8 @@ private struct RowText {
         pictures.append(Picture(at: string.length, url: url, size: size, over: nil))
         let room = NSTextAttachment()
         room.image = UIImage()
-        room.bounds = CGRect(x: 0, y: descent, width: size.width, height: size.height)
+        let below = ((size.height - font.capHeight) / 2).rounded()
+        room.bounds = CGRect(x: 0, y: -below, width: size.width, height: size.height)
         string.append(NSAttributedString(attachment: room))
     }
 

@@ -218,7 +218,7 @@ final class MessageCell: UICollectionViewCell {
         text.contentMode = .redraw
         text.frame = contentView.bounds
         text.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        stripe.frame = CGRect(x: 0, y: 0, width: 4, height: contentView.bounds.height)
+        stripe.frame = CGRect(x: 0, y: 0, width: 2, height: contentView.bounds.height)
         stripe.autoresizingMask = .flexibleHeight
         contentView.addSubview(text)
         contentView.addSubview(stripe)

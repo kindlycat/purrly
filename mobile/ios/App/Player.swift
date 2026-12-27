@@ -207,16 +207,34 @@ private struct WebPlayer: UIViewRepresentable {
             if let url = address.url { web.load(URLRequest(url: url)) }
         }
 
-        @objc private func leaving() { resumes = playing }
+        /// The app may only start picture in picture while it is still in front,
+        /// so also when something else than leaving it follows.
+        @objc private func leaving() {
+            resumes = playing
+            guard playing else { return }
+            web.evaluateJavaScript("""
+                (() => {
+                    const video = document.querySelector("video"), mode = "picture-in-picture"
+                    if (!video?.webkitSetPresentationMode || video.webkitPresentationMode === mode) return
+                    video.disablePictureInPicture = false
+                    video.startedOnLeaving = true
+                    video.webkitSetPresentationMode(mode)
+                })(); null
+                """)
+        }
 
         /// The system pauses the stream while the app is in the background, unless
-        /// it is in a small window. There the user may have paused it.
+        /// it is in a small window. There the user may have paused it. The
+        /// window closes if the user did not open it.
         @objc private func cameBack() {
             if resumes {
                 web.evaluateJavaScript("""
                     (() => {
                         const video = document.querySelector("video")
-                        if (video && video.webkitPresentationMode !== "picture-in-picture") video.play()
+                        if (!video) return
+                        if (video.webkitPresentationMode !== "picture-in-picture") video.play()
+                        else if (video.startedOnLeaving) video.webkitSetPresentationMode("inline")
+                        video.startedOnLeaving = false
                     })(); null
                     """)
             }

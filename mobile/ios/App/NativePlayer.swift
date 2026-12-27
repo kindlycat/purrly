@@ -119,6 +119,8 @@ final class StreamPlayer: NSObject, ObservableObject {
     private var pausedByUser = false
     /// Whether to go on playing when the app is back.
     private var resumes = false
+    /// Whether the app was in the background, not only behind something.
+    private var wasAway = false
 
     init(quality: Int) {
         self.quality = quality
@@ -130,6 +132,7 @@ final class StreamPlayer: NSObject, ObservableObject {
         takeCommands()
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(leaving), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(left), name: UIApplication.didEnterBackgroundNotification, object: nil)
         center.addObserver(self, selector: #selector(cameBack), name: UIApplication.didBecomeActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(ended), name: AVPlayerItem.didPlayToEndTimeNotification, object: nil)
         observed = [player.observe(\.timeControlStatus) { [weak self] _, _ in
@@ -304,11 +307,15 @@ final class StreamPlayer: NSObject, ObservableObject {
 
     @objc private func leaving() { resumes = player.timeControlStatus != .paused }
 
+    @objc private func left() { wasAway = true }
+
     /// The system may have paused the stream meanwhile, such as for a call. The
     /// user may have, too, in the small window or on the lock screen.
     @objc private func cameBack() {
         if resumes, !inPicture, !pausedByUser { player.play() }
-        resumes = false
+        // The small window is not needed any more.
+        if wasAway, inPicture { picture?.stopPictureInPicture() }
+        (resumes, wasAway) = (false, false)
     }
 
     @objc private func ended(_ notification: Notification) {

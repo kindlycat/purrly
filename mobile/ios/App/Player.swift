@@ -226,7 +226,16 @@ private struct WebPlayer: UIViewRepresentable {
 
         @objc private func cameBack() {
             if resumes { resume() }
-            resumes = false
+            // The small window is not needed any more.
+            if leftAt != nil {
+                web.evaluateJavaScript("""
+                    (() => {
+                        const video = document.querySelector("video")
+                        if (video?.webkitPresentationMode === "picture-in-picture") video.webkitSetPresentationMode("inline")
+                    })(); null
+                    """)
+            }
+            (resumes, leftAt) = (false, nil)
         }
 
         /// Not in the small window, where the user may have paused it.

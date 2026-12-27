@@ -53,12 +53,6 @@ impl AccountEmotes {
     }
 }
 
-/// Shared handle to the signed-in account's Twitch emotes. Owned by `App`;
-/// tabs clone the handle so their async loaders can read the latest store
-/// when they finish (the account's emotes may arrive before or after the
-/// channel's own emotes).
-pub type AccountEmotesHandle = std::rc::Rc<std::cell::RefCell<Option<Arc<AccountEmotes>>>>;
-
 /// The active channel's own Twitch emotes (its sub emotes and follower set),
 /// fetched per tab; the account-wide emotes live in [`AccountEmotes`].
 #[derive(Debug, Clone, Default)]

@@ -1,6 +1,6 @@
 //! One line of the chat log: a message or a notice, and marking lines deleted.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::fragments::{Fragment, build_fragments, strip_reply_mention};
 use super::names::NameStyle;
@@ -214,24 +214,24 @@ pub fn hidden_gift(
 
 /// Dims the message `msg_id` and returns the text of its notice; `None` when it
 /// is not among `lines`.
-pub fn dim_message(lines: &mut [Rc<Line>], msg_id: &str) -> Option<String> {
+pub fn dim_message(lines: &mut [Arc<Line>], msg_id: &str) -> Option<String> {
     for line in lines.iter_mut() {
         if line.id == msg_id && !line.deleted {
-            Rc::make_mut(line).deleted = true;
+            Arc::make_mut(line).deleted = true;
         }
     }
     deleted_notice(lines, msg_id)
 }
 
 /// Whether the message `msg_id` is among `lines` and was deleted.
-pub fn is_deleted(lines: &[Rc<Line>], msg_id: &str) -> bool {
+pub fn is_deleted(lines: &[Arc<Line>], msg_id: &str) -> bool {
     lines.iter().any(|line| line.id == msg_id && line.deleted)
 }
 
 /// Dims the messages a user (by id, or login when the id is unknown) sent up to
 /// `ts`, the time of their ban or timeout: the recent messages repeat old ones,
 /// after which the user may have written again. Returns the name to show.
-pub fn dim_user(lines: &mut [Rc<Line>], login: &str, user_id: &str, ts: u64) -> String {
+pub fn dim_user(lines: &mut [Arc<Line>], login: &str, user_id: &str, ts: u64) -> String {
     let mut name = login.to_string();
     for line in lines {
         let same_user = if user_id.is_empty() {
@@ -246,7 +246,7 @@ pub fn dim_user(lines: &mut [Rc<Line>], login: &str, user_id: &str, ts: u64) -> 
             name = NameStyle::current().full(&line.display_name, &line.login);
         }
         if !line.deleted && (ts == 0 || line.ts <= ts) {
-            Rc::make_mut(line).deleted = true;
+            Arc::make_mut(line).deleted = true;
         }
     }
     name
@@ -254,11 +254,11 @@ pub fn dim_user(lines: &mut [Rc<Line>], login: &str, user_id: &str, ts: u64) -> 
 
 /// Dims every message sent up to `ts`, the time the chat was cleared. Notices
 /// and messages held by AutoMod are not part of the chat.
-pub fn dim_all(lines: &mut [Rc<Line>], ts: u64) {
+pub fn dim_all(lines: &mut [Arc<Line>], ts: u64) {
     for line in lines {
         let sent = !line.system && line.automod.is_none() && (ts == 0 || line.ts <= ts);
         if sent && !line.deleted {
-            Rc::make_mut(line).deleted = true;
+            Arc::make_mut(line).deleted = true;
         }
     }
 }
@@ -270,14 +270,14 @@ pub fn or_now(ts: u64) -> u64 {
 
 /// Whether the notice of an event sent at `ts` is already among `lines`: the
 /// recent messages fetched after a reconnect repeat events seen live.
-pub fn notice_shown(lines: &[Rc<Line>], text: &str, ts: u64) -> bool {
+pub fn notice_shown(lines: &[Arc<Line>], text: &str, ts: u64) -> bool {
     ts != 0
         && lines
             .iter()
             .any(|l| l.system && l.ts == ts && l.text == text)
 }
 
-fn deleted_notice(lines: &[Rc<Line>], msg_id: &str) -> Option<String> {
+fn deleted_notice(lines: &[Arc<Line>], msg_id: &str) -> Option<String> {
     let line = lines.iter().find(|l| l.id == msg_id)?;
     let name = match NameStyle::current().full(&line.display_name, &line.login) {
         name if name.is_empty() => "unknown".to_string(),
@@ -340,14 +340,14 @@ pub fn own_or_mention(msg: &ChatMessage, me: Option<&str>) -> (bool, bool) {
 
 /// Marks the messages of and mentions of `me`, who has just signed in, instead
 /// of those of the account before.
-pub fn mark_lines_for(lines: &mut [Rc<Line>], me: Option<&str>) {
+pub fn mark_lines_for(lines: &mut [Arc<Line>], me: Option<&str>) {
     for line in lines {
         if line.system || line.automod.is_some() {
             continue;
         }
         let marks = own_or_mention(&line.source, me);
         if marks != (line.own, line.mentions_me) {
-            let line = Rc::make_mut(line);
+            let line = Arc::make_mut(line);
             (line.own, line.mentions_me) = marks;
         }
     }
@@ -379,7 +379,7 @@ pub fn mentions(text: &str, login: &str) -> bool {
 mod tests {
     use crate::bounded::BoundedMap;
 
-    fn line(id: &str, user_id: &str, ts: u64) -> std::rc::Rc<super::Line> {
+    fn line(id: &str, user_id: &str, ts: u64) -> std::sync::Arc<super::Line> {
         let mut line = super::plain_line(id, "Bob", "hi");
         line.user_id = user_id.into();
         line.ts = ts;
@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn another_account_gets_its_own_highlights() {
-        let mut lines: Vec<std::rc::Rc<super::Line>> = [("Ann", "hi @bob"), ("Bob", "hi ann")]
+        let mut lines: Vec<std::sync::Arc<super::Line>> = [("Ann", "hi @bob"), ("Bob", "hi ann")]
             .map(|(name, text)| super::plain_line("", name, text).into())
             .into();
         lines.push({

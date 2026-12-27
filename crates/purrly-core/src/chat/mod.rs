@@ -3,7 +3,9 @@
 pub mod emote_sets;
 pub mod fragments;
 pub mod line;
+pub mod loading;
 pub mod names;
 pub mod recent;
 pub mod sent_history;
+pub mod state;
 pub mod timestamp;

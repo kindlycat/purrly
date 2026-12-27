@@ -265,6 +265,15 @@ pub struct SetUpdate {
 }
 
 impl SetUpdate {
+    /// Whether an emote is gone or has another name. It may have hidden another
+    /// one with its name, so the saved sets are to be installed again.
+    pub fn removes_any(&self) -> bool {
+        let added = |change: &SetChange| matches!(change, SetChange::Added(_));
+        !self.changes.iter().all(added)
+    }
+}
+
+impl SetUpdate {
     /// Makes the changes in the set's list of emotes.
     fn apply_to(&self, emotes: &mut Vec<Emote>) {
         for change in &self.changes {

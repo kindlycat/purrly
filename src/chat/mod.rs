@@ -1,16 +1,19 @@
-//! A single chat channel tab: IRC connection, message log, emote/badge data.
+//! A single chat channel tab: the state of the chat with its connection, its
+//! loading and its scroller.
 
 mod session;
 
-use purrly_core::chat::{emote_sets, fragments, line, names, recent, sent_history, timestamp};
-
-pub use emote_sets::{
-    AccountEmotes, AccountEmotesHandle, channel_emote_sets, global_registry, my_sub_emote_groups,
+use purrly_core::chat::{
+    emote_sets, fragments, line, loading, names, recent, sent_history, state, timestamp,
 };
+
+pub use emote_sets::{AccountEmotes, channel_emote_sets, global_registry, my_sub_emote_groups};
 pub use fragments::{Fragment, build_fragments, emotes_with_codes, text_emotes};
 pub use line::{AutoModInfo, AutoModStatus, Line, ReplyRef, ReplyTarget, plain_line};
+pub use loading::{fetch_global_sets, global_sets_refreshed};
 pub use names::NameStyle;
-pub use session::{fetch_global_sets, global_sets_refreshed, start};
+pub use session::start;
+pub use state::{ChatState, ConnectionState};
 pub use timestamp::{TimestampFormat, format_time_with};
 
 use std::collections::HashSet;
@@ -21,16 +24,17 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
-use crate::bounded::BoundedMap;
-use crate::twitch::EmoteRegistry;
-use crate::twitch::irc::{Announcement, ChatMessage, IrcClient, IrcEvent, UserNotice};
-use emote_sets::{CachedSets, TwitchEmoteSets, replace_third_party};
-use line::{
-    dim_all, dim_message, dim_user, hidden_gift, is_deleted, live_notice, mark_lines_for,
-    moderation_notice, notice_shown, own_or_mention, to_line,
-};
+use crate::twitch::irc::{ChatMessage, IrcClient};
+use emote_sets::CachedSets;
 use recent::RecentMessages;
 use sent_history::SentHistory;
+use state::{Changes, ChatEvent};
+
+/// Shared handle to the signed-in account's Twitch emotes. Owned by `App`;
+/// tabs clone the handle so their async loaders can read the latest store
+/// when they finish (the account's emotes may arrive before or after the
+/// channel's own emotes).
+pub type AccountEmotesHandle = std::rc::Rc<std::cell::RefCell<Option<Arc<AccountEmotes>>>>;
 
 /// The colour a user chose; `None` when malformed.
 pub fn parse_color(hex: &str) -> Option<Hsla> {
@@ -51,54 +55,6 @@ fn estimated_row_height() -> gpui_kit::Pixels {
     gpui_kit::px(settings.line_height() + 2.0 * settings.message_padding() + settings.message_gap())
 }
 
-/// Somebody who wrote in the channel.
-pub struct Sender {
-    pub display_name: String,
-    pub login: String,
-}
-
-/// Puts the sender called `display_name` first in `senders`, which holds each
-/// once and `max` at most.
-fn move_to_front(senders: &mut Vec<Sender>, display_name: &str, login: &str, max: usize) {
-    match senders.iter().position(|s| s.display_name == display_name) {
-        Some(ix) => senders[..=ix].rotate_right(1),
-        None => {
-            let (display_name, login) = (display_name.to_string(), login.to_string());
-            senders.insert(
-                0,
-                Sender {
-                    display_name,
-                    login,
-                },
-            );
-            senders.truncate(max);
-        }
-    }
-}
-
-/// The login of the sender with the localized display name `name` (such as a
-/// Japanese one), in any case. Other names are the login already.
-fn login_of<'a>(senders: &'a [Sender], name: &str) -> Option<&'a str> {
-    if name.is_ascii() {
-        return None;
-    }
-    let name = name.to_lowercase();
-    senders
-        .iter()
-        .find(|s| s.display_name.to_lowercase() == name)
-        .map(|s| s.login.as_str())
-        .filter(|login| !login.is_empty())
-}
-
-/// Adds a line inserted at `pos` to the positions of those inserted before it,
-/// which it may have moved.
-fn note_insertion(inserted: &mut Vec<usize>, pos: usize) {
-    for earlier in inserted.iter_mut().filter(|earlier| **earlier >= pos) {
-        *earlier += 1;
-    }
-    inserted.push(pos);
-}
-
 /// The ranges of lines inserted at `positions` that lie between the first
 /// `shown` of the others, in order. Those after them are left out.
 fn shown_runs(mut positions: Vec<usize>, mut shown: usize) -> Vec<std::ops::Range<usize>> {
@@ -113,21 +69,6 @@ fn shown_runs(mut positions: Vec<usize>, mut shown: usize) -> Vec<std::ops::Rang
         shown += 1;
     }
     runs
-}
-
-/// How many of the oldest lines to drop from `len` lines with a scrollback
-/// limit of `max`. While the reader is scrolled up, lines are kept until there
-/// are twice the limit, then a quarter of the limit is dropped at once: every
-/// trim above the view moves the scroll position, which shows the scrollbar.
-fn excess_lines(len: usize, max: usize, scrolled_up: bool) -> usize {
-    if !scrolled_up {
-        return len.saturating_sub(max);
-    }
-    let hard_max = max.saturating_mul(2);
-    if len <= hard_max {
-        return 0;
-    }
-    len - (hard_max - (max / 4).max(1))
 }
 
 /// While set, the transcript does not auto-scroll to new messages (the
@@ -172,29 +113,18 @@ impl EventEmitter<ChatTabEvent> for ChatTab {}
 /// The ids of the users the signed-in account blocked, whose messages no tab
 /// shows.
 #[derive(Default)]
-pub struct BlockedUsers(pub std::collections::HashSet<String>);
+pub struct BlockedUsers(pub HashSet<String>);
 
 impl Global for BlockedUsers {}
 
-pub fn is_blocked(user_id: &str, cx: &gpui_kit::App) -> bool {
+fn blocked_users(cx: &gpui_kit::App) -> &HashSet<String> {
+    static NOBODY: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
     cx.try_global::<BlockedUsers>()
-        .is_some_and(|blocked| blocked.0.contains(user_id))
+        .map_or(&NOBODY, |blocked| &blocked.0)
 }
 
-/// State of the tab's chat connection, shown in the status bar.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ConnectionState {
-    Connecting,
-    Connected,
-    /// Just recovered from a drop; turns into `Connected` shortly after.
-    Reconnected,
-    Disconnected(String),
-}
-
-impl ConnectionState {
-    fn is_up(&self) -> bool {
-        matches!(self, Self::Connected | Self::Reconnected)
-    }
+pub fn is_blocked(user_id: &str, cx: &gpui_kit::App) -> bool {
+    blocked_users(cx).contains(user_id)
 }
 
 /// The recent-messages fetch, as far as the status bar cares.
@@ -207,66 +137,22 @@ pub enum RecentFetch {
     Failed,
 }
 
-/// How many ids of mass gifts are remembered.
-const MAX_REMEMBERED_IDS: usize = 500;
-
-/// How many user colours are kept at least.
-const MIN_USER_COLORS: usize = 2000;
-
 /// How long the "Reconnected" state is shown.
 const RECONNECTED_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct ChatTab {
-    pub login: String,
-    pub broadcaster_id: Option<String>,
-    /// Twitch answered that it has no user with this login. It says the same of
-    /// a suspended one.
-    pub user_missing: bool,
-    pub connection: ConnectionState,
-    /// The connection was lost and has not come back yet.
-    dropped: bool,
-    /// A message was not sent because the connection was down.
-    pub unsent: bool,
+    state: ChatState,
     pub recent: RecentFetch,
     /// Clears the "Reconnected" state; dropping it cancels the timer.
     reconnected_task: Option<Task<()>>,
-    /// Shared with what is being drawn; changed through `Rc::make_mut`.
-    pub lines: Vec<Rc<Line>>,
-    /// Stream index of `lines[0]`: how many lines have been dropped from the
-    /// front of the transcript so far. Keeps a line's position (and so the
-    /// alternating row background derived from it) fixed while the scrollback
-    /// limit trims older lines.
-    pub line_base: usize,
-    /// Who wrote in this channel, most recent first.
-    pub senders: Vec<Sender>,
-    /// Chat colours of users seen in this channel (and our own), keyed by
-    /// lowercase login or display name.
-    pub user_colors: Rc<std::collections::HashMap<String, String>>,
-    /// The number of colours at which those no longer needed are dropped.
-    max_user_colors: usize,
-    pub registry: Arc<EmoteRegistry>,
     /// The third-party emote sets were loaded, from disk or fresh.
     sets_loaded: bool,
     /// Task reading those sets from disk; replacing it reads them again.
     sets_task: Option<Task<()>>,
     /// The account's Twitch emotes, shared by the tabs.
     account_emotes: AccountEmotesHandle,
-    /// Mass gifts whose summary is shown, to leave out their single gifts.
-    gift_batches: BoundedMap<String, ()>,
-    /// The signed-in user's login (lowercase), used to detect mentions.
-    me: Option<String>,
-    /// Our own chat colour and badges, as Twitch reports them (USERSTATE /
-    /// GLOBALUSERSTATE), used for messages we send ourselves.
-    my_color: Option<String>,
-    my_badges: Vec<(String, String)>,
-    /// The last chat message actually sent in this tab, so an immediate
-    /// repeat can be nudged past Twitch's unique-chat check. Only set for
-    /// sent messages.
-    last_sent_message: Option<String>,
     /// What was sent from the message box while this tab was active.
     pub sent_history: SentHistory,
-    /// Our channel role became known (USERSTATE badges or an own message).
-    role_known: bool,
     irc: Option<IrcClient>,
     /// Task applying the events of `irc`; dropped with it, so that nothing of
     /// an earlier connection is applied after a reconnect.
@@ -286,42 +172,28 @@ pub struct ChatTab {
     /// The connection came up while the first fetch was still running: fetch
     /// again once it is done, for what was sent in between.
     recent_catch_up: bool,
-    /// The newest message of the recent messages fetched so far (unix ms): the
-    /// next fetch only asks for what came after it.
-    recent_newest: Option<u64>,
-    /// The message the next sent message replies to, if any.
-    pub reply_target: Option<ReplyTarget>,
     /// The scroller was not updated because auto-scrolling was suppressed;
     /// `flush_scroller` catches it up.
     scroller_stale: bool,
-    /// A new message mentioning the signed-in user arrived; cleared when the
-    /// tab becomes active (drives the dot on the tab).
-    pub unread_mentions: bool,
-    /// Whether the channel is live (Helix `/streams`), `None` until known.
-    live: Option<bool>,
     pub scroller: Entity<MessageScrollerState>,
     /// [`crate::images::preview::layout_state`] the rows were last measured at.
     pub previews_seen: crate::images::preview::LayoutState,
     /// The settings the measured rows were laid out with.
     pub layout_seen: crate::config::RowLayout,
-    /// Bumped whenever `lines` or `user_colors` change, so views can cache
-    /// their per-frame snapshots of them.
-    pub version: u64,
-    /// Bumped whenever the emote/badge registry changes (cached sets
-    /// installed, live 7TV update), so views showing the emote set can
-    /// reload it.
-    pub registry_version: u64,
-    /// Twitch's own emote lists for this tab, kept apart from the registry so
-    /// the emote panel can group them by source (global, the channel's sub
-    /// emotes, the signed-in user's own channel sub emotes).
-    pub twitch_emotes: TwitchEmoteSets,
-    /// Whether we are subscribed to this channel (USERSTATE `subscriber`),
-    /// `None` until known.
-    pub subscribed: Option<bool>,
-    /// The emote set ids our account can use (USERSTATE / GLOBALUSERSTATE
-    /// `emote-sets`): the emote sets of every channel we are subscribed to,
-    /// our own channel's, and Twitch's global/legacy sets.
-    pub my_emote_sets: Vec<String>,
+}
+
+impl std::ops::Deref for ChatTab {
+    type Target = ChatState;
+
+    fn deref(&self) -> &ChatState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for ChatTab {
+    fn deref_mut(&mut self) -> &mut ChatState {
+        &mut self.state
+    }
 }
 
 impl ChatTab {
@@ -332,30 +204,13 @@ impl ChatTab {
             MessageScrollerState::new(0, cx).with_uniform_item_height(estimated_row_height())
         });
         Self {
-            login,
-            broadcaster_id: None,
-            user_missing: false,
-            connection: ConnectionState::Connecting,
-            dropped: false,
-            unsent: false,
+            state: ChatState::new(login),
             recent: RecentFetch::Idle,
             reconnected_task: None,
-            lines: Vec::new(),
-            line_base: 0,
-            senders: Vec::new(),
-            user_colors: Default::default(),
-            max_user_colors: MIN_USER_COLORS,
-            registry: Arc::default(),
             sets_loaded: false,
             sets_task: None,
             account_emotes: Default::default(),
-            gift_batches: BoundedMap::new(MAX_REMEMBERED_IDS),
-            me: None,
-            my_color: None,
-            my_badges: Vec::new(),
-            last_sent_message: None,
             sent_history: SentHistory::default(),
-            role_known: false,
             irc: None,
             events_task: None,
             load_task: None,
@@ -364,16 +219,7 @@ impl ChatTab {
             refresh_task: None,
             recent_task: None,
             recent_catch_up: false,
-            recent_newest: None,
-            reply_target: None,
             scroller_stale: false,
-            unread_mentions: false,
-            live: None,
-            version: 0,
-            registry_version: 0,
-            twitch_emotes: TwitchEmoteSets::default(),
-            subscribed: None,
-            my_emote_sets: Vec::new(),
             scroller,
             previews_seen: Default::default(),
             layout_seen: crate::config::settings().row_layout(),
@@ -390,17 +236,16 @@ impl ChatTab {
         if self.refuse_unless_connected(cx) {
             return false;
         }
-        let text = self.prepare_outgoing(text);
+        let text = self.outgoing(text);
         if let Some(irc) = &self.irc {
-            irc.send(text.clone());
-        }
-        // Only real chat messages are remembered for the unique-chat nudge:
-        // a moderation command (`/ban`, `/timeout`) is not a chat message and
-        // must not become the one a later repeat is compared to.
-        if Self::is_chat_message(&text) {
-            self.last_sent_message = Some(text);
+            irc.send(text);
         }
         true
+    }
+
+    fn outgoing(&mut self, text: &str) -> String {
+        let allow_duplicate = crate::config::settings().allow_duplicate_messages;
+        self.state.outgoing(text, allow_duplicate)
     }
 
     /// Without a connection a message would be lost, so it is refused, and the
@@ -414,80 +259,43 @@ impl ChatTab {
         refused
     }
 
-    /// Nudges an immediate repeat of the last sent message so Twitch's
-    /// unique-chat check does not drop it (see `irc::avoid_duplicate`).
-    fn prepare_outgoing(&self, text: &str) -> String {
-        let last = self.last_sent_message.as_deref().unwrap_or("");
-        crate::twitch::irc::avoid_duplicate(
-            text,
-            last,
-            crate::config::settings().allow_duplicate_messages,
-        )
-    }
-
-    /// Whether `text` is an actual chat message (not a `/command` sent over
-    /// IRC): `/me` counts, `/ban` does not.
-    fn is_chat_message(text: &str) -> bool {
-        !text.starts_with('/')
-            || text
-                .strip_prefix('/')
-                .is_some_and(|rest| rest == "me" || rest.starts_with("me "))
-    }
-
-    /// Whether the signed-in user may moderate this channel: they carry a
-    /// moderator, broadcaster or lead moderator badge.
-    pub fn can_moderate(&self) -> bool {
-        self.my_badges
-            .iter()
-            .any(|(set, _)| matches!(set.as_str(), "moderator" | "broadcaster" | "lead_moderator"))
-    }
-
-    /// Whether this is the signed-in user's own channel.
-    pub fn is_broadcaster(&self) -> bool {
-        self.my_badges.iter().any(|(set, _)| set == "broadcaster")
-    }
-
-    /// Whether our channel role (moderator / broadcaster or not) is known:
-    /// our badges arrived via USERSTATE, or a message of ours (sent from
-    /// anywhere, including another device) came back with its badges.
-    pub fn role_known(&self) -> bool {
-        self.role_known
-    }
-
-    /// Whether the channel is known to be live: drives the tab's live dot.
-    pub fn is_live(&self) -> bool {
-        self.live == Some(true)
-    }
-
     /// Marks the channel live or offline, with a notice in chat when that
     /// changed since the last check. Returns whether it did.
     pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) -> bool {
-        let before = self.live.replace(live);
-        if before == Some(live) {
-            return false;
-        }
-        cx.notify();
-        let notice = live_notice(&self.login, before, live);
-        let changed = notice.is_some();
-        if let Some(notice) = notice {
-            self.add_notice(notice, cx);
-        }
+        let changes = self.state.set_live(live);
+        let changed = changes.appended > 0;
+        self.show(changes, cx);
         changed
     }
 
     /// Forgets whether the channel is live: it can no longer be checked.
     pub fn clear_live(&mut self, cx: &mut Context<Self>) {
-        if self.live.take().is_some() {
+        if self.state.clear_live() {
             cx.notify();
         }
     }
 
-    /// Whether the message being replied to was deleted. Twitch drops such a
-    /// reply without reporting an error, so it must not be sent.
-    pub fn reply_target_deleted(&self) -> bool {
-        self.reply_target
-            .as_ref()
-            .is_some_and(|target| is_deleted(&self.lines, &target.id))
+    /// Shows what changed in the state, and tells the app what happened.
+    fn show(&mut self, changes: Changes, cx: &mut Context<Self>) {
+        if !changes.inserted.is_empty() {
+            self.scroller_inserted_lines(changes.inserted, cx);
+        }
+        if changes.appended > 0 {
+            self.scroller_added_lines(cx);
+        }
+        if changes.redraw {
+            cx.notify();
+        }
+        for event in changes.events {
+            match event {
+                ChatEvent::Mention => cx.emit(ChatTabEvent::Mention),
+                ChatEvent::Connected { after_drop } => self.connected(after_drop, cx),
+                ChatEvent::Disconnected => self.reconnected_task = None,
+                ChatEvent::RoleKnown => cx.emit(ChatTabEvent::RoleKnown),
+                ChatEvent::AuthFailed(token) => cx.emit(ChatTabEvent::AuthFailed(token)),
+                ChatEvent::Whisper(whisper) => cx.emit(ChatTabEvent::Whisper(Rc::new(*whisper))),
+            }
+        }
     }
 
     /// Sends `text` as a reply to the message with id `reply_to`.
@@ -495,300 +303,55 @@ impl ChatTab {
         if self.refuse_unless_connected(cx) {
             return false;
         }
-        let text = self.prepare_outgoing(text);
+        let text = self.outgoing(text);
         if let Some(irc) = &self.irc {
-            irc.send_reply(text.clone(), reply_to.to_string());
-        }
-        if Self::is_chat_message(&text) {
-            self.last_sent_message = Some(text);
+            irc.send_reply(text, reply_to.to_string());
         }
         true
     }
 
-    /// Remembers a sender: their colour for mentions of them, and their name
-    /// for autocomplete, which offers who wrote last first.
-    fn record_sender(&mut self, login: &str, display_name: &str, color: Option<&str>) {
-        if let Some(color) = color.filter(|c| !c.is_empty()) {
-            for name in [login, display_name] {
-                if !name.is_empty() {
-                    self.set_user_color(name.to_lowercase(), color);
-                }
-            }
-        }
-        if !display_name.is_empty() {
-            move_to_front(&mut self.senders, display_name, login, 500);
-        }
-    }
-
-    /// See [`login_of`].
-    pub fn login_of(&self, name: &str) -> Option<&str> {
-        login_of(&self.senders, name)
-    }
-
-    fn set_user_color(&mut self, name: String, color: &str) {
-        if self.user_colors.get(&name).map(String::as_str) != Some(color) {
-            if self.user_colors.len() >= self.max_user_colors {
-                self.drop_unused_colors();
-            }
-            Rc::make_mut(&mut self.user_colors).insert(name, color.to_string());
-        }
-    }
-
-    /// Drops the colours of users no longer seen in the chat: not in the loaded
-    /// messages, nor among the names offered while typing.
-    fn drop_unused_colors(&mut self) {
-        let mut used: std::collections::HashSet<String> = self.me.iter().cloned().collect();
-        for sender in &self.senders {
-            used.insert(sender.login.to_lowercase());
-            used.insert(sender.display_name.to_lowercase());
-        }
-        for line in &self.lines {
-            used.insert(line.source.login.to_lowercase());
-            used.insert(line.source.display_name.to_lowercase());
-        }
-        Rc::make_mut(&mut self.user_colors).retain(|name, _| used.contains(name));
-        // Not again until as many more were added.
-        self.max_user_colors = (self.user_colors.len() * 2).max(MIN_USER_COLORS);
-    }
-
-    /// Builds a display line for a message, with own/mention flags set.
-    fn build_line(&mut self, msg: &ChatMessage) -> Line {
-        let mut line = to_line(msg, &self.registry);
-        (line.own, line.mentions_me) = own_or_mention(msg, self.me.as_deref());
-        line
-    }
-
-    /// Renders the lines again that look different since the registry was
-    /// `before`.
-    fn registry_changed(&mut self, before: &EmoteRegistry, cx: &mut Context<Self>) {
-        self.registry_version = self.registry_version.wrapping_add(1);
-        let changes = self.registry.changes_since(before);
-        self.render_again(|line| changes.affect(&line.source), cx);
-    }
-
-    /// Renders all messages again, after the emoji list was loaded: those built
-    /// before it show emoji as plain text.
+    /// See [`ChatState::emoji_loaded`].
     pub fn emoji_loaded(&mut self, cx: &mut Context<Self>) {
-        self.render_again(|line| !line.system, cx);
+        let changes = self.state.emoji_loaded();
+        self.show(changes, cx);
     }
 
-    fn render_again(&mut self, changed: impl Fn(&Line) -> bool, cx: &mut Context<Self>) {
-        let mut rendered_any = false;
-        for line in &mut self.lines {
-            if !changed(line) {
-                continue;
-            }
-            let line = Rc::make_mut(line);
-            let rendered = to_line(&line.source, &self.registry);
-            line.badges = rendered.badges;
-            line.fragments = rendered.fragments;
-            rendered_any = true;
-        }
-        if rendered_any {
-            self.version = self.version.wrapping_add(1);
-        }
-        cx.notify();
-    }
-
-    /// Replaces the third-party emotes with those of `sets`, so that emotes
-    /// missing from them stop working, and adds the badges. The Twitch emotes come from this
-    /// channel's own set and the account's shared emotes.
+    /// See [`ChatState::install_sets`].
     fn install_sets(&mut self, sets: CachedSets, cx: &mut Context<Self>) {
-        let before = self.registry.clone();
-        let registry = Arc::make_mut(&mut self.registry);
-        replace_third_party(registry, sets.emotes);
-        registry.set_subscribers(sets.subscribers);
-        registry.insert_badges(sets.badges);
         self.sets_loaded = true;
         let account = self.account_emotes.borrow().clone();
-        self.replace_twitch_emotes(account.as_deref());
-        self.registry_changed(&before, cx);
+        let changes = self.state.install_sets(sets, account.as_deref());
+        self.show(changes, cx);
     }
 
-    /// Rebuilds the tab's Twitch emotes in the registry from the account's
-    /// shared emotes (`account`, `None` when signed out) and this channel's
-    /// own set: the previous Twitch emotes are dropped, third-party emotes and
-    /// badges stay. Re-renders the transcript when the registry changed.
+    /// See [`ChatState::apply_account_emotes`].
     pub fn apply_account_emotes(
         &mut self,
         account: Option<&AccountEmotes>,
         cx: &mut Context<Self>,
     ) {
-        let before = self.registry.clone();
-        self.replace_twitch_emotes(account);
-        self.registry_changed(&before, cx);
+        let changes = self.state.apply_account_emotes(account);
+        self.show(changes, cx);
     }
 
-    fn replace_twitch_emotes(&mut self, account: Option<&AccountEmotes>) {
-        use crate::twitch::TwitchEmoteScope;
-        let registry = Arc::make_mut(&mut self.registry);
-        registry.remove_twitch_emotes();
-        registry.insert_emotes_scoped(
-            self.twitch_emotes.channel.clone(),
-            TwitchEmoteScope::Channel(self.login.clone()),
-        );
-        if let Some(account) = account {
-            account.apply_to(registry);
-        }
-    }
-
-    /// The Twitch emotes known here by a name in `names`, as (name, id): the
-    /// channel's own, and any that somebody wrote in it.
-    pub fn twitch_emote_ids(&self, names: &HashSet<&str>) -> Vec<(String, String)> {
-        let own = self.twitch_emotes.channel.iter();
-        let own = own.map(|emote| (emote.name.clone(), emote.id.clone()));
-        let written = self.lines.iter().flat_map(|line| {
-            let message = &line.source;
-            message.emotes.iter().filter_map(|(id, ranges)| {
-                let (start, end) = *ranges.first()?;
-                let length = (end + 1).checked_sub(start)?;
-                let name = message.text.chars().skip(start).take(length).collect();
-                Some((name, id.clone()))
-            })
-        });
-        own.chain(written)
-            .filter(|(name, _)| names.contains(name.as_str()))
-            .collect()
-    }
-
-    /// Applies a live 7TV emote-set update: adds, removes or renames the
-    /// emotes in the registry, and re-renders the transcript.
+    /// See [`ChatState::apply_seventv_update`].
     pub fn apply_seventv_update(
         &mut self,
         update: &crate::emotes::seventv::SetUpdate,
         cx: &mut Context<Self>,
     ) {
-        use crate::emotes::seventv::SetChange;
-        let before = self.registry.clone();
-        let registry = Arc::make_mut(&mut self.registry);
-        let mut notices = Vec::new();
-        for change in &update.changes {
-            match change {
-                SetChange::Added(emote) => {
-                    registry.upsert_third_party(emote.clone());
-                    notices.push(format!("Emote \"{}\" added", emote.name));
-                }
-                SetChange::Removed { id, name } => {
-                    registry.remove_third_party_emote(id, name);
-                    notices.push(format!("Emote \"{name}\" removed"));
-                }
-                SetChange::Updated {
-                    id,
-                    old_name,
-                    emote,
-                } => {
-                    registry.remove_third_party_emote(id, old_name);
-                    registry.upsert_third_party(emote.clone());
-                    notices.push(if *old_name == emote.name {
-                        format!("Emote \"{old_name}\" changed")
-                    } else {
-                        format!("Emote \"{old_name}\" renamed to \"{}\"", emote.name)
-                    });
-                }
-            }
-        }
-        // An emote that is gone may have hidden another one with its name. And
-        // the sets being read may be from before the update.
-        let hidden = update
-            .changes
-            .iter()
-            .any(|change| !matches!(change, SetChange::Added(_)));
-        if hidden || self.sets_task.is_some() {
+        // The sets being read may be from before the update.
+        if update.removes_any() || self.sets_task.is_some() {
             self.reload_sets(cx);
         }
-        self.registry_changed(&before, cx);
-        for notice in notices {
-            self.push_system(notice, crate::time::now_ms(), cx);
-        }
-        cx.notify();
+        let changes = self.state.apply_seventv_update(update);
+        self.show(changes, cx);
     }
 
-    /// Merges messages fetched from the recent-messages API into the
-    /// transcript: messages already shown are skipped, new ones are inserted
-    /// in timestamp order. Lines are parsed with the same parser as live
-    /// IRC, so `CLEARCHAT`/`CLEARMSG` in the recent history dim messages
-    /// and add the same notices.
+    /// See [`ChatState::merge_recent`].
     fn merge_recent(&mut self, recent: RecentMessages, cx: &mut Context<Self>) {
-        let current = recent.is_current(&self.registry);
-        let existing: std::collections::HashSet<String> = self
-            .lines
-            .iter()
-            .map(|l| l.id.clone())
-            .filter(|id| !id.is_empty())
-            .collect();
-        // Where the new lines are now, for the scroller.
-        let mut inserted: Vec<usize> = Vec::new();
-        // Insert a line in timestamp order (after the last line not newer).
-        let mut insert_at = |lines: &mut Vec<Rc<Line>>, line: Line| {
-            let pos = lines
-                .iter()
-                .rposition(|l| l.ts == 0 || l.ts <= line.ts)
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            lines.insert(pos, Rc::new(line));
-            note_insertion(&mut inserted, pos);
-        };
-        let mut merged_ids = existing;
-        for (event, prepared) in recent.events {
-            match event {
-                IrcEvent::Message(msg) if is_blocked(&msg.user_id, cx) => {}
-                IrcEvent::Announcement(a) if is_blocked(&a.message.user_id, cx) => {}
-                IrcEvent::UserNotice(notice) if is_blocked(&notice.message.user_id, cx) => {}
-                IrcEvent::Message(msg) => {
-                    if !msg.id.is_empty() && merged_ids.contains(&msg.id) {
-                        continue;
-                    }
-                    if !msg.id.is_empty() {
-                        merged_ids.insert(msg.id.clone());
-                    }
-                    self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
-                    let mut line = prepared
-                        .filter(|_| current)
-                        .unwrap_or_else(|| to_line(&msg, &self.registry));
-                    (line.own, line.mentions_me) = own_or_mention(&msg, self.me.as_deref());
-                    insert_at(&mut self.lines, line);
-                }
-                IrcEvent::Announcement(a) => {
-                    if let Some(line) = self.announcement_line(&a) {
-                        merged_ids.insert(a.message.id);
-                        insert_at(&mut self.lines, line);
-                    }
-                }
-                IrcEvent::UserNotice(notice) => {
-                    if let Some(line) = self.user_notice_line(&notice) {
-                        merged_ids.insert(line.id.clone());
-                        insert_at(&mut self.lines, line);
-                    }
-                }
-                IrcEvent::ClearMsg { msg_id, ts } => {
-                    if let Some(line) = self.clear_message(&msg_id, ts) {
-                        insert_at(&mut self.lines, line);
-                    }
-                }
-                IrcEvent::ClearChat {
-                    login,
-                    user_id,
-                    duration,
-                    ts,
-                } => {
-                    if let Some(line) = self.clear_user(&login, &user_id, duration, ts) {
-                        insert_at(&mut self.lines, line);
-                    }
-                }
-                IrcEvent::ClearAll { ts } => {
-                    if let Some(line) = self.clear_all(ts) {
-                        insert_at(&mut self.lines, line);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if inserted.is_empty() {
-            return;
-        }
-        self.version = self.version.wrapping_add(1);
-        self.scroller_inserted_lines(inserted, cx);
-        cx.notify();
+        let changes = self.state.merge_recent(recent, blocked_users(cx));
+        self.show(changes, cx);
     }
 
     /// Updates the virtual list for lines inserted at `positions` of `lines`.
@@ -866,98 +429,79 @@ impl ChatTab {
         // frozen (see `trim_lines`); bring the list in line with them now.
         let scrolled_up = self.scroller.read(cx).is_scrolled_up();
         let trimmed = self.trim_lines(scrolled_up);
-        if trimmed > 0 {
-            self.version = self.version.wrapping_add(1);
-        }
-        let count = self.lines.len();
-        let scroller = self.scroller.clone();
-        if scroller.read(cx).is_following_tail() {
-            scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
+        if self.scroller.read(cx).is_following_tail() {
+            let count = self.lines.len();
+            self.scroller
+                .update(cx, |scroller, cx| scroller.reset(count, cx));
         } else {
-            let old = scroller.read(cx).item_count();
-            let removed = trimmed.min(old);
-            scroller.update(cx, |scroller, cx| {
-                // Drop the rows trimmed off the front (the anchor follows the
-                // surviving rows, so the message being read stays put), then
-                // add the lines that arrived meanwhile at the end.
-                if removed > 0 {
-                    let _ = scroller.splice(0..removed, 0, cx);
-                }
-                let shown = old - removed;
-                if count > shown {
-                    let _ = scroller.append(count - shown, cx);
-                }
-            });
+            self.scroller_catch_up(trimmed, cx);
         }
         cx.notify();
     }
 
-    /// Drops the oldest lines beyond the scrollback limit, keeping the stream
-    /// numbering of the survivors (`line_base`). Returns how many were removed.
+    /// Drops the oldest lines beyond the scrollback limit; returns how many.
     ///
     /// Nothing is trimmed while auto-scrolling is suppressed: the scroller is
     /// not told about the new lines then, so the rows it shows still address
     /// `lines` by their old positions. Dropping the front would shift every
     /// visible row and make the transcript slide upward as if it were still
     /// following. `flush_scroller` trims the excess once the modifier is
-    /// released. Trimming is also held back while the reader is scrolled up
-    /// (see `excess_lines`).
+    /// released.
     fn trim_lines(&mut self, scrolled_up: bool) -> usize {
         if autoscroll_suppressed() {
             return 0;
         }
-        let removed = excess_lines(self.lines.len(), max_lines(), scrolled_up);
-        if removed == 0 {
-            return 0;
-        }
-        self.lines.drain(..removed);
-        self.line_base += removed;
-        removed
+        self.state.trim_lines(max_lines(), scrolled_up)
     }
 
-    /// Updates the virtual list for the line just appended to `lines`
-    /// (`version` already bumped). While auto-scrolling is suppressed the
-    /// scroller is left alone (marked stale): `flush_scroller` applies the
-    /// pending lines, trimming included, once the modifier is released.
-    fn scroller_added_line(&mut self, cx: &mut Context<Self>) {
+    /// Updates the virtual list after `trimmed` lines were dropped at the front
+    /// of `lines` and others were added at the end.
+    fn scroller_catch_up(&mut self, trimmed: usize, cx: &mut Context<Self>) {
+        let count = self.lines.len();
+        self.scroller.update(cx, |scroller, cx| {
+            // Drop the rows trimmed off the front (the anchor follows the
+            // surviving rows, so the message being read stays put), then
+            // add the lines that arrived meanwhile at the end.
+            let old = scroller.item_count();
+            let removed = trimmed.min(old);
+            if removed > 0 {
+                let _ = scroller.splice(0..removed, 0, cx);
+            }
+            let shown = old - removed;
+            if count > shown {
+                let _ = scroller.append(count - shown, cx);
+            }
+        });
+    }
+
+    /// Updates the virtual list for the lines just appended to `lines`. While
+    /// auto-scrolling is suppressed the scroller is left alone (marked stale):
+    /// `flush_scroller` applies the pending lines, trimming included, once the
+    /// modifier is released.
+    fn scroller_added_lines(&mut self, cx: &mut Context<Self>) {
         if autoscroll_suppressed() {
             self.mark_scroller_stale();
             return;
         }
         if self.scroller_stale {
             // Suppression ended without the app render flushing the backlog
-            // (defensive): bring the scroller up to date, this line included.
+            // (defensive): bring the scroller up to date, these lines included.
             self.flush_scroller(cx);
             return;
         }
         let scrolled_up = self.scroller.read(cx).is_scrolled_up();
-        let removed = self.trim_lines(scrolled_up);
-        let scroller = self.scroller.clone();
-        scroller.update(cx, |scroller, cx| {
-            if removed > 0 {
-                scroller.splice(0..removed, 0, cx);
-            }
-            scroller.append(1, cx);
-        });
+        let trimmed = self.trim_lines(scrolled_up);
+        self.scroller_catch_up(trimmed, cx);
     }
 
-    /// Removes the messages of blocked users. Those held by AutoMod stay, for
-    /// moderators to decide on.
+    /// See [`ChatState::hide_blocked_users`].
     pub fn hide_blocked_users(&mut self, cx: &mut Context<Self>) {
-        let hidden: Vec<usize> = (0..self.lines.len())
-            .filter(|&ix| {
-                let line = &self.lines[ix];
-                line.automod.is_none() && is_blocked(&line.user_id, cx)
-            })
-            .collect();
+        let hidden = self.state.hide_blocked_users(blocked_users(cx));
         if hidden.is_empty() {
             return;
         }
-        // Back to front, so that the positions stay right.
-        for &ix in hidden.iter().rev() {
-            self.lines.remove(ix);
-        }
         self.scroller.update(cx, |scroller, cx| {
+            // Back to front, so that the positions stay right.
             for &ix in hidden.iter().rev() {
                 // Lines that arrived while it was held back are not in it yet.
                 if ix < scroller.item_count() {
@@ -965,164 +509,23 @@ impl ChatTab {
                 }
             }
         });
-        self.version = self.version.wrapping_add(1);
         cx.notify();
-    }
-
-    /// Appends a chat line and updates the virtual list accordingly.
-    fn push_message(&mut self, msg: &ChatMessage, cx: &mut Context<Self>) {
-        if is_blocked(&msg.user_id, cx) {
-            return;
-        }
-        self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
-        let line = self.build_line(msg);
-        self.notify_mention(&line, cx);
-        if line.own && !self.role_known {
-            self.role_known = true;
-            cx.emit(ChatTabEvent::RoleKnown);
-        }
-        // Loaded with the recent messages before it arrived here. A message
-        // held by AutoMod is shown again when it was allowed.
-        let same = |l: &Rc<Line>| l.id == msg.id && l.automod.is_none();
-        if !msg.id.is_empty() && self.lines.iter().rev().any(same) {
-            cx.notify();
-            return;
-        }
-        self.lines.push(Rc::new(line));
-        self.version = self.version.wrapping_add(1);
-        self.scroller_added_line(cx);
-        cx.notify();
-    }
-
-    /// Marks the tab and raises the mention event for a new line naming us.
-    fn notify_mention(&mut self, line: &Line, cx: &mut Context<Self>) {
-        if line.mentions_me {
-            self.unread_mentions = true;
-            cx.emit(ChatTabEvent::Mention);
-        }
-    }
-
-    /// The line for a subscription, gift, raid or watch streak; `None` when it
-    /// is already shown or covered by the summary of a mass gift.
-    fn user_notice_line(&mut self, notice: &UserNotice) -> Option<Line> {
-        if hidden_gift(&mut self.gift_batches, notice, self.me.as_deref()) {
-            return None;
-        }
-        let msg = &notice.message;
-        if !msg.id.is_empty() && self.lines.iter().any(|l| l.id == msg.id) {
-            return None;
-        }
-        self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
-        let mut line = self.build_line(msg);
-        line.event = Some(notice.system_msg.clone());
-        line.raid = notice.msg_id == "raid";
-        Some(line)
-    }
-
-    /// Appends a built line, trimming the history and updating the scroller.
-    fn push_line(&mut self, line: Line, cx: &mut Context<Self>) {
-        self.lines.push(Rc::new(line));
-        self.version = self.version.wrapping_add(1);
-        self.scroller_added_line(cx);
-        cx.notify();
-    }
-
-    /// The line for an announcement, live or from the recent messages; `None`
-    /// when it is already shown.
-    fn announcement_line(&mut self, announcement: &Announcement) -> Option<Line> {
-        let msg = &announcement.message;
-        if !msg.id.is_empty() && self.lines.iter().any(|l| l.id == msg.id) {
-            return None;
-        }
-        self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
-        let mut line = self.build_line(msg);
-        line.announcement = Some(announcement.color.clone());
-        Some(line)
-    }
-
-    /// Dims a deleted message and returns the notice line to add; `None` when
-    /// the message is not loaded or the notice is already shown.
-    fn clear_message(&mut self, msg_id: &str, ts: u64) -> Option<Line> {
-        let text = dim_message(&mut self.lines, msg_id)?;
-        (!notice_shown(&self.lines, &text, ts)).then(|| self.system_line(text, ts))
-    }
-
-    /// Dims the messages of a banned or timed-out user and returns the notice
-    /// line to add; `None` when it is already shown.
-    fn clear_user(
-        &mut self,
-        login: &str,
-        user_id: &str,
-        duration_secs: Option<u64>,
-        ts: u64,
-    ) -> Option<Line> {
-        let name = dim_user(&mut self.lines, login, user_id, ts);
-        let text = moderation_notice(&name, duration_secs);
-        (!notice_shown(&self.lines, &text, ts)).then(|| self.system_line(text, ts))
-    }
-
-    /// Dims all messages after the chat was cleared and returns the notice line
-    /// to add; `None` when it is already shown.
-    fn clear_all(&mut self, ts: u64) -> Option<Line> {
-        dim_all(&mut self.lines, ts);
-        let text = "The chat was cleared by a moderator.";
-        (!notice_shown(&self.lines, text, ts)).then(|| self.system_line(text.into(), ts))
     }
 
     /// Appends a system notice line (e.g. the result of a chat command).
     pub fn add_notice(&mut self, text: String, cx: &mut Context<Self>) {
-        self.push_system(text, crate::time::now_ms(), cx);
+        let changes = self.state.add_notice(text);
+        self.show(changes, cx);
     }
 
-    /// Appends a system notice line (moderation action) with timestamp `ts`.
-    fn push_system(&mut self, text: String, ts: u64, cx: &mut Context<Self>) {
-        let line = self.system_line(text, ts);
-        self.push_line(line, cx);
-    }
-
-    /// Adds a line for a message AutoMod held for review: shown in chat with
-    /// Allow/Deny buttons. A repeated hold for the same message is ignored.
+    /// See [`ChatState::push_automod`].
     pub fn push_automod(
         &mut self,
         hold: &crate::twitch::eventsub::AutoModHold,
         cx: &mut Context<Self>,
     ) {
-        if self.lines.iter().any(|l| {
-            l.automod
-                .as_ref()
-                .is_some_and(|a| a.msg_id == hold.message_id)
-        }) {
-            return;
-        }
-        let msg = ChatMessage {
-            id: hold.message_id.clone(),
-            ts: crate::time::now_ms(),
-            login: hold.user_login.clone(),
-            user_id: hold.user_id.clone(),
-            display_name: hold.user_name.clone(),
-            color: self
-                .user_colors
-                .get(&hold.user_login.to_lowercase())
-                .cloned(),
-            text: hold.text.clone(),
-            badges: Vec::new(),
-            emotes: Vec::new(),
-            reply: None,
-            first_msg: false,
-            action: false,
-        };
-        let mut line = to_line(&msg, &self.registry);
-        line.color = msg.color.clone();
-        line.automod = Some(AutoModInfo {
-            msg_id: hold.message_id.clone(),
-            reason: hold.reason.clone(),
-            blocked: hold.blocked_terms.clone(),
-            status: AutoModStatus::Pending,
-        });
-        self.lines.push(Rc::new(line));
-        self.version = self.version.wrapping_add(1);
-        self.scroller_added_line(cx);
-        cx.notify();
+        let changes = self.state.push_automod(hold);
+        self.show(changes, cx);
     }
 
     /// Updates the review state of a held AutoMod message (allowed/denied).
@@ -1132,81 +535,24 @@ impl ChatTab {
         status: AutoModStatus,
         cx: &mut Context<Self>,
     ) {
-        let mut changed = false;
-        for line in &mut self.lines {
-            if line
-                .automod
-                .as_ref()
-                .is_some_and(|a| a.msg_id == msg_id && a.status != status)
-                && let Some(a) = &mut Rc::make_mut(line).automod
-            {
-                a.status = status;
-                changed = true;
-            }
-        }
-        if changed {
-            self.version = self.version.wrapping_add(1);
+        if self.state.set_automod_status(msg_id, status) {
             cx.notify();
         }
     }
 
-    /// Whether this channel has a line with a message held by AutoMod.
-    pub fn has_automod(&self, msg_id: &str) -> bool {
-        self.lines
-            .iter()
-            .any(|l| l.automod.as_ref().is_some_and(|a| a.msg_id == msg_id))
-    }
-
-    /// Builds a system notice line with timestamp `ts`.
-    fn system_line(&self, text: String, ts: u64) -> Line {
-        let msg = ChatMessage {
-            id: String::new(),
-            ts,
-            login: String::new(),
-            user_id: String::new(),
-            display_name: String::new(),
-            color: None,
-            text: text.clone(),
-            badges: Vec::new(),
-            emotes: Vec::new(),
-            reply: None,
-            first_msg: false,
-            action: false,
-        };
-        let mut line = to_line(&msg, &self.registry);
-        line.text = text;
-        line.system = true;
-        line
-    }
-
-    /// The messages of the reply thread rooted at `thread_id`: the root
-    /// message (when among the loaded lines) followed by its replies.
-    pub fn thread_lines(&self, thread_id: &str) -> Vec<Rc<Line>> {
-        let root = self.lines.iter().find(|l| l.id == thread_id);
-        let replies = self.lines.iter().filter(|l| {
-            l.id != thread_id && l.reply.as_ref().is_some_and(|r| r.thread_id == thread_id)
-        });
-        root.into_iter().chain(replies).cloned().collect()
-    }
-
-    /// Marks the connection as up, announcing it for a moment when it comes
-    /// back after a drop.
-    fn set_connected(&mut self, cx: &mut Context<Self>) {
-        self.unsent = false;
-        if !std::mem::take(&mut self.dropped) {
-            self.connection = ConnectionState::Connected;
+    /// The connection is up: fetches what is missing, and announces for a moment
+    /// that it is back after a drop.
+    fn connected(&mut self, after_drop: bool, cx: &mut Context<Self>) {
+        self.catch_up_recent(after_drop, cx.http_client(), cx);
+        if !after_drop {
             return;
         }
-        self.connection = ConnectionState::Reconnected;
+        cx.emit(ChatTabEvent::Reconnected);
         self.reconnected_task = Some(cx.spawn(async move |weak, cx| {
             smol::Timer::after(RECONNECTED_NOTICE).await;
-            cx.update(|cx| {
-                if let Some(tab) = weak.upgrade() {
-                    tab.update(cx, |tab, cx| {
-                        tab.connection = ConnectionState::Connected;
-                        cx.notify();
-                    });
-                }
+            let _ = weak.update(cx, |tab, cx| {
+                tab.connection = ConnectionState::Connected;
+                cx.notify();
             });
         }));
     }
@@ -1252,21 +598,9 @@ impl ChatTab {
         http: Arc<dyn HttpClient>,
         cx: &mut Context<Self>,
     ) {
-        let me = login.map(str::to_lowercase);
-        if self.me != me {
-            // The role was that of the previous account.
-            self.my_badges.clear();
-            self.role_known = false;
-            self.my_color = None;
-            self.subscribed = None;
-            self.my_emote_sets.clear();
-            self.registry_version = self.registry_version.wrapping_add(1);
-            self.unread_mentions = false;
-            mark_lines_for(&mut self.lines, me.as_deref());
-            self.version = self.version.wrapping_add(1);
+        if self.state.set_me(login) {
             cx.notify();
         }
-        self.me = me;
         if self.recent_task.is_none() && self.recent_newest.is_none() {
             self.recent = RecentFetch::Idle;
             self.fetch_recent(http, cx);
@@ -1280,13 +614,7 @@ impl ChatTab {
         let newest = self.recent_newest;
         self.recent_catch_up = false;
         self.recent_task = Some(cx.spawn(async move |weak_tab, cx| {
-            // Right after a reconnect the network may not be fully back, so
-            // retry failures.
-            let lines = try_a_few_times(
-                || crate::twitch::recent::fetch(&http, &channel, newest),
-                &RECENT_RETRY_DELAYS,
-            )
-            .await;
+            let lines = loading::fetch_recent(&http, &channel, newest).await;
             let registry = cx.update(|cx| {
                 let tab = weak_tab.upgrade()?;
                 Some(tab.read(cx).registry.clone())
@@ -1306,7 +634,6 @@ impl ChatTab {
                         match recent {
                             Some(recent) => {
                                 tab.recent = RecentFetch::Idle;
-                                tab.recent_newest = recent.newest.max(tab.recent_newest);
                                 tab.merge_recent(recent, cx);
                             }
                             None => tab.recent = RecentFetch::Failed,
@@ -1343,86 +670,9 @@ impl ChatTab {
     }
 }
 
-/// Waits between attempts to fetch recent messages after a failure.
-const RECENT_RETRY_DELAYS: [std::time::Duration; 4] = [
-    std::time::Duration::from_secs(1),
-    std::time::Duration::from_secs(2),
-    std::time::Duration::from_secs(4),
-    std::time::Duration::from_secs(8),
-];
-
-/// Runs `attempt` until it succeeds, again after each of `delays`. `None` when
-/// all attempts failed, or as soon as one failed in a way that would repeat.
-async fn try_a_few_times<T, Fut>(
-    mut attempt: impl FnMut() -> Fut,
-    delays: &[std::time::Duration],
-) -> Option<T>
-where
-    Fut: Future<Output = anyhow::Result<T>>,
-{
-    use crate::net::retry::Retryable as _;
-    let mut delays = delays.iter();
-    loop {
-        match attempt().await {
-            Ok(value) => return Some(value),
-            Err(e) if !e.may_pass() => return None,
-            Err(_) => smol::Timer::after(*delays.next()?).await,
-        };
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        excess_lines, login_of, move_to_front, note_insertion, shown_runs, try_a_few_times,
-    };
-
-    #[test]
-    fn messages_are_only_sent_over_a_connection_that_is_up() {
-        use super::ConnectionState::*;
-        assert!(Connected.is_up() && Reconnected.is_up());
-        assert!(!Connecting.is_up() && !Disconnected("lost".into()).is_up());
-    }
-
-    #[test]
-    fn only_errors_that_may_pass_are_tried_again() {
-        use gpui_kit::http_client::http::StatusCode;
-        let attempts = |error: fn() -> anyhow::Error, failures: usize| {
-            let mut attempts = 0;
-            let result = smol::block_on(try_a_few_times(
-                || {
-                    attempts += 1;
-                    let failed = attempts <= failures;
-                    std::future::ready(if failed { Err(error()) } else { Ok(()) })
-                },
-                &[std::time::Duration::ZERO; 4],
-            ));
-            (result, attempts)
-        };
-        let offline = || anyhow::anyhow!("no route to host");
-        let missing = || {
-            anyhow::Error::from(crate::net::retry::StatusError {
-                status: StatusCode::NOT_FOUND,
-                body: String::new(),
-            })
-        };
-        assert_eq!(attempts(offline, 0), (Some(()), 1));
-        assert_eq!(attempts(offline, 2), (Some(()), 3));
-        assert_eq!(attempts(offline, 9), (None, 5));
-        assert_eq!(attempts(missing, 9), (None, 1));
-    }
-
-    #[test]
-    fn inserted_lines_are_found_again() {
-        // Lines a b c d: x goes before b, y after d, z before x.
-        let mut inserted = Vec::new();
-        for pos in [1, 5, 1] {
-            note_insertion(&mut inserted, pos);
-        }
-        // a z x b c d y
-        inserted.sort_unstable();
-        assert_eq!(inserted, [1, 2, 6]);
-    }
+    use super::shown_runs;
 
     #[test]
     fn lines_after_the_shown_ones_are_no_insertion() {
@@ -1430,40 +680,5 @@ mod tests {
         // The last one goes after all the others.
         assert_eq!(shown_runs(vec![0, 2, 5], 3), [0..1, 2..3]);
         assert!(shown_runs(vec![0, 1], 0).is_empty());
-    }
-
-    #[test]
-    fn who_wrote_last_is_first() {
-        let mut names = Vec::new();
-        for name in ["ann", "bob", "cid", "ann", "ann", "bob", "dan"] {
-            move_to_front(&mut names, name, name, 3);
-        }
-        let names: Vec<&str> = names.iter().map(|s| s.display_name.as_str()).collect();
-        assert_eq!(names, ["dan", "bob", "ann"]);
-    }
-
-    #[test]
-    fn a_localized_name_leads_to_its_login() {
-        let mut senders = Vec::new();
-        move_to_front(&mut senders, "Ann", "ann", 3);
-        move_to_front(&mut senders, "太郎", "taro123", 3);
-        assert_eq!(login_of(&senders, "太郎"), Some("taro123"));
-        assert_eq!(login_of(&senders, "ann"), None);
-        assert_eq!(login_of(&senders, "花子"), None);
-    }
-
-    #[test]
-    fn trims_to_the_limit_at_the_tail() {
-        assert_eq!(excess_lines(100, 100, false), 0);
-        assert_eq!(excess_lines(101, 100, false), 1);
-        assert_eq!(excess_lines(200, 100, false), 100);
-    }
-
-    #[test]
-    fn trims_in_chunks_while_scrolled_up() {
-        assert_eq!(excess_lines(101, 100, true), 0);
-        assert_eq!(excess_lines(200, 100, true), 0);
-        assert_eq!(excess_lines(201, 100, true), 26);
-        assert_eq!(excess_lines(3, 1, true), 2);
     }
 }

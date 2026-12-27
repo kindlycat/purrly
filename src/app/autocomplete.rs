@@ -177,7 +177,7 @@ impl App {
         let commands: CandidatesFn = {
             let weak_app = weak_app.clone();
             Rc::new(move |cx: &gpui_kit::App| {
-                let role = |is: fn(&crate::chat::ChatTab) -> bool| {
+                let role = |is: fn(&chat::ChatState) -> bool| {
                     weak_app.upgrade().is_some_and(|entity| {
                         let this = entity.read(cx);
                         this.tabs
@@ -185,8 +185,8 @@ impl App {
                             .is_some_and(|tab| is(tab.read(cx)))
                     })
                 };
-                let can_moderate = role(crate::chat::ChatTab::can_moderate);
-                let is_broadcaster = role(crate::chat::ChatTab::is_broadcaster);
+                let can_moderate = role(chat::ChatState::can_moderate);
+                let is_broadcaster = role(chat::ChatState::is_broadcaster);
                 crate::command::COMMANDS
                     .iter()
                     .filter(|command| match command.access {
@@ -267,8 +267,8 @@ impl App {
                             // Fall back to a plain text row when the message is no
                             // longer in the loaded lines.
                             let line = chat::plain_line(&item.id, &item.display_name, &item.text);
-                            let row = LineRow::from(Rc::new(line));
-                            (row, Rc::new(std::collections::HashMap::new()))
+                            let row = LineRow::from(std::sync::Arc::new(line));
+                            (row, Default::default())
                         }
                     };
                     let items = line_items(&row, base_bg, &user_colors, link_color, cx);

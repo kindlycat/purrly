@@ -28,7 +28,7 @@ use gpui_kit::component::theme::ThemeColor;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::config::{self, Settings};
+use crate::config::{self, Field, Settings, SoundEvent};
 use crate::platform::window::{HEADER_HEIGHT, WindowCaptionButtons, traffic_light_position};
 use layout::Card;
 use search::Query;
@@ -96,9 +96,12 @@ pub struct SettingsWindow {
     search: Entity<InputState>,
     search_scroll: ScrollHandle,
     controls: Controls,
-    /// Error shown under the custom mention-sound picker (unreadable or
-    /// undecodable file).
-    sound_error: Option<String>,
+    /// The error about a file picked as a custom sound (unreadable or
+    /// undecodable), and what the sound was for.
+    sound_error: Option<(SoundEvent, String)>,
+    /// The sound under the pointer in a menu (`None`: the custom one), and the
+    /// task that plays it.
+    hovered_sound: Option<(Option<&'static str>, Task<()>)>,
     /// Whether system notifications are turned on, but the system was told not
     /// to show them.
     notifications_refused: bool,
@@ -118,7 +121,8 @@ pub struct SettingsWindow {
 struct Controls {
     mention_picker: Entity<ColorPickerState>,
     own_picker: Entity<ColorPickerState>,
-    mention_volume: Entity<SliderState>,
+    /// By the number of the [`SoundEvent`].
+    sound_volumes: [Entity<SliderState>; SoundEvent::ALL.len()],
     scrollback_input: Entity<InputState>,
     /// Applies the limit typed into `scrollback_input` after a pause.
     scrollback_task: Option<Task<()>>,
@@ -255,22 +259,28 @@ impl Controls {
         })
         .detach();
 
-        let mention_volume = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(100.0)
-                .step(1.0)
-                .default_value((config::settings().mention_sound_volume.clamp(0.0, 1.0)) * 100.0)
-        });
-        cx.subscribe(&mention_volume, |this, _, event: &SliderEvent, cx| {
-            if let SliderEvent::Change(value) = event {
-                let volume = (value.end() / 100.0).clamp(0.0, 1.0);
-                if (volume - config::settings().mention_sound_volume).abs() > f32::EPSILON {
-                    this.update_settings(cx, |s| s.mention_sound_volume = volume);
+        let sound_volumes = SoundEvent::ALL.map(|event| {
+            let field = event.fields().volume;
+            let volume = *field(&mut (*settings).clone());
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(100.0)
+                    .step(1.0)
+                    .default_value(volume.clamp(0.0, 1.0) * 100.0)
+            });
+            cx.subscribe(&slider, move |this, _, event: &SliderEvent, cx| {
+                if let SliderEvent::Change(value) = event {
+                    let volume = (value.end() / 100.0).clamp(0.0, 1.0);
+                    let current = *field(&mut (*config::settings()).clone());
+                    if (volume - current).abs() > f32::EPSILON {
+                        this.update_settings(cx, |s| *field(s) = volume);
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+            slider
+        });
 
         let scrollback = config::settings().scrollback_lines.to_string();
         let scrollback_input = cx.new(|cx| InputState::new(window, cx).placeholder("1000"));
@@ -395,7 +405,7 @@ impl Controls {
         Self {
             mention_picker,
             own_picker,
-            mention_volume,
+            sound_volumes,
             scrollback_input,
             scrollback_task: None,
             preview_max_input,
@@ -449,6 +459,7 @@ impl SettingsWindow {
             search_scroll: ScrollHandle::new(),
             controls,
             sound_error: None,
+            hovered_sound: None,
             notifications_refused: false,
             capturing: None,
             refused_keys: None,
@@ -653,9 +664,6 @@ impl SettingsWindow {
             .into_any_element()
     }
 }
-
-/// Picks one setting out of all of them.
-type Field<T> = fn(&mut Settings) -> &mut T;
 
 fn default_value<T: Clone>(field: Field<T>) -> T {
     field(&mut Settings::default()).clone()

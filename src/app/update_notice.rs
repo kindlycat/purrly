@@ -99,15 +99,17 @@ impl App {
         cx.spawn(async move |weak, cx| {
             let system = system_notice::usable().await;
             let _ = weak.update(cx, |this, cx| {
-                if !system {
-                    this.show_update_notice(release, cx);
-                    return;
-                }
                 // Said once, not after every check.
                 let announced = this.announced_update.as_ref();
                 if announced.is_none_or(|r| r.version != release.version) {
-                    system_notice::show_update(&release, cx);
-                    this.announced_update = Some(release);
+                    crate::sound::play_for(config::SoundEvent::Update);
+                    if system {
+                        system_notice::show_update(&release, cx);
+                    }
+                    this.announced_update = Some(release.clone());
+                }
+                if !system {
+                    this.show_update_notice(release, cx);
                 }
             });
         })

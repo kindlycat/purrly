@@ -1,6 +1,6 @@
 /// Makes Twitch's player look more like `PlayerControls`: smaller texts, a large
-/// button to pause in the middle, and no buttons to follow and subscribe over the
-/// video. If Twitch renames its parts, they look as before.
+/// button to pause in the middle, and only icons for the other buttons. If Twitch
+/// renames its parts, they look as before.
 let playerStyle = """
     const style = document.createElement("style")
     style.textContent = `
@@ -12,7 +12,28 @@ let playerStyle = """
         padding: 10px 60px 28px 14px !important;
         background: linear-gradient(rgb(0 0 0 / .65), transparent) !important;
     }
-    .top-bar .stream-info-social-panel { display: none !important; }
+    /* Long titles are cut, instead of pushing the badge out. */
+    .top-bar > :first-child { flex: 1 1 0 !important; min-width: 0 !important; }
+    .stream-info-card__body p { width: calc(100vw - 76px); }
+
+    /* To follow, give a sub and subscribe: icons below the one for picture in picture.
+       Like the button to pause, not until a tap that only shows the controls is over. */
+    .top-bar .stream-info-social-panel { position: fixed !important; top: 58px; right: 8px; margin: 0 !important; padding: 0 !important; background: none !important; }
+    .top-bar .stream-info-social-panel { transition: visibility 0s .4s !important; }
+    [aria-hidden="true"] .stream-info-social-panel { visibility: hidden !important; }
+    .stream-info-social-panel .tw-avatar, .stream-info-social-panel [data-a-target="tw-core-button-label-text"] { display: none !important; }
+    .stream-info-social-panel [data-a-target$="-button"] {
+        width: 36px !important; height: 36px !important; min-width: 0 !important; padding: 0 !important;
+        border-radius: 99px !important; background: rgb(0 0 0 / .5) !important; color: white !important;
+    }
+    .stream-info-social-panel [data-a-target$="-button"] * { margin: 0 !important; padding: 0 !important; }
+    .stream-info-social-panel [data-a-target$="-button"] > * { width: 100%; justify-content: center !important; }
+
+    /* The notice about the content, above the button for the sound. It opens upwards. */
+    .disclosure-tool.disclosure-tool.disclosure-tool { inset: auto auto 48px 14px !important; margin: 0 !important; transform: none !important; }
+    .disclosure-tool .disclosure-card { padding: 0 !important; border-radius: 8px !important; }
+    .disclosure-tool [data-a-target="content-classification-warning-disclosure-overlay"] { padding: 3px 4px 3px 8px !important; margin: 0 !important; }
+    .disclosure-tool p { font-size: 11px !important; line-height: 16px !important; }
     .stream-info-card__body p, .stream-info-card__body strong {
         font-size: 13px !important; line-height: 17px !important;
         white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -24,13 +45,22 @@ let playerStyle = """
     }
 
     .player-controls {
-        padding: 24px 8px 6px !important;
+        padding: 24px 4px 2px !important;
         background: linear-gradient(transparent, rgb(0 0 0 / .65)) !important;
     }
+    .player-controls:fullscreen, :fullscreen .player-controls { padding: 24px 12px 10px !important; }
+    .player-controls section > div { margin: 0 !important; padding: 0 !important; }
     .player-controls .tw-pill { display: none !important; }
     .player-controls button { border-radius: 99px !important; }
     .player-controls [data-a-target$="-button"] { width: 40px !important; height: 40px !important; }
     .player-controls [data-a-target$="-button"]:active { background: rgb(255 255 255 / .2) !important; }
+    /* The one for a clip, which has a text. */
+    .player-controls [data-a-target="tw-core-button-label-text"] { display: none !important; }
+    .player-controls button:has([data-a-target="tw-core-button-label-text"]) {
+        width: 40px !important; height: 40px !important; min-width: 0 !important; padding: 0 !important; background: none !important;
+    }
+    .player-controls button:has([data-a-target="tw-core-button-label-text"]) * { margin: 0 !important; padding: 0 !important; }
+    .player-controls button:has([data-a-target="tw-core-button-label-text"]) > * { width: 100%; justify-content: center !important; }
     .player-controls [aria-label="Watch on Twitch"] { opacity: .7; transform: scale(.8); }
 
     /* In the middle, where the thumb finds it. */

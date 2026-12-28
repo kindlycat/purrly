@@ -24,10 +24,13 @@ pub const SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows u
 /// that these keep coming to who has yet to allow the others.
 pub const EVENT_SCOPES: &str = "user:read:follows channel:moderate moderator:manage:automod";
 
-/// Those of [`SCOPES`] that reading and writing in chat takes: all that the
-/// mobile apps ask for.
-pub const CHAT_SCOPES: &str =
-    "chat:read chat:edit user:read:chat user:read:follows user:read:emotes";
+/// What the mobile apps ask for: those of [`SCOPES`] that reading and writing
+/// in chat takes, and [`CLIP_SCOPES`].
+pub const MOBILE_SCOPES: &str =
+    "chat:read chat:edit user:read:chat user:read:follows user:read:emotes clips:edit";
+
+/// What making a clip takes. The desktop app does not make any.
+pub const CLIP_SCOPES: &str = "clips:edit";
 
 /// Tokens obtained from Twitch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -9,7 +9,7 @@ use purrly_core::chat::emote_sets::AccountEmotes;
 use purrly_core::net::{online, retry::retry};
 use purrly_core::time::now_secs;
 use purrly_core::twitch::Helix;
-use purrly_core::twitch::oauth::{self, CHAT_SCOPES, CLIENT_ID, PendingAuth, TokenError, Tokens};
+use purrly_core::twitch::oauth::{self, CLIENT_ID, MOBILE_SCOPES, PendingAuth, TokenError, Tokens};
 use serde::{Deserialize, Serialize};
 
 /// What the app does for the account. Only `load` may be called on the main
@@ -323,7 +323,7 @@ impl SignIn {
     pub(crate) fn new(http: Arc<dyn HttpClient>, account: Arc<Account>) -> Arc<Self> {
         let (cancel, cancelled) = async_channel::bounded(1);
         Arc::new(Self {
-            pending: PendingAuth::new(CLIENT_ID.to_string(), CHAT_SCOPES),
+            pending: PendingAuth::new(CLIENT_ID.to_string(), MOBILE_SCOPES),
             http,
             account,
             code: Mutex::default(),

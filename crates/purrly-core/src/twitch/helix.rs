@@ -752,6 +752,25 @@ impl Helix {
         Ok(data.data.into_iter().next())
     }
 
+    /// Makes a clip of what a live channel has just shown, and returns its slug
+    /// (clips:edit). Twitch may take a few seconds to have it ready.
+    pub async fn create_clip(&self, broadcaster_id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        let url = format!(
+            "{API}/clips?broadcaster_id={}",
+            crate::twitch::oauth::urlencode(broadcaster_id)
+        );
+        let bytes = self
+            .send_authorized_for_body(http::Method::POST, &url, None)
+            .await?;
+        let data: Data<Vec<Created>> = serde_json::from_slice(&bytes)?;
+        let clip = data.data.into_iter().next().context("no clip was made")?;
+        Ok(clip.id)
+    }
+
     /// The name of a game (category) by its id.
     pub async fn game_name(&self, id: &str) -> Result<Option<String>> {
         #[derive(Deserialize)]

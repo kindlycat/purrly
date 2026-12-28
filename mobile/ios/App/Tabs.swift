@@ -14,6 +14,10 @@ final class Tabs: ObservableObject {
             for chat in chats where chat.mentioned && [oldValue, selected].contains(chat.id) { chat.mentioned = false }
         }
     }
+    /// The tab that slides into view after a swipe, until it is selected.
+    @Published var coming: String?
+    /// The one to mark in the bar.
+    var marked: String? { coming ?? selected }
 
     init() {
         // Not with `open`, which selects each of them and saves that.
@@ -242,8 +246,8 @@ struct TabsView: View {
                     }
                     .padding(.horizontal, 4)
                 }
-                .onChange(of: tabs.selected, initial: true) {
-                    scroller.scrollTo(tabs.selected)
+                .onChange(of: tabs.marked, initial: true) {
+                    scroller.scrollTo(tabs.marked)
                 }
                 // The button to watch takes room once there is a channel.
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
@@ -329,7 +333,7 @@ private struct TabButton: View {
     @ObservedObject private var model = PreferencesModel.shared
 
     var body: some View {
-        let selected = chat.id == tabs.selected, mentioned = chat.mentioned && !selected
+        let selected = chat.id == tabs.marked, mentioned = chat.mentioned && !selected
         Button { tabs.selected = chat.id } label: {
             HStack(spacing: 5) {
                 name(selected: selected, mentioned: mentioned)

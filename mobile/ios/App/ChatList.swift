@@ -14,8 +14,11 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     private var preferences: AnyCancellable?
     /// Whether the list is moved by us, and not by the user.
     private var moves = false
-    /// The list that was swiped away for this one, until this is on the screen.
-    private var left: Left?
+    /// The lists of the tabs next to this one, by the step to them, while they
+    /// are swiped into view.
+    private var beside: [Int: ChatList] = [:]
+    /// Whether it slides to where a swipe leads.
+    private var slides = false
 
     init(chat: Chat, tabs: Tabs) {
         self.chat = chat
@@ -34,8 +37,6 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         let swipe = UIPanGestureRecognizer(target: self, action: #selector(swiped))
         swipe.maximumNumberOfTouches = 1
         addGestureRecognizer(swipe)
-        if Self.left?.next == chat.id { left = Self.left }
-        Self.left = nil
         chat.list = self
         chat.scrolledUp = false
         NotificationCenter.default.addObserver(self, selector: #selector(pictureLoaded), name: Pictures.loaded, object: nil)
@@ -65,10 +66,13 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         // Follows the text size of the phone, too.
         let fontSize = UIFontMetrics(forTextStyle: .subheadline)
             .scaledValue(for: preferences.fontSize, compatibleWith: traitCollection)
-        chat.layouter.set(
-            width: bounds.width, look: Look(preferences: preferences, fontSize: fontSize))
+        let look = Look(preferences: preferences, fontSize: fontSize)
+        // Those next to it too, to be there when they are swiped into view.
+        for chat in [chat, tabs.neighbor(of: chat, by: 1), tabs.neighbor(of: chat, by: -1)] {
+            chat?.layouter.set(width: bounds.width, look: look)
+        }
         if follows { scrollToEnd() }
-        slideIn()
+        for (step, list) in beside { place(list, step) }
     }
 
     override func didMoveToWindow() {
@@ -192,57 +196,84 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
 
     // MARK: Swiping
 
-    /// A list that was swiped away.
-    private struct Left {
-        let next: String
-        let picture: UIView
-        /// 1 if the next tab is to the right, or -1.
-        let step: Int
-        /// How far it was moved.
-        let offset: CGFloat
+    /// The list for `chat`: the one that was swiped into view, if there is one.
+    static func shown(for chat: Chat, _ tabs: Tabs) -> ChatList {
+        guard let list = chat.list, list.superview is ChatList else { return ChatList(chat: chat, tabs: tabs) }
+        list.removeFromSuperview()
+        list.isUserInteractionEnabled = true
+        return list
     }
-
-    private static var left: Left?
 
     override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
         guard let swipe = gesture as? UIPanGestureRecognizer, swipe.view === self else { return true }
         let speed = swipe.velocity(in: self)
-        return abs(speed.x) > abs(speed.y) * 1.5
+        return !slides && abs(speed.x) > abs(speed.y) * 1.5
     }
 
     @objc private func swiped(_ swipe: UIPanGestureRecognizer) {
-        let moved = swipe.translation(in: self).x
+        // Without a jump by how far the finger moved until it was a swipe.
+        if swipe.state == .began { swipe.setTranslation(.zero, in: self) }
+        let moved = swipe.translation(in: self).x, speed = swipe.velocity(in: self).x
         let step = moved < 0 ? 1 : -1
         let next = tabs.neighbor(of: chat, by: step)
         // Hardly moves where there is no other tab.
         let offset = next == nil ? moved / 5 : moved
         switch swipe.state {
         case .began, .changed:
+            if let next, moved != 0 { show(next, step) }
             move(to: offset)
         case .ended:
             // Where it would come to rest: a quick swipe may be short.
-            let rest = moved + swipe.velocity(in: self).x * 0.2
-            if let next, rest * moved > 0, abs(rest) > bounds.width / 2,
-               let picture = list.snapshotView(afterScreenUpdates: false) {
-                Self.left = Left(next: next.id, picture: picture, step: step, offset: offset)
-                tabs.selected = next.id
+            let rest = moved + speed * 0.2
+            if let next, rest * moved > 0, abs(rest) > bounds.width / 2 {
+                show(next, step)
+                slide(from: offset, to: -bounds.width * CGFloat(step), speed: speed) { [self] in open(next) }
+                tabs.coming = next.id
             } else {
-                slide(from: offset)
+                slide(from: offset, to: 0, speed: speed) { [self] in removeBeside() }
             }
         case .cancelled, .failed:
-            slide(from: offset)
+            slide(from: offset, to: 0, speed: 0) { [self] in removeBeside() }
         default: break
         }
     }
 
-    /// Moves in from the side, and the list that was there before out.
-    private func slideIn() {
-        guard let left else { return }
-        self.left = nil
-        let width = bounds.width * CGFloat(left.step)
-        left.picture.frame.origin = CGPoint(x: -width, y: 0)
-        addSubview(left.picture)
-        slide(from: width + left.offset) { left.picture.removeFromSuperview() }
+    /// Shows the list of another tab at the side that it is at.
+    private func show(_ chat: Chat, _ step: Int) {
+        if let list = beside[step] {
+            if list.chat === chat { return }
+            list.removeFromSuperview()
+        }
+        let list = ChatList(chat: chat, tabs: tabs)
+        beside[step] = list
+        // Not to be swiped itself while it still slides.
+        list.isUserInteractionEnabled = false
+        addSubview(list)
+        place(list, step)
+        list.layoutIfNeeded()
+    }
+
+    private func place(_ list: ChatList, _ step: Int) {
+        // By now it may be shown as the list of its tab.
+        if list.superview === self { list.frame = bounds.offsetBy(dx: bounds.width * CGFloat(step), dy: 0) }
+    }
+
+    private func removeBeside() {
+        for list in beside.values where list.superview === self { list.removeFromSuperview() }
+        beside = [:]
+    }
+
+    /// Selects the tab that was swiped into view. Only now, as making its views
+    /// takes a moment, in which nothing would move.
+    private func open(_ next: Chat) {
+        tabs.coming = nil
+        // Another one may have been chosen meanwhile, or this one closed.
+        if tabs.selected == chat.id, tabs.chats.contains(where: { $0 === next }) {
+            tabs.selected = next.id
+        } else {
+            move(to: 0)
+            removeBeside()
+        }
     }
 
     /// Moves what is shown without changing its frame, which the layout sets.
@@ -253,16 +284,23 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         CATransaction.commit()
     }
 
-    /// Lets what is shown slide from `offset` to its place.
-    private func slide(from offset: CGFloat, done: @escaping () -> Void = {}) {
-        move(to: 0)
+    /// Lets what is shown slide on as fast as the finger moved it.
+    private func slide(from offset: CGFloat, to end: CGFloat, speed: CGFloat, done: @escaping () -> Void) {
+        slides = true
+        move(to: end)
         CATransaction.begin()
-        CATransaction.setCompletionBlock(done)
+        CATransaction.setCompletionBlock { [self] in
+            slides = false
+            done()
+        }
         let slide = CABasicAnimation(keyPath: "sublayerTransform.translation.x")
         slide.fromValue = offset
-        slide.toValue = 0
-        slide.duration = 0.25
+        slide.toValue = end
+        // This curve starts 1.7 times as fast as it is on average.
+        let towards = (end - offset) * speed > 0
+        slide.duration = towards ? min(max(1.7 * (end - offset) / speed, 0.15), 0.3) : 0.3
         slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        slide.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
         layer.add(slide, forKey: "slide")
         CATransaction.commit()
     }

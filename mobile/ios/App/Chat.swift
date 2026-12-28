@@ -227,6 +227,6 @@ struct ChatView: View {
 private struct ChatListView: UIViewRepresentable {
     let chat: Chat
     let tabs: Tabs
-    func makeUIView(context: Context) -> ChatList { ChatList(chat: chat, tabs: tabs) }
+    func makeUIView(context: Context) -> ChatList { .shown(for: chat, tabs) }
     func updateUIView(_ list: ChatList, context: Context) {}
 }

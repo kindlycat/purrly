@@ -70,6 +70,9 @@ struct PlayerView: View {
         .onChange(of: channel) { problem = nil }
         .onChange(of: kind) { (problem, paused) = (nil, false) }
         .onChange(of: quality) { problem = nil }
+        .onChange(of: account.changes) { problem = nil }
+        // The other player stays as it is.
+        .onChange(of: styled) { if kind == .twitch { problem = nil } }
     }
 }
 

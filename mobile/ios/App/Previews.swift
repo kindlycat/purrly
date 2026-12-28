@@ -107,7 +107,7 @@ struct PreviewBlock {
             case nil, .loading: loading = true
             case .failed, .known(nil): break
             case .known(.clip(let clip)):
-                add(.clip(clip), link.url, CGSize(width: min(width, 360), height: clipHeight))
+                add(.clip(clip), link.url, CGSize(width: width, height: clipHeight))
             case .known(.tooLarge(let bytes)):
                 let limit = preferences.maxImageSize
                 // Rounded up, so that it never reads like the limit.

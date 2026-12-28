@@ -26,7 +26,7 @@ struct Preferences: Codable, Equatable {
     var colorsMentions = true
     var adjustsNames = true
     var names = NameStyle.both
-    var time = TimeStyle.hhmm
+    var time = TimeStyle.off
     var maxRows = 1000
 
     var mentionSound = true

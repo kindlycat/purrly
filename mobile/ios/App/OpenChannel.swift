@@ -135,12 +135,14 @@ struct OpenChannelView: View {
             .equatable()
             .navigationTitle("Open a channel")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-            }
         }
         .keepsTitleWhileSearching()
         .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search channels")
+        // The button next to the field is enough to start over. SwiftUI has no way
+        // to say so, and overrides what `appearance` says.
+        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) {
+            ($0.object as? UISearchTextField)?.clearButtonMode = .never
+        }
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .submitLabel(.go)

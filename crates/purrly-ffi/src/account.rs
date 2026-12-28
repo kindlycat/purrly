@@ -218,6 +218,21 @@ impl Account {
         }
     }
 
+    /// The address of the account's avatar. `None` when there is none, or when
+    /// another account is used before it is known.
+    pub async fn avatar(self: Arc<Self>, http: Arc<dyn HttpClient>) -> Option<String> {
+        let id = self.current()?.id;
+        let same = || self.current().is_some_and(|account| account.id == id);
+        let load = || async {
+            // Each time anew: its token may have been replaced.
+            let helix = self.helix(&http);
+            let helix = helix.ok_or_else(|| anyhow::anyhow!("signed out"))?;
+            helix.current_user().await
+        };
+        let user = retry(load, same).await.flatten()?;
+        (user.id == id && !user.profile_image_url.is_empty()).then_some(user.profile_image_url)
+    }
+
     /// Uses `account` instead of the current one, or none.
     pub fn set(&self, account: Option<Saved>) {
         {

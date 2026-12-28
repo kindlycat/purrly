@@ -1038,6 +1038,28 @@ fn all_followed_channels_are_loaded_with_their_pictures() {
 }
 
 #[test]
+fn the_avatar_is_that_of_the_account() {
+    let fake = Arc::new(FakeHttp::default());
+    let user = |picture: &str| {
+        format!(
+            r#"{{"data":[{{"id":"7","login":"cat","display_name":"Cat",
+            "profile_image_url":"{picture}"}}]}}"#
+        )
+    };
+    let (some, none) = (user("https://img/cat"), user(""));
+    fake.answer("helix/users", &[(200, &some), (200, &none)]);
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let account = Keeper::default().account(never);
+    let avatar = || smol::block_on(account.clone().avatar(http.clone()));
+    assert_eq!(avatar(), None);
+    assert_eq!(fake.times_asked("helix/users"), 0);
+
+    account.set(Some(saved("good")));
+    assert_eq!(avatar().as_deref(), Some("https://img/cat"));
+    assert_eq!(avatar(), None);
+}
+
+#[test]
 fn a_search_goes_on_until_nothing_more_is_found() {
     let fake = Arc::new(FakeHttp::default());
     let found = r#"{"data":[{"broadcaster_login":"cat","display_name":"Cat"}],

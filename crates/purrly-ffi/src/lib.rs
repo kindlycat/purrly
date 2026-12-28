@@ -98,6 +98,12 @@ impl Client {
         self.account.state()
     }
 
+    /// The address of the account's avatar, if it has one. Waits for the network
+    /// if there is none.
+    pub async fn account_avatar(&self) -> Option<String> {
+        self.account.clone().avatar(self.http.clone()).await
+    }
+
     /// Starts to sign in.
     pub fn sign_in(&self) -> Arc<SignIn> {
         SignIn::new(self.http.clone(), self.account.clone())

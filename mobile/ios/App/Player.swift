@@ -166,6 +166,10 @@ private struct WebPlayer: UIViewRepresentable {
         private var resumes = false
         /// When the app went to the background.
         private var leftAt: Date?
+        /// Starts the video again a moment after the system paused it.
+        private var restarting: Task<Void, Never>?
+        /// Keeps the app awake until then: nothing is heard meanwhile.
+        private var awake = UIBackgroundTaskIdentifier.invalid
         /// For picture in picture, which Twitch's player has no button for. Shown
         /// for a while after a tap, like the buttons of the player.
         private let pictureButton = UIButton(configuration: .gray())
@@ -185,6 +189,8 @@ private struct WebPlayer: UIViewRepresentable {
                     document.addEventListener(event, () => webkit.messageHandlers.player.postMessage(event), true)
                 document.addEventListener("touchend", () => webkit.messageHandlers.player.postMessage("tap"), true)
                 """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            configuration.userContentController.addUserScript(
+                WKUserScript(source: keepPlaying, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             configuration.userContentController.addUserScript(
                 WKUserScript(source: lowDelay, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             if styled {
@@ -253,6 +259,8 @@ private struct WebPlayer: UIViewRepresentable {
 
         func close() {
             hiding?.cancel()
+            restarting?.cancel()
+            letSleep()
             blank = nil
             NotificationCenter.default.removeObserver(self)
             // It keeps this object, which keeps the view.
@@ -279,20 +287,46 @@ private struct WebPlayer: UIViewRepresentable {
 
         // Picture in picture cannot be started here: the web view would take
         // itself to be in it, but there is no window, and it stops taking taps.
-        @objc private func leaving() { (resumes, leftAt) = (playing, nil) }
+        @objc private func leaving() {
+            (resumes, leftAt) = (playing, nil)
+            if playing { web.evaluateJavaScript("window.purrlyAway = true; null") }
+        }
 
-        @objc private func left() { leftAt = .now }
+        @objc private func left() {
+            leftAt = .now
+            if resumes { stayAwake() }
+        }
 
         /// The web view pauses the video when the app goes to the background or
         /// the phone is locked, but lets it be started again. Later pauses are
         /// the user's.
         private func pausedWhileAway() {
             guard resumes else { return }
-            if let leftAt, -leftAt.timeIntervalSinceNow > 2 { resumes = false } else { resume() }
+            if let leftAt, -leftAt.timeIntervalSinceNow > 3 {
+                resumes = false
+                return
+            }
+            // Not at once: the phone is still being locked.
+            restarting?.cancel()
+            restarting = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(0.3)) } catch { return }
+                guard let self else { return }
+                // Still in front, such as below the Control Center: paused there.
+                if leftAt == nil { resumes = false } else { resume() }
+            }
         }
 
         @objc private func cameBack() {
+            restarting?.cancel()
+            letSleep()
+            web.evaluateJavaScript("window.purrlyAway = false; null")
             if resumes { resume() }
+            // The page has to know if the user paused it meanwhile.
+            web.evaluateJavaScript("""
+                for (const video of window.purrlyPaused ?? [])
+                    if (video.paused) video.dispatchEvent(new Event("pause"))
+                window.purrlyPaused?.clear(); null
+                """)
             // The small window is not needed any more.
             if leftAt != nil {
                 web.evaluateJavaScript("""
@@ -305,12 +339,30 @@ private struct WebPlayer: UIViewRepresentable {
             (resumes, leftAt) = (false, nil)
         }
 
+        private func stayAwake() {
+            letSleep()
+            awake = UIApplication.shared.beginBackgroundTask { [weak self] in
+                MainActor.assumeIsolated { self?.letSleep() }
+            }
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(10))
+                self?.letSleep()
+            }
+        }
+
+        private func letSleep() {
+            guard awake != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(awake)
+            awake = .invalid
+        }
+
         /// Not in the small window, where the user may have paused it.
         private func resume() {
             web.evaluateJavaScript("""
                 (() => {
                     const video = document.querySelector("video")
-                    if (video && video.webkitPresentationMode !== "picture-in-picture") video.play()
+                    if (video && video.webkitPresentationMode !== "picture-in-picture")
+                        video.play().catch(() => {})
                 })(); null
                 """)
         }
@@ -320,6 +372,11 @@ private struct WebPlayer: UIViewRepresentable {
             if event == "tap" { return showPictureButton() }
             if event == "playing", !playing { showPictureButton() }
             playing = event == "playing"
+            if playing {
+                restarting?.cancel()
+                // Started on the lock screen.
+                if UIApplication.shared.applicationState != .active { resumes = true }
+            }
             if event == "pause", UIApplication.shared.applicationState != .active { pausedWhileAway() }
         }
 
@@ -408,6 +465,27 @@ private final class BlankWindow: NSObject, WKNavigationDelegate {
         return found(url) ? .allow : .cancel
     }
 }
+
+/// Keeps the page from noticing that the video is paused while the app is away.
+/// It would drop what is loaded, and the video could not be started again: not
+/// by us after the system paused it, nor with the button of the lock screen.
+/// The page also pauses a video that starts while it is hidden.
+private let keepPlaying = """
+    {
+        const pause = HTMLMediaElement.prototype.pause
+        HTMLMediaElement.prototype.pause = function () {
+            if (!window.purrlyAway) pause.call(this)
+        }
+        window.purrlyPaused = new Set()
+        // Before any listener of the page.
+        window.addEventListener("pause", event => {
+            if (!window.purrlyAway || !(event.target instanceof HTMLMediaElement)) return
+            event.stopImmediatePropagation()
+            window.purrlyPaused.add(event.target)
+            webkit.messageHandlers.player.postMessage("pause")
+        }, true)
+    }
+    """
 
 /// Brings Twitch's player closer to what is live, from about 16 seconds to 4.
 ///

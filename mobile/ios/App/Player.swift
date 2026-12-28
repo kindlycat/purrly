@@ -31,6 +31,8 @@ struct PlayerView: View {
     @State private var problem: StreamProblem?
     @State private var attempt = 0
     @State private var muted = false
+    /// Whether the user paused the stream. Another player then does not start it.
+    @State private var paused = false
 
     var body: some View {
         Group {
@@ -40,8 +42,8 @@ struct PlayerView: View {
                     .id([attempt, account.changes, styled ? 1 : 0])
             case .native:
                 NativePlayer(
-                    channel: channel, fills: fills, quality: $quality, muted: $muted, fullScreen: $fullScreen,
-                    problem: $problem
+                    channel: channel, fills: fills, quality: $quality, muted: $muted, paused: $paused,
+                    fullScreen: $fullScreen, problem: $problem
                 )
                 .id([attempt, quality, account.changes])
             }
@@ -53,6 +55,7 @@ struct PlayerView: View {
                         .foregroundStyle(.white)
                     Button("Retry") {
                         self.problem = nil
+                        paused = false
                         attempt += 1
                     }
                     .buttonStyle(.bordered)
@@ -65,7 +68,7 @@ struct PlayerView: View {
         // The message covers the button to leave it.
         .onChange(of: problem) { if problem != nil { fullScreen = false } }
         .onChange(of: channel) { problem = nil }
-        .onChange(of: kind) { problem = nil }
+        .onChange(of: kind) { (problem, paused) = (nil, false) }
         .onChange(of: quality) { problem = nil }
     }
 }

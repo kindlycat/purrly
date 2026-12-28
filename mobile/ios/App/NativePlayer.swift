@@ -1,4 +1,5 @@
 import AVKit
+import Combine
 import MediaPlayer
 import SwiftUI
 
@@ -10,6 +11,8 @@ struct NativePlayer: View {
     /// The height of the video, at most. A new view is needed for another.
     @Binding var quality: Int
     @Binding var muted: Bool
+    /// Whether the user paused the stream, for the view that comes after this one.
+    @Binding var paused: Bool
     @Binding var fullScreen: Bool
     @Binding var problem: StreamProblem?
     @StateObject private var stream: StreamPlayer
@@ -23,12 +26,13 @@ struct NativePlayer: View {
     static let defaultQuality = 720
 
     init(
-        channel: String, fills: Bool, quality: Binding<Int>, muted: Binding<Bool>, fullScreen: Binding<Bool>,
-        problem: Binding<StreamProblem?>
+        channel: String, fills: Bool, quality: Binding<Int>, muted: Binding<Bool>, paused: Binding<Bool>,
+        fullScreen: Binding<Bool>, problem: Binding<StreamProblem?>
     ) {
         (self.channel, self.fills) = (channel, fills)
-        (_quality, _muted, _fullScreen, _problem) = (quality, muted, fullScreen, problem)
-        _stream = StateObject(wrappedValue: StreamPlayer(quality: quality.wrappedValue))
+        (_quality, _muted, _paused) = (quality, muted, paused)
+        (_fullScreen, _problem) = (fullScreen, problem)
+        _stream = StateObject(wrappedValue: StreamPlayer(quality: quality.wrappedValue, paused: paused.wrappedValue))
     }
 
     var body: some View {
@@ -39,6 +43,7 @@ struct NativePlayer: View {
                     stream: stream, info: info, quality: $quality, muted: $muted, fullScreen: $fullScreen)
             }
             .onChange(of: muted, initial: true) { stream.player.isMuted = muted }
+            .onChange(of: stream.staysPaused) { paused = stream.staysPaused }
             .onChange(of: channel, initial: true) {
                 stream.report = { problem = $0 }
                 stream.show(channel)
@@ -115,15 +120,18 @@ final class StreamPlayer: NSObject, ObservableObject {
     private var watching: Task<Void, Never>?
     private var playlists: Playlists?
     private var observed: [NSKeyValueObservation] = []
+    private var rates: AnyCancellable?
     private var pausedAt: Date?
     private var pausedByUser = false
+    /// Whether the user wants it paused, also when it is loaded again.
+    @Published private(set) var staysPaused: Bool
     /// Whether to go on playing when the app is back.
     private var resumes = false
     /// Whether the app was in the background, not only behind something.
     private var wasAway = false
 
-    init(quality: Int) {
-        self.quality = quality
+    init(quality: Int, paused: Bool) {
+        (self.quality, staysPaused) = (quality, paused)
         super.init()
         // A TV could not load our playlists. It can show the screen of the phone.
         player.allowsExternalPlayback = false
@@ -135,6 +143,10 @@ final class StreamPlayer: NSObject, ObservableObject {
         center.addObserver(self, selector: #selector(left), name: UIApplication.didEnterBackgroundNotification, object: nil)
         center.addObserver(self, selector: #selector(cameBack), name: UIApplication.didBecomeActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(ended), name: AVPlayerItem.didPlayToEndTimeNotification, object: nil)
+        // It is told on any thread.
+        rates = center.publisher(for: AVPlayer.rateDidChangeNotification, object: player)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in MainActor.assumeIsolated { self?.rateChanged(notification) } }
         observed = [player.observe(\.timeControlStatus) { [weak self] _, _ in
             Task { @MainActor in self?.statusChanged() }
         }]
@@ -142,6 +154,8 @@ final class StreamPlayer: NSObject, ObservableObject {
 
     func show(_ channel: String) {
         guard channel != self.channel else { return }
+        // Not for the first one: the player before may have been paused.
+        if self.channel != nil { staysPaused = false }
         self.channel = channel
         (qualities, playlists) = ([], nil)
         load(channel)
@@ -189,9 +203,10 @@ final class StreamPlayer: NSObject, ObservableObject {
 
     func togglePlaying() {
         if player.timeControlStatus == .paused {
+            staysPaused = false
             player.play()
         } else {
-            pausedByUser = true
+            (pausedByUser, staysPaused) = (true, true)
             player.pause()
         }
     }
@@ -200,6 +215,7 @@ final class StreamPlayer: NSObject, ObservableObject {
     func goLive() {
         guard player.currentItem?.status == .readyToPlay else { return }
         (delay, pausedAt, pausedByUser) = (0, nil, false)
+        staysPaused = false
         player.seek(to: .positiveInfinity)
         player.play()
     }
@@ -209,6 +225,7 @@ final class StreamPlayer: NSObject, ObservableObject {
         watching?.cancel()
         NotificationCenter.default.removeObserver(self)
         observed = []
+        rates = nil
         picture?.stopPictureInPicture()
         picture = nil
         for (command, target) in commands { command.removeTarget(target) }
@@ -247,9 +264,14 @@ final class StreamPlayer: NSObject, ObservableObject {
         let item = AVPlayerItem(asset: asset)
         observed.removeSubrange(1...)
         observed.append(item.observe(\.status) { [weak self, weak playlists] item, _ in
-            guard item.status == .failed else { return }
+            guard item.status != .unknown else { return }
             Task { @MainActor in
                 guard let self, item === self.player.currentItem else { return }
+                if item.status == .readyToPlay {
+                    // The player does not tell, as it was not started.
+                    if self.staysPaused { self.statusChanged() }
+                    return
+                }
                 if item.currentTime().seconds > 0 {
                     self.loadAgain()
                 } else {
@@ -261,7 +283,7 @@ final class StreamPlayer: NSObject, ObservableObject {
         // Heard also when the phone is set to silent.
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         player.replaceCurrentItem(with: item)
-        player.play()
+        if !staysPaused { player.play() }
     }
 
     /// Loads the stream again when it stops for long.
@@ -305,6 +327,20 @@ final class StreamPlayer: NSObject, ObservableObject {
         }
     }
 
+    /// Notices the pauses in the small window, which the system makes itself.
+    private func rateChanged(_ notification: Notification) {
+        if player.rate != 0 {
+            if staysPaused { staysPaused = false }
+            return
+        }
+        // Not for a call, or when the stream failed or ended.
+        let reason = notification.userInfo?[AVPlayer.rateDidChangeReasonKey] as? AVPlayer.RateDidChangeReason
+        guard inPicture, reason == .setRateCalled, let item = player.currentItem, item.status == .readyToPlay,
+              !item.duration.isNumeric || item.currentTime() < item.duration
+        else { return }
+        staysPaused = true
+    }
+
     @objc private func leaving() { resumes = player.timeControlStatus != .paused }
 
     @objc private func left() { wasAway = true }
@@ -312,7 +348,7 @@ final class StreamPlayer: NSObject, ObservableObject {
     /// The system may have paused the stream meanwhile, such as for a call. The
     /// user may have, too, in the small window or on the lock screen.
     @objc private func cameBack() {
-        if resumes, !inPicture, !pausedByUser { player.play() }
+        if resumes, !inPicture, !staysPaused { player.play() }
         // The small window is not needed any more.
         if wasAway, inPicture { picture?.stopPictureInPicture() }
         (resumes, wasAway) = (false, false)

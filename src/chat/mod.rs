@@ -13,7 +13,7 @@ pub use line::{AutoModInfo, AutoModStatus, Line, ReplyRef, ReplyTarget, plain_li
 pub use loading::{fetch_global_sets, global_sets_refreshed};
 pub use names::NameStyle;
 pub use session::start;
-pub use state::{ChatState, ConnectionState};
+pub use state::{ChatState, ConnectionState, Pin};
 pub use timestamp::{TimestampFormat, format_time_with};
 
 use std::collections::HashSet;
@@ -25,6 +25,7 @@ use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
 use crate::twitch::irc::{ChatMessage, IrcClient};
+use crate::twitch::pins::{Moderator, PinnedMessage};
 use emote_sets::CachedSets;
 use recent::RecentMessages;
 use sent_history::SentHistory;
@@ -117,6 +118,13 @@ pub struct BlockedUsers(pub HashSet<String>);
 
 impl Global for BlockedUsers {}
 
+/// The ids of the pinned messages that the user hid. They stay hidden until the
+/// app is restarted, also when a channel reconnects or is opened again.
+#[derive(Default)]
+struct HiddenPins(HashSet<String>);
+
+impl Global for HiddenPins {}
+
 fn blocked_users(cx: &gpui_kit::App) -> &HashSet<String> {
     static NOBODY: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
     cx.try_global::<BlockedUsers>()
@@ -166,6 +174,17 @@ pub struct ChatTab {
     seven_topics: Vec<(crate::emotes::seventv::Topic, String)>,
     /// Task applying background emote/badge cache refreshes to the tab.
     refresh_task: Option<gpui_kit::Task<()>>,
+    /// Task following the channel's pinned message, and the channel's id.
+    pin_task: Option<(String, Task<()>)>,
+    /// Set when the signed-in user moderates the channel.
+    pin_moderator: Option<Moderator>,
+    /// The id of the pinned message that is shown in full, not in one line.
+    expanded_pin: Option<String>,
+    /// Whether the pinned message is too long for one line, as last measured in
+    /// one.
+    pub pin_overflows: bool,
+    /// Space above the first message, which the pinned one would cover.
+    pub pin_space: gpui_kit::Pixels,
     /// The recent-messages fetch of the current connection; replacing or
     /// dropping it cancels the previous one.
     recent_task: Option<Task<()>>,
@@ -217,6 +236,11 @@ impl ChatTab {
             seventv_task: None,
             seven_topics: Vec::new(),
             refresh_task: None,
+            pin_task: None,
+            pin_moderator: None,
+            expanded_pin: None,
+            pin_overflows: false,
+            pin_space: gpui_kit::px(0.0),
             recent_task: None,
             recent_catch_up: false,
             scroller_stale: false,
@@ -293,8 +317,8 @@ impl ChatTab {
                 ChatEvent::Disconnected => self.reconnected_task = None,
                 ChatEvent::RoleKnown => cx.emit(ChatTabEvent::RoleKnown),
                 ChatEvent::AuthFailed(token) => cx.emit(ChatTabEvent::AuthFailed(token)),
-                // Loaded with the rest of the channel, or remembered.
-                ChatEvent::ChannelId(_) => {}
+                // For the rest it is loaded with the channel, or remembered.
+                ChatEvent::ChannelId(id) => self.follow_pin(id, cx),
                 ChatEvent::Whisper(whisper) => cx.emit(ChatTabEvent::Whisper(Rc::new(*whisper))),
             }
         }
@@ -514,6 +538,93 @@ impl ChatTab {
         cx.notify();
     }
 
+    /// The pinned message, unless the user hid it or blocked its sender.
+    pub fn shown_pin(&self, cx: &gpui_kit::App) -> Option<&Pin> {
+        let hidden = cx.try_global::<HiddenPins>();
+        self.pin.as_ref().filter(|pin| {
+            !hidden.is_some_and(|hidden| hidden.0.contains(&pin.line.id))
+                && !is_blocked(&pin.line.user_id, cx)
+        })
+    }
+
+    pub fn set_pin_overflows(&mut self, overflows: bool, cx: &mut Context<Self>) {
+        if self.pin_overflows != overflows {
+            self.pin_overflows = overflows;
+            cx.notify();
+        }
+    }
+
+    /// Sets the space the pinned message takes at the top of the chat.
+    pub fn set_pin_space(&mut self, space: gpui_kit::Pixels, cx: &mut Context<Self>) {
+        if self.pin_space == space {
+            return;
+        }
+        self.pin_space = space;
+        self.scroller
+            .update(cx, |scroller, cx| scroller.remeasure_items(0..1, cx));
+        cx.notify();
+    }
+
+    /// Whether the pinned message with this id is shown in full. Another one
+    /// starts as one line again.
+    pub fn is_pin_expanded(&self, id: &str) -> bool {
+        self.expanded_pin.as_deref() == Some(id)
+    }
+
+    pub fn toggle_pin_expanded(&mut self, id: String, cx: &mut Context<Self>) {
+        let expanded = self.is_pin_expanded(&id);
+        self.expanded_pin = (!expanded).then_some(id);
+        cx.notify();
+    }
+
+    /// Shows the message with this id, which the user has just pinned, without
+    /// waiting until Twitch tells about it; also if they hid it before.
+    pub fn show_pinned(&mut self, id: &str, cx: &mut Context<Self>) {
+        cx.default_global::<HiddenPins>().0.remove(id);
+        let line = self.lines.iter().find(|line| line.id == id);
+        if let Some(line) = line
+            && self.pin.as_ref().is_none_or(|pin| pin.line.id != id)
+        {
+            let me = self.me().unwrap_or_default().to_string();
+            let pin = PinnedMessage {
+                pin_id: None,
+                message: ChatMessage {
+                    ts: 0,
+                    ..line.source.clone()
+                },
+                by_login: me.clone(),
+                by_name: me,
+                ends_at: None,
+            };
+            self.state.set_pin(Some(pin));
+        }
+        cx.notify();
+    }
+
+    /// Sets when the pinned message is unpinned, if it is still the one with
+    /// this id.
+    pub fn set_pin_end(&mut self, id: &str, ends_at: Option<u64>, cx: &mut Context<Self>) {
+        if let Some(pin) = self.state.pin.as_mut().filter(|pin| pin.line.id == id) {
+            pin.ends_at = ends_at;
+            cx.notify();
+        }
+    }
+
+    /// Removes the pinned message if it is still the one with this id, without
+    /// waiting until Twitch tells that it was unpinned.
+    pub fn remove_pin(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.pin.as_ref().is_some_and(|pin| pin.line.id == id) {
+            self.state.set_pin(None);
+            cx.notify();
+        }
+    }
+
+    /// Hides the pinned message with this id, see [`HiddenPins`].
+    pub fn hide_pin(&mut self, id: String, cx: &mut Context<Self>) {
+        cx.default_global::<HiddenPins>().0.insert(id);
+        cx.notify();
+    }
+
     /// Appends a system notice line (e.g. the result of a chat command).
     pub fn add_notice(&mut self, text: String, cx: &mut Context<Self>) {
         let changes = self.state.add_notice(text);
@@ -601,6 +712,7 @@ impl ChatTab {
         cx: &mut Context<Self>,
     ) {
         if self.state.set_me(login) {
+            self.pin_moderator = None;
             cx.notify();
         }
         if self.recent_task.is_none() && self.recent_newest.is_none() {
@@ -667,6 +779,7 @@ impl ChatTab {
         self.sets_task = None;
         self.seventv_task = None;
         self.seven_topics.clear();
+        self.pin_task = None;
         self.irc = None;
         self.events_task = None;
     }

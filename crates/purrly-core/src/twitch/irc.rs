@@ -10,7 +10,7 @@ use super::oauth::Tokens;
 use crate::net::online;
 
 /// Twitch reply information attached to a message that is a reply.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReplyInfo {
     /// The thread root (`reply-thread-parent-msg-id`), the parent itself when
     /// replying to the root.
@@ -21,7 +21,7 @@ pub struct ReplyInfo {
     pub parent_body: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChatMessage {
     /// Twitch message id (for de-duplicating against recent messages).
     pub id: String,

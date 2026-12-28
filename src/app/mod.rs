@@ -19,6 +19,7 @@ mod live_notice;
 mod message_row;
 mod moderation;
 mod pasta_popup;
+mod pinned_message;
 pub mod presets;
 mod sent_history;
 mod side_panel;
@@ -59,6 +60,7 @@ use live_events::LiveEvents;
 use live_notice::LiveNotice;
 use moderation::{ModPopup, render_mod_overlay};
 use pasta_popup::{PastaPopup, PastaView, render_pasta_overlay};
+use pinned_message::PinTimerPopup;
 pub use system_notice::{
     refused as system_notifications_refused, supported as system_notifications_supported,
 };
@@ -188,6 +190,8 @@ struct Popups {
     /// Custom-timeout text field of the moderation popup, created while the
     /// popup is open.
     timeout_input: Option<Entity<InputState>>,
+    /// The popover to choose when the pinned message is unpinned, when open.
+    pin_timer: Option<PinTimerPopup>,
     /// Whether the account menu popover (person icon in the tab bar) is open.
     account_open: bool,
     /// Whether the panel with the followed live channels (heart icon) is open.
@@ -306,6 +310,7 @@ impl App {
                 moderation: None,
                 moderation_focus: cx.focus_handle(),
                 timeout_input: None,
+                pin_timer: None,
                 account_open: false,
                 follows_open: false,
                 closed_by_press: None,
@@ -432,6 +437,7 @@ impl App {
     fn overlay_open(&self, cx: &gpui_kit::App) -> bool {
         self.emote_picker.open
             || self.popups.moderation.is_some()
+            || self.popups.pin_timer.is_some()
             || self.side_panel_open()
             || self.popups.pasta.is_some()
             || self
@@ -615,7 +621,8 @@ impl App {
 
     /// The popups drawn over the chat body and the emote overlay: the notices,
     /// the followed channels, the autocomplete list, the reply thread, the
-    /// mentions archive, the copypasta search and the moderation popup.
+    /// mentions archive, the copypasta search, the moderation popup and the times
+    /// to unpin a message.
     fn render_popups(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = cx.theme().colors;
         let styles = ChatRowStyles::new(colors);
@@ -637,6 +644,9 @@ impl App {
             ));
         }
         if let Some(popup) = render_emote_panel_overlay(self, window, colors, cx) {
+            popups.push(popup);
+        }
+        if let Some(popup) = self.render_pin_timer(&tab_entity, cx) {
             popups.push(popup);
         }
         let has_overlays = self.popups.thread.is_some()
@@ -765,6 +775,8 @@ impl App {
             self.close_emote_panel(window, cx);
         } else if self.popups.moderation.is_some() {
             self.close_mod_popup(window, cx);
+        } else if self.popups.pin_timer.is_some() {
+            self.close_pin_timer(window, cx);
         } else if self.popups.pasta.is_some() {
             self.close_pasta(cx);
         } else if self.side_panel_open() {

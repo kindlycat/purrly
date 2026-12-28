@@ -122,6 +122,7 @@ impl App {
         self.titlebar.side_tab_scroll.scroll_to_item(idx);
         self.active = idx;
         self.popups.moderation = None;
+        self.popups.pin_timer = None;
         self.close_sent_list(cx);
         self.close_hidden_thread(cx);
         let tab = self.tabs[idx].clone();
@@ -173,6 +174,7 @@ impl App {
             config::remember_last_channel(Some(login));
         }
         self.popups.moderation = None;
+        self.popups.pin_timer = None;
         self.close_hidden_thread(cx);
         self.config.save();
         self.changed(cx);

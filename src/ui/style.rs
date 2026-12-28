@@ -126,6 +126,11 @@ pub fn floating_button(id: impl Into<ElementId>, icon: IconName, cx: &App) -> Bu
 
 /// A small round button with an X.
 pub fn close_button(id: impl Into<ElementId>, cx: &App) -> Button {
+    small_round_button(id, IconName::Close, cx)
+}
+
+/// A button like the [`close_button`] with another icon.
+pub fn small_round_button(id: impl Into<ElementId>, icon: IconName, cx: &App) -> Button {
     let colors = cx.theme().colors;
     Button::new(id)
         .custom(icon_variant(cx).foreground(colors.foreground))
@@ -133,7 +138,7 @@ pub fn close_button(id: impl Into<ElementId>, cx: &App) -> Button {
         .size(px(18.0))
         .rounded(PILL)
         .bg(colors.secondary)
-        .icon(Icon::new(IconName::Close))
+        .icon(Icon::new(icon))
 }
 
 /// A small button with a text.

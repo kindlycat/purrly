@@ -11,6 +11,7 @@ use crate::config;
 use crate::net::retry::retry;
 use crate::twitch::eventsub::Topic;
 use crate::twitch::oauth;
+use crate::twitch::pins::Moderator;
 
 /// How often the live state of the channels is checked.
 const LIVE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
@@ -362,10 +363,12 @@ impl App {
     }
 
     /// Creates the EventSub subscriptions for the channel of `tab` (once per
-    /// session), trying again after a failure that may pass. Only where the user
-    /// may moderate, so that Twitch never gets one it would reject with 403: call
-    /// it again once the session, the channel's id or the user's role is known.
+    /// session), trying again after a failure that may pass, and lets the tab
+    /// load the pinned message as a moderator. Only where the user may moderate,
+    /// so that Twitch never gets a request it would reject with 403: call it
+    /// again once the session, the channel's id or the user's role is known.
     pub(super) fn subscribe(&mut self, tab: &Entity<ChatTab>, cx: &mut Context<Self>) {
+        let entity = tab;
         let tab = tab.read(cx);
         let (true, true, Some(broadcaster_id), Some(session_id)) = (
             tab.role_known(),
@@ -380,6 +383,12 @@ impl App {
             if !self.live_events.subscribed.contains_key(&subscription) {
                 self.request_subscription(topic, subscription.0, &session_id, cx);
             }
+        }
+        if let (Some(helix), Some(user_id)) =
+            (self.helix_authed(), self.live_events.user_id.clone())
+        {
+            let moderator = Moderator { helix, user_id };
+            entity.update(cx, |tab, cx| tab.follow_pin_as(moderator, cx));
         }
     }
 

@@ -3,7 +3,8 @@
 use gpui_kit::*;
 
 // The default component icon bundle plus the extra icons the message-row
-// and image viewer buttons and the preview note use.
+// and image viewer buttons, the pinned message and the preview note use. An icon
+// that is in neither is not drawn.
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
@@ -25,6 +26,7 @@ gpui_kit::assets::icon_assets!(
         SwatchBook,
         Pin,
         PinOff,
+        Clock,
         Trash
     ]
 );

@@ -19,6 +19,7 @@ use crate::panel::{EmoteTab, emote_groups};
 use crate::preview::{LinkPreview, PreviewError, is_image_link, preview};
 use crate::row::{Part, Row, RowKind};
 use crate::session::{Input, Session, forward};
+use crate::stream::{ClipError, make_clip};
 
 /// A status and a body.
 type Answer = (u16, String);
@@ -673,7 +674,8 @@ fn a_stream_can_be_watched_after_the_login_on_the_website_ended() {
 #[test]
 fn the_title_and_viewers_of_a_stream_are_known_while_it_is_live() {
     let fake = Arc::new(FakeHttp::default());
-    let live = r#"{"data":{"user":{"stream":{"title":"Hi","viewersCount":12}}}}"#;
+    let live =
+        r#"{"data":{"user":{"displayName":"Chan","stream":{"title":"Hi","viewersCount":12}}}}"#;
     let untitled = r#"{"data":{"user":{"stream":{"title":null,"viewersCount":null}}}}"#;
     let offline = r#"{"data":{"user":{"stream":null}}}"#;
     let unknown = r#"{"data":{"user":null}}"#;
@@ -685,9 +687,37 @@ fn the_title_and_viewers_of_a_stream_are_known_while_it_is_live() {
     let info = || smol::block_on(crate::stream::info(&http, "chan")).unwrap();
     let live = info().unwrap();
     assert_eq!((live.title.as_str(), live.viewers), ("Hi", 12));
-    assert_eq!(info().unwrap().viewers, 0);
+    assert_eq!(live.name, "Chan");
+    let untitled = info().unwrap();
+    assert_eq!((untitled.name.as_str(), untitled.viewers), ("chan", 0));
     assert_eq!(info(), None);
     assert_eq!(info(), None);
+}
+
+#[test]
+fn clips_are_made_by_who_allowed_it() {
+    let fake = Arc::new(FakeHttp::default());
+    let user = r#"{"data":[{"id":"5","login":"chan","display_name":"Chan"}]}"#;
+    fake.answer("helix/users", &[(200, user)]);
+    let made = r#"{"data":[{"id":"Some-Clip","edit_url":"https://edit"}]}"#;
+    fake.answer("helix/clips", &[(202, made), (404, "{}"), (500, "{}")]);
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let account = Keeper::default().account(never);
+    let make = || smol::block_on(make_clip(&account, &http, "chan"));
+    assert_eq!(make(), Err(ClipError::SignedOut));
+
+    let mut user = saved("good");
+    user.tokens.scopes.clear();
+    account.set(Some(user.clone()));
+    assert_eq!(make(), Err(ClipError::NotAllowed));
+    assert_eq!(fake.times_asked("helix"), 0);
+
+    user.tokens.scopes = vec!["clips:edit".into()];
+    account.set(Some(user));
+    assert_eq!(make().unwrap(), "https://clips.twitch.tv/Some-Clip");
+    assert_eq!(fake.times_asked("clips?broadcaster_id=5"), 1);
+    assert_eq!(make(), Err(ClipError::Refused));
+    assert_eq!(make(), Err(ClipError::Failed));
 }
 
 /// A page of followed channels that are live, given with their viewers.

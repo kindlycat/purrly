@@ -4,10 +4,15 @@ import SwiftUI
 /// a tap brings them back.
 struct PlayerControls: View {
     @ObservedObject var stream: StreamPlayer
+    let channel: String
     let info: StreamInfo?
     @Binding var quality: Int
     @Binding var muted: Bool
     @Binding var fullScreen: Bool
+    @Binding var page: TwitchPage?
+    /// Whether a clip is being made.
+    let makesClip: Bool
+    let makeClip: () -> Void
     @State private var shown = true
     /// Counts what is done with the buttons, which keeps them for longer.
     @State private var uses = 0
@@ -55,7 +60,7 @@ struct PlayerControls: View {
                     stream.togglePlaying()
                 }
             }
-            if let info, !info.title.isEmpty { title(info.title) }
+            top
             HStack(spacing: 0) {
                 live
                 if let info { viewers(Int(info.viewers)) }
@@ -93,20 +98,28 @@ struct PlayerControls: View {
         }
     }
 
-    /// A tap shows all of it, with a button to copy it.
-    private func title(_ title: String) -> some View {
-        HStack(alignment: .top, spacing: 0) {
+    /// The streamer and the title. A tap shows all of it, with a button to copy
+    /// it.
+    private var top: some View {
+        let title = info?.title ?? ""
+        return HStack(alignment: .top, spacing: 0) {
             Button {
                 uses += 1
-                wholeTitle.toggle()
+                if !title.isEmpty { wholeTitle.toggle() }
             } label: {
-                Text(verbatim: title)
-                    .font(.subheadline.weight(.semibold))
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(wholeTitle ? nil : 1)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(.rect)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: info?.name ?? channel).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    if !title.isEmpty {
+                        Text(verbatim: title)
+                            .font(.footnote)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(wholeTitle ? nil : 1)
+                            .opacity(0.85)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
             if wholeTitle {
@@ -114,6 +127,12 @@ struct PlayerControls: View {
                     UIPasteboard.general.string = title
                     copied = true
                 }
+            } else {
+                button("scissors", "Make a clip", run: makeClip)
+                    .opacity(makesClip ? 0 : 1)
+                    .overlay { if makesClip { ProgressView().tint(.white) } }
+                button("heart", "Follow") { page = .channel(channel) }
+                button("gift", "Subscribe or give a sub") { page = .subscribe(channel) }
             }
         }
         .padding(.trailing, 4)

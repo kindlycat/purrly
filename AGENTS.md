@@ -48,6 +48,7 @@ A Twitch chat desktop app.
 - `Player.swift`: the stream, in Twitch's player
 - `PlayerStyle.swift`: another look for that player
 - `NativePlayer.swift`, `PlayerControls.swift`: the stream in the player of the system, and our buttons over it
+- `TwitchPage.swift`: pages of Twitch's website, to follow and subscribe
 - `Settings.swift`: the settings
 - `Preferences.swift`: what they are saved as, and the themes
 - `Previews.swift`: images and clips below messages

@@ -15,6 +15,9 @@ struct NativePlayer: View {
     @Binding var paused: Bool
     @Binding var fullScreen: Bool
     @Binding var problem: StreamProblem?
+    @Binding var page: TwitchPage?
+    let makesClip: Bool
+    let makeClip: () -> Void
     @StateObject private var stream: StreamPlayer
     @State private var info: StreamInfo?
 
@@ -27,11 +30,13 @@ struct NativePlayer: View {
 
     init(
         channel: String, fills: Bool, quality: Binding<Int>, muted: Binding<Bool>, paused: Binding<Bool>,
-        fullScreen: Binding<Bool>, problem: Binding<StreamProblem?>
+        fullScreen: Binding<Bool>, problem: Binding<StreamProblem?>, page: Binding<TwitchPage?>,
+        makesClip: Bool, makeClip: @escaping () -> Void
     ) {
         (self.channel, self.fills) = (channel, fills)
+        (self.makesClip, self.makeClip) = (makesClip, makeClip)
         (_quality, _muted, _paused) = (quality, muted, paused)
-        (_fullScreen, _problem) = (fullScreen, problem)
+        (_fullScreen, _problem, _page) = (fullScreen, problem, page)
         _stream = StateObject(wrappedValue: StreamPlayer(quality: quality.wrappedValue, paused: paused.wrappedValue))
     }
 
@@ -40,7 +45,8 @@ struct NativePlayer: View {
             .ignoresSafeArea(edges: fullScreen ? .all : [])
             .overlay {
                 PlayerControls(
-                    stream: stream, info: info, quality: $quality, muted: $muted, fullScreen: $fullScreen)
+                    stream: stream, channel: channel, info: info, quality: $quality, muted: $muted,
+                    fullScreen: $fullScreen, page: $page, makesClip: makesClip, makeClip: makeClip)
             }
             .onChange(of: muted, initial: true) { stream.player.isMuted = muted }
             .onChange(of: stream.staysPaused) { paused = stream.staysPaused }

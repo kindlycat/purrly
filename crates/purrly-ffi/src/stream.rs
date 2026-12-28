@@ -7,10 +7,14 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use http_client::{AsyncBody, HttpClient, Method, Request};
-use purrly_core::twitch::oauth::urlencode;
+use purrly_core::chat::names::NameStyle;
+use purrly_core::net::retry::StatusError;
+use purrly_core::twitch::oauth::{CLIP_SCOPES, urlencode};
 use serde::Deserialize;
 use serde_json::json;
 use smol::io::AsyncReadExt as _;
+
+use crate::account::Account;
 
 /// The id of Twitch's website. Others get no access to the video.
 const WEB_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
@@ -20,8 +24,8 @@ const ACCESS_QUERY: &str = "query($login: String!) { \
     {platform: \"web\", playerBackend: \"mediaplayer\", playerType: \"site\"}) \
     { value signature } }";
 
-const INFO_QUERY: &str =
-    "query($login: String!) { user(login: $login) { stream { title viewersCount } } }";
+const INFO_QUERY: &str = "query($login: String!) { user(login: $login) \
+    { displayName stream { title viewersCount } } }";
 
 /// Takes the place of `https` in the addresses of playlists, so that the player
 /// asks us for them (see [`playlist`]). It loads the video itself.
@@ -47,6 +51,9 @@ impl From<anyhow::Error> for StreamError {
 /// What is told about a live stream.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, uniffi::Record)]
 pub struct StreamInfo {
+    /// The streamer, as names are shown in the chat.
+    #[serde(skip)]
+    pub name: String,
     #[serde(default, deserialize_with = "or_default")]
     pub title: String,
     #[serde(rename = "viewersCount", default, deserialize_with = "or_default")]
@@ -72,7 +79,10 @@ struct InfoData {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct InfoUser {
+    #[serde(default, deserialize_with = "or_default")]
+    display_name: String,
     stream: Option<StreamInfo>,
 }
 
@@ -124,7 +134,7 @@ pub async fn address(
     ))
 }
 
-/// The title of a channel's stream and how many watch it, or nothing if the
+/// The streamer, the title of the stream and how many watch it, or nothing if the
 /// channel is not live.
 pub async fn info(http: &Arc<dyn HttpClient>, login: &str) -> Result<Option<StreamInfo>> {
     let (status, text) = ask(http, INFO_QUERY, login, None).await?;
@@ -135,7 +145,51 @@ pub async fn info(http: &Arc<dyn HttpClient>, login: &str) -> Result<Option<Stre
     let data = parsed
         .data
         .ok_or_else(|| anyhow!("nothing about the stream"))?;
-    Ok(data.user.and_then(|user| user.stream))
+    Ok(data.user.and_then(|user| {
+        let name = NameStyle::current().full(&user.display_name, login);
+        user.stream.map(|stream| StreamInfo { name, ..stream })
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+pub enum ClipError {
+    #[error("nobody is signed in")]
+    SignedOut,
+    /// The user signed in before the app asked for this, and has to do so again.
+    #[error("the sign-in does not allow to make clips")]
+    NotAllowed,
+    /// Not live, or the channel does not let the user make clips.
+    #[error("the channel has no clips")]
+    Refused,
+    #[error("the clip could not be made")]
+    Failed,
+}
+
+/// Makes a clip of what the channel `login` has just shown, and returns the
+/// link to it.
+pub async fn make_clip(
+    account: &Arc<Account>,
+    http: &Arc<dyn HttpClient>,
+    login: &str,
+) -> Result<String, ClipError> {
+    let current = account.current().ok_or(ClipError::SignedOut)?;
+    if !current.tokens.allow(CLIP_SCOPES) {
+        return Err(ClipError::NotAllowed);
+    }
+    let helix = account.helix(http).ok_or(ClipError::SignedOut)?;
+    let user = helix.user_by_login(login).await;
+    let user = user.ok().flatten().ok_or(ClipError::Failed)?;
+    let made = helix.create_clip(&user.id).await;
+    let slug = made.map_err(|error| {
+        match error
+            .downcast_ref::<StatusError>()
+            .map(|e| e.status.as_u16())
+        {
+            Some(403 | 404) => ClipError::Refused,
+            _ => ClipError::Failed,
+        }
+    })?;
+    Ok(format!("https://clips.twitch.tv/{slug}"))
 }
 
 async fn ask(

@@ -30,7 +30,7 @@ pub use options::{Names, Options, is_proxy_address};
 pub use panel::{EmoteGroup, EmoteTab, PanelEmote};
 pub use preview::{ClipCard, LinkPreview, PreviewError};
 pub use row::{Part, Reply, Row, RowKind};
-pub use stream::{StreamError, StreamInfo, StreamPlaylist};
+pub use stream::{ClipError, StreamError, StreamInfo, StreamPlaylist};
 pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote};
 
 uniffi::setup_scaffolding!();
@@ -195,10 +195,16 @@ impl Client {
         stream::address(&self.http, &login, web_token.as_deref()).await
     }
 
-    /// The title of a channel's stream and how many watch it, or nothing if the
-    /// channel is not live.
+    /// The streamer, the title of the stream and how many watch it, or nothing
+    /// if the channel is not live.
     pub async fn stream_info(&self, login: String) -> Result<Option<StreamInfo>, StreamError> {
         Ok(stream::info(&self.http, &login).await?)
+    }
+
+    /// Makes a clip of what the channel `login` has just shown, and returns the
+    /// link to it.
+    pub async fn make_clip(&self, login: String) -> Result<String, ClipError> {
+        stream::make_clip(&self.account, &self.http, &login).await
     }
 
     /// With video that is at most `height` high, if there is any.

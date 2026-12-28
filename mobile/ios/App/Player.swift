@@ -33,17 +33,23 @@ struct PlayerView: View {
     @State private var muted = false
     /// Whether the user paused the stream. Another player then does not start it.
     @State private var paused = false
+    @State private var page: TwitchPage?
+    // Kept here, as the player may be replaced while a clip is made.
+    @State private var makesClip = false
+    /// The address of the clip that was just made.
+    @State private var clip: String?
+    @State private var clipError: ClipError?
 
     var body: some View {
         Group {
             switch kind {
             case .twitch:
-                WebPlayer(channel: channel, fills: fills, styled: styled, problem: $problem)
+                WebPlayer(channel: channel, fills: fills, styled: styled, problem: $problem, page: $page)
                     .id([attempt, account.changes, styled ? 1 : 0])
             case .native:
                 NativePlayer(
                     channel: channel, fills: fills, quality: $quality, muted: $muted, paused: $paused,
-                    fullScreen: $fullScreen, problem: $problem
+                    fullScreen: $fullScreen, problem: $problem, page: $page, makesClip: makesClip, makeClip: makeClip
                 )
                 .id([attempt, quality, account.changes])
             }
@@ -65,6 +71,35 @@ struct PlayerView: View {
                 .background(.black)
             }
         }
+        .sheet(item: $page) { TwitchPageView(page: $0) }
+        .alert("The clip was made", isPresented: isSet($clip), presenting: clip) { clip in
+            Button("Copy the link") { UIPasteboard.general.string = clip }
+            Button("Show") { page = .clip(clip) }
+            Button("Done", role: .cancel) {}
+        }
+        .alert("The clip could not be made", isPresented: isSet($clipError), presenting: clipError) { error in
+            if error == .SignedOut || error == .NotAllowed {
+                Button("Not now", role: .cancel) {}
+                Button("Sign in") {
+                    // The page to sign in belongs to the menu, which is not there
+                    // in full screen.
+                    fullScreen = false
+                    Task {
+                        try? await Task.sleep(for: .seconds(0.7))
+                        SignInModel.shared.start()
+                    }
+                }
+            } else {
+                Button("OK", role: .cancel) {}
+            }
+        } message: { error in
+            switch error {
+            case .SignedOut: Text("Sign in to make clips.")
+            case .NotAllowed: Text("Sign in again to allow the app to make clips.")
+            case .Refused: Text("The channel is offline, or does not let you make clips.")
+            case .Failed: Text("Try again in a moment.")
+            }
+        }
         // The message covers the button to leave it.
         .onChange(of: problem) { if problem != nil { fullScreen = false } }
         .onChange(of: channel) { problem = nil }
@@ -73,6 +108,19 @@ struct PlayerView: View {
         .onChange(of: account.changes) { problem = nil }
         // The other player stays as it is.
         .onChange(of: styled) { if kind == .twitch { problem = nil } }
+    }
+
+    private func isSet<T>(_ value: Binding<T?>) -> Binding<Bool> {
+        Binding { value.wrappedValue != nil } set: { if !$0 { value.wrappedValue = nil } }
+    }
+
+    private func makeClip() {
+        guard !makesClip else { return }
+        makesClip = true
+        Task {
+            do { clip = try await client.makeClip(login: channel) } catch { clipError = error as? ClipError ?? .Failed }
+            makesClip = false
+        }
     }
 }
 
@@ -87,11 +135,13 @@ private struct WebPlayer: UIViewRepresentable {
     let fills: Bool
     let styled: Bool
     @Binding var problem: StreamProblem?
+    @Binding var page: TwitchPage?
 
     func makeCoordinator() -> Coordinator { Coordinator(channel, styled: styled) }
 
     func makeUIView(context: Context) -> WKWebView {
         context.coordinator.failed = { problem = .failed }
+        context.coordinator.show = { page = $0 }
         return context.coordinator.web
     }
 
@@ -107,7 +157,10 @@ private struct WebPlayer: UIViewRepresentable {
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         let web: WKWebView
         var failed: () -> Void = {}
+        var show: (TwitchPage) -> Void = { _ in }
         private var channel: String
+        /// A window that the player opened without an address.
+        private var blank: BlankWindow?
         private var playing = false
         /// Whether to go on playing when the app is back.
         private var resumes = false
@@ -200,6 +253,7 @@ private struct WebPlayer: UIViewRepresentable {
 
         func close() {
             hiding?.cancel()
+            blank = nil
             NotificationCenter.default.removeObserver(self)
             // It keeps this object, which keeps the view.
             web.configuration.userContentController.removeAllScriptMessageHandlers()
@@ -297,13 +351,61 @@ private struct WebPlayer: UIViewRepresentable {
             _ web: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
             for action: WKNavigationAction, windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            if let url = action.request.url { open(url) }
-            return nil
+            // The player opens windows to subscribe and for clips. Those stay in
+            // the app, where the user is logged in. Other sites, such as of ads,
+            // open in the browser, which shows their address.
+            let url = action.request.url
+            let isBlank = url.map { $0.absoluteString.isEmpty || $0.scheme == "about" } ?? true
+            guard action.navigationType != .linkActivated, isBlank || url.map(Self.isTwitch) == true else {
+                if let url { open(url) }
+                return nil
+            }
+            // Without what was added for the player.
+            configuration.userContentController = WKUserContentController()
+            let web = WKWebView(frame: .zero, configuration: configuration)
+            if isBlank {
+                blank = BlankWindow(web) { [weak self] url in
+                    guard let self else { return false }
+                    let stays = Self.isTwitch(url)
+                    if stays { show(TwitchPage(web)) } else { open(url) }
+                    blank = nil
+                    return stays
+                }
+            } else {
+                show(TwitchPage(web))
+            }
+            return web
+        }
+
+        private static func isTwitch(_ url: URL) -> Bool {
+            guard url.scheme == "https", let host = url.host()?.lowercased() else { return false }
+            return host == "twitch.tv" || host.hasSuffix(".twitch.tv")
         }
 
         private func open(_ url: URL) {
             if url.scheme == "https" { UIApplication.shared.open(url) }
         }
+    }
+}
+
+/// A window that is only shown once it is known what it leads to.
+@MainActor
+private final class BlankWindow: NSObject, WKNavigationDelegate {
+    private let web: WKWebView
+    /// Told the first address. Returns whether to load it here.
+    private let found: (URL) -> Bool
+
+    init(_ web: WKWebView, found: @escaping (URL) -> Bool) {
+        (self.web, self.found) = (web, found)
+        super.init()
+        web.navigationDelegate = self
+    }
+
+    func webView(_ web: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        guard action.targetFrame?.isMainFrame == true, let url = action.request.url,
+              !url.absoluteString.isEmpty, url.scheme != "about"
+        else { return .allow }
+        return found(url) ? .allow : .cancel
     }
 }
 

@@ -118,9 +118,10 @@ impl Client {
     }
 
     /// To be called when the app is shown again: checks the connections, which
-    /// the system may have ended meanwhile. Channels then load what they missed.
+    /// the system may have ended meanwhile, or opens them anew if the app was
+    /// suspended for long. Channels then load what they missed.
     pub fn came_to_foreground(&self) {
-        net::online::announce();
+        net::online::came_back();
     }
 }
 

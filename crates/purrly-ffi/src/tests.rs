@@ -782,8 +782,8 @@ fn a_stream_can_be_watched_after_the_login_on_the_website_ended() {
 #[test]
 fn the_title_and_viewers_of_a_stream_are_known_while_it_is_live() {
     let fake = Arc::new(FakeHttp::default());
-    let live =
-        r#"{"data":{"user":{"displayName":"Chan","stream":{"title":"Hi","viewersCount":12}}}}"#;
+    let live = r#"{"data":{"user":{"displayName":"Chan","profileImageURL":"https://avatar",
+        "stream":{"title":"Hi","viewersCount":12}}}}"#;
     let untitled = r#"{"data":{"user":{"stream":{"title":null,"viewersCount":null}}}}"#;
     let offline = r#"{"data":{"user":{"stream":null}}}"#;
     let unknown = r#"{"data":{"user":null}}"#;
@@ -796,7 +796,9 @@ fn the_title_and_viewers_of_a_stream_are_known_while_it_is_live() {
     let live = info().unwrap();
     assert_eq!((live.title.as_str(), live.viewers), ("Hi", 12));
     assert_eq!(live.name, "Chan");
+    assert_eq!(live.avatar.as_deref(), Some("https://avatar"));
     let untitled = info().unwrap();
+    assert_eq!(untitled.avatar, None);
     assert_eq!((untitled.name.as_str(), untitled.viewers), ("chan", 0));
     assert_eq!(info(), None);
     assert_eq!(info(), None);

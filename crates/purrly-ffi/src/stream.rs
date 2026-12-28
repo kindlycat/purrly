@@ -25,7 +25,7 @@ const ACCESS_QUERY: &str = "query($login: String!) { \
     { value signature } }";
 
 const INFO_QUERY: &str = "query($login: String!) { user(login: $login) \
-    { displayName stream { title viewersCount } } }";
+    { displayName profileImageURL(width: 300) stream { title viewersCount } } }";
 
 /// Takes the place of `https` in the addresses of playlists, so that the player
 /// asks us for them (see [`playlist`]). It loads the video itself.
@@ -54,6 +54,9 @@ pub struct StreamInfo {
     /// The streamer, as names are shown in the chat.
     #[serde(skip)]
     pub name: String,
+    /// The address of the streamer's avatar.
+    #[serde(skip)]
+    pub avatar: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     pub title: String,
     #[serde(rename = "viewersCount", default, deserialize_with = "or_default")]
@@ -83,6 +86,8 @@ struct InfoData {
 struct InfoUser {
     #[serde(default, deserialize_with = "or_default")]
     display_name: String,
+    #[serde(rename = "profileImageURL")]
+    avatar: Option<String>,
     stream: Option<StreamInfo>,
 }
 
@@ -147,7 +152,12 @@ pub async fn info(http: &Arc<dyn HttpClient>, login: &str) -> Result<Option<Stre
         .ok_or_else(|| anyhow!("nothing about the stream"))?;
     Ok(data.user.and_then(|user| {
         let name = NameStyle::current().full(&user.display_name, login);
-        user.stream.map(|stream| StreamInfo { name, ..stream })
+        let avatar = user.avatar;
+        user.stream.map(|stream| StreamInfo {
+            name,
+            avatar,
+            ..stream
+        })
     }))
 }
 

@@ -53,6 +53,14 @@ struct NativePlayer: View {
                 stream.show(channel)
             }
             .onChange(of: info?.title, initial: true) { stream.title = info?.title }
+            .task(id: info?.avatar) {
+                stream.avatar = nil
+                guard let avatar = info?.avatar, let url = URL(string: avatar),
+                      let (data, _) = try? await URLSession.shared.data(from: url),
+                      let image = UIImage(data: data), !Task.isCancelled
+                else { return }
+                stream.avatar = image
+            }
             .task(id: channel) {
                 info = nil
                 while !Task.isCancelled {
@@ -116,6 +124,7 @@ final class StreamPlayer: NSObject, ObservableObject {
     private var picture: AVPictureInPictureController?
     /// For the lock screen.
     var title: String? { didSet { if title != oldValue { showOnLockScreen() } } }
+    var avatar: UIImage? { didSet { if avatar !== oldValue { showOnLockScreen() } } }
     private var commands: [(command: MPRemoteCommand, target: Any)] = []
     var report: (StreamProblem?) -> Void = { _ in }
     private let quality: Int
@@ -196,13 +205,18 @@ final class StreamPlayer: NSObject, ObservableObject {
 
     private func showOnLockScreen() {
         guard let channel, player.currentItem != nil else { return }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        var info: [String: Any] = [
             MPMediaItemPropertyTitle: title ?? channel,
             MPMediaItemPropertyArtist: channel,
             MPNowPlayingInfoPropertyIsLiveStream: true,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
             MPNowPlayingInfoPropertyPlaybackRate: player.timeControlStatus == .paused ? 0.0 : 1.0,
         ]
+        if let avatar {
+            // It is asked for on any thread.
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: avatar.size) { @Sendable _ in avatar }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     func togglePlaying() {

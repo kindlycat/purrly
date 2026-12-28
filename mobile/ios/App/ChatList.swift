@@ -82,6 +82,18 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         self.link = link
     }
 
+    /// Lets the user scroll the first message out from under the cards. No message
+    /// moves when they come and go.
+    func leaveTopSpace() {
+        guard chat.scrolledUp else { return scrollToEnd() }
+        let moved = moves
+        moves = true
+        defer { moves = moved }
+        let place = list.contentOffset.y
+        list.contentInset.top = chat.topSpace
+        list.contentOffset.y = max(-list.adjustedContentInset.top, place)
+    }
+
     // MARK: Changes
 
     func reload() {
@@ -156,6 +168,8 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         defer { moves = moved }
         list.layoutIfNeeded()
         let end = list.contentSize.height + list.adjustedContentInset.bottom - list.bounds.height
+        // Messages that do not fill the list would be moved down by it.
+        list.contentInset.top = end > 0 ? chat.topSpace : 0
         list.contentOffset.y = max(-list.adjustedContentInset.top, end)
         chat.scrolledUp = false
     }
@@ -382,10 +396,11 @@ final class MessageCell: UICollectionViewCell {
         text.backgroundColor = row.preferences.background(of: row.row, odd: odd)
     }
 
-    func show(_ row: LaidRow, odd: Bool) {
+    /// `background` is for a row that is not in the list.
+    func show(_ row: LaidRow, odd: Bool, background: UIColor? = nil) {
         text.row = row
         self.odd = odd
-        text.backgroundColor = row.preferences.background(of: row.row, odd: odd)
+        text.backgroundColor = background ?? row.preferences.background(of: row.row, odd: odd)
         line.backgroundColor = row.preferences.color(\.border)
         line.isHidden = !row.preferences.lines
         while blocks.count > row.blocks.count { blocks.removeLast().removeFromSuperview() }

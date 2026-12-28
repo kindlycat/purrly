@@ -19,6 +19,8 @@ final class LaidRow: @unchecked Sendable {
     let row: Row
     let preferences: Preferences
     let height: CGFloat
+    /// Whether there was no room for all of the text.
+    let isCut: Bool
     private(set) var pictures: [Picture] = []
     /// The colour of the stripe at its side.
     let stripe: UIColor?
@@ -31,7 +33,8 @@ final class LaidRow: @unchecked Sendable {
     private let container: NSTextContainer
     private let padding: CGPoint
 
-    init(_ row: Row, width: CGFloat, look: Look) {
+    /// Shows at most so many `lines`, or all of them if that is 0.
+    init(_ row: Row, width: CGFloat, look: Look, lines: Int = 0) {
         self.row = row
         preferences = look.preferences
         let padding = CGPoint(x: 4, y: preferences.compact ? 1 : 4)
@@ -43,9 +46,18 @@ final class LaidRow: @unchecked Sendable {
         let size = CGSize(width: max(1, width - 2 * padding.x), height: .greatestFiniteMagnitude)
         container = NSTextContainer(size: size)
         container.lineFragmentPadding = 0
+        container.maximumNumberOfLines = lines
+        if lines > 0 { container.lineBreakMode = .byTruncatingTail }
         layout.addTextContainer(container)
         storage.addLayoutManager(layout)
         layout.ensureLayout(for: container)
+        // The glyphs that are seen.
+        var seen = layout.glyphRange(for: container)
+        if lines > 0, seen.length > 0 {
+            let cut = layout.truncatedGlyphRange(inLineFragmentForGlyphAt: NSMaxRange(seen) - 1)
+            if cut.location != NSNotFound { seen.length = max(0, cut.location - seen.location) }
+        }
+        isCut = lines > 0 && NSMaxRange(seen) < layout.numberOfGlyphs
         let end = padding.y + ceil(layout.usedRect(for: container).height)
         // Clear of the stripe.
         (blocks, links) = PreviewBlock.blocks(
@@ -53,6 +65,7 @@ final class LaidRow: @unchecked Sendable {
         height = (blocks.last.map { $0.frame.maxY + 2 } ?? end) + padding.y
         for picture in text.pictures {
             let glyph = layout.glyphIndexForCharacter(at: picture.at)
+            if isCut, !NSLocationInRange(glyph, seen) { continue }
             let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
             let place = layout.location(forGlyphAt: glyph)
             // `place` is the lower left corner of the room, not on the baseline.
@@ -224,6 +237,7 @@ final class Layouter: ChannelListener, @unchecked Sendable {
     enum Step {
         case connection(Connection)
         case history(History)
+        case cards(Cards)
         /// Somebody mentioned the user.
         case mentioned
         case all([LaidRow])
@@ -296,6 +310,7 @@ final class Layouter: ChannelListener, @unchecked Sendable {
         if update.mentioned { send(.mentioned) }
         if let connection = update.connection { send(.connection(connection)) }
         if let history = update.history { send(.history(history)) }
+        if let cards = update.cards { send(.cards(cards)) }
     }
 
     private func send(_ step: Step) {

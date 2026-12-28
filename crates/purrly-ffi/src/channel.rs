@@ -8,6 +8,7 @@ use purrly_core::chat::outgoing;
 use purrly_core::twitch::irc::IrcClient;
 
 use crate::account::{Account, Member, Saved};
+use crate::cards::Cards;
 use crate::panel::{EmoteGroup, emote_groups};
 use crate::row::Row;
 use crate::session::{Input, Session, forward};
@@ -35,6 +36,8 @@ pub struct Update {
     pub connection: Option<Connection>,
     /// Set when it changed.
     pub history: Option<History>,
+    /// Set when any of them changed.
+    pub cards: Option<Cards>,
     /// Somebody mentioned the user just now.
     pub mentioned: bool,
 }

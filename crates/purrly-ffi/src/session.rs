@@ -20,10 +20,15 @@ use purrly_core::emotes::seventv::{self, SetUpdate, Topic};
 use purrly_core::emotes::{emoji, on_cache_refreshed};
 use purrly_core::net::retry::retry;
 use purrly_core::options as core_options;
+use purrly_core::time::now_ms;
 use purrly_core::twitch::Helix;
 use purrly_core::twitch::irc::IrcEvent;
+use purrly_core::twitch::pins::{self, PinnedMessage};
+use purrly_core::twitch::polls::{self, Poll};
+use purrly_core::twitch::predictions::{self, Prediction};
 
 use crate::account::Account;
+use crate::cards::Cards;
 use crate::channel::{Changed, ChannelListener, Connection, History, SendError, Update};
 use crate::options;
 use crate::panel::PanelFor;
@@ -63,6 +68,9 @@ pub enum Input {
     Refreshed(String),
     SevenTv(Arc<SetUpdate>),
     EmojiLoaded,
+    Pin(Box<Option<PinnedMessage>>),
+    Prediction(Option<Prediction>),
+    Poll(Option<Poll>),
     /// The options changed, and with them maybe the look of all rows.
     Options,
 }
@@ -98,6 +106,7 @@ pub struct Session {
     connection: Option<Connection>,
     history: History,
     shown_history: Option<History>,
+    shown_cards: Cards,
     scrolled_up: bool,
     /// All rows are to be made again.
     renew_rows: bool,
@@ -110,6 +119,8 @@ pub struct Session {
     load_task: Option<smol::Task<()>>,
     topics: Vec<(Topic, String)>,
     seventv_task: Option<smol::Task<()>>,
+    /// They follow what [`Cards`] shows, once the channel's id is known.
+    cards_tasks: Vec<smol::Task<()>>,
 }
 
 /// Passes what comes from `from` on to the session.
@@ -149,6 +160,7 @@ impl Session {
             connection: None,
             history: History::Loading,
             shown_history: None,
+            shown_cards: Cards::default(),
             scrolled_up: false,
             renew_rows: false,
             mentioned: false,
@@ -158,6 +170,7 @@ impl Session {
             load_task: None,
             topics: Vec::new(),
             seventv_task: None,
+            cards_tasks: Vec::new(),
         };
         (session, tx)
     }
@@ -278,6 +291,18 @@ impl Session {
                 self.state.apply_seventv_update(&update)
             }
             Input::EmojiLoaded => self.state.emoji_loaded(),
+            Input::Pin(pin) => {
+                self.state.set_pin(*pin);
+                return;
+            }
+            Input::Prediction(prediction) => {
+                self.state.prediction = prediction;
+                return;
+            }
+            Input::Poll(poll) => {
+                self.state.poll = poll;
+                return;
+            }
             Input::Options => {
                 self.renew_rows = true;
                 return;
@@ -293,7 +318,8 @@ impl Session {
                 ChatEvent::Connected { .. } => self.load_history(),
                 ChatEvent::ChannelId(id) => {
                     if self.state.broadcaster_id.as_ref() != Some(&id) {
-                        self.state.broadcaster_id = Some(id);
+                        self.state.broadcaster_id = Some(id.clone());
+                        self.follow_cards(id);
                         self.read_sets();
                         self.load_emotes();
                     }
@@ -416,6 +442,30 @@ impl Session {
         }));
     }
 
+    /// Follows the pinned message, the predictions and the polls of the channel
+    /// with this id.
+    fn follow_cards(&mut self, id: String) {
+        // They come over a connection that tests cannot replace.
+        if cfg!(test) {
+            return;
+        }
+        let http = &self.http;
+        self.cards_tasks = vec![
+            // Not as a moderator, which the apps ask no permission for.
+            forward(
+                pins::follow(http.clone(), id.clone(), None),
+                &self.tx,
+                |pin| Input::Pin(Box::new(pin)),
+            ),
+            forward(
+                predictions::follow(http.clone(), id.clone()),
+                &self.tx,
+                Input::Prediction,
+            ),
+            forward(polls::follow(http.clone(), id), &self.tx, Input::Poll),
+        ];
+    }
+
     /// Tells the app what is different since the last time, if anything is.
     fn tell(&mut self) {
         let mut update = Update {
@@ -441,6 +491,11 @@ impl Session {
         if self.shown_history != Some(self.history) {
             self.shown_history = Some(self.history);
             update.history = Some(self.history);
+        }
+        let cards = Cards::of(&self.state, now_ms());
+        if self.shown_cards != cards {
+            self.shown_cards = cards.clone();
+            update.cards = Some(cards);
         }
         if update != Update::default() {
             self.listener.changed(update);

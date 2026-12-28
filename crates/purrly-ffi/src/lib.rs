@@ -2,6 +2,7 @@
 //! what is exported here.
 
 mod account;
+mod cards;
 mod channel;
 mod effects;
 mod follows;
@@ -23,6 +24,7 @@ use http_client::HttpClient;
 use purrly_core::{emotes, images::files, net, paths, twitch};
 
 pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
+pub use cards::{Cards, Pin, Round, RoundOption};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
 pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
 pub use follows::{ChannelSuggestion, FollowedChannel, FollowsError, FoundChannels, LiveChannel};

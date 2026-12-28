@@ -8,10 +8,15 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use http_client::{AsyncBody, HttpClient, Request, Response, Url, http};
 use purrly_core::chat::emote_sets::AccountEmotes;
-use purrly_core::twitch::irc::{IrcEvent, handle_line};
+use purrly_core::chat::state::ChatState;
+use purrly_core::twitch::irc::{ChatMessage, IrcEvent, handle_line};
 use purrly_core::twitch::oauth::{TokenError, Tokens};
+use purrly_core::twitch::pins::PinnedMessage;
+use purrly_core::twitch::polls::{self, Choice, Poll};
+use purrly_core::twitch::predictions::{self, Outcome, Prediction};
 
 use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn, SignInError};
+use crate::cards::{Cards, Round};
 use crate::channel::{ChannelListener, Connection, History, SendError, Update};
 use crate::follows::{self, FollowsError};
 use crate::options::{MAX_ROWS, Names, Options};
@@ -367,6 +372,109 @@ fn the_channel_id_from_chat_loads_its_emotes() {
             of_service.any(|url| url.contains("4242"))
         })
     });
+}
+
+#[test]
+fn a_pinned_message_is_shown_until_it_is_gone() {
+    let chat = chat(vec![vec![]]);
+    let cards = |app: &App| {
+        let updates = app.updates.lock().unwrap();
+        updates.iter().rev().find_map(|(_, u)| u.cards.clone())
+    };
+    let pin = PinnedMessage {
+        pin_id: None,
+        message: ChatMessage {
+            id: "a".into(),
+            login: "ann".into(),
+            display_name: "Ann".into(),
+            text: "read https://example.com".into(),
+            ..Default::default()
+        },
+        by_login: "bob".into(),
+        by_name: "Bob".into(),
+        ends_at: None,
+    };
+    chat.inputs
+        .try_send(Input::Pin(Box::new(Some(pin))))
+        .unwrap();
+    let shown = |app: &App| cards(app).and_then(|cards| cards.pin);
+    chat.app.wait("the pin", |app| shown(app).is_some());
+    let pin = shown(&chat.app).unwrap();
+    assert_eq!((pin.by.as_str(), pin.row.name.as_str()), ("Bob", "Ann"));
+    assert!(matches!(pin.row.parts[1], Part::Link { .. }));
+    // It is no row of the chat.
+    assert!(chat.app.texts().is_empty());
+    chat.inputs.try_send(Input::Pin(Box::new(None))).unwrap();
+    chat.app.wait("no pin", |app| shown(app).is_none());
+}
+
+#[test]
+fn a_poll_is_shown_while_it_runs_and_then_what_won() {
+    let poll = |status, votes: [u64; 3]| Poll {
+        id: "p".into(),
+        title: "Which?".into(),
+        status,
+        started_at: 0,
+        closes_at: 90_000,
+        ended_at: None,
+        choices: votes
+            .map(|votes| Choice {
+                title: "Cats ".into(),
+                votes,
+            })
+            .into(),
+    };
+    let mut state = ChatState::new("chan".into());
+    let mut at = |poll, now| {
+        state.poll = Some(poll);
+        Cards::of(&state, now).poll
+    };
+    let running = at(poll(polls::Status::Active, [2, 1, 0]), 0).unwrap();
+    assert_eq!(running.closes_at, Some(90_000));
+    assert!(running.shown_until > running.closes_at);
+    assert!(running.options.iter().all(|option| !option.won));
+    assert_eq!(running.options[0].title, "Cats");
+    assert_eq!(at(poll(polls::Status::Active, [2, 1, 0]), 200_000), None);
+
+    let won = |round: Round| round.options.iter().map(|o| o.won).collect::<Vec<_>>();
+    let over = at(poll(polls::Status::Ended, [2, 1, 2]), 200_000).unwrap();
+    assert_eq!((over.closes_at, over.shown_until), (None, None));
+    assert_eq!(won(over), [true, false, true]);
+    let nobody = at(poll(polls::Status::Ended, [0, 0, 0]), 0).unwrap();
+    assert_eq!(won(nobody), [false; 3]);
+}
+
+#[test]
+fn a_prediction_is_not_shown_while_it_waits_for_the_result() {
+    let mut state = ChatState::new("chan".into());
+    let mut at = |status, winner: Option<&str>| {
+        let outcomes = ["1", "2"].map(|id| Outcome {
+            id: id.into(),
+            title: id.into(),
+            pink: id == "2",
+            points: 10,
+            users: 3,
+        });
+        state.prediction = Some(Prediction {
+            id: "p".into(),
+            title: String::new(),
+            status,
+            created_at: 0,
+            closes_at: 90_000,
+            ended_at: None,
+            outcomes: outcomes.into(),
+            winner: winner.map(String::from),
+        });
+        Cards::of(&state, 0).prediction
+    };
+    let running = at(predictions::Status::Active, None).unwrap();
+    assert_eq!(running.shown_until, Some(90_000));
+    assert_eq!(running.options[1].viewers, Some(3));
+    assert_eq!(at(predictions::Status::Locked, None), None);
+    let over = at(predictions::Status::Resolved, Some("2")).unwrap();
+    assert_eq!(over.closes_at, None);
+    assert!(!over.options[0].won && over.options[1].won);
+    assert_eq!(at(predictions::Status::Canceled, None), None);
 }
 
 /// The part of an app that keeps the account.

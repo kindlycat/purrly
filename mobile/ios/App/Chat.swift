@@ -6,6 +6,14 @@ final class Chat: ObservableObject, Identifiable {
     nonisolated let id: String
     @Published private(set) var connection = Connection.connecting
     @Published private(set) var history = History.loading
+    /// What is shown over the top, unless the user hid it.
+    @Published private(set) var cards = Cards(pin: nil, prediction: nil, poll: nil)
+    /// The ids of those that are shown in full.
+    @Published var expandedCards: Set<String> = []
+    /// How far they reach over the messages, while they are not.
+    var topSpace: CGFloat = 0 {
+        didSet { if topSpace != oldValue { list?.leaveTopSpace() } }
+    }
     /// Whether the newest message is out of view.
     var scrolledUp = false {
         didSet {
@@ -51,6 +59,14 @@ final class Chat: ObservableObject, Identifiable {
         switch step {
         case .connection(let new): connection = new
         case .history(let new): history = new
+        case .cards(let new):
+            // A result starts like a new card.
+            for (old, new) in [(cards.prediction, new.prediction), (cards.poll, new.poll)] {
+                if let new, new.closesAt == nil, old?.id != new.id || old?.closesAt != nil {
+                    expandedCards.remove(new.id)
+                }
+            }
+            cards = new
         case .mentioned:
             let seen = list?.window != nil && UIApplication.shared.applicationState == .active
             if !seen {
@@ -100,6 +116,10 @@ struct ChatView: View {
     let tabs: Tabs
     @ObservedObject private var preferences = PreferencesModel.shared
     @State private var keyboard = false
+    /// Whether the list is high enough for the cards while the user types.
+    @State private var hasRoom = true
+    /// Kept here, as the cards that open it may be left out while it is shown.
+    @State private var page: TwitchPage?
     /// The room that the system keeps free at the bottom.
     @State private var below: CGFloat = 0
 
@@ -112,9 +132,15 @@ struct ChatView: View {
             // Also when the phone is turned. Not to be read in `body`: the window
             // would lay out its views while they are updated, after which SwiftUI
             // no longer notices changes of the chat.
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                hasRoom = size.height >= 240
                 let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
                 below = scene?.windows.first?.safeAreaInsets.bottom ?? 0
+            }
+            .overlay(alignment: .top) {
+                // With the keyboard and the stream, or on a phone held sideways,
+                // they would cover all messages.
+                if !keyboard || hasRoom { TopCards(chat: chat, page: $page) }
             }
             .overlay(alignment: .bottom) {
                 if chat.offersNewest {
@@ -147,6 +173,7 @@ struct ChatView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
                 keyboard = false
             }
+            .sheet(item: $page) { TwitchPageView(page: $0) }
     }
 
     @ViewBuilder private var status: some View {

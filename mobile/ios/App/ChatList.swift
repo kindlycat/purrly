@@ -10,6 +10,8 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     private let list: UICollectionView
     private var link: CADisplayLink?
     private var preferences: AnyCancellable?
+    /// Whether the list is moved by us, and not by the user.
+    private var moves = false
 
     init(chat: Chat) {
         self.chat = chat
@@ -43,6 +45,8 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         super.layoutSubviews()
         guard bounds.width > 0 else { return }
         let follows = !chat.scrolledUp
+        moves = true
+        defer { moves = false }
         list.frame = bounds
         let preferences = PreferencesModel.shared.values
         // Follows the text size of the phone, too.
@@ -114,6 +118,8 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     /// Runs `change`, after which the newest message is shown if it was before,
     /// or else the one that was at the top is where it was.
     private func keepPlace(_ change: () -> Void) {
+        moves = true
+        defer { moves = false }
         UIView.performWithoutAnimation {
             guard chat.scrolledUp, let top = list.indexPathsForVisibleItems.min(), top.item < chat.rows.count else {
                 change()
@@ -131,6 +137,9 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     }
 
     func scrollToEnd() {
+        let moved = moves
+        moves = true
+        defer { moves = moved }
         list.layoutIfNeeded()
         let end = list.contentSize.height + list.adjustedContentInset.bottom - list.bounds.height
         list.contentOffset.y = max(-list.adjustedContentInset.top, end)
@@ -138,10 +147,19 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     }
 
     func scrollViewDidScroll(_ scroll: UIScrollView) {
-        // Not when the list moves by itself.
-        guard scroll.isTracking || scroll.isDecelerating else { return }
+        // Not when the list moves by itself. VoiceOver and Switch Control scroll
+        // it without a touch.
+        let assisted = UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning
+        guard scroll.isTracking || scroll.isDecelerating || (assisted && !moves) else { return }
         let below = scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.maxY
         chat.scrolledUp = below > 40
+    }
+
+    /// After a tap on the status bar, which is no scrolling by touch either.
+    func scrollViewShouldScrollToTop(_ scroll: UIScrollView) -> Bool {
+        let insets = scroll.adjustedContentInset
+        chat.scrolledUp = scroll.contentSize.height + insets.top + insets.bottom - scroll.bounds.height > 40
+        return true
     }
 
     // MARK: Pictures

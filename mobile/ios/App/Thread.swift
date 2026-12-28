@@ -23,13 +23,9 @@ struct ThreadView: View {
     @Environment(\.dynamicTypeSize) private var textSize
 
     private var look: Look {
-        // Links have no previews here.
-        var values = preferences.values
-        (values.previewsImages, values.previewsClips, values.lines) = (false, false, false)
         // Follows the text size of the phone, too.
         _ = textSize
-        return Look(
-            preferences: values, fontSize: UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: values.fontSize))
+        return .sheet(preferences.values)
     }
 
     var body: some View {

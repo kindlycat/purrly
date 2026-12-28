@@ -341,6 +341,13 @@ final class Layouter: ChannelListener, @unchecked Sendable {
         }
     }
 
+    /// The messages that mention the user, also while none are laid out.
+    func mentions() async -> [Row] {
+        await withCheckedContinuation { done in
+            queue.async { [self] in done.resume(returning: rows.filter { $0.mentionsMe && !$0.own }) }
+        }
+    }
+
     func changed(update: Update) {
         // Waits, so that a chat faster than the phone gets bigger updates
         // instead of ever more waiting ones.

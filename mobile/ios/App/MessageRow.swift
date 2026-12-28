@@ -1,5 +1,15 @@
 import SwiftUI
 
+extension Look {
+    /// Of the messages in a sheet, where links have no previews.
+    @MainActor static func sheet(_ preferences: Preferences) -> Look {
+        var values = preferences
+        (values.previewsImages, values.previewsClips, values.lines) = (false, false, false)
+        return Look(
+            preferences: values, fontSize: UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: values.fontSize))
+    }
+}
+
 /// A message laid out like those of the chat.
 struct MessageRow: UIViewRepresentable {
     let row: Row

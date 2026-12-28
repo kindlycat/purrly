@@ -58,6 +58,7 @@ final class Chat: ObservableObject, Identifiable {
         layouter.deliver = { [weak self] step in self?.take(step) }
     }
 
+    func mentions() async -> [Row] { await layouter.mentions() }
     func close() { channel.close() }
     func reconnect() { channel.reconnect() }
     func retryHistory() { channel.retryHistory() }
@@ -137,6 +138,7 @@ struct ChatView: View {
     @ObservedObject var chat: Chat
     let tabs: Tabs
     let openChannel: () -> Void
+    let showMentions: () -> Void
     @ObservedObject private var preferences = PreferencesModel.shared
     @ObservedObject private var room = Keyboard.shared
     /// Whether the list is high enough for the cards while the user types.
@@ -172,7 +174,7 @@ struct ChatView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     status
-                    Composer(draft: chat.draft, openChannel: openChannel) { chat.list?.scrollToEnd() }
+                    Composer(draft: chat.draft, openChannel: openChannel, showMentions: showMentions) { chat.list?.scrollToEnd() }
                 }
                 .background(Color(preferences.values.color(\.bar)))
             }

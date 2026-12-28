@@ -102,6 +102,7 @@ struct MainMenu: View {
     /// Of the chat on the screen, if there is one.
     let channel: String?
     let openChannel: () -> Void
+    let showMentions: () -> Void
     /// The same as in `TabsView`.
     @AppStorage("watched") private var watched: String?
     @AppStorage("hidesTabs") private var hidesTabs = false
@@ -133,6 +134,9 @@ struct MainMenu: View {
                         if watched != nil {
                             Button("Hide player", systemImage: "rectangle.slash") { watched = nil }
                         }
+                    }
+                    if case .signedIn = account.state {
+                        Button("Mentions", systemImage: "at", action: showMentions)
                     }
                     Button("Settings", systemImage: "gearshape") { settings = true }
                     if case .signedIn(_, let name) = account.state {

@@ -350,6 +350,7 @@ final class Draft: ObservableObject {
 struct Composer: View {
     @ObservedObject var draft: Draft
     let openChannel: () -> Void
+    let showMentions: () -> Void
     let sent: () -> Void
     @Environment(\.verticalSizeClass) private var height
     @Environment(\.wideSide) private var wideSide
@@ -393,7 +394,7 @@ struct Composer: View {
             }
             // In the same place in both cases: it shows the settings and the sign-in.
             HStack(alignment: .bottom, spacing: 8) {
-                MainMenu(channel: draft.login, openChannel: openChannel)
+                MainMenu(channel: draft.login, openChannel: openChannel, showMentions: showMentions)
                 if signedIn {
                     field
                 } else {

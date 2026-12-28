@@ -63,6 +63,7 @@ A Twitch chat desktop app.
 - `Composer.swift`: the message field, with replies and suggestions
 - `MessageRow.swift`: a message outside of that list
 - `Thread.swift`: the sheet with the messages of a thread
+- `Mentions.swift`: the sheet with the messages that mention the user
 - `Moderation.swift`: the sheet to moderate a message and its sender
 - `EmotePanel.swift`: the emotes to choose from
 - `Pictures.swift`: decoded emotes and badges

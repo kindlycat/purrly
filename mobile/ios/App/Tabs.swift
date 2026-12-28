@@ -108,6 +108,9 @@ struct TabsView: View {
 
     @ObservedObject var tabs: Tabs
     @State private var adding = false
+    @State private var showsMentions = false
+    /// The mention to reply to once their sheet has closed.
+    @State private var answered: Mention?
     /// The tab that is dragged to another place, or was the last one.
     @State private var dragged: String?
     /// The user wants to sign in once the sheet has closed.
@@ -229,7 +232,8 @@ struct TabsView: View {
                         Divider()
                     }
                     if let chat = tabs.current {
-                        ChatView(chat: chat, tabs: tabs) { adding = true }.id(chat.id)
+                        ChatView(chat: chat, tabs: tabs, openChannel: { adding = true }, showMentions: { showsMentions = true })
+                            .id(chat.id)
                     } else {
                         ContentUnavailableView {
                             Label("No channels", systemImage: "bubble.left.and.bubble.right")
@@ -241,7 +245,7 @@ struct TabsView: View {
                         }
                         // Where it is with a channel.
                         .safeAreaInset(edge: .bottom, alignment: .leading, spacing: 0) {
-                            MainMenu(channel: nil) { adding = true }
+                            MainMenu(channel: nil, openChannel: { adding = true }, showMentions: { showsMentions = true })
                                 .padding(.vertical, 6)
                                 .padding(.horizontal, sideways ? 12 : 24)
                                 .padding(wideSide, 12)
@@ -290,6 +294,17 @@ struct TabsView: View {
             signsIn = false
         } content: {
             OpenChannelView(tabs: tabs) { signsIn = true }
+        }
+        .sheet(isPresented: $showsMentions) {
+            // Not before: the message field would not get the keyboard.
+            if let answered, !answered.row.id.isEmpty, !answered.row.deleted { answered.chat.draft.reply(to: answered.row) }
+            answered = nil
+        } content: {
+            MentionsView(tabs: tabs) { mention in
+                answered = mention
+                tabs.selected = mention.chat.id
+                showsMentions = false
+            }
         }
     }
 

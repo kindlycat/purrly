@@ -18,6 +18,7 @@ use super::live_events::AutoModAction;
 use super::message_row::{LineCtx, render_line};
 use super::moderation::ModClickFn;
 use super::pinned_message::render_pinned_message;
+use super::prediction::render_prediction;
 use super::status_bar::{AuthNotice, STATUS_ROW_HEIGHT, chat_status_rows, render_status_bar};
 use crate::chat::{self, ChatTab, ReplyTarget};
 use crate::config;
@@ -392,19 +393,15 @@ fn render_chat(
     let status_rows = chat_status_rows(&args, cx);
     let status_height = STATUS_ROW_HEIGHT * status_rows.len() as f32;
     let status_bar = render_status_bar(status_rows, colors, cx);
-    let pinned = render_pinned_message(&args, &handlers, styles, cx);
-    if pinned.is_none() {
-        args.tab
-            .update(cx, |tab, cx| tab.set_pin_space(px(0.0), cx));
-    }
+    let top_cards = render_top_cards(&args, &handlers, styles, cx);
 
     v_flex()
         .size_full()
         .relative()
         .child(
-            // The pinned message and the status bar float over the ends of the
-            // transcript, so that showing and hiding them does not move the
-            // messages.
+            // The cards at the top and the status bar float over the ends of
+            // the transcript, so that showing and hiding them does not move
+            // the messages.
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -417,7 +414,7 @@ fn render_chat(
                     window,
                     cx,
                 ))
-                .children(pinned)
+                .children(top_cards)
                 .children(status_bar.map(|bar| {
                     div()
                         .absolute()
@@ -439,6 +436,74 @@ fn render_chat(
                 })),
         )
         .child(render_composer(&args, reply_target, colors, cx))
+}
+
+/// Space above the cards at the top of the chat.
+const TOP: Pixels = px(2.0);
+
+/// The cards that float over the top of the chat, if there are any: the
+/// prediction and the pinned message.
+fn render_top_cards(
+    args: &ChatRenderArgs,
+    handlers: &ChatHandlers,
+    styles: ChatRowStyles,
+    cx: &mut Context<App>,
+) -> Option<AnyElement> {
+    let prediction = render_prediction(args, cx);
+    let pinned = render_pinned_message(args, handlers, styles, cx);
+    if prediction.is_none() && pinned.is_none() {
+        args.tab
+            .update(cx, |tab, cx| tab.set_top_space(px(0.0), cx));
+        return None;
+    }
+    let tab = args.tab.clone();
+    let measure = canvas(
+        move |bounds, _, cx| {
+            let space = bounds.size.height + TOP;
+            let read = tab.read(cx);
+            // An expanded card covers messages, so that expanding and collapsing
+            // does not move them.
+            if read.top_space != space && !read.is_top_card_expanded(cx) {
+                // Changes made while drawing would not be drawn.
+                cx.defer(move |cx| tab.update(cx, |tab, cx| tab.set_top_space(space, cx)));
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0();
+    Some(
+        v_flex()
+            .absolute()
+            .top(TOP)
+            .left(px(crate::ui::style::EDGE))
+            .right(px(crate::ui::style::EDGE))
+            .gap(px(4.0))
+            .child(measure)
+            .children(prediction)
+            .children(pinned)
+            .into_any_element(),
+    )
+}
+
+/// Lays out `card`, whose corners have this radius, at the top of the chat.
+pub(super) fn top_card(card: Div, radius: Pixels) -> Div {
+    // Painted before the card: the emotes of the chat are registered by now, and
+    // those of the card, which are not to be covered, are not yet.
+    let cover = canvas(
+        |_, _, _| {},
+        move |bounds, (), _, _| crate::ui::chatline::cover_emotes_around(bounds, radius),
+    )
+    .absolute()
+    .inset_0();
+    div().relative().w_full().child(cover).child(
+        card.w_full()
+            .occlude()
+            .px(px(crate::ui::style::BLOCK_PADDING))
+            .py(px(6.0))
+            .gap(px(3.0))
+            .rounded(radius),
+    )
 }
 
 /// The scrolling transcript of message rows.
@@ -468,7 +533,7 @@ fn render_message_list(
     // only present while scrolled up: following new messages would flash it.
     let scrolled_up = scroller.read(cx).is_scrolled_up();
     let tab = args.tab.clone();
-    let pin_space = tab.read(cx).pin_space;
+    let top_space = tab.read(cx).top_space;
     let hovered_row = args.hovered_row;
     let scrolling = args.scrolling;
     // The font family is inherited from the window root (the theme's UI font,
@@ -518,7 +583,7 @@ fn render_message_list(
         )
         .with_list_style(
             StyleRefinement::default()
-                .pt(px(3.0) + pin_space)
+                .pt(px(3.0) + top_space)
                 .pb(px(6.0)),
         ),
     )

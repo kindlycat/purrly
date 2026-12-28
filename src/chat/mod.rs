@@ -26,6 +26,7 @@ use gpui_kit::*;
 
 use crate::twitch::irc::{ChatMessage, IrcClient};
 use crate::twitch::pins::{Moderator, PinnedMessage};
+use crate::twitch::predictions::Prediction;
 use emote_sets::CachedSets;
 use recent::RecentMessages;
 use sent_history::SentHistory;
@@ -125,6 +126,13 @@ struct HiddenPins(HashSet<String>);
 
 impl Global for HiddenPins {}
 
+/// The ids of the predictions that the user hid, like [`HiddenPins`], and whether
+/// it was the result: that is shown even if the prediction was hidden before.
+#[derive(Default)]
+struct HiddenPredictions(HashSet<(String, bool)>);
+
+impl Global for HiddenPredictions {}
+
 fn blocked_users(cx: &gpui_kit::App) -> &HashSet<String> {
     static NOBODY: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
     cx.try_global::<BlockedUsers>()
@@ -183,8 +191,13 @@ pub struct ChatTab {
     /// Whether the pinned message is too long for one line, as last measured in
     /// one.
     pub pin_overflows: bool,
-    /// Space above the first message, which the pinned one would cover.
-    pub pin_space: gpui_kit::Pixels,
+    /// Task following the channel's predictions, and the channel's id.
+    prediction_task: Option<(String, Task<()>)>,
+    /// The id of the prediction whose outcomes are all shown.
+    expanded_prediction: Option<String>,
+    /// Space above the first message, which the cards over the top of the chat
+    /// would cover: the pinned message and the prediction, while collapsed.
+    pub top_space: gpui_kit::Pixels,
     /// The recent-messages fetch of the current connection; replacing or
     /// dropping it cancels the previous one.
     recent_task: Option<Task<()>>,
@@ -240,7 +253,9 @@ impl ChatTab {
             pin_moderator: None,
             expanded_pin: None,
             pin_overflows: false,
-            pin_space: gpui_kit::px(0.0),
+            prediction_task: None,
+            expanded_prediction: None,
+            top_space: gpui_kit::px(0.0),
             recent_task: None,
             recent_catch_up: false,
             scroller_stale: false,
@@ -318,7 +333,10 @@ impl ChatTab {
                 ChatEvent::RoleKnown => cx.emit(ChatTabEvent::RoleKnown),
                 ChatEvent::AuthFailed(token) => cx.emit(ChatTabEvent::AuthFailed(token)),
                 // For the rest it is loaded with the channel, or remembered.
-                ChatEvent::ChannelId(id) => self.follow_pin(id, cx),
+                ChatEvent::ChannelId(id) => {
+                    self.follow_prediction(id.clone(), cx);
+                    self.follow_pin(id, cx);
+                }
                 ChatEvent::Whisper(whisper) => cx.emit(ChatTabEvent::Whisper(Rc::new(*whisper))),
             }
         }
@@ -554,12 +572,12 @@ impl ChatTab {
         }
     }
 
-    /// Sets the space the pinned message takes at the top of the chat.
-    pub fn set_pin_space(&mut self, space: gpui_kit::Pixels, cx: &mut Context<Self>) {
-        if self.pin_space == space {
+    /// Sets the space the cards take at the top of the chat.
+    pub fn set_top_space(&mut self, space: gpui_kit::Pixels, cx: &mut Context<Self>) {
+        if self.top_space == space {
             return;
         }
-        self.pin_space = space;
+        self.top_space = space;
         self.scroller
             .update(cx, |scroller, cx| scroller.remeasure_items(0..1, cx));
         cx.notify();
@@ -622,6 +640,45 @@ impl ChatTab {
     /// Hides the pinned message with this id, see [`HiddenPins`].
     pub fn hide_pin(&mut self, id: String, cx: &mut Context<Self>) {
         cx.default_global::<HiddenPins>().0.insert(id);
+        cx.notify();
+    }
+
+    /// The prediction while viewers can bet, and then its result, unless the user
+    /// hid it.
+    pub fn shown_prediction(&self, cx: &gpui_kit::App) -> Option<&Prediction> {
+        let hidden = cx.try_global::<HiddenPredictions>();
+        self.prediction
+            .as_ref()
+            .filter(|shown| shown.is_current(crate::time::now_ms()))
+            .filter(|shown| {
+                let key = (shown.id.clone(), shown.status.is_over());
+                !hidden.is_some_and(|hidden| hidden.0.contains(&key))
+            })
+    }
+
+    /// Hides the prediction with this id, or its result, see
+    /// [`HiddenPredictions`].
+    pub fn hide_prediction(&mut self, id: String, result: bool, cx: &mut Context<Self>) {
+        let hidden = cx.default_global::<HiddenPredictions>();
+        hidden.0.insert((id, result));
+        cx.notify();
+    }
+
+    pub fn is_prediction_expanded(&self, id: &str) -> bool {
+        self.expanded_prediction.as_deref() == Some(id)
+    }
+
+    /// Whether one of the cards at the top of the chat is shown in full.
+    pub fn is_top_card_expanded(&self, cx: &gpui_kit::App) -> bool {
+        let pin = self.shown_pin(cx);
+        let prediction = self.shown_prediction(cx);
+        pin.is_some_and(|pin| self.is_pin_expanded(&pin.line.id))
+            || prediction.is_some_and(|shown| self.is_prediction_expanded(&shown.id))
+    }
+
+    pub fn toggle_prediction_expanded(&mut self, id: String, cx: &mut Context<Self>) {
+        let expanded = self.is_prediction_expanded(&id);
+        self.expanded_prediction = (!expanded).then_some(id);
         cx.notify();
     }
 
@@ -780,6 +837,7 @@ impl ChatTab {
         self.seventv_task = None;
         self.seven_topics.clear();
         self.pin_task = None;
+        self.prediction_task = None;
         self.irc = None;
         self.events_task = None;
     }

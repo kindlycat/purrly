@@ -8,6 +8,7 @@ use purrly_core::chat::outgoing;
 use purrly_core::twitch::irc::IrcClient;
 
 use crate::account::{Account, Member, Saved};
+use crate::automod::Reviews;
 use crate::cards::Cards;
 use crate::moderation::{Moderation, ModerationError, moderate};
 use crate::panel::{EmoteGroup, emote_groups};
@@ -123,10 +124,16 @@ impl Channel {
         login: String,
         http: Arc<dyn HttpClient>,
         account: Arc<Account>,
+        reviews: Arc<Reviews>,
         listener: Arc<dyn ChannelListener>,
     ) -> Arc<Self> {
-        let (session, inputs) =
-            Session::new(login.clone(), http.clone(), account.clone(), listener);
+        let (session, inputs) = Session::new(
+            login.clone(),
+            http.clone(),
+            account.clone(),
+            reviews,
+            listener,
+        );
         let channel = Arc::new(Self {
             login,
             http,
@@ -231,7 +238,13 @@ impl Channel {
         let _ = self.inputs.try_send(Input::ChannelId(answer));
         let id = id.recv().await.ok().flatten();
         let id = id.ok_or(ModerationError::Failed)?;
-        moderate(&self.account, &self.http, &id, action).await
+        let reviewed = action.reviewed();
+        moderate(&self.account, &self.http, &id, action).await?;
+        // Twitch tells it too, but maybe not to a connection that just broke.
+        if let Some((message, status)) = reviewed {
+            let _ = self.inputs.try_send(Input::Reviewed(message, status));
+        }
+        Ok(())
     }
 
     /// What the word may become that is being typed at the end of `text`, which

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use purrly_core::chat::fragments::Fragment;
-use purrly_core::chat::line::{Line, parse_color};
+use purrly_core::chat::line::{AutoModStatus, Line, parse_color};
 use purrly_core::chat::names::NameStyle;
 use purrly_core::emotes::effects::Effects;
 use purrly_core::emotes::emoji;
@@ -41,6 +41,27 @@ pub struct Row {
     pub own: bool,
     /// The sender's first message in this channel.
     pub first: bool,
+    /// Set when AutoMod held the message for a moderator to review.
+    pub hold: Option<Hold>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Hold {
+    /// Why it was held, in English.
+    pub reason: String,
+    pub status: HoldStatus,
+    /// The blocked terms or links in the message.
+    pub blocked: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum HoldStatus {
+    /// Waiting to be allowed or denied.
+    Pending,
+    Allowed,
+    Denied,
+    /// Nobody reviewed it in time.
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
@@ -158,6 +179,16 @@ pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
         mentions_me: line.mentions_me,
         own: line.own,
         first: line.first_msg,
+        hold: line.automod.as_ref().map(|hold| Hold {
+            reason: hold.reason.replace('_', " "),
+            status: match hold.status {
+                AutoModStatus::Pending => HoldStatus::Pending,
+                AutoModStatus::Allowed => HoldStatus::Allowed,
+                AutoModStatus::Denied => HoldStatus::Denied,
+                AutoModStatus::Expired => HoldStatus::Expired,
+            },
+            blocked: hold.blocked.clone(),
+        }),
     }
 }
 

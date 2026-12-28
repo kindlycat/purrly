@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use http_client::HttpClient;
+use purrly_core::chat::line::AutoModStatus;
 use purrly_core::command::parse_duration;
 use purrly_core::net::retry::StatusError;
 use purrly_core::twitch::Helix;
-use purrly_core::twitch::oauth::MODERATION_SCOPES;
+use purrly_core::twitch::oauth::{AUTOMOD_SCOPES, MODERATION_SCOPES};
 
 use crate::account::Account;
 
@@ -28,6 +29,29 @@ pub enum Moderation {
     Ban { login: String, user_id: String },
     /// Ends the ban or timeout of a user. `user_id` may be empty.
     Unban { login: String, user_id: String },
+    /// Posts the message with this id, which AutoMod holds.
+    Allow { message: String },
+    /// Refuses the message with this id, which AutoMod holds.
+    Deny { message: String },
+    /// Refuses a held message and bans its sender. `user_id` may be empty.
+    DenyAndBan {
+        message: String,
+        login: String,
+        user_id: String,
+    },
+}
+
+impl Moderation {
+    /// The held message that it decides about, and how.
+    pub fn reviewed(&self) -> Option<(String, AutoModStatus)> {
+        match self {
+            Self::Allow { message } => Some((message.clone(), AutoModStatus::Allowed)),
+            Self::Deny { message } | Self::DenyAndBan { message, .. } => {
+                Some((message.clone(), AutoModStatus::Denied))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -63,7 +87,9 @@ pub async fn moderate(
     action: Moderation,
 ) -> Result<(), ModerationError> {
     let current = account.current().ok_or(ModerationError::SignedOut)?;
-    if !current.tokens.allow(MODERATION_SCOPES) {
+    let automod = action.reviewed().is_some();
+    if !current.tokens.allow(MODERATION_SCOPES) || automod && !current.tokens.allow(AUTOMOD_SCOPES)
+    {
         return Err(ModerationError::NotAllowed);
     }
     let helix = account.helix(http).ok_or(ModerationError::SignedOut)?;
@@ -91,6 +117,21 @@ async fn run(helix: &Helix, channel: &str, me: &str, action: Moderation) -> anyh
         } => (login, user_id, Change::Ban(Some(secs))),
         Moderation::Ban { login, user_id } => (login, user_id, Change::Ban(None)),
         Moderation::Unban { login, user_id } => (login, user_id, Change::Unban),
+        Moderation::Allow { message } => {
+            return helix.manage_automod_message(me, &message, "ALLOW").await;
+        }
+        Moderation::Deny { message } => {
+            return helix.manage_automod_message(me, &message, "DENY").await;
+        }
+        Moderation::DenyAndBan {
+            message,
+            login,
+            user_id,
+        } => {
+            // The sender is banned also if it was decided about already.
+            let _ = helix.manage_automod_message(me, &message, "DENY").await;
+            (login, user_id, Change::Ban(None))
+        }
     };
     let user_id = if user_id.is_empty() {
         let user = helix.user_by_login(&login).await?;

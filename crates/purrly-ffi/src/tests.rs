@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use http_client::{AsyncBody, HttpClient, Request, Response, Url, http};
 use purrly_core::chat::emote_sets::AccountEmotes;
+use purrly_core::chat::line::AutoModStatus;
 use purrly_core::chat::state::ChatState;
+use purrly_core::twitch::eventsub::AutoModHold;
 use purrly_core::twitch::irc::{ChatMessage, IrcEvent, handle_line};
 use purrly_core::twitch::oauth::{TokenError, Tokens};
 use purrly_core::twitch::pins::PinnedMessage;
@@ -16,6 +18,7 @@ use purrly_core::twitch::polls::{self, Choice, Poll};
 use purrly_core::twitch::predictions::{self, Outcome, Prediction};
 
 use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn, SignInError};
+use crate::automod::Reviews;
 use crate::cards::{Cards, Round};
 use crate::channel::{ChannelListener, Connection, History, SendError, Update};
 use crate::follows::{self, FollowsError};
@@ -23,7 +26,7 @@ use crate::moderation::{Moderation, ModerationError, moderate, timeout_secs};
 use crate::options::{MAX_ROWS, Names, Options};
 use crate::panel::{EmoteTab, emote_groups};
 use crate::preview::{LinkPreview, PreviewError, is_image_link, preview};
-use crate::row::{Part, Row, RowKind};
+use crate::row::{HoldStatus, Part, Row, RowKind};
 use crate::session::{Input, Session, forward};
 use crate::stream::{ClipError, make_clip};
 use crate::suggest::WrittenMention;
@@ -163,7 +166,9 @@ fn chat_as(recent: Vec<Vec<String>>, account: Arc<Account>) -> Chat {
         recent: Mutex::new(recent),
         ..FakeHttp::default()
     });
-    let (session, inputs) = Session::new("chan".into(), http.clone(), account, app.clone());
+    let reviews = Reviews::new(http.clone(), account.clone());
+    let (session, inputs) =
+        Session::new("chan".into(), http.clone(), account, reviews, app.clone());
     let (irc, events) = async_channel::unbounded();
     Chat {
         app,
@@ -1214,4 +1219,32 @@ fn links_to_images_are_told_from_pages() {
     ] {
         assert_eq!(is_image_link(url.into()), is_image, "{url}");
     }
+}
+
+#[test]
+fn shows_what_automod_holds_and_what_became_of_it() {
+    let chat = chat(Vec::new());
+    let hold = AutoModHold {
+        broadcaster_login: "chan".into(),
+        user_id: "7".into(),
+        user_login: "bob".into(),
+        user_name: "Bob".into(),
+        message_id: "held".into(),
+        text: "a bad word".into(),
+        reason: "blocked_term".into(),
+        blocked_terms: vec!["bad".into()],
+    };
+    chat.inputs.try_send(Input::Held(Box::new(hold))).unwrap();
+    let status = |app: &App| {
+        let rows = app.rows.lock().unwrap();
+        rows.iter()
+            .find_map(|row| row.hold.as_ref().map(|hold| hold.status))
+    };
+    chat.app
+        .wait("held", |app| status(app) == Some(HoldStatus::Pending));
+    chat.inputs
+        .try_send(Input::Reviewed("held".into(), AutoModStatus::Allowed))
+        .unwrap();
+    chat.app
+        .wait("allowed", |app| status(app) == Some(HoldStatus::Allowed));
 }

@@ -2,6 +2,7 @@
 //! what is exported here.
 
 mod account;
+mod automod;
 mod cards;
 mod channel;
 mod effects;
@@ -33,6 +34,7 @@ pub use moderation::{Moderation, ModerationError, timeout_secs};
 pub use options::{Names, Options, is_proxy_address};
 pub use panel::{EmoteGroup, EmoteTab, PanelEmote};
 pub use preview::{ClipCard, LinkPreview, PreviewError};
+pub use row::{Hold, HoldStatus};
 pub use row::{Part, Reply, Row, RowKind};
 pub use stream::{ClipError, StreamError, StreamInfo, StreamPlaylist};
 pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote, WrittenMention};
@@ -45,6 +47,7 @@ pub struct Client {
     http: Arc<dyn HttpClient>,
     images: images::Images,
     account: Arc<account::Account>,
+    reviews: Arc<automod::Reviews>,
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -72,6 +75,7 @@ impl Client {
         smol::spawn(account.clone().keep_checking(http.clone())).detach();
         smol::spawn(account.clone().load_emotes(http.clone())).detach();
         Arc::new(Self {
+            reviews: automod::Reviews::new(http.clone(), account.clone()),
             images: images::Images::new(http.clone()),
             http,
             account,
@@ -90,6 +94,7 @@ impl Client {
             login,
             self.http.clone(),
             self.account.clone(),
+            self.reviews.clone(),
             listener,
         ))
     }

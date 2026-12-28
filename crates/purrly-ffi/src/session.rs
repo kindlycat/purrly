@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_channel::{Receiver, Sender};
 use http_client::HttpClient;
 use purrly_core::chat::emote_sets::{AccountEmotes, CachedSets, TwitchEmoteSets, cached_sets};
-use purrly_core::chat::line::Line;
+use purrly_core::chat::line::{AutoModStatus, Line};
 use purrly_core::chat::loading::{
     ChannelData, EVENTS_INTERVAL, ThirdParty, all_there, fetch_recent, next_batch, shown_in_channel,
 };
@@ -22,12 +22,15 @@ use purrly_core::net::retry::retry;
 use purrly_core::options as core_options;
 use purrly_core::time::now_ms;
 use purrly_core::twitch::Helix;
+use purrly_core::twitch::eventsub::AutoModHold;
 use purrly_core::twitch::irc::IrcEvent;
+use purrly_core::twitch::oauth::AUTOMOD_SCOPES;
 use purrly_core::twitch::pins::{self, PinnedMessage};
 use purrly_core::twitch::polls::{self, Poll};
 use purrly_core::twitch::predictions::{self, Prediction};
 
 use crate::account::Account;
+use crate::automod::Reviews;
 use crate::cards::Cards;
 use crate::channel::{Changed, ChannelListener, Connection, History, SendError, Update};
 use crate::options;
@@ -79,6 +82,10 @@ pub enum Input {
     Pin(Box<Option<PinnedMessage>>),
     Prediction(Option<Prediction>),
     Poll(Option<Poll>),
+    /// AutoMod holds a message.
+    Held(Box<AutoModHold>),
+    /// The held message with this id was decided about.
+    Reviewed(String, AutoModStatus),
     /// The options changed, and with them maybe the look of all rows.
     Options,
 }
@@ -104,6 +111,9 @@ pub struct Session {
     http: Arc<dyn HttpClient>,
     account: Arc<Account>,
     account_emotes: Option<Arc<AccountEmotes>>,
+    reviews: Arc<Reviews>,
+    /// Whether they send what is held here.
+    reviewing: bool,
     listener: Arc<dyn ChannelListener>,
     inputs: Receiver<Input>,
     /// For the tasks below, which end with the session.
@@ -154,6 +164,7 @@ impl Session {
         login: String,
         http: Arc<dyn HttpClient>,
         account: Arc<Account>,
+        reviews: Arc<Reviews>,
         listener: Arc<dyn ChannelListener>,
     ) -> (Self, Sender<Input>) {
         let (tx, inputs) = async_channel::unbounded();
@@ -162,6 +173,8 @@ impl Session {
             http,
             account,
             account_emotes: None,
+            reviews,
+            reviewing: false,
             listener,
             inputs,
             tx: tx.clone(),
@@ -198,6 +211,7 @@ impl Session {
         self.read_sets();
         self.load_emotes();
         loop {
+            self.review();
             self.tell();
             smol::Timer::after(EVENTS_INTERVAL).await;
             let Some(batch) = next_batch(&self.inputs).await else {
@@ -215,6 +229,7 @@ impl Session {
             Input::Irc(event) => self.state.apply(*event, &HashSet::new()),
             Input::Account(me) => {
                 self.state.connection = ConnectionState::Connecting;
+                self.reviewing = false;
                 if self.state.set_me(me.as_deref()) {
                     self.load_emotes();
                 }
@@ -320,6 +335,11 @@ impl Session {
             }
             Input::Poll(poll) => {
                 self.state.poll = poll;
+                return;
+            }
+            Input::Held(hold) => self.state.push_automod(&hold),
+            Input::Reviewed(message, status) => {
+                self.state.set_automod_status(&message, status);
                 return;
             }
             Input::Options => {
@@ -483,6 +503,23 @@ impl Session {
             ),
             forward(polls::follow(http.clone(), id), &self.tx, Input::Poll),
         ];
+    }
+
+    /// Asks for the held messages once the user is known to moderate the channel.
+    fn review(&mut self) {
+        if self.reviewing || !self.state.can_moderate() {
+            return;
+        }
+        let (Some(id), Some(account)) = (&self.state.broadcaster_id, self.account.current()) else {
+            return;
+        };
+        if !account.tokens.allow(AUTOMOD_SCOPES) {
+            return;
+        }
+        let login = self.state.login.clone();
+        self.reviews
+            .join(account.id, login, id.clone(), self.tx.clone());
+        self.reviewing = true;
     }
 
     /// Tells the app what is different since the last time, if anything is.

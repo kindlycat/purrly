@@ -337,6 +337,14 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
                 UIPasteboard.general.string = row.text
             })
         }
+        if case .signedIn = AccountModel.shared.state {
+            if chat.moderates, let message = ModeratedMessage(row) {
+                actions.append(UIAction(title: String(localized: "Moderate"), image: UIImage(systemName: "shield")) { [weak self, chat] _ in
+                    self?.window?.endEditing(true)
+                    chat.moderated = message
+                })
+            }
+        }
         guard !actions.isEmpty else { return nil }
         return UIContextMenuConfiguration(actionProvider: { _ in UIMenu(children: actions) })
     }

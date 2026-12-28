@@ -23,6 +23,8 @@ pub struct Row {
     /// The sender's name as it is to be shown.
     pub name: String,
     pub login: String,
+    /// The sender's id; empty when unknown.
+    pub user_id: String,
     /// The sender's colour as `0xrrggbb`, if they chose one.
     pub color: Option<u32>,
     /// The images of the sender's badges.
@@ -134,6 +136,7 @@ pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
         time: line.ts,
         name: names.full(&line.display_name, &line.login),
         login: line.login.clone(),
+        user_id: line.user_id.clone(),
         color: line.color.as_deref().and_then(parse_color),
         badges: line.badges.clone(),
         parts: parts(&line.fragments, colors),

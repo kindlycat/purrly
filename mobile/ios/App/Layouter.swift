@@ -238,6 +238,8 @@ final class Layouter: ChannelListener, @unchecked Sendable {
         case connection(Connection)
         case history(History)
         case cards(Cards)
+        /// Whether the user moderates the channel.
+        case moderates(Bool)
         /// Somebody mentioned the user.
         case mentioned
         case all([LaidRow])
@@ -311,6 +313,7 @@ final class Layouter: ChannelListener, @unchecked Sendable {
         if let connection = update.connection { send(.connection(connection)) }
         if let history = update.history { send(.history(history)) }
         if let cards = update.cards { send(.cards(cards)) }
+        if let moderates = update.moderates { send(.moderates(moderates)) }
     }
 
     private func send(_ step: Step) {

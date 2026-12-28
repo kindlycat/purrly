@@ -54,6 +54,8 @@ pub enum Input {
         text: String,
         answer: Sender<Vec<WrittenEmote>>,
     },
+    /// Asks for the id of the channel; `None` while it is not known.
+    ChannelId(Sender<Option<String>>),
     /// Asks whose emotes the panel is to list.
     Panel(Sender<PanelFor>),
     ScrolledUp(bool),
@@ -107,6 +109,8 @@ pub struct Session {
     history: History,
     shown_history: Option<History>,
     shown_cards: Cards,
+    /// Whether the app was told that the user moderates the channel.
+    shown_moderates: bool,
     scrolled_up: bool,
     /// All rows are to be made again.
     renew_rows: bool,
@@ -161,6 +165,7 @@ impl Session {
             history: History::Loading,
             shown_history: None,
             shown_cards: Cards::default(),
+            shown_moderates: false,
             scrolled_up: false,
             renew_rows: false,
             mentioned: false,
@@ -230,6 +235,10 @@ impl Session {
             Input::EmotesIn { text, answer } => {
                 let id = self.account.current().map(|account| account.id);
                 let _ = answer.try_send(emotes_in(&text, &self.state, id.as_deref()));
+                return;
+            }
+            Input::ChannelId(answer) => {
+                let _ = answer.try_send(self.state.broadcaster_id.clone());
                 return;
             }
             Input::Panel(answer) => {
@@ -451,7 +460,7 @@ impl Session {
         }
         let http = &self.http;
         self.cards_tasks = vec![
-            // Not as a moderator, which the apps ask no permission for.
+            // The same way for moderators: they may not have allowed the other.
             forward(
                 pins::follow(http.clone(), id.clone(), None),
                 &self.tx,
@@ -496,6 +505,11 @@ impl Session {
         if self.shown_cards != cards {
             self.shown_cards = cards.clone();
             update.cards = Some(cards);
+        }
+        let moderates = self.state.can_moderate();
+        if self.shown_moderates != moderates {
+            self.shown_moderates = moderates;
+            update.moderates = Some(moderates);
         }
         if update != Update::default() {
             self.listener.changed(update);

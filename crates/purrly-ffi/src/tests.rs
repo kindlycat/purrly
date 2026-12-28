@@ -19,6 +19,7 @@ use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn
 use crate::cards::{Cards, Round};
 use crate::channel::{ChannelListener, Connection, History, SendError, Update};
 use crate::follows::{self, FollowsError};
+use crate::moderation::{Moderation, ModerationError, moderate, timeout_secs};
 use crate::options::{MAX_ROWS, Names, Options};
 use crate::panel::{EmoteTab, emote_groups};
 use crate::preview::{LinkPreview, PreviewError, is_image_link, preview};
@@ -830,6 +831,96 @@ fn clips_are_made_by_who_allowed_it() {
     assert_eq!(fake.times_asked("clips?broadcaster_id=5"), 1);
     assert_eq!(make(), Err(ClipError::Refused));
     assert_eq!(make(), Err(ClipError::Failed));
+}
+
+#[test]
+fn moderators_are_told_that_they_are() {
+    let account = Keeper::default().account(never);
+    account.set(Some(saved("good")));
+    let chat = chat_as(vec![vec![]], account);
+    let told = |app: &App| {
+        let updates = app.updates.lock().unwrap();
+        let told = updates.iter().filter_map(|(_, update)| update.moderates);
+        told.collect::<Vec<_>>()
+    };
+    let me = |name: &str| Input::Account(Some(name.to_string()));
+    chat.inputs.try_send(me("ann")).unwrap();
+    chat.receive("@badges=moderator/1;color=;display-name=Ann :tmi.twitch.tv USERSTATE #chan");
+    chat.app.wait("the role", |app| told(app) == [true]);
+    chat.inputs.try_send(me("bob")).unwrap();
+    chat.app
+        .wait("another account", |app| told(app) == [true, false]);
+}
+
+#[test]
+fn moderating_takes_the_permission() {
+    let fake = Arc::new(FakeHttp::default());
+    let user = r#"{"data":[{"id":"9","login":"bob","display_name":"Bob"}]}"#;
+    fake.answer("helix/users", &[(200, user)]);
+    let refused = r#"{"status":400,"message":"The user may not be banned."}"#;
+    fake.answer("moderation/bans", &[(200, "{}"), (400, refused), (500, "")]);
+    fake.answer("moderation/chat", &[(204, "")]);
+    fake.answer("chat/pins", &[(204, "")]);
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let account = Keeper::default().account(never);
+    let run = |action| smol::block_on(moderate(&account, &http, "5", action));
+    let ban = |user_id: &str| Moderation::Ban {
+        login: "bob".into(),
+        user_id: user_id.into(),
+    };
+    assert_eq!(run(ban("9")), Err(ModerationError::SignedOut));
+
+    let mut user = saved("good");
+    account.set(Some(user.clone()));
+    assert_eq!(run(ban("9")), Err(ModerationError::NotAllowed));
+    assert_eq!(fake.times_asked("helix"), 0);
+
+    user.tokens.scopes = vec![
+        "moderator:manage:banned_users".into(),
+        "moderator:manage:chat_messages".into(),
+    ];
+    account.set(Some(user));
+    let message = "a".to_string();
+    assert_eq!(
+        run(Moderation::Delete {
+            message: message.clone()
+        }),
+        Ok(())
+    );
+    assert_eq!(run(Moderation::Pin { message }), Ok(()));
+    let of = "broadcaster_id=5&moderator_id=7&message_id=a";
+    assert_eq!(fake.times_asked(of), 2);
+    // The id is only looked up when it is unknown.
+    assert_eq!(run(ban("")), Ok(()));
+    assert_eq!(fake.times_asked("helix/users"), 1);
+    let reason = "The user may not be banned.".to_string();
+    assert_eq!(run(ban("9")), Err(ModerationError::Refused { reason }));
+    let timeout = Moderation::Timeout {
+        login: "bob".into(),
+        user_id: "9".into(),
+        secs: 600,
+    };
+    assert_eq!(run(timeout), Err(ModerationError::Failed));
+    fake.answer("moderation/bans", &[(204, "")]);
+    let unban = Moderation::Unban {
+        login: "bob".into(),
+        user_id: "9".into(),
+    };
+    assert_eq!(run(unban), Ok(()));
+    // Only this one has the user in its address.
+    assert_eq!(fake.times_asked("moderator_id=7&user_id=9"), 1);
+    assert_eq!(fake.times_asked("helix/users"), 1);
+}
+
+#[test]
+fn a_timeout_is_typed_as_a_duration() {
+    let secs = |typed: &str| timeout_secs(typed.into());
+    assert_eq!(secs(" 90 "), Some(90));
+    assert_eq!(secs("1h30m"), Some(5400));
+    assert_eq!(secs("2w"), Some(1_209_600));
+    for typed in ["", "0", "soon", "15d"] {
+        assert_eq!(secs(typed), None, "{typed}");
+    }
 }
 
 /// A page of followed channels that are live, given with their viewers.

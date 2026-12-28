@@ -33,6 +33,11 @@ final class Chat: ObservableObject, Identifiable {
     /// Whether somebody mentioned the user since this was last shown.
     @Published var mentioned = false
 
+    /// Whether the user moderates the channel.
+    private(set) var moderates = false
+    /// The message that the sheet for moderators is open for.
+    @Published var moderated: ModeratedMessage?
+
     private(set) var rows: [LaidRow] = []
     /// How many rows were dropped so far.
     private var dropped = 0
@@ -54,6 +59,7 @@ final class Chat: ObservableObject, Identifiable {
     func close() { channel.close() }
     func reconnect() { channel.reconnect() }
     func retryHistory() { channel.retryHistory() }
+    func moderate(_ action: Moderation) async throws { try await channel.moderate(action: action) }
 
     private func take(_ step: Layouter.Step) {
         switch step {
@@ -67,6 +73,7 @@ final class Chat: ObservableObject, Identifiable {
                 }
             }
             cards = new
+        case .moderates(let new): moderates = new
         case .mentioned:
             let seen = list?.window != nil && UIApplication.shared.applicationState == .active
             if !seen {
@@ -174,6 +181,7 @@ struct ChatView: View {
                 keyboard = false
             }
             .sheet(item: $page) { TwitchPageView(page: $0) }
+            .sheet(item: $chat.moderated) { ModerationView(message: $0, chat: chat) }
     }
 
     @ViewBuilder private var status: some View {

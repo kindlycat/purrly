@@ -31,6 +31,7 @@ A Twitch chat desktop app.
 - `row.rs`: what is shown for a line of the chat
 - `cards.rs`: the pinned message, the prediction and the poll, shown over the top of the chat
 - `panel.rs`: what the emote panel lists
+- `moderation.rs`: pinning and deleting messages, timeouts and bans, and lifting them
 - `effects.rs`: emotes with the effects of BetterTTV and FrankerFaceZ
 - `stream.rs`: the video of a live channel, for a player of our own
 
@@ -60,5 +61,6 @@ A Twitch chat desktop app.
 - `ChatList.swift`: the list that shows them
 - `TopCards.swift`: the pinned message, the prediction and the poll over the top of the list
 - `Composer.swift`: the message field, with replies and suggestions
+- `Moderation.swift`: the sheet to moderate a message and its sender
 - `EmotePanel.swift`: the emotes to choose from
 - `Pictures.swift`: decoded emotes and badges

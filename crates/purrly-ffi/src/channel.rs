@@ -9,6 +9,7 @@ use purrly_core::twitch::irc::IrcClient;
 
 use crate::account::{Account, Member, Saved};
 use crate::cards::Cards;
+use crate::moderation::{Moderation, ModerationError, moderate};
 use crate::panel::{EmoteGroup, emote_groups};
 use crate::row::Row;
 use crate::session::{Input, Session, forward};
@@ -38,6 +39,8 @@ pub struct Update {
     pub history: Option<History>,
     /// Set when any of them changed.
     pub cards: Option<Cards>,
+    /// Set when it changed: whether the user moderates the channel. Not at first.
+    pub moderates: Option<bool>,
     /// Somebody mentioned the user just now.
     pub mentioned: bool,
 }
@@ -96,6 +99,8 @@ pub fn chars_left(typed: String) -> Option<i32> {
 #[derive(uniffi::Object)]
 pub struct Channel {
     login: String,
+    http: Arc<dyn HttpClient>,
+    account: Arc<Account>,
     inputs: async_channel::Sender<Input>,
     /// `None` once it is closed.
     open: Mutex<Option<Open>>,
@@ -120,9 +125,12 @@ impl Channel {
         account: Arc<Account>,
         listener: Arc<dyn ChannelListener>,
     ) -> Arc<Self> {
-        let (session, inputs) = Session::new(login.clone(), http, account.clone(), listener);
+        let (session, inputs) =
+            Session::new(login.clone(), http.clone(), account.clone(), listener);
         let channel = Arc::new(Self {
             login,
+            http,
+            account: account.clone(),
             inputs,
             open: Mutex::new(Some(Open {
                 connection: None,
@@ -215,6 +223,15 @@ impl Channel {
             None => irc.send(text),
         }
         Ok(())
+    }
+
+    /// Does something as a moderator. What it changes comes as an update.
+    pub async fn moderate(&self, action: Moderation) -> Result<(), ModerationError> {
+        let (answer, id) = async_channel::bounded(1);
+        let _ = self.inputs.try_send(Input::ChannelId(answer));
+        let id = id.recv().await.ok().flatten();
+        let id = id.ok_or(ModerationError::Failed)?;
+        moderate(&self.account, &self.http, &id, action).await
     }
 
     /// What the word may become that is being typed at the end of `text`, which

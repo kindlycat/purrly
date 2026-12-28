@@ -6,7 +6,39 @@ import WebKit
 @MainActor
 final class AccountModel: ObservableObject {
     static let shared = AccountModel()
-    @Published fileprivate(set) var state = client.account()
+    @Published fileprivate(set) var state = client.account() {
+        didSet { if state != oldValue { loadAvatar() } }
+    }
+    /// `nil` when signed out, or until it is there.
+    @Published private(set) var avatar: UIImage?
+    private var loading: Task<Void, Never>?
+
+    private init() { loadAvatar() }
+
+    private func loadAvatar() {
+        loading?.cancel()
+        avatar = nil
+        let saved = UserDefaults.standard, key = "avatar"
+        guard case .signedIn = state else { return saved.removeObject(forKey: key) }
+        loading = Task {
+            // The last one is there at once, also without a network.
+            let last = saved.string(forKey: key)
+            if let last { await showAvatar(last) }
+            guard let address = await client.accountAvatar(), !Task.isCancelled else { return }
+            saved.set(address, forKey: key)
+            if address != last || avatar == nil { await showAvatar(address) }
+        }
+    }
+
+    private func showAvatar(_ address: String) async {
+        guard let file = await client.image(url: address),
+              // Three pixels for each of the points it is shown at.
+              let image = await UIImage(contentsOfFile: file)?
+                  .byPreparingThumbnail(ofSize: CGSize(width: MainMenu.size * 3, height: MainMenu.size * 3)),
+              !Task.isCancelled
+        else { return }
+        avatar = image
+    }
 }
 
 /// Keeps the account in the Keychain, on this phone only.
@@ -62,28 +94,51 @@ final class Keychain: AccountKeeper {
     }
 }
 
-/// The menu at the end of the tabs. Also shows what belongs to signing in.
+/// The menu to the left of the message field, opened by the user's avatar. Also shows what belongs to signing in.
 struct MainMenu: View {
+    /// Of the avatar.
+    static let size: CGFloat = 32
+
+    /// Of the chat on the screen, if there is one.
+    let channel: String?
     let openChannel: () -> Void
+    /// The same as in `TabsView`.
+    @AppStorage("watched") private var watched: String?
+    @AppStorage("hidesTabs") private var hidesTabs = false
     @ObservedObject private var account = AccountModel.shared
     @ObservedObject private var signIn = SignInModel.shared
     @ObservedObject private var player = PlayerAccount.shared
     @State private var expired = false
     @State private var settings = false
+    @State private var signsOut = false
 
     var body: some View {
         Group {
             if signIn.running {
-                ProgressView().frame(width: 22, height: 44)
+                ProgressView().frame(width: Self.size, height: 38)
             } else {
                 Menu {
                     Button("New tab", systemImage: "plus", action: openChannel)
+                    if let channel {
+                        Button(hidesTabs ? "Show tabs" : "Hide tabs", systemImage: hidesTabs ? "eye" : "eye.slash") {
+                            hidesTabs.toggle()
+                        }
+                        // What the button next to the tabs does, which may be hidden.
+                        if watched != channel {
+                            Button(
+                                watched == nil ? "Show player" : "Switch player to this channel",
+                                systemImage: watched == nil ? "play.rectangle" : "arrow.triangle.2.circlepath"
+                            ) { watched = channel }
+                        }
+                        if watched != nil {
+                            Button("Hide player", systemImage: "rectangle.slash") { watched = nil }
+                        }
+                    }
                     Button("Settings", systemImage: "gearshape") { settings = true }
                     if case .signedIn(_, let name) = account.state {
                         Section("Signed in as \(name)") {
                             Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
-                                client.signOut()
-                                player.signOut()
+                                signsOut = true
                             }
                         }
                     } else {
@@ -93,13 +148,15 @@ struct MainMenu: View {
                             Button(
                                 "Sign out of Twitch's website", systemImage: "rectangle.portrait.and.arrow.right",
                                 role: .destructive
-                            ) { player.signOut() }
+                            ) { signsOut = true }
                         }
                     }
                 } label: {
-                    Image(systemName: "ellipsis").rotationEffect(.degrees(90))
-                        // As wide as the dots, not as before they were turned.
-                        .frame(width: 4).padding(.leading, 5).padding(.trailing, 12).frame(height: 44)
+                    icon
+                        .frame(width: Self.size, height: Self.size)
+                        .clipShape(.circle)
+                        // As high as the message field with one line.
+                        .frame(height: 38)
                         .contentShape(.rect)
                 }
                 // In the order above, also when it opens upwards.
@@ -113,6 +170,14 @@ struct MainMenu: View {
             }
         }
         .fullScreenCover(isPresented: $settings) { SettingsView() }
+        .alert("Sign out?", isPresented: $signsOut) {
+            Button("Cancel", role: .cancel) {}
+            Button("Sign out", role: .destructive) {
+                // Only of the website, if not signed in here.
+                if case .signedIn = account.state { client.signOut() }
+                player.signOut()
+            }
+        }
         .alert("The sign-in was not completed", isPresented: $signIn.failed) {
             Button("Cancel", role: .cancel) {}
             Button("Try again") { signIn.start() }
@@ -129,6 +194,14 @@ struct MainMenu: View {
                 if account.state == .expired { try? await Task.sleep(for: .seconds(0.7)) }
                 expired = account.state == .expired
             }
+        }
+    }
+
+    @ViewBuilder private var icon: some View {
+        if let avatar = account.avatar {
+            Image(uiImage: avatar).renderingMode(.original).resizable().scaledToFill()
+        } else {
+            Image(systemName: "person.crop.circle").resizable().scaledToFit()
         }
     }
 }

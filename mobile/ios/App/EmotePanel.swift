@@ -3,17 +3,21 @@ import SwiftUI
 /// The emotes to choose from, in place of the keyboard.
 struct EmotePanel: View {
     @ObservedObject var draft: Draft
-    let send: () -> Void
     /// `nil` until they are read.
     @State private var groups: [EmoteGroup]?
     @State private var search = ""
     @AppStorage("emoteTab") private var tab = 0
+    /// Where `keyboardHeight` is kept: 0 until the keyboard was shown.
+    static let keyboardHeight = "keyboardHeight"
+    @AppStorage(EmotePanel.keyboardHeight) private var keyboard = 0.0
+    @ObservedObject private var shownKeyboard = Keyboard.shared
+    @Environment(\.bottomRoom) private var below
     @FocusState private var searching: Bool
     @Environment(\.verticalSizeClass) private var room
     @ObservedObject private var preferences = PreferencesModel.shared
 
     private static let tabs: [(tab: EmoteTab, name: LocalizedStringKey)] = [
-        (.channel, "Channel"), (.mine, "My emotes"), (.global, "Global"), (.effects, "Fx"), (.emoji, "Emoji"),
+        (.channel, "Channel"), (.mine, "My"), (.global, "Global"), (.effects, "Fx"), (.emoji, "Emoji"),
     ]
 
     /// Those of the tab, or all that are searched for.
@@ -29,11 +33,19 @@ struct EmotePanel: View {
         }
     }
 
-    /// There is little left above the keyboard.
-    private var height: CGFloat {
-        let low = room == .compact
-        return searching ? (low ? 60 : 140) : (low ? 120 : 250)
+    /// Whether it takes all the room above the keyboard of its search field. Only
+    /// once that is there: before, the panel would get smaller and then grow.
+    private var expanded: Bool { draft.searchesEmotes && shownKeyboard.height > 0 }
+
+    /// That of all of the panel to take the place of the keyboard, so that the
+    /// message field stays where it is. `nil` to be as high as what is in it.
+    private var inPlace: CGFloat? {
+        // See `Composer.room`: so much stays free below the panel.
+        room != .compact && !expanded && keyboard > 0 ? keyboard - min(below, 10) : nil
     }
+
+    /// Of the emotes, if the panel is as high as what is in it.
+    private var height: CGFloat { room == .compact ? 120 : 250 }
 
     var body: some View {
         let shown = shown
@@ -44,18 +56,20 @@ struct EmotePanel: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.done)
-                    .padding(.horizontal, 12)
+                    .padding(.leading, 12)
+                    // The button to clear the search has some room around it already.
+                    .padding(.trailing, search.isEmpty ? 12 : 0)
                     .frame(height: 36)
-                    .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 10))
                 if !search.isEmpty {
-                    button("Clear the search", "xmark.circle.fill") { search = "" }
+                    Button { search = "" } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 40, height: 36).contentShape(.rect)
+                    }
+                    .accessibilityLabel("Clear the search")
                 }
-                button("Delete", "delete.left", run: draft.deleteBackward).buttonRepeatBehavior(.enabled)
-                // The keyboard, which has this too, is hidden.
-                button("Send", "paperplane.fill", run: send).disabled(draft.isEmpty || draft.sending)
             }
-            .padding(.leading, 12)
-            if search.isEmpty, !searching {
+            .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 10))
+            .padding(.horizontal, 12)
+            if search.isEmpty, !expanded {
                 Picker("Emotes", selection: $tab) {
                     ForEach(Self.tabs.indices, id: \.self) { Text(Self.tabs[$0].name).tag($0) }
                 }
@@ -70,14 +84,13 @@ struct EmotePanel: View {
                         Text(search.isEmpty ? "No emotes here" : "Nothing found").foregroundStyle(.secondary)
                     }
                 }
-                .frame(height: height)
+                .frame(height: inPlace == nil && !expanded ? height : nil)
         }
+        .frame(height: inPlace)
+        .frame(maxHeight: expanded ? .infinity : nil)
         .task { groups = await draft.emotes() }
-    }
-
-    private func button(_ name: LocalizedStringKey, _ image: String, run: @escaping () -> Void) -> some View {
-        Button(action: run) { Image(systemName: image).frame(width: 44, height: 36) }
-            .accessibilityLabel(name)
+        .onChange(of: searching) { draft.searchesEmotes = searching }
+        .onDisappear { draft.searchesEmotes = false }
     }
 }
 

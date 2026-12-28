@@ -136,33 +136,21 @@ final class Chat: ObservableObject, Identifiable {
 struct ChatView: View {
     @ObservedObject var chat: Chat
     let tabs: Tabs
+    let openChannel: () -> Void
     @ObservedObject private var preferences = PreferencesModel.shared
-    @State private var keyboard = false
+    @ObservedObject private var room = Keyboard.shared
     /// Whether the list is high enough for the cards while the user types.
     @State private var hasRoom = true
     /// Kept here, as the cards that open it may be left out while it is shown.
     @State private var page: TwitchPage?
-    /// The room that the system keeps free at the bottom.
-    @State private var below: CGFloat = 0
-
-    /// How far the message field reaches into it: to just above the line for the
-    /// home gesture.
-    private var lowered: CGFloat { keyboard ? 0 : max(0, below - 10) }
 
     var body: some View {
         ChatListView(chat: chat, tabs: tabs)
-            // Also when the phone is turned. Not to be read in `body`: the window
-            // would lay out its views while they are updated, after which SwiftUI
-            // no longer notices changes of the chat.
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-                hasRoom = size.height >= 240
-                let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
-                below = scene?.windows.first?.safeAreaInsets.bottom ?? 0
-            }
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { hasRoom = $0.height >= 240 }
             .overlay(alignment: .top) {
                 // With the keyboard and the stream, or on a phone held sideways,
                 // they would cover all messages.
-                if !keyboard || hasRoom { TopCards(chat: chat, page: $page) }
+                if room.height == 0 || hasRoom { TopCards(chat: chat, page: $page) }
             }
             .overlay(alignment: .bottom) {
                 if chat.offersNewest {
@@ -184,20 +172,26 @@ struct ChatView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     status
-                    Composer(draft: chat.draft, atBottom: !keyboard && below > 0) { chat.list?.scrollToEnd() }
+                    Composer(draft: chat.draft, openChannel: openChannel) { chat.list?.scrollToEnd() }
                 }
-                .padding(.bottom, -lowered)
                 .background(Color(preferences.values.color(\.bar)))
             }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                keyboard = true
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-                keyboard = false
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+                keepHeight(note)
             }
             .sheet(item: $page) { TwitchPageView(page: $0) }
             .sheet(item: $chat.moderated) { ModerationView(message: $0, chat: chat) }
             .sheet(item: $chat.thread) { ThreadView(thread: $0) }
+    }
+
+    /// Keeps how high the keyboard is below the message field, for the emote panel.
+    private func keepHeight(_ note: Notification) {
+        guard chat.draft.isWriting, let screen = note.object as? UIScreen, screen.bounds.height > screen.bounds.width,
+              let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        else { return }
+        let height = screen.bounds.maxY - frame.minY
+        // With a connected keyboard there is only a low bar.
+        if height > 200 { UserDefaults.standard.set(height, forKey: EmotePanel.keyboardHeight) }
     }
 
     @ViewBuilder private var status: some View {

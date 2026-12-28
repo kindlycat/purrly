@@ -103,6 +103,9 @@ final class Tabs: ObservableObject {
 }
 
 struct TabsView: View {
+    /// Leaves 3 points above and below the tabs.
+    static let barHeight: CGFloat = 38
+
     @ObservedObject var tabs: Tabs
     @State private var adding = false
     /// The tab that is dragged to another place, or was the last one.
@@ -111,10 +114,23 @@ struct TabsView: View {
     @State private var signsIn = false
     /// The channel whose stream is shown. It stays when another tab is selected.
     @AppStorage("watched") private var watched: String?
+    /// Whether the chat is shown without the tabs above it.
+    @AppStorage("hidesTabs") private var hidesTabs = false
     /// Whether only the stream is shown.
     @State private var fullScreen = false
     /// Whether the screen was turned for that, not the phone.
     @State private var turned = false
+    /// The side without the camera of a phone held sideways.
+    @State private var freeSide: Edge.Set = []
+    /// The room that the system keeps free at the bottom.
+    @State private var bottomRoom: CGFloat = 0
+    /// The room for the stream and the chat together.
+    @State private var room = CGSize.zero
+    /// How high the stream is with the chat below it, as a share of what its
+    /// width needs.
+    @AppStorage("streamShare") private var streamShare = 1.0
+    /// How wide the chat is with the stream to the left of it.
+    @AppStorage("chatWidth") private var chatWidth = 300.0
     @Environment(\.verticalSizeClass) private var height
     @Environment(\.scenePhase) private var phase
     @ObservedObject private var model = PreferencesModel.shared
@@ -138,23 +154,82 @@ struct TabsView: View {
     /// The phone is held sideways.
     private var sideways: Bool { height == .compact }
 
+    /// The side of the screen that the chat reaches to, beyond where the system
+    /// keeps room for the camera on both.
+    private var wideSide: Edge.Set {
+        guard sideways, !fullScreen else { return [] }
+        // The chat is to the right of the stream.
+        return stream == nil ? freeSide : freeSide.intersection(.trailing)
+    }
+
+    /// The height of the stream that needs all of the width.
+    private var wholeHeight: CGFloat { (room.width * 9 / 16).rounded() }
+
+    /// The height of the stream above the chat, if the user made it smaller.
+    private var smallHeight: CGFloat? {
+        guard !sideways, !fullScreen, streamShare < 1, room.width > 0 else { return nil }
+        // The buttons over it need some.
+        let height = max(160, (wholeHeight * streamShare).rounded())
+        return height < wholeHeight ? height : nil
+    }
+
+    /// The width of the chat next to the stream, whose buttons need some too.
+    private var sideWidth: CGFloat {
+        guard room.width > 0 else { return chatWidth }
+        return min(max(220, chatWidth), max(300, room.width - 320))
+    }
+
+    /// Between the stream and the chat, to give one of them more room.
+    private var divider: some View {
+        ResizeHandle(
+            sideways: sideways,
+            // Of the stream above, or of the chat to the right.
+            size: sideways ? sideWidth : smallHeight ?? wholeHeight,
+            resize: { size in
+                if sideways {
+                    chatWidth = min(max(220, size), max(300, room.width - 320))
+                } else if wholeHeight > 0 {
+                    streamShare = min(max(160, size) / wholeHeight, 1)
+                }
+            },
+            reset: { if sideways { chatWidth = 300 } else { streamShare = 1 } })
+    }
+
+    /// Not to be called in `body`: the window would lay out its views while they
+    /// are updated, after which SwiftUI no longer notices changes of the chat.
+    private func findInsets() {
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        // Without a camera in the screen, no room is kept.
+        let insets = scene?.windows.first?.safeAreaInsets ?? .zero
+        // They are named after the side that is opposite to the camera.
+        let side: Edge.Set = switch scene?.effectiveGeometry.interfaceOrientation {
+        case .landscapeRight where insets.right > 0: .trailing
+        case .landscapeLeft where insets.left > 0: .leading
+        default: []
+        }
+        if side != freeSide { freeSide = side }
+        if insets.bottom != bottomRoom { bottomRoom = insets.bottom }
+    }
+
     var body: some View {
         // The same views in both, so that the stream goes on when the phone is
         // turned.
         let layout = sideways ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
         layout {
             if let stream {
-                PlayerView(channel: stream, fills: sideways || fullScreen, fullScreen: $fullScreen)
-                    .ignoresSafeArea(.keyboard)
+                PlayerView(channel: stream, fills: sideways || fullScreen || smallHeight != nil, fullScreen: $fullScreen)
+                    .frame(height: smallHeight)
                     // Also behind the clock.
                     .background { Color.black.ignoresSafeArea() }
             }
             if !fullScreen {
                 VStack(spacing: 0) {
-                    bar
-                    Divider()
+                    if !hidesTabs || tabs.current == nil {
+                        bar
+                        Divider()
+                    }
                     if let chat = tabs.current {
-                        ChatView(chat: chat, tabs: tabs).id(chat.id)
+                        ChatView(chat: chat, tabs: tabs) { adding = true }.id(chat.id)
                     } else {
                         ContentUnavailableView {
                             Label("No channels", systemImage: "bubble.left.and.bubble.right")
@@ -164,14 +239,34 @@ struct TabsView: View {
                                 // Not in the color of the texts around it.
                                 .foregroundStyle(Color(model.values.color(\.background)))
                         }
+                        // Where it is with a channel.
+                        .safeAreaInset(edge: .bottom, alignment: .leading, spacing: 0) {
+                            MainMenu(channel: nil) { adding = true }
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, sideways ? 12 : 24)
+                                .padding(wideSide, 12)
+                        }
                     }
                 }
-                .frame(width: sideways && stream != nil ? 300 : nil)
+                .frame(width: sideways && stream != nil ? sideWidth : nil)
+                .overlay(alignment: sideways ? .leading : .top) { if stream != nil { divider } }
                 // Without a second color, which symbols and steppers would be filled with.
                 .foregroundStyle(Color(model.values.color(\.text)))
             }
         }
-        .background(Color(model.values.color(\.bar)).ignoresSafeArea())
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            room = size
+            findInsets()
+        }
+        .ignoresSafeArea(.container, edges: wideSide)
+        .environment(\.wideSide, wideSide)
+        .environment(\.bottomRoom, bottomRoom)
+        .background {
+            Color(model.values.color(\.bar)).ignoresSafeArea()
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in findInsets() }
+        }
+        // Turned from one side to the other, the size stays the same.
+        .background { TurnObserver(turned: findInsets) }
         .tint(Color(model.values.color(\.link)))
         .onAppear { model.applyScheme() }
         .task(id: liveCheck) {
@@ -220,6 +315,16 @@ struct TabsView: View {
 
     private var bar: some View {
         HStack(spacing: 0) {
+            if let chat = tabs.current {
+                // While another channel plays, this changes to the one shown.
+                let watching = stream == chat.id
+                Button { watched = watching ? nil : chat.id } label: {
+                    Image(systemName: watching ? "play.rectangle.fill" : "play.rectangle")
+                        .padding(.leading, 4).padding(.trailing, 6).frame(height: TabsView.barHeight)
+                        .contentShape(.rect)
+                }
+                .accessibilityLabel(watching ? "Show only the chat" : "Watch the stream")
+            }
             ScrollViewReader { scroller in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
@@ -254,20 +359,84 @@ struct TabsView: View {
                     scroller.scrollTo(tabs.selected)
                 }
             }
-            if let chat = tabs.current {
-                // While another channel plays, this changes to the one shown.
-                let watching = stream == chat.id
-                Button { watched = watching ? nil : chat.id } label: {
-                    Image(systemName: watching ? "play.rectangle.fill" : "play.rectangle")
-                        // With those of the menu: 12 points between all that is seen.
-                        .padding(.leading, 6).padding(.trailing, 5).frame(height: 44)
-                        .contentShape(.rect)
-                }
-                .accessibilityLabel(watching ? "Show only the chat" : "Watch the stream")
-            }
-            MainMenu { adding = true }
         }
-        .frame(height: 44)
+        // Out of the round corner.
+        .padding(wideSide, 16)
+        .frame(height: Self.barHeight)
+    }
+}
+
+extension EnvironmentValues {
+    /// The side at which the chat reaches into the round corners of the screen.
+    @Entry var wideSide: Edge.Set = []
+    /// The room that the system keeps free at the bottom of the screen, without
+    /// the keyboard.
+    @Entry var bottomRoom: CGFloat = 0
+}
+
+/// Lies on the line between the stream and the chat, to be dragged.
+private struct ResizeHandle: View {
+    /// Whether the chat is to the right of the stream, and not below it.
+    let sideways: Bool
+    /// What is changed by it.
+    let size: CGFloat
+    let resize: (CGFloat) -> Void
+    let reset: () -> Void
+    /// Where the current drag began, and the size at that time.
+    @State private var start: (place: CGPoint, size: CGFloat)?
+
+    /// How far it can be touched on both sides of the line. Not more, as there
+    /// are buttons on both.
+    private static let reach: CGFloat = 11
+
+    var body: some View {
+        Capsule()
+            .fill(.gray)
+            .frame(width: sideways ? 4 : 36, height: sideways ? 36 : 4)
+            .frame(width: sideways ? Self.reach * 2 : 64, height: sideways ? 100 : Self.reach * 2)
+            .contentShape(.rect)
+            .onTapGesture(count: 2, perform: reset)
+            // Not in its own space, which moves along.
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global).onChanged { drag in
+                // Of an earlier drag, if the system cancelled that.
+                if start?.place != drag.startLocation { start = (drag.startLocation, size) }
+                guard let start else { return }
+                resize(start.size + (sideways ? -drag.translation.width : drag.translation.height))
+            })
+            .offset(x: sideways ? -Self.reach : 0, y: sideways ? 0 : -Self.reach)
+            .accessibilityElement()
+            .accessibilityLabel(sideways ? "Width of the chat" : "Height of the stream")
+            .accessibilityValue(Text(verbatim: "\(Int(size))"))
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: resize(size + 20)
+                case .decrement: resize(size - 20)
+                @unknown default: break
+                }
+            }
+    }
+}
+
+/// Tells when the screen was turned.
+private struct TurnObserver: UIViewControllerRepresentable {
+    let turned: () -> Void
+
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) { controller.turned = turned }
+
+    final class Controller: UIViewController {
+        var turned: () -> Void = {}
+
+        override func loadView() {
+            view = UIView()
+            view.isUserInteractionEnabled = false
+            view.backgroundColor = .clear
+        }
+
+        override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
+            super.viewWillTransition(to: size, with: coordinator)
+            coordinator.animate(alongsideTransition: nil) { [weak self] _ in self?.turned() }
+        }
     }
 }
 
@@ -346,7 +515,7 @@ private struct TabButton: View {
             .frame(height: 32)
             .background(selected ? Color(model.values.color(\.field)) : .clear, in: .capsule)
             .contentShape([.dragPreview, .contextMenuPreview], .capsule)
-            .frame(height: 44)
+            .frame(height: TabsView.barHeight)
             .contentShape(.rect)
         }
         .buttonStyle(.plain)

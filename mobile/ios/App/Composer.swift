@@ -1,6 +1,36 @@
 import Combine
 import SwiftUI
 
+/// How high the keyboard is, from the bottom of the screen: 0 without it.
+@MainActor
+final class Keyboard: ObservableObject {
+    static let shared = Keyboard()
+    @Published private(set) var height: CGFloat = 0
+    private var observers: Set<AnyCancellable> = []
+
+    private init() {
+        // It may leave with only the second when the phone is turned.
+        for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification] {
+            NotificationCenter.default.publisher(for: name).sink { [weak self] note in
+                MainActor.assumeIsolated { self?.move(note) }
+            }.store(in: &observers)
+        }
+    }
+
+    private func move(_ note: Notification) {
+        guard let screen = note.object as? UIScreen,
+              let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        else { return }
+        // A floating one is not at the bottom, and lies over the views.
+        let new = frame.maxY < screen.bounds.maxY ? 0 : max(0, screen.bounds.maxY - frame.minY)
+        guard new != height else { return }
+        let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0
+        // The curve of the keyboard.
+        let animation = Animation.interpolatingSpring(mass: 3, stiffness: 1000, damping: 500)
+        withAnimation(duration > 0 ? animation : nil) { height = new }
+    }
+}
+
 /// A message being written in a channel.
 @MainActor
 final class Draft: ObservableObject {
@@ -12,6 +42,12 @@ final class Draft: ObservableObject {
     @Published private(set) var sending = false
     /// Whether the emote panel is open.
     @Published var showsEmotes = false
+    /// Whether the search field of that panel has the keyboard.
+    @Published var searchesEmotes = false {
+        didSet { if searchesEmotes { closing?.cancel() } }
+    }
+    /// Closes the panel once the keyboard covers it.
+    private var closing: Task<Void, Never>?
     /// The field it is written in, while there is one.
     fileprivate weak var field: UITextView?
     /// As it is in the field, with the pictures of emotes.
@@ -26,6 +62,9 @@ final class Draft: ObservableObject {
     /// The text whose mentions were last coloured.
     private var colored: String?
     private var preferences: AnyCancellable?
+
+    /// Of the channel it is written in.
+    var login: String { channel.login() }
 
     init(_ channel: Channel) {
         self.channel = channel
@@ -109,14 +148,31 @@ final class Draft: ObservableObject {
 
     func emotes() async -> [EmoteGroup] { await channel.emotes() }
 
+    /// Whether the message field has the keyboard.
+    var isWriting: Bool { field?.isFirstResponder == true }
+
     /// Closes the emote panel for the keyboard, or the other way round.
     func toggleEmotes() {
         if showsEmotes {
             // This closes the panel.
             field?.becomeFirstResponder()
         } else {
+            closing?.cancel()
             showsEmotes = true
-            field?.resignFirstResponder()
+            // At once: the panel is where the keyboard was, which would slide
+            // away over it.
+            UIView.performWithoutAnimation { _ = field?.resignFirstResponder() }
+        }
+    }
+
+    /// The message field got the keyboard, which slides in over the panel. That
+    /// stays until then, so that the message field does not move.
+    fileprivate func coverEmotes() {
+        guard showsEmotes else { return }
+        closing?.cancel()
+        closing = Task {
+            try? await Task.sleep(for: .seconds(0.5))
+            if !Task.isCancelled { showsEmotes = false }
         }
     }
 
@@ -137,11 +193,6 @@ final class Draft: ObservableObject {
         change.replace(selected, with: new)
         change.apply(to: field)
         field.selectedRange = NSRange(location: selected.location + new.length, length: 0)
-        edited()
-    }
-
-    func deleteBackward() {
-        field?.deleteBackward()
         edited()
     }
 
@@ -298,18 +349,37 @@ final class Draft: ObservableObject {
 /// Where messages are written.
 struct Composer: View {
     @ObservedObject var draft: Draft
-    /// Whether nothing is below it, so that it is between the round corners of the
-    /// screen.
-    let atBottom: Bool
+    let openChannel: () -> Void
     let sent: () -> Void
     @Environment(\.verticalSizeClass) private var height
+    @Environment(\.wideSide) private var wideSide
+    @Environment(\.bottomRoom) private var below
+    @ObservedObject private var keyboard = Keyboard.shared
     @ObservedObject private var account = AccountModel.shared
     @ObservedObject private var signIn = SignInModel.shared
     @ObservedObject private var preferences = PreferencesModel.shared
 
+    /// Whether nothing is below it, so that it is between the round corners of the
+    /// screen.
+    private var atBottom: Bool { keyboard.height == 0 && below > 0 }
+
+    /// What is kept free below it.
+    private var room: CGFloat {
+        // The keyboard may lie over the emote panel, which is as high: nothing
+        // moves while one takes the place of the other. Not over its own search
+        // field, and not sideways, where the panel is lower.
+        let covers = draft.showsEmotes && !draft.searchesEmotes && height != .compact
+        // Without it, the message field reaches to just above the line for the
+        // home gesture.
+        return keyboard.height > 0 && !covers ? keyboard.height - below : -max(0, below - 10)
+    }
+
     var body: some View {
-        if case .signedIn = account.state {
-            VStack(spacing: 0) {
+        let signedIn = if case .signedIn = account.state { true } else { false }
+        let showsEmotes = signedIn && draft.showsEmotes
+        let belowSuggestions = signedIn && !draft.suggestions.isEmpty && draft.replyTo == nil && draft.problem == nil
+        VStack(spacing: 0) {
+            if signedIn {
                 if !draft.suggestions.isEmpty { suggestions }
                 if let row = draft.replyTo { reply(row) }
                 if let problem = draft.problem {
@@ -320,14 +390,42 @@ struct Composer: View {
                         .padding(.horizontal, 12)
                         .padding(.top, 6)
                 }
-                field
-                if draft.showsEmotes { EmotePanel(draft: draft, send: send) }
             }
-        } else {
-            Button("Sign in to chat") { signIn.start() }
-                .disabled(signIn.running)
-                .frame(maxWidth: .infinity, minHeight: 44)
+            // In the same place in both cases: it shows the settings and the sign-in.
+            HStack(alignment: .bottom, spacing: 8) {
+                MainMenu(channel: draft.login, openChannel: openChannel)
+                if signedIn {
+                    field
+                } else {
+                    signInField
+                }
+            }
+            // The suggestions have some room around them already.
+            .padding(.top, belowSuggestions ? 0 : 6)
+            // Close to the line for the home gesture.
+            .padding(.bottom, atBottom && !showsEmotes ? 2 : 6)
+            // When the phone is held sideways, a corner is only in the way at the side
+            // that the chat reaches to.
+            .padding(.horizontal, atBottom && !showsEmotes && height != .compact ? 24 : 12)
+            .padding(wideSide, atBottom && !showsEmotes ? 12 : 0)
+            if showsEmotes { EmotePanel(draft: draft) }
         }
+        .padding(.bottom, room)
+    }
+
+    /// Looks like the message field, but nothing can be written in it.
+    private var signInField: some View {
+        Button { signIn.start() } label: {
+            Text("Sign in to chat")
+                .font(Font(MessageField.font))
+                .foregroundStyle(.tertiary)
+                .padding(MessageField.padding)
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 19))
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(signIn.running)
     }
 
     private var field: some View {
@@ -352,6 +450,8 @@ struct Composer: View {
             }
             Button(action: draft.toggleEmotes) {
                 Image(systemName: draft.showsEmotes ? "keyboard" : "face.smiling")
+                    .contentTransition(.identity)
+                    .animation(nil, value: draft.showsEmotes)
                     .font(.title3)
                     .frame(width: 44, height: 38)
                     .contentShape(.rect)
@@ -359,9 +459,6 @@ struct Composer: View {
             .accessibilityLabel(draft.showsEmotes ? "Show the keyboard" : "Show emotes")
         }
         .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 19))
-        .padding(.vertical, 6)
-        // The corners are not in the way when the phone is held sideways.
-        .padding(.horizontal, atBottom && !draft.showsEmotes && height != .compact ? 24 : 12)
     }
 
     private func send() {
@@ -414,7 +511,7 @@ struct Composer: View {
                     .accessibilityLabel(suggestion.label)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 4)
         }
         .frame(height: 44)
     }
@@ -760,7 +857,7 @@ private struct MessageField: UIViewRepresentable {
 
         init(_ draft: Draft) { self.draft = draft }
 
-        func textViewDidBeginEditing(_ field: UITextView) { draft.showsEmotes = false }
+        func textViewDidBeginEditing(_ field: UITextView) { draft.coverEmotes() }
         func textViewDidChange(_ field: UITextView) { draft.edited() }
         func textViewDidChangeSelection(_ field: UITextView) {
             // Next to an emote, too, text is to look like text.

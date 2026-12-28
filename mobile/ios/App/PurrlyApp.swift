@@ -18,7 +18,11 @@ struct PurrlyApp: App {
 
     var body: some Scene {
         WindowGroup {
-            TabsView(tabs: tabs)
+            // Only the composer makes room for the keyboard, see `Keyboard`. Turning
+            // that off and on while the emote panel takes its place moved the views.
+            // Without the reader, the system still makes room for it too.
+            GeometryReader { _ in TabsView(tabs: tabs) }
+                .ignoresSafeArea(.keyboard)
                 .task { await prepareKeyboard() }
         }
         .onChange(of: phase) {

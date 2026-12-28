@@ -128,7 +128,14 @@ private struct RowText {
     }
 
     mutating func add(_ row: Row) {
-        if let reply = row.reply { add("↪\u{FE0E} \(reply.name): \(shortened(reply.text))\n", small, muted) }
+        if let reply = row.reply {
+            let start = string.length
+            add("↪\u{FE0E} \(reply.name): \(reply.text)\n", small, muted)
+            // On a single line, as much as there is room for.
+            let line = NSMutableParagraphStyle()
+            line.lineBreakMode = .byTruncatingTail
+            string.addAttribute(.paragraphStyle, value: line, range: NSRange(location: start, length: string.length - start))
+        }
         if let time = preferences.time.text(row.time) {
             add(time + " ", .monospacedDigitSystemFont(ofSize: small.pointSize, weight: .regular), muted)
         }
@@ -224,10 +231,6 @@ private struct RowText {
     private func nameColor(_ rgb: UInt32?) -> UIColor {
         guard let rgb = rgb.map(RGB.init) else { return muted }
         return preferences.adjustsNames ? preferences.color { rgb.readable(on: $0.background) } : rgb.color
-    }
-
-    private func shortened(_ text: String) -> String {
-        text.count > 80 ? text.prefix(80) + "…" : text
     }
 }
 

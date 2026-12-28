@@ -197,6 +197,22 @@ final class Draft: ObservableObject {
         edited()
     }
 
+    /// Sends the text of another message at once. What is in the field stays there.
+    /// Returns whether it was sent.
+    func send(copy text: String) async -> Bool {
+        guard !sending else { return false }
+        sending = true
+        defer { sending = false }
+        do {
+            try await channel.send(text: text, replyTo: nil)
+        } catch {
+            problem = explain(error)
+            return false
+        }
+        problem = nil
+        return true
+    }
+
     /// Whether it was sent. If not, it stays in the field.
     func send() async -> Bool {
         guard !isEmpty, !sending else { return false }

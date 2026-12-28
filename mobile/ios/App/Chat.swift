@@ -37,6 +37,8 @@ final class Chat: ObservableObject, Identifiable {
     private(set) var moderates = false
     /// The message that the sheet for moderators is open for.
     @Published var moderated: ModeratedMessage?
+    /// The thread that is shown in a sheet.
+    @Published var thread: MessageThread?
 
     private(set) var rows: [LaidRow] = []
     /// How many rows were dropped so far.
@@ -61,6 +63,18 @@ final class Chat: ObservableObject, Identifiable {
     func retryHistory() { channel.retryHistory() }
     func moderate(_ action: Moderation) async throws { try await channel.moderate(action: action) }
 
+    func showThread(_ id: String) {
+        var new = MessageThread(id: id)
+        new.update(from: rows)
+        thread = new
+    }
+
+    private func updateThread() {
+        guard var new = thread else { return }
+        new.update(from: rows)
+        if new != thread { thread = new }
+    }
+
     private func take(_ step: Layouter.Step) {
         switch step {
         case .connection(let new): connection = new
@@ -84,6 +98,7 @@ final class Chat: ObservableObject, Identifiable {
             rows = all
             list?.reload()
         case .update(let added, let changed, let dropped):
+            defer { updateThread() }
             guard let list else {
                 insert(added)
                 replace(changed)
@@ -182,6 +197,7 @@ struct ChatView: View {
             }
             .sheet(item: $page) { TwitchPageView(page: $0) }
             .sheet(item: $chat.moderated) { ModerationView(message: $0, chat: chat) }
+            .sheet(item: $chat.thread) { ThreadView(thread: $0) }
     }
 
     @ViewBuilder private var status: some View {

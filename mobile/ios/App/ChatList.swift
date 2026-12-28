@@ -332,12 +332,26 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
                 })
             }
         }
+        if let reply = row.reply {
+            actions.append(UIAction(title: String(localized: "View thread"), image: UIImage(systemName: "bubble.left.and.bubble.right")) { [weak self, chat] _ in
+                self?.window?.endEditing(true)
+                chat.showThread(reply.thread)
+            })
+        }
         if !row.text.isEmpty {
             actions.append(UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { _ in
                 UIPasteboard.general.string = row.text
             })
         }
         if case .signedIn = AccountModel.shared.state {
+            if !row.text.isEmpty, row.kind != .notice {
+                actions.append(UIAction(title: String(localized: "Copy & send"), image: UIImage(systemName: "paperplane")) { [chat] _ in
+                    UIPasteboard.general.string = row.text
+                    Task {
+                        if await chat.draft.send(copy: row.text) { chat.list?.scrollToEnd() }
+                    }
+                })
+            }
             if chat.moderates, let message = ModeratedMessage(row) {
                 actions.append(UIAction(title: String(localized: "Moderate"), image: UIImage(systemName: "shield")) { [weak self, chat] _ in
                     self?.window?.endEditing(true)

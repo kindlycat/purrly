@@ -5619,7 +5619,7 @@ dependencies = [
 
 [[package]]
 name = "purrly"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5649,7 +5649,7 @@ dependencies = [
 
 [[package]]
 name = "purrly-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5673,7 +5673,7 @@ dependencies = [
 
 [[package]]
 name = "purrly-ffi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-channel",

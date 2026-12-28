@@ -13,7 +13,7 @@ pub use line::{AutoModInfo, AutoModStatus, Line, ReplyRef, ReplyTarget, plain_li
 pub use loading::{fetch_global_sets, global_sets_refreshed};
 pub use names::NameStyle;
 pub use session::start;
-pub use state::{ChatState, ConnectionState};
+pub use state::{ChatState, ConnectionState, Pin};
 pub use timestamp::{TimestampFormat, format_time_with};
 
 use std::collections::HashSet;
@@ -25,6 +25,9 @@ use gpui_kit::http_client::HttpClient;
 use gpui_kit::*;
 
 use crate::twitch::irc::{ChatMessage, IrcClient};
+use crate::twitch::pins::{Moderator, PinnedMessage};
+use crate::twitch::polls::Poll;
+use crate::twitch::predictions::Prediction;
 use emote_sets::CachedSets;
 use recent::RecentMessages;
 use sent_history::SentHistory;
@@ -117,6 +120,25 @@ pub struct BlockedUsers(pub HashSet<String>);
 
 impl Global for BlockedUsers {}
 
+/// The ids of the pinned messages that the user hid. They stay hidden until the
+/// app is restarted, also when a channel reconnects or is opened again.
+#[derive(Default)]
+struct HiddenPins(HashSet<String>);
+
+impl Global for HiddenPins {}
+
+/// The ids of the predictions and polls that the user hid, like [`HiddenPins`],
+/// and whether it was the result: that is shown even if the rest was hidden before.
+#[derive(Default)]
+struct HiddenRounds(HashSet<(String, bool)>);
+
+impl Global for HiddenRounds {}
+
+fn is_round_hidden(id: &str, result: bool, cx: &gpui_kit::App) -> bool {
+    cx.try_global::<HiddenRounds>()
+        .is_some_and(|hidden| hidden.0.contains(&(id.to_string(), result)))
+}
+
 fn blocked_users(cx: &gpui_kit::App) -> &HashSet<String> {
     static NOBODY: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
     cx.try_global::<BlockedUsers>()
@@ -166,6 +188,25 @@ pub struct ChatTab {
     seven_topics: Vec<(crate::emotes::seventv::Topic, String)>,
     /// Task applying background emote/badge cache refreshes to the tab.
     refresh_task: Option<gpui_kit::Task<()>>,
+    /// Task following the channel's pinned message, and the channel's id.
+    pin_task: Option<(String, Task<()>)>,
+    /// Set when the signed-in user moderates the channel.
+    pin_moderator: Option<Moderator>,
+    /// The id of the pinned message that is shown in full, not in one line.
+    expanded_pin: Option<String>,
+    /// Whether the pinned message is too long for one line, as last measured in
+    /// one.
+    pub pin_overflows: bool,
+    /// Task following the channel's predictions, and the channel's id.
+    prediction_task: Option<(String, Task<()>)>,
+    /// Task following the channel's polls, and the channel's id.
+    poll_task: Option<(String, Task<()>)>,
+    /// The ids of the prediction and the poll whose options are shown.
+    expanded_rounds: HashSet<String>,
+    /// Space above the first message, which the cards over the top of the chat
+    /// would cover: the pinned message, the prediction and the poll,
+    /// while collapsed.
+    pub top_space: gpui_kit::Pixels,
     /// The recent-messages fetch of the current connection; replacing or
     /// dropping it cancels the previous one.
     recent_task: Option<Task<()>>,
@@ -217,6 +258,14 @@ impl ChatTab {
             seventv_task: None,
             seven_topics: Vec::new(),
             refresh_task: None,
+            pin_task: None,
+            pin_moderator: None,
+            expanded_pin: None,
+            pin_overflows: false,
+            prediction_task: None,
+            poll_task: None,
+            expanded_rounds: HashSet::new(),
+            top_space: gpui_kit::px(0.0),
             recent_task: None,
             recent_catch_up: false,
             scroller_stale: false,
@@ -293,8 +342,12 @@ impl ChatTab {
                 ChatEvent::Disconnected => self.reconnected_task = None,
                 ChatEvent::RoleKnown => cx.emit(ChatTabEvent::RoleKnown),
                 ChatEvent::AuthFailed(token) => cx.emit(ChatTabEvent::AuthFailed(token)),
-                // Loaded with the rest of the channel, or remembered.
-                ChatEvent::ChannelId(_) => {}
+                // For the rest it is loaded with the channel, or remembered.
+                ChatEvent::ChannelId(id) => {
+                    self.follow_prediction(id.clone(), cx);
+                    self.follow_poll(id.clone(), cx);
+                    self.follow_pin(id, cx);
+                }
                 ChatEvent::Whisper(whisper) => cx.emit(ChatTabEvent::Whisper(Rc::new(*whisper))),
             }
         }
@@ -514,6 +567,139 @@ impl ChatTab {
         cx.notify();
     }
 
+    /// The pinned message, unless the user hid it or blocked its sender.
+    pub fn shown_pin(&self, cx: &gpui_kit::App) -> Option<&Pin> {
+        let hidden = cx.try_global::<HiddenPins>();
+        self.pin.as_ref().filter(|pin| {
+            !hidden.is_some_and(|hidden| hidden.0.contains(&pin.line.id))
+                && !is_blocked(&pin.line.user_id, cx)
+        })
+    }
+
+    pub fn set_pin_overflows(&mut self, overflows: bool, cx: &mut Context<Self>) {
+        if self.pin_overflows != overflows {
+            self.pin_overflows = overflows;
+            cx.notify();
+        }
+    }
+
+    /// Sets the space the cards take at the top of the chat.
+    pub fn set_top_space(&mut self, space: gpui_kit::Pixels, cx: &mut Context<Self>) {
+        if self.top_space == space {
+            return;
+        }
+        self.top_space = space;
+        self.scroller
+            .update(cx, |scroller, cx| scroller.remeasure_items(0..1, cx));
+        cx.notify();
+    }
+
+    /// Whether the pinned message with this id is shown in full. Another one
+    /// starts as one line again.
+    pub fn is_pin_expanded(&self, id: &str) -> bool {
+        self.expanded_pin.as_deref() == Some(id)
+    }
+
+    pub fn toggle_pin_expanded(&mut self, id: String, cx: &mut Context<Self>) {
+        let expanded = self.is_pin_expanded(&id);
+        self.expanded_pin = (!expanded).then_some(id);
+        cx.notify();
+    }
+
+    /// Shows the message with this id, which the user has just pinned, without
+    /// waiting until Twitch tells about it; also if they hid it before.
+    pub fn show_pinned(&mut self, id: &str, cx: &mut Context<Self>) {
+        cx.default_global::<HiddenPins>().0.remove(id);
+        let line = self.lines.iter().find(|line| line.id == id);
+        if let Some(line) = line
+            && self.pin.as_ref().is_none_or(|pin| pin.line.id != id)
+        {
+            let me = self.me().unwrap_or_default().to_string();
+            let pin = PinnedMessage {
+                pin_id: None,
+                message: ChatMessage {
+                    ts: 0,
+                    ..line.source.clone()
+                },
+                by_login: me.clone(),
+                by_name: me,
+                ends_at: None,
+            };
+            self.state.set_pin(Some(pin));
+        }
+        cx.notify();
+    }
+
+    /// Sets when the pinned message is unpinned, if it is still the one with
+    /// this id.
+    pub fn set_pin_end(&mut self, id: &str, ends_at: Option<u64>, cx: &mut Context<Self>) {
+        if let Some(pin) = self.state.pin.as_mut().filter(|pin| pin.line.id == id) {
+            pin.ends_at = ends_at;
+            cx.notify();
+        }
+    }
+
+    /// Removes the pinned message if it is still the one with this id, without
+    /// waiting until Twitch tells that it was unpinned.
+    pub fn remove_pin(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.pin.as_ref().is_some_and(|pin| pin.line.id == id) {
+            self.state.set_pin(None);
+            cx.notify();
+        }
+    }
+
+    /// Hides the pinned message with this id, see [`HiddenPins`].
+    pub fn hide_pin(&mut self, id: String, cx: &mut Context<Self>) {
+        cx.default_global::<HiddenPins>().0.insert(id);
+        cx.notify();
+    }
+
+    /// The prediction while viewers can bet, and then its result, unless the user
+    /// hid it.
+    pub fn shown_prediction(&self, cx: &gpui_kit::App) -> Option<&Prediction> {
+        self.prediction
+            .as_ref()
+            .filter(|shown| shown.is_current(crate::time::now_ms()))
+            .filter(|shown| !is_round_hidden(&shown.id, shown.status.is_over(), cx))
+    }
+
+    /// The poll, and then its result, unless the user hid it.
+    pub fn shown_poll(&self, cx: &gpui_kit::App) -> Option<&Poll> {
+        self.poll
+            .as_ref()
+            .filter(|shown| shown.is_current(crate::time::now_ms()))
+            .filter(|shown| !is_round_hidden(&shown.id, shown.status.is_over(), cx))
+    }
+
+    /// Hides the prediction or poll with this id, or its result, see
+    /// [`HiddenRounds`].
+    pub fn hide_round(&mut self, id: String, result: bool, cx: &mut Context<Self>) {
+        cx.default_global::<HiddenRounds>().0.insert((id, result));
+        cx.notify();
+    }
+
+    pub fn is_round_expanded(&self, id: &str) -> bool {
+        self.expanded_rounds.contains(id)
+    }
+
+    pub fn toggle_round_expanded(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.expanded_rounds.remove(&id) {
+            self.expanded_rounds.insert(id);
+        }
+        cx.notify();
+    }
+
+    /// Whether one of the cards at the top of the chat is shown in full.
+    pub fn is_top_card_expanded(&self, cx: &gpui_kit::App) -> bool {
+        let rounds = [
+            self.shown_prediction(cx).map(|shown| &shown.id),
+            self.shown_poll(cx).map(|shown| &shown.id),
+        ];
+        self.shown_pin(cx)
+            .is_some_and(|pin| self.is_pin_expanded(&pin.line.id))
+            || rounds.iter().flatten().any(|id| self.is_round_expanded(id))
+    }
+
     /// Appends a system notice line (e.g. the result of a chat command).
     pub fn add_notice(&mut self, text: String, cx: &mut Context<Self>) {
         let changes = self.state.add_notice(text);
@@ -601,6 +787,7 @@ impl ChatTab {
         cx: &mut Context<Self>,
     ) {
         if self.state.set_me(login) {
+            self.pin_moderator = None;
             cx.notify();
         }
         if self.recent_task.is_none() && self.recent_newest.is_none() {
@@ -616,7 +803,7 @@ impl ChatTab {
         let newest = self.recent_newest;
         self.recent_catch_up = false;
         self.recent_task = Some(cx.spawn(async move |weak_tab, cx| {
-            let lines = loading::fetch_recent(&http, &channel, newest).await;
+            let lines = loading::fetch_recent(&http, &channel, newest, max_lines()).await;
             let registry = cx.update(|cx| {
                 let tab = weak_tab.upgrade()?;
                 Some(tab.read(cx).registry.clone())
@@ -667,6 +854,9 @@ impl ChatTab {
         self.sets_task = None;
         self.seventv_task = None;
         self.seven_topics.clear();
+        self.pin_task = None;
+        self.prediction_task = None;
+        self.poll_task = None;
         self.irc = None;
         self.events_task = None;
     }

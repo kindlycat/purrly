@@ -1,4 +1,4 @@
-//! WebSocket client shared by the event connections (EventSub, 7TV).
+//! WebSocket client shared by the event connections (EventSub, 7TV, Hermes).
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};

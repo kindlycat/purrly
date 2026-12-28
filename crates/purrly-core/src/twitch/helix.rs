@@ -230,7 +230,27 @@ fn lacks_scope(body: &[u8]) -> bool {
         .contains("scope")
 }
 
-async fn read_response(resp: http::Response<AsyncBody>) -> Result<(http::StatusCode, Vec<u8>)> {
+fn pin_url(broadcaster_id: &str, moderator_id: &str, message_id: &str) -> String {
+    format!(
+        "{API}/chat/pins?broadcaster_id={}&moderator_id={}&message_id={}",
+        crate::twitch::oauth::urlencode(broadcaster_id),
+        crate::twitch::oauth::urlencode(moderator_id),
+        crate::twitch::oauth::urlencode(message_id),
+    )
+}
+
+/// The error, unless it is an answer with this status, which is as good as
+/// success.
+fn unless_status(error: anyhow::Error, status: http::StatusCode) -> Result<()> {
+    match error.downcast_ref::<StatusError>() {
+        Some(e) if e.status == status => Ok(()),
+        _ => Err(error),
+    }
+}
+
+pub(super) async fn read_response(
+    resp: http::Response<AsyncBody>,
+) -> Result<(http::StatusCode, Vec<u8>)> {
     use futures_lite::io::AsyncReadExt as _;
     let status = resp.status();
     let mut bytes = Vec::new();
@@ -334,7 +354,10 @@ impl Helix {
             .header("Authorization", format!("Bearer {token}"));
         if has_body {
             builder = builder.header("Content-Type", "application/json");
-        } else if matches!(*method, http::Method::POST | http::Method::PUT) {
+        } else if matches!(
+            *method,
+            http::Method::POST | http::Method::PUT | http::Method::PATCH
+        ) {
             // Servers may refuse these without a length.
             builder = builder.header("Content-Length", "0");
         }
@@ -378,6 +401,76 @@ impl Helix {
             return Err(StatusError { status, body }.into());
         }
         Ok(bytes)
+    }
+
+    /// The message pinned in a channel that `moderator_id`, the signed-in user,
+    /// moderates (moderator:manage:chat_messages).
+    pub async fn pinned_message(
+        &self,
+        broadcaster_id: &str,
+        moderator_id: &str,
+    ) -> Result<Option<super::pins::PinnedMessage>> {
+        let url = format!(
+            "{API}/chat/pins?broadcaster_id={}&moderator_id={}",
+            crate::twitch::oauth::urlencode(broadcaster_id),
+            crate::twitch::oauth::urlencode(moderator_id),
+        );
+        super::pins::PinnedMessage::from_helix(&self.get_json(&url).await?)
+    }
+
+    /// Pins this message until the stream ends, in place of the one pinned so far
+    /// (moderator:manage:chat_messages). Not an error if it is pinned already.
+    pub async fn pin_message(
+        &self,
+        broadcaster_id: &str,
+        moderator_id: &str,
+        message_id: &str,
+    ) -> Result<()> {
+        let method = http::Method::PUT;
+        self.set_pinned(method, broadcaster_id, moderator_id, message_id)
+            .await
+            .or_else(|e| unless_status(e, http::StatusCode::CONFLICT))
+    }
+
+    /// Unpins this message (moderator:manage:chat_messages). Not an error if it
+    /// is not pinned any more.
+    pub async fn unpin_message(
+        &self,
+        broadcaster_id: &str,
+        moderator_id: &str,
+        message_id: &str,
+    ) -> Result<()> {
+        let method = http::Method::DELETE;
+        self.set_pinned(method, broadcaster_id, moderator_id, message_id)
+            .await
+            .or_else(|e| unless_status(e, http::StatusCode::NOT_FOUND))
+    }
+
+    /// Unpins this pinned message after `secs` from now, 30 to 1800, or when the
+    /// stream ends (moderator:manage:chat_messages).
+    pub async fn set_pin_duration(
+        &self,
+        broadcaster_id: &str,
+        moderator_id: &str,
+        message_id: &str,
+        secs: Option<u64>,
+    ) -> Result<()> {
+        let mut url = pin_url(broadcaster_id, moderator_id, message_id);
+        if let Some(secs) = secs {
+            url.push_str(&format!("&duration_seconds={secs}"));
+        }
+        self.send_authorized(http::Method::PATCH, &url, None).await
+    }
+
+    async fn set_pinned(
+        &self,
+        method: http::Method,
+        broadcaster_id: &str,
+        moderator_id: &str,
+        message_id: &str,
+    ) -> Result<()> {
+        let url = pin_url(broadcaster_id, moderator_id, message_id);
+        self.send_authorized(method, &url, None).await
     }
 
     /// Deletes a chat message (moderator:manage:chat_messages).

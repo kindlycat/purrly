@@ -351,7 +351,7 @@ impl Session {
         let (http, tx) = (self.http.clone(), self.tx.clone());
         let (login, newest) = (self.state.login.clone(), self.state.recent_newest);
         self.history_task = Some(smol::spawn(async move {
-            let lines = fetch_recent(&http, &login, newest).await;
+            let lines = fetch_recent(&http, &login, newest, options::max_rows()).await;
             let _ = tx.send(Input::History(lines)).await;
         }));
     }

@@ -109,9 +109,26 @@ pub struct Settings {
     pub mention_sound: bool,
     /// Volume of the mention notification sound, from 0.0 (silent) to 1.0.
     pub mention_sound_volume: f32,
+    /// The bundled sound for mentions: a key of [`crate::sound::BUNDLED`].
+    pub mention_sound_name: String,
     /// Custom mention notification sound file (absolute path or `~/...`).
     /// `None` plays the bundled sound.
     pub mention_sound_file: Option<String>,
+    /// The same for the notification that a stream started.
+    pub live_sound: bool,
+    pub live_sound_volume: f32,
+    pub live_sound_name: String,
+    pub live_sound_file: Option<String>,
+    /// The same for the notification about a whisper.
+    pub whisper_sound: bool,
+    pub whisper_sound_volume: f32,
+    pub whisper_sound_name: String,
+    pub whisper_sound_file: Option<String>,
+    /// The same for the notification about an update.
+    pub update_sound: bool,
+    pub update_sound_volume: f32,
+    pub update_sound_name: String,
+    pub update_sound_file: Option<String>,
     /// Where the channel tabs live: "top" (a single horizontal strip in the
     /// title bar), "top_wrapped" (wrapping rows of tabs below a row of app
     /// buttons), "left" or "right" (a vertical sidebar).
@@ -145,6 +162,9 @@ pub struct Settings {
     pub beta_updates: bool,
     /// Show notifications through the system instead of in the chat window.
     pub system_notifications: bool,
+    /// Where in the chat window notifications are shown: one of
+    /// [`NOTIFICATION_POSITIONS`].
+    pub notification_position: String,
     /// Notify when a stream starts in an open channel.
     pub notify_live: bool,
     /// Notify when somebody whispers to the user.
@@ -276,6 +296,21 @@ impl ThemeOverrides {
 pub const DEFAULT_MENTION_COLOR: &str = "#e78284";
 pub const DEFAULT_OWN_COLOR: &str = "#a6d189";
 
+/// The values of [`Settings::notification_position`] with their names: the top
+/// row, then the bottom row, each from left to right.
+pub const NOTIFICATION_POSITIONS: [[(&str, &str); 3]; 2] = [
+    [
+        ("top_left", "Top left"),
+        ("top_center", "Top center"),
+        ("top_right", "Top right"),
+    ],
+    [
+        ("bottom_left", "Bottom left"),
+        ("bottom_center", "Bottom center"),
+        ("bottom_right", "Bottom right"),
+    ],
+];
+
 /// The preview size limits that can be set, in MB.
 pub const PREVIEW_MB_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
 
@@ -331,7 +366,20 @@ impl Default for Settings {
             timestamp_format: "hh_mm".to_string(),
             mention_sound: true,
             mention_sound_volume: 1.0,
+            mention_sound_name: "pop".to_string(),
             mention_sound_file: None,
+            live_sound: true,
+            live_sound_volume: 1.0,
+            live_sound_name: "ping".to_string(),
+            live_sound_file: None,
+            whisper_sound: true,
+            whisper_sound_volume: 1.0,
+            whisper_sound_name: "ba-ding".to_string(),
+            whisper_sound_file: None,
+            update_sound: true,
+            update_sound_volume: 1.0,
+            update_sound_name: "bell".to_string(),
+            update_sound_file: None,
             tab_bar_position: "top".to_string(),
             side_tab_width: 180.0,
             group_online_tabs: false,
@@ -345,6 +393,7 @@ impl Default for Settings {
             proxy_url: crate::net::proxy::DEFAULT_URL.to_string(),
             beta_updates: true,
             system_notifications: false,
+            notification_position: "top_right".to_string(),
             notify_live: true,
             notify_whispers: true,
             notify_updates: true,
@@ -357,12 +406,74 @@ impl Default for Settings {
     }
 }
 
+/// Picks one setting out of all of them.
+pub type Field<T> = fn(&mut Settings) -> &mut T;
+
+/// What a sound is played for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundEvent {
+    Mention,
+    Live,
+    Whisper,
+    Update,
+}
+
+/// The settings of the sound for a [`SoundEvent`].
+pub struct SoundFields {
+    pub on: Field<bool>,
+    /// From 0.0 (silent) to 1.0.
+    pub volume: Field<f32>,
+    /// The bundled sound, played unless there is a custom one.
+    pub name: Field<String>,
+    /// The custom sound.
+    pub file: Field<Option<String>>,
+}
+
+impl SoundEvent {
+    /// In the order of their numbers.
+    pub const ALL: [Self; 4] = [Self::Mention, Self::Live, Self::Whisper, Self::Update];
+
+    pub fn fields(self) -> SoundFields {
+        match self {
+            Self::Mention => SoundFields {
+                on: |s| &mut s.mention_sound,
+                volume: |s| &mut s.mention_sound_volume,
+                name: |s| &mut s.mention_sound_name,
+                file: |s| &mut s.mention_sound_file,
+            },
+            Self::Live => SoundFields {
+                on: |s| &mut s.live_sound,
+                volume: |s| &mut s.live_sound_volume,
+                name: |s| &mut s.live_sound_name,
+                file: |s| &mut s.live_sound_file,
+            },
+            Self::Whisper => SoundFields {
+                on: |s| &mut s.whisper_sound,
+                volume: |s| &mut s.whisper_sound_volume,
+                name: |s| &mut s.whisper_sound_name,
+                file: |s| &mut s.whisper_sound_file,
+            },
+            Self::Update => SoundFields {
+                on: |s| &mut s.update_sound,
+                volume: |s| &mut s.update_sound_volume,
+                name: |s| &mut s.update_sound_name,
+                file: |s| &mut s.update_sound_file,
+            },
+        }
+    }
+}
+
 /// The settings that change the height of the messages: whether they are
 /// edge-to-edge, whether there are lines between them, and whether they are
 /// compact.
 pub type RowLayout = (bool, bool, bool);
 
 impl Settings {
+    /// Whether notifications are shown at the bottom of the chat window.
+    pub fn notifications_at_bottom(&self) -> bool {
+        self.notification_position.starts_with("bottom")
+    }
+
     /// Sends the traffic of the emote services through the proxy, or not.
     pub fn apply_proxy(&self) {
         crate::net::proxy::apply(self.proxy_enabled, &self.proxy_url);
@@ -484,9 +595,18 @@ impl Settings {
         self.proxy_url = current.proxy_url.clone();
         self.beta_updates = current.beta_updates;
         self.system_notifications = current.system_notifications;
+        self.notification_position = current.notification_position.clone();
         self.notify_live = current.notify_live;
         self.notify_whispers = current.notify_whispers;
         self.notify_updates = current.notify_updates;
+        let mut current = current.clone();
+        for event in SoundEvent::ALL {
+            let fields = event.fields();
+            *(fields.on)(&mut self) = *(fields.on)(&mut current);
+            *(fields.volume)(&mut self) = *(fields.volume)(&mut current);
+            *(fields.name)(&mut self) = (fields.name)(&mut current).clone();
+            *(fields.file)(&mut self) = (fields.file)(&mut current).clone();
+        }
         self
     }
 }
@@ -743,18 +863,6 @@ pub fn expand_tilde(path: &str) -> PathBuf {
         return home_dir().join(rest);
     }
     PathBuf::from(path)
-}
-
-/// The mention notification sound to play: the bundled sound bytes, or a
-/// custom sound file's bytes when one is configured and readable.
-pub fn mention_sound_bytes() -> std::borrow::Cow<'static, [u8]> {
-    const BUNDLED: &[u8] = include_bytes!("../assets/pop-up-sound.wav");
-    if let Some(path) = settings().mention_sound_file.clone()
-        && let Ok(bytes) = std::fs::read(expand_tilde(path.trim()))
-    {
-        return bytes.into();
-    }
-    BUNDLED.into()
 }
 
 pub fn config_path() -> PathBuf {
@@ -1537,12 +1645,22 @@ mod tests {
         config.settings.beta_updates = false;
         config.settings.notify_live = false;
         config.settings.notify_whispers = false;
+        config.settings.notification_position = "bottom_left".into();
+        config.settings.mention_sound = false;
+        config.settings.whisper_sound_name = "bubble".into();
+        config.settings.live_sound_file = Some("/a.wav".into());
+        config.settings.update_sound_volume = 0.5;
         config.switch_preset(0);
         assert_eq!(config.settings.shortcut_next_preset, "f6");
         assert!(config.settings.proxy_enabled);
         assert!(!config.settings.beta_updates);
         assert!(!config.settings.notify_live);
         assert!(!config.settings.notify_whispers);
+        assert_eq!(config.settings.notification_position, "bottom_left");
+        assert!(!config.settings.mention_sound);
+        assert_eq!(config.settings.whisper_sound_name, "bubble");
+        assert_eq!(config.settings.live_sound_file.as_deref(), Some("/a.wav"));
+        assert_eq!(config.settings.update_sound_volume, 0.5);
     }
 
     #[test]
@@ -1642,6 +1760,7 @@ mod tests {
     fn old_config_gets_default_mention_sound_volume() {
         let settings: Settings = serde_json::from_str("{\"mention_sound\": true}").unwrap();
         assert_eq!(settings.mention_sound_volume, 1.0);
+        assert_eq!(settings.mention_sound_name, "pop");
         assert_eq!(settings.mention_sound_file, None);
     }
 

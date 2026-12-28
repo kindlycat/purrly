@@ -39,8 +39,6 @@ pub enum LineItem {
         /// A 7TV zero-width emote: drawn over the preceding emote (same box)
         /// instead of taking its own space.
         overlay: bool,
-        /// Without a gap to the image before it.
-        joined: bool,
         /// The text the atom copies as when selected (an emote's name); `None`
         /// for images that copy as nothing (badges, previews).
         text: Option<SharedString>,
@@ -185,9 +183,10 @@ struct RegisteredEmote {
     /// The clip region it was drawn in (e.g. the message list's viewport): the
     /// layer clips it the same way.
     clip: Bounds<Pixels>,
-    /// A strip with fully rounded ends that lies over the emote (the buttons
-    /// of the message under the pointer): the layer paints around it.
-    strip: Option<Bounds<Pixels>>,
+    /// What lies over the emote, with the radius of its corners (the buttons of
+    /// the message under the pointer, the pinned message): the layer paints
+    /// around it.
+    covers: Vec<(Bounds<Pixels>, Pixels)>,
     image: std::sync::Arc<RenderImage>,
     radius: Pixels,
     /// Whether the atom is selected (the layer repaints the highlight over
@@ -222,7 +221,7 @@ pub fn register_emote(
         bounds,
         drawn: bounds,
         clip: window.content_mask().bounds,
-        strip: None,
+        covers: Vec::new(),
         image,
         radius: Pixels::ZERO,
         selected: false,
@@ -242,40 +241,51 @@ pub fn cover_emotes(cover: Bounds<Pixels>) {
     });
 }
 
-/// Like [`cover_emotes`], for a strip with fully rounded ends that floats over
-/// a message: the emotes stay visible on all sides of it.
-pub fn cover_emotes_with_strip(strip: Bounds<Pixels>) {
+/// Like [`cover_emotes`], for something with rounded corners that floats over
+/// the messages: the emotes stay visible on all sides of it. Its ends are fully
+/// round if `radius` is larger than half its height.
+pub fn cover_emotes_around(cover: Bounds<Pixels>, radius: Pixels) {
     with_registered(EmoteLayer::Body, |list| {
         for emote in list {
-            if emote.drawn.intersects(&strip) {
-                emote.strip = Some(strip);
+            if emote.drawn.intersects(&cover) {
+                emote.covers.push((cover, radius));
             }
         }
     });
 }
 
-/// The parts of `clip` around a strip with fully rounded ends. They do not
-/// overlap. Clips are rectangles, so the ends are followed in rows of a pixel.
-fn clips_around(clip: Bounds<Pixels>, strip: Bounds<Pixels>) -> Vec<Bounds<Pixels>> {
+/// The parts of `clip` around `cover`, whose corners have this radius. They do
+/// not overlap. Clips are rectangles, so the corners are followed in rows of a
+/// pixel.
+fn clips_around(
+    clip: Bounds<Pixels>,
+    cover: Bounds<Pixels>,
+    radius: Pixels,
+) -> Vec<Bounds<Pixels>> {
     let part = |left, top, right, bottom| {
         Bounds::from_corners(point(left, top), point(right, bottom)).intersect(&clip)
     };
     let mut parts = vec![
-        part(clip.left(), clip.top(), clip.right(), strip.top()),
-        part(clip.left(), strip.bottom(), clip.right(), clip.bottom()),
+        part(clip.left(), clip.top(), clip.right(), cover.top()),
+        part(clip.left(), cover.bottom(), clip.right(), clip.bottom()),
     ];
-    let height = f32::from(strip.size.height);
-    let radius = height.min(f32::from(strip.size.width)) / 2.0;
+    let height = f32::from(cover.size.height);
+    let radius = f32::from(radius).min(height.min(f32::from(cover.size.width)) / 2.0);
     let mut y = 0.0;
     while y < height {
-        let end = (y + 1.0).min(height);
+        // The straight part between the corners is a single row.
+        let end = if y >= radius && y < height - radius {
+            height - radius
+        } else {
+            (y + 1.0).min(height)
+        };
         let middle = (y + end) / 2.0;
         // How far the row is into the rounded part, and what that cuts off.
         let into = (radius - middle.min(height - middle)).max(0.0);
         let inset = px(radius - (radius * radius - into * into).max(0.0).sqrt());
-        let (top, bottom) = (strip.top() + px(y), strip.top() + px(end));
-        parts.push(part(clip.left(), top, strip.left() + inset, bottom));
-        parts.push(part(strip.right() - inset, top, clip.right(), bottom));
+        let (top, bottom) = (cover.top() + px(y), cover.top() + px(end));
+        parts.push(part(clip.left(), top, cover.left() + inset, bottom));
+        parts.push(part(cover.right() - inset, top, clip.right(), bottom));
         y = end;
     }
     parts.retain(|part| part.size.width > Pixels::ZERO && part.size.height > Pixels::ZERO);
@@ -373,11 +383,15 @@ pub fn paint_registered_emotes(layer: EmoteLayer, window: &mut Window, cx: &mut 
                 EmoteLayer::Body if animate => frame_of(&chat_timeline(data), elapsed),
                 EmoteLayer::Body => (0, None),
             };
-            let clips = match emote.strip {
+            let mut clips = vec![emote.clip];
+            if !emote.covers.is_empty() {
                 // Only the parts that show some of the emote.
-                Some(strip) => clips_around(visible, strip),
-                None => vec![emote.clip],
-            };
+                clips = vec![visible];
+                for &(cover, radius) in &emote.covers {
+                    let around = |clip| clips_around(clip, cover, radius);
+                    clips = clips.into_iter().flat_map(around).collect();
+                }
+            }
             for bounds in clips {
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     paint_atom(emote.drawn, emote.radius, data, frame_ix, window);
@@ -422,6 +436,8 @@ pub struct TextPlacement {
 
 pub struct AtomPlacement {
     pub item_ix: usize,
+    /// Drawn over the atom before it.
+    pub over: bool,
     pub x: Pixels,
     pub y: Pixels,
     pub width: Pixels,
@@ -438,18 +454,16 @@ pub struct LineLayout {
 /// each atom takes one placeholder position (`ATOM_LEN` bytes).
 const ATOM_LEN: usize = 1;
 
-/// Horizontal gap carved out after each inline image atom, separating badges
-/// from each other and from the nickname / text around them.
-const ATOM_GAP: Pixels = px(4.0);
+/// Horizontal gap after each badge, separating badges from each other and from
+/// the nickname.
+const BADGE_GAP: Pixels = px(4.0);
 
-/// The gap after the image `items[ix]`: none if the next one is joined to it.
-fn gap_after(items: &[LineItem], ix: usize) -> Pixels {
-    let next = items[ix + 1..]
-        .iter()
-        .find(|item| !matches!(item, LineItem::Atom { overlay: true, .. }));
-    match next {
-        Some(LineItem::Atom { joined: true, .. }) => Pixels::ZERO,
-        _ => ATOM_GAP,
+/// The gap after an image that copies as `text`: none after an emote, which has
+/// only the spaces of its message around it.
+fn gap_after(text: &Option<SharedString>) -> Pixels {
+    match text {
+        Some(_) => Pixels::ZERO,
+        None => BADGE_GAP,
     }
 }
 
@@ -568,9 +582,9 @@ impl ChatLineElement {
                 LineItem::Atom { overlay: true, .. } => {
                     fragments.push(LineFragment::element(px(0.0), ATOM_LEN));
                 }
-                LineItem::Atom { .. } => {
+                LineItem::Atom { text, .. } => {
                     fragments.push(LineFragment::element(
-                        slot_widths[ix] + gap_after(items, ix),
+                        slot_widths[ix] + gap_after(text),
                         ATOM_LEN,
                     ));
                 }
@@ -676,6 +690,7 @@ impl ChatLineElement {
                         width,
                         height,
                         overlay,
+                        text,
                         ..
                     } => {
                         if *overlay && let Some(base_ix) = base_atom {
@@ -689,6 +704,7 @@ impl ChatLineElement {
                             let (base_x, base_y) = (base.x, base.y);
                             atoms.push(AtomPlacement {
                                 item_ix: ix,
+                                over: true,
                                 x: (base_x + (base_w - *width) / 2.0).round(),
                                 y: (base_y + base_h - *height).round(),
                                 width: *width,
@@ -703,13 +719,14 @@ impl ChatLineElement {
                         let slot = slot_widths[ix];
                         atoms.push(AtomPlacement {
                             item_ix: ix,
+                            over: false,
                             x: (x + (slot - *width) / 2.0).round(),
                             y: (line_y + (row_height - *height) / 2.0).round(),
                             width: *width,
                             height: *height,
                         });
                         base_atom = Some(atoms.len() - 1);
-                        x += slot + gap_after(items, ix);
+                        x += slot + gap_after(text);
                     }
                 }
             }
@@ -748,7 +765,7 @@ enum LayoutItem {
         width: Pixels,
         height: Pixels,
         overlay: bool,
-        joined: bool,
+        gap: Pixels,
     },
 }
 
@@ -791,13 +808,13 @@ fn layout_key(
                     width,
                     height,
                     overlay,
-                    joined,
+                    text,
                     ..
                 } => LayoutItem::Atom {
                     width: *width,
                     height: *height,
                     overlay: *overlay,
-                    joined: *joined,
+                    gap: gap_after(text),
                 },
             })
             .collect(),
@@ -1091,19 +1108,30 @@ impl Element for ChatLineElement {
         // them before the element paint pass, so a request made while
         // painting would be a frame late.
         let tooltips: Rc<Vec<crate::ui::emote_tip::TipTarget>> = Rc::new(
-            atoms
-                .iter()
-                .filter_map(|atom| {
-                    let LineItem::Atom {
-                        tooltip: Some(tip), ..
-                    } = self.items.get(atom.item_ix)?
-                    else {
-                        return None;
-                    };
-                    Some(crate::ui::emote_tip::TipTarget {
-                        bounds: atom.bounds,
-                        tip: tip.clone(),
-                    })
+            layout
+                .atoms
+                .chunk_by(|_, next| next.over)
+                .filter_map(|stack| {
+                    // Emotes drawn over each other share one tooltip, which is
+                    // up while the pointer is anywhere over them.
+                    let tips =
+                        stack
+                            .iter()
+                            .filter_map(|atom| match self.items.get(atom.item_ix)? {
+                                LineItem::Atom { tooltip, .. } => tooltip.clone(),
+                                LineItem::Text { .. } => None,
+                            });
+                    let tip = crate::ui::emote_tip::EmoteTip::stacked(tips)?;
+                    let bounds = stack
+                        .iter()
+                        .map(|atom| {
+                            Bounds::new(
+                                point(origin.x + atom.x, origin.y + atom.y),
+                                size(atom.width, atom.height),
+                            )
+                        })
+                        .reduce(|all, bounds| all.union(&bounds))?;
+                    Some(crate::ui::emote_tip::TipTarget { bounds, tip })
                 })
                 .collect(),
         );
@@ -1196,7 +1224,7 @@ impl Element for ChatLineElement {
                                     bounds: *bounds,
                                     drawn,
                                     clip: visible,
-                                    strip: None,
+                                    covers: Vec::new(),
                                     image: data.clone(),
                                     radius: self.atom_radius,
                                     selected,
@@ -1859,7 +1887,7 @@ mod tests {
     fn emotes_are_painted_on_all_sides_of_a_strip() {
         let emote = b(100.0, 40.0, 60.0, 40.0);
         let strip = b(120.0, 48.0, 80.0, 24.0);
-        let parts = super::clips_around(emote, strip);
+        let parts = super::clips_around(emote, strip, px(999.0));
         let covers = |x: f32, y: f32| {
             parts
                 .iter()
@@ -1877,7 +1905,24 @@ mod tests {
         // Nothing is painted outside the emote.
         assert!(parts.iter().all(|part| part.intersect(&emote) == *part));
         // An emote that the strip covers whole is not painted.
-        assert!(super::clips_around(b(140.0, 50.0, 20.0, 20.0), strip).is_empty());
+        assert!(super::clips_around(b(140.0, 50.0, 20.0, 20.0), strip, px(999.0)).is_empty());
+    }
+
+    #[test]
+    fn emotes_are_painted_around_the_corners_of_a_card() {
+        let b = |x, y, w, h| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let card = b(10.0, 0.0, 200.0, 80.0);
+        let around = |emote| super::clips_around(emote, card, px(8.0));
+        let shown = |parts: &[Bounds<super::Pixels>], x, y| {
+            parts.iter().any(|part| part.contains(&point(px(x), px(y))))
+        };
+        // Half below the card, at its lower left corner.
+        let parts = around(b(10.0, 60.0, 40.0, 40.0));
+        assert!(shown(&parts, 30.0, 90.0));
+        assert!(shown(&parts, 10.5, 79.5));
+        assert!(!shown(&parts, 30.0, 79.5));
+        assert!(!shown(&parts, 10.5, 65.0));
+        assert!(around(b(20.0, 20.0, 40.0, 40.0)).is_empty());
     }
 
     #[test]

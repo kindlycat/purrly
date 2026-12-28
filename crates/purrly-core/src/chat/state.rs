@@ -14,6 +14,9 @@ use super::recent::RecentMessages;
 use crate::bounded::BoundedMap;
 use crate::twitch::EmoteRegistry;
 use crate::twitch::irc::{Announcement, ChatMessage, IrcEvent, UserNotice};
+use crate::twitch::pins::PinnedMessage;
+use crate::twitch::polls::Poll;
+use crate::twitch::predictions::Prediction;
 
 /// Somebody who wrote in the channel.
 #[derive(Clone, Debug)]
@@ -134,6 +137,17 @@ pub enum ChatEvent {
     Whisper(Box<ChatMessage>),
 }
 
+/// The message pinned in the channel.
+pub struct Pin {
+    pub line: Arc<Line>,
+    /// Who pinned it.
+    pub by_login: String,
+    pub by_name: String,
+    /// When it is unpinned by itself, in unix milliseconds; `None` for the end
+    /// of the stream.
+    pub ends_at: Option<u64>,
+}
+
 pub struct ChatState {
     pub login: String,
     pub broadcaster_id: Option<String>,
@@ -147,6 +161,11 @@ pub struct ChatState {
     pub unsent: bool,
     /// Shared with what is being drawn; changed through `Arc::make_mut`.
     pub lines: Vec<Arc<Line>>,
+    pub pin: Option<Pin>,
+    /// The prediction that runs in the channel or has just ended.
+    pub prediction: Option<Prediction>,
+    /// The poll that runs in the channel or has just ended.
+    pub poll: Option<Poll>,
     /// Stream index of `lines[0]`: how many lines have been dropped from the
     /// front of the transcript so far. Keeps a line's position (and so the
     /// alternating row background derived from it) fixed while the scrollback
@@ -213,6 +232,9 @@ impl ChatState {
             dropped: false,
             unsent: false,
             lines: Vec::new(),
+            pin: None,
+            prediction: None,
+            poll: None,
             line_base: 0,
             senders: Vec::new(),
             user_colors: Default::default(),
@@ -438,6 +460,33 @@ impl ChatState {
         self.live.take().is_some()
     }
 
+    /// The login of the signed-in user.
+    pub fn me(&self) -> Option<&str> {
+        self.me.as_deref()
+    }
+
+    /// Sets the message pinned in the channel.
+    pub fn set_pin(&mut self, pin: Option<PinnedMessage>) {
+        self.pin = pin.map(|pin| {
+            let mut message = pin.message;
+            // The official API leaves these out.
+            if message.color.is_none() {
+                message.color = self.user_colors.get(&message.login).cloned();
+            }
+            if message.badges.is_empty()
+                && let Some(line) = self.lines.iter().find(|line| line.id == message.id)
+            {
+                message.badges = line.source.badges.clone();
+            }
+            Pin {
+                line: Arc::new(self.build_line(&message)),
+                by_login: pin.by_login,
+                by_name: pin.by_name,
+                ends_at: pin.ends_at,
+            }
+        });
+    }
+
     /// Whether the message being replied to was deleted. Twitch drops such a
     /// reply without reporting an error, so it must not be sent.
     pub fn reply_target_deleted(&self) -> bool {
@@ -515,7 +564,8 @@ impl ChatState {
 
     fn render_again(&mut self, changed: impl Fn(&Line) -> bool) -> Changes {
         let mut rendered_any = false;
-        for line in &mut self.lines {
+        let pinned = self.pin.as_mut().map(|pin| &mut pin.line);
+        for line in self.lines.iter_mut().chain(pinned) {
             if !changed(line) {
                 continue;
             }
@@ -963,6 +1013,8 @@ impl ChatState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::fragments::Fragment;
+    use crate::twitch::{Emote, EmoteImages};
 
     #[test]
     fn messages_are_only_sent_over_a_connection_that_is_up() {
@@ -1016,6 +1068,47 @@ mod tests {
         assert_eq!(excess_lines(200, 100, true), 0);
         assert_eq!(excess_lines(201, 100, true), 26);
         assert_eq!(excess_lines(3, 1, true), 2);
+    }
+
+    #[test]
+    fn a_pin_shows_emotes_that_load_later() {
+        let mut state = ChatState::new("chan".into());
+        let message = ChatMessage {
+            text: "hi Wave".into(),
+            login: "amy".into(),
+            ..Default::default()
+        };
+        state.set_user_color("amy".into(), "#ff0000");
+        state.set_pin(Some(PinnedMessage {
+            pin_id: None,
+            message,
+            by_login: "mod".into(),
+            by_name: "Mod".into(),
+            ends_at: None,
+        }));
+        let emotes = |state: &ChatState| {
+            let line = &state.pin.as_ref().unwrap().line;
+            let emote = |f: &&Fragment| matches!(f, Fragment::Emote { .. });
+            line.fragments.iter().filter(emote).count()
+        };
+        assert_eq!(emotes(&state), 0);
+        let color = state.pin.as_ref().unwrap().line.color.clone();
+        assert_eq!(color.as_deref(), Some("#ff0000"));
+
+        let emote = Emote {
+            id: "1".into(),
+            name: "Wave".into(),
+            images: EmoteImages {
+                url_2x: "https://example.com/1".into(),
+            },
+            emote_type: String::new(),
+            owner_id: String::new(),
+        };
+        state.twitch_emotes.channel = vec![Arc::new(emote)];
+        let _ = state.apply_account_emotes(None);
+        assert_eq!(emotes(&state), 1);
+        state.set_pin(None);
+        assert!(state.pin.is_none());
     }
 
     #[test]

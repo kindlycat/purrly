@@ -6,7 +6,7 @@ import UIKit
 @MainActor
 enum MentionSound {
     private static let sound: SystemSoundID? = {
-        guard let file = Bundle.main.url(forResource: "pop-up-sound", withExtension: "wav") else { return nil }
+        guard let file = Bundle.main.url(forResource: "pop", withExtension: "wav") else { return nil }
         var sound: SystemSoundID = 0
         return AudioServicesCreateSystemSoundID(file as CFURL, &sound) == noErr ? sound : nil
     }()

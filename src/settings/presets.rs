@@ -84,7 +84,7 @@ impl SettingsWindow {
         let note = format!(
             "A preset keeps the look and behaviour settings and the window's \
              position and size; changes are saved into the active one. \
-             Shortcuts, proxy and updates are shared.{}",
+             Shortcuts, proxy, notifications and updates are shared.{}",
             switch_hint(&config::settings())
         );
 

@@ -13,8 +13,8 @@ use super::contrast::readable_on;
 use super::status_bar::AuthNotice;
 use super::tab_bar::in_view;
 use crate::chat::{self, ChatTab, ChatTabEvent};
-use crate::config;
-use crate::sound::{mention_sound_applies, play_mention_sound};
+use crate::config::{self, SoundEvent};
+use crate::sound::{self, mention_sound_applies};
 use crate::twitch::oauth;
 
 /// Whether something was entered that does not name a channel.
@@ -122,6 +122,7 @@ impl App {
         self.titlebar.side_tab_scroll.scroll_to_item(idx);
         self.active = idx;
         self.popups.moderation = None;
+        self.popups.pin_timer = None;
         self.close_sent_list(cx);
         self.close_hidden_thread(cx);
         let tab = self.tabs[idx].clone();
@@ -173,6 +174,7 @@ impl App {
             config::remember_last_channel(Some(login));
         }
         self.popups.moderation = None;
+        self.popups.pin_timer = None;
         self.close_hidden_thread(cx);
         self.config.save();
         self.changed(cx);
@@ -334,7 +336,7 @@ impl App {
             if config::settings().mention_sound
                 && mention_sound_applies(tab_active, this.window.active)
             {
-                play_mention_sound(config::settings().mention_sound_volume);
+                sound::play_for(SoundEvent::Mention);
                 this.changed(cx);
             }
         })

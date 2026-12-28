@@ -19,7 +19,11 @@ mod live_notice;
 mod message_row;
 mod moderation;
 mod pasta_popup;
+mod pinned_message;
+mod poll;
+mod prediction;
 pub mod presets;
+mod round_card;
 mod sent_history;
 mod side_panel;
 mod status_bar;
@@ -59,10 +63,11 @@ use live_events::LiveEvents;
 use live_notice::LiveNotice;
 use moderation::{ModPopup, render_mod_overlay};
 use pasta_popup::{PastaPopup, PastaView, render_pasta_overlay};
+use pinned_message::PinTimerPopup;
 pub use system_notice::{
     refused as system_notifications_refused, supported as system_notifications_supported,
 };
-use tab_bar::{TitlebarState, popup_right};
+use tab_bar::{TitlebarState, popup_left, popup_right};
 use thread::{THREAD_ROW_OFFSET, ThreadPopup, ThreadView, render_thread_overlay};
 use update_notice::UpdateNotice;
 use whisper_notice::{WhisperEmotes, WhisperNotice};
@@ -114,7 +119,7 @@ pub struct App {
     live_events: LiveEvents,
     /// The notice about a new version, while it is shown.
     update_notice: Option<UpdateNotice>,
-    /// The release the last system notification was about.
+    /// The release the user was last notified about.
     announced_update: Option<crate::updater::Release>,
     /// The channels in the notice about streams that started.
     live_notices: Vec<LiveNotice>,
@@ -188,6 +193,8 @@ struct Popups {
     /// Custom-timeout text field of the moderation popup, created while the
     /// popup is open.
     timeout_input: Option<Entity<InputState>>,
+    /// The popover to choose when the pinned message is unpinned, when open.
+    pin_timer: Option<PinTimerPopup>,
     /// Whether the account menu popover (person icon in the tab bar) is open.
     account_open: bool,
     /// Whether the panel with the followed live channels (heart icon) is open.
@@ -306,6 +313,7 @@ impl App {
                 moderation: None,
                 moderation_focus: cx.focus_handle(),
                 timeout_input: None,
+                pin_timer: None,
                 account_open: false,
                 follows_open: false,
                 closed_by_press: None,
@@ -341,8 +349,8 @@ impl App {
         app.reload_account_emotes(cx);
         app.load_blocked_users(cx);
 
-        // Silent check for a newer release; a notice pops up in the top-right
-        // corner only when one is available and not ignored.
+        // Silent check for a newer release; a notice pops up only
+        // when one is available and not ignored.
         app.check_updates_periodically(cx);
 
         // Bring the window above normal windows if it was pinned when last
@@ -432,6 +440,7 @@ impl App {
     fn overlay_open(&self, cx: &gpui_kit::App) -> bool {
         self.emote_picker.open
             || self.popups.moderation.is_some()
+            || self.popups.pin_timer.is_some()
             || self.side_panel_open()
             || self.popups.pasta.is_some()
             || self
@@ -615,7 +624,8 @@ impl App {
 
     /// The popups drawn over the chat body and the emote overlay: the notices,
     /// the followed channels, the autocomplete list, the reply thread, the
-    /// mentions archive, the copypasta search and the moderation popup.
+    /// mentions archive, the copypasta search, the moderation popup and the times
+    /// to unpin a message.
     fn render_popups(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = cx.theme().colors;
         let styles = ChatRowStyles::new(colors);
@@ -637,6 +647,9 @@ impl App {
             ));
         }
         if let Some(popup) = render_emote_panel_overlay(self, window, colors, cx) {
+            popups.push(popup);
+        }
+        if let Some(popup) = self.render_pin_timer(&tab_entity, cx) {
             popups.push(popup);
         }
         let has_overlays = self.popups.thread.is_some()
@@ -702,8 +715,8 @@ impl App {
         popups
     }
 
-    /// The notices about an update, whispers and started streams, one below the other
-    /// where the side panels open.
+    /// The notices about an update, whispers and started streams, one below the
+    /// other where the settings say.
     fn render_notices(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let update = self.render_update_notice(cx);
         let whispers = self.render_whisper_notices(window, cx);
@@ -711,19 +724,52 @@ impl App {
         if update.is_none() && whispers.is_none() && live.is_none() {
             return None;
         }
-        Some(
-            v_flex()
-                .absolute()
-                .top(px(main_header_height()))
-                .right(popup_right())
-                .w(px(376.0))
-                .max_h(relative(0.7))
-                .gap(px(8.0))
-                .children(update)
-                .children(whispers)
-                .children(live)
-                .into_any_element(),
-        )
+        let settings = config::settings();
+        let at_bottom = settings.notifications_at_bottom();
+        let window_height = window.viewport_size().height;
+        let top = px(main_header_height());
+        let bottom = if at_bottom {
+            self.notices_bottom(window_height)
+        } else {
+            px(0.0)
+        };
+        let max_height = (window_height * 0.7).min(window_height - top - bottom);
+        let column = v_flex()
+            .w(px(376.0))
+            .max_h(max_height.max(px(0.0)))
+            .gap(px(8.0))
+            .children(update)
+            .children(whispers)
+            .children(live);
+        // Only places the column: clicks beside it reach the chat.
+        let area = div()
+            .absolute()
+            .left(popup_left())
+            .right(popup_right())
+            .flex()
+            .child(column);
+        let area = match settings.notification_position.as_str() {
+            "top_left" | "bottom_left" => area.justify_start(),
+            "top_center" | "bottom_center" => area.justify_center(),
+            _ => area.justify_end(),
+        };
+        let area = if at_bottom {
+            area.bottom(bottom)
+        } else {
+            area.top(top)
+        };
+        Some(area.into_any_element())
+    }
+
+    /// Distance of notices at the bottom from the bottom of the window: above
+    /// the message box, if a channel is open.
+    fn notices_bottom(&self, window_height: Pixels) -> Pixels {
+        let input = self.input_bounds.get();
+        // Not measured before the first frame.
+        if self.tabs.is_empty() || input.size.height <= px(0.0) {
+            return px(crate::ui::style::EDGE);
+        }
+        window_height - input.top() + px(8.0)
     }
 
     /// Esc: closes the topmost overlay, or cancels an active reply.
@@ -732,6 +778,8 @@ impl App {
             self.close_emote_panel(window, cx);
         } else if self.popups.moderation.is_some() {
             self.close_mod_popup(window, cx);
+        } else if self.popups.pin_timer.is_some() {
+            self.close_pin_timer(window, cx);
         } else if self.popups.pasta.is_some() {
             self.close_pasta(cx);
         } else if self.side_panel_open() {

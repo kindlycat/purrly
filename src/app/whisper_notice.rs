@@ -41,7 +41,7 @@ use crate::twitch::irc::ChatMessage;
 use crate::ui::autocomplete::NickDelegate;
 use crate::ui::chatline::{ChatLine, LineItem};
 use crate::ui::emote_image::Animate;
-use crate::ui::style::{self, pill_button};
+use crate::ui::style::{self, notice_button};
 
 /// How many messages a notice keeps.
 const MAX_MESSAGES: usize = 50;
@@ -222,6 +222,7 @@ impl App {
             return;
         }
         notice.scroll.scroll_to_bottom();
+        crate::sound::play_for(config::SoundEvent::Whisper);
         self.show_whisper_emotes(cx);
         if !self.window.active {
             cx.spawn(async move |_, cx| {
@@ -502,7 +503,7 @@ impl App {
             .map(|notice| render_notice(notice, window, cx))
             .collect();
         Some(
-            style::popup(&colors)
+            style::notice(&colors)
                 .id("whisper-notices")
                 .min_h_0()
                 .overflow_y_scroll()
@@ -511,8 +512,7 @@ impl App {
         )
     }
 
-    /// The emotes that complete what is typed in an answer. Below the field, to
-    /// leave the whispers in view.
+    /// The emotes that complete what is typed in an answer.
     pub(super) fn render_whisper_autocomplete(
         &self,
         window: &Window,
@@ -524,9 +524,19 @@ impl App {
         Some(render_autocomplete_popup(
             list,
             bounds,
-            Placement::Bottom,
+            completion_side(),
             cx,
         ))
+    }
+}
+
+/// The side of the field its emote list is on: below, to leave the whispers in
+/// view, but there is no room for it when the notices are at the bottom.
+fn completion_side() -> Placement {
+    if config::settings().notifications_at_bottom() {
+        Placement::Top
+    } else {
+        Placement::Bottom
     }
 }
 
@@ -590,7 +600,8 @@ fn render_notice(notice: &WhisperNotice, window: &Window, cx: &mut Context<App>)
                 true => colors.muted_foreground,
                 false => colors.foreground,
             };
-            let mut items = fragment_items(&message.fragments, color, colors.background, cx);
+            let mut items =
+                fragment_items(&message.fragments, color, style::notice_bg(&colors), cx);
             if own {
                 items.insert(0, LineItem::text("You: ", color, false));
             }
@@ -602,17 +613,16 @@ fn render_notice(notice: &WhisperNotice, window: &Window, cx: &mut Context<App>)
         div()
             .mt(px(4.0))
             .text_xs()
-            .text_color(readable_on(colors.danger, colors.background))
+            .text_color(readable_on(colors.danger, style::notice_bg(&colors)))
             .child(error)
     });
     let reply = if notice.replying {
         render_reply_field(notice, window, cx).into_any_element()
     } else {
         let user_id = notice.user_id.clone();
-        let button =
-            pill_button(id("reply"), "Reply").on_click(cx.listener(move |this, _, window, cx| {
-                this.open_whisper_reply(&user_id, window, cx)
-            }));
+        let button = notice_button(id("reply"), "Reply", cx).on_click(
+            cx.listener(move |this, _, window, cx| this.open_whisper_reply(&user_id, window, cx)),
+        );
         h_flex().mt(px(8.0)).child(button).into_any_element()
     };
     let user_id = notice.user_id.clone();
@@ -666,7 +676,7 @@ fn render_notice(notice: &WhisperNotice, window: &Window, cx: &mut Context<App>)
                 .children(error),
         )
         .child(
-            style::close_button(id("close"), cx)
+            style::notice_close_button(id("close"), cx)
                 .tooltip("Close")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.close_whisper_notice(&user_id, window, cx)
@@ -685,6 +695,7 @@ fn render_reply_field(
     let user_id = notice.user_id.clone();
     let input = notice.reply.clone();
     let completing = notice.completing(window, cx);
+    let list_above = completion_side() == Placement::Top;
     let bounds = notice.reply_bounds.clone();
     let weak = cx.weak_entity();
     let field = div()
@@ -702,8 +713,11 @@ fn render_reply_field(
                 .small()
                 .bordered(false)
                 .rounded(px(8.0))
-                .when(completing, |el| el.rounded_b(px(0.0)))
-                .bg(style::raised_bg(&colors))
+                .when(completing, |el| match list_above {
+                    true => el.rounded_t(px(0.0)),
+                    false => el.rounded_b(px(0.0)),
+                })
+                .bg(colors.background)
                 .token({
                     let (input, weak) = (input.clone(), weak.clone());
                     // Above the layer that moves the emotes of the chat.
@@ -723,18 +737,19 @@ fn render_reply_field(
                     true
                 }),
         )
-        // The rest of the list's border.
-        .when(completing, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_t(px(8.0))
-                    .border_1()
-                    .border_b_0()
-                    .border_color(joined_border(&colors)),
-            )
-        });
+        // While completing, the list has the rest of the border.
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .border_1()
+                .map(|el| match (completing, list_above) {
+                    (false, _) => el.rounded(px(8.0)),
+                    (true, true) => el.rounded_b(px(8.0)).border_t_0(),
+                    (true, false) => el.rounded_t(px(8.0)).border_b_0(),
+                })
+                .border_color(joined_border(&colors)),
+        );
     // The keys of the list come first: Esc closes it, and then the field.
     completion_keys(div(), &notice.reply, &notice.emote_list, None)
         .relative()

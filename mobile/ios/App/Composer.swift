@@ -421,6 +421,7 @@ struct Composer: View {
         }
         .buttonStyle(.plain)
         .disabled(signIn.running)
+        .geometryGroup()
     }
 
     private var field: some View {
@@ -454,6 +455,8 @@ struct Composer: View {
             .accessibilityLabel(draft.showsEmotes ? "Show the keyboard" : "Show emotes")
         }
         .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 19))
+        // As one: with the keyboard, the placeholder would get ahead of the field.
+        .geometryGroup()
     }
 
     private func send() {
@@ -472,6 +475,7 @@ struct Composer: View {
         }
         .font(.footnote)
         .padding(.leading, 12)
+        .geometryGroup()
     }
 
     /// Users have their own colours, if that is wanted.
@@ -509,6 +513,7 @@ struct Composer: View {
             .padding(.horizontal, 4)
         }
         .frame(height: 44)
+        .geometryGroup()
     }
 }
 

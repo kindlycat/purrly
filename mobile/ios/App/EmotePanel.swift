@@ -88,6 +88,7 @@ struct EmotePanel: View {
         }
         .frame(height: inPlace)
         .frame(maxHeight: expanded ? .infinity : nil)
+        .geometryGroup()
         .task { groups = await draft.emotes() }
         .onChange(of: searching) { draft.searchesEmotes = searching }
         .onDisappear { draft.searchesEmotes = false }

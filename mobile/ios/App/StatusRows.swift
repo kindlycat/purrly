@@ -52,6 +52,8 @@ struct StatusRows: View {
         .padding(.trailing, 4)
         .frame(minHeight: Self.height)
         .background(Color(background), in: .rect(cornerRadius: 8))
+        // As one: with the keyboard, the text would get ahead of the rest.
+        .geometryGroup()
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
     }

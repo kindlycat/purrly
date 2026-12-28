@@ -188,6 +188,8 @@ struct ChatView: View {
                 .overlay { Capsule().strokeBorder(Color(colors.color(\.border))) }
                 .contentShape(.capsule)
         }
+        // As one: with the keyboard, its text would get ahead of the rest.
+        .geometryGroup()
         .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
         .padding()
     }

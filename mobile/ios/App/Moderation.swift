@@ -18,6 +18,17 @@ struct ModeratedMessage: Identifiable {
     }
 }
 
+extension ModerationError {
+    var explanation: String {
+        switch self {
+        case .SignedOut: String(localized: "You are not signed in.")
+        case .NotAllowed: String(localized: "Sign in again to allow the app to moderate.")
+        case .Refused(let reason): String(localized: "Twitch refused it: \(reason)")
+        case .Failed: String(localized: "That did not work. Try again in a moment.")
+        }
+    }
+}
+
 /// Slides in from the bottom, with what a moderator can do about a message and
 /// its sender.
 struct ModerationView: View {
@@ -143,14 +154,7 @@ struct ModerationView: View {
 
     @ViewBuilder private func problem(_ error: ModerationError) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Group {
-                switch error {
-                case .SignedOut: Text("You are not signed in.")
-                case .NotAllowed: Text("Sign in again to allow the app to moderate.")
-                case .Refused(let reason): Text("Twitch refused it: \(reason)")
-                case .Failed: Text("That did not work. Try again in a moment.")
-                }
-            }
+            Text(error.explanation)
             .font(.footnote)
             .foregroundStyle(.red)
             if error == .SignedOut || error == .NotAllowed { Button("Sign in", action: signIn) }

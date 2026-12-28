@@ -22,8 +22,6 @@ final class LaidRow: @unchecked Sendable {
     /// Whether there was no room for all of the text.
     let isCut: Bool
     private(set) var pictures: [Picture] = []
-    /// The colour of the stripe at its side.
-    let stripe: UIColor?
     /// Below the text.
     let blocks: [PreviewBlock]
     /// To be looked up when the row is shown.
@@ -41,7 +39,6 @@ final class LaidRow: @unchecked Sendable {
         self.padding = padding
         var text = RowText(look)
         text.add(row)
-        stripe = text.stripe
         storage = NSTextStorage(attributedString: text.string)
         let size = CGSize(width: max(1, width - 2 * padding.x), height: .greatestFiniteMagnitude)
         container = NSTextContainer(size: size)
@@ -59,9 +56,8 @@ final class LaidRow: @unchecked Sendable {
         }
         isCut = lines > 0 && NSMaxRange(seen) < layout.numberOfGlyphs
         let end = padding.y + ceil(layout.usedRect(for: container).height)
-        // Clear of the stripe.
         (blocks, links) = PreviewBlock.blocks(
-            for: row, preferences, left: padding.x + 2, top: end, width: max(1, width - 2 * padding.x - 2))
+            for: row, preferences, left: padding.x, top: end, width: size.width)
         height = (blocks.last.map { $0.frame.maxY + 2 } ?? end) + padding.y
         for picture in text.pictures {
             let glyph = layout.glyphIndexForCharacter(at: picture.at)
@@ -127,7 +123,6 @@ private struct RowText {
 
     let string = NSMutableAttributedString()
     var pictures: [Picture] = []
-    var stripe: UIColor?
     private let font: UIFont, bold: UIFont, small: UIFont
     private let emoteHeight: CGFloat
     private let preferences: Preferences
@@ -145,6 +140,28 @@ private struct RowText {
     }
 
     mutating func add(_ row: Row) {
+        // Headings, in the order of the desktop app.
+        if let hold = row.hold {
+            add("AutoMod ", small, preferences.textColor(\.purple, on: row))
+            add(String(localized: "held a message for reason: \(hold.reason)"), small, muted)
+            switch hold.status {
+            case .pending: break
+            case .allowed: add(" · " + String(localized: "Allowed"), small, muted)
+            case .denied: add(" · " + String(localized: "Denied"), small, muted)
+            case .expired: add(" · " + String(localized: "Expired"), small, muted)
+            }
+            add("\n", small, muted)
+        }
+        switch row.kind {
+        case .announcement:
+            add(String(localized: "Announcement") + "\n", small, preferences.labelColor(of: row))
+        case .event(let text, let raid):
+            if raid { add(String(localized: "Raid") + "\n", small, preferences.labelColor(of: row)) }
+            // Without a message, the description is the row itself.
+            if !row.text.isEmpty { add(text + "\n", small, muted) }
+        default: break
+        }
+        if row.first, !row.own { add(String(localized: "First time chatter") + "\n", small, muted) }
         if let reply = row.reply {
             let start = string.length
             add("↪\u{FE0E} \(reply.name): \(reply.text)\n", small, muted)
@@ -159,17 +176,9 @@ private struct RowText {
         var color = normal
         switch row.kind {
         case .notice: color = muted
-        case .event(let text, let raid):
-            stripe = preferences.color(raid ? \.orange : \.purple)
-            add(text + (row.text.isEmpty ? "" : "\n"), small, muted)
-            if row.text.isEmpty { return }
-        case .announcement(let name):
-            stripe = switch name {
-            case "BLUE": preferences.color(\.blue)
-            case "GREEN": preferences.color(\.green)
-            case "ORANGE": preferences.color(\.orange)
-            default: preferences.color(\.purple)
-            }
+        case .event(let text, _):
+            if row.text.isEmpty { return add(text, font, color) }
+        case .announcement: break
         case .action: color = nameColor(row.color)
         case .message: break
         }
@@ -184,7 +193,18 @@ private struct RowText {
             if let name = row.mentionName { mark(name, from: start) }
             add(row.kind == .action ? " " : ": ", bold, nameColor(row.color))
         }
+        let start = string.length
         add(row.parts, color)
+        // What AutoMod found blocked in it.
+        let message = NSRange(location: start, length: string.length - start)
+        for term in row.hold?.blocked ?? [] {
+            var rest = message
+            while case let found = (string.string as NSString).range(of: term, options: .literal, range: rest),
+                  found.location != NSNotFound {
+                string.addAttribute(.foregroundColor, value: preferences.textColor(\.red, on: row), range: found)
+                rest = NSRange(location: NSMaxRange(found), length: NSMaxRange(message) - NSMaxRange(found))
+            }
+        }
     }
 
     private mutating func add(_ parts: [Part], _ color: UIColor) {

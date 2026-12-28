@@ -183,12 +183,12 @@ enum Theme: String, Codable, CaseIterable {
     }
 
     struct Palette {
-        let background, other, text, muted, link, border, bar, field, red, green, blue, purple, orange: RGB
+        let background, other, text, muted, link, border, bar, field, red, green, blue, purple, orange, teal, pink: RGB
 
         /// `other` is the background of every other message, if they alternate.
         init(
             background: UInt32, other: UInt32, text: UInt32, muted: UInt32, link: UInt32, border: UInt32,
-            field: UInt32, red: UInt32, green: UInt32, blue: UInt32, purple: UInt32, orange: UInt32
+            field: UInt32, red: UInt32, green: UInt32, blue: UInt32, purple: UInt32, orange: UInt32, teal: UInt32, pink: UInt32
         ) {
             self.background = RGB(background)
             self.other = RGB(background).under(RGB(other), 0.6)
@@ -196,6 +196,7 @@ enum Theme: String, Codable, CaseIterable {
             (self.border, self.bar, self.field) = (RGB(border), RGB(other), RGB(field))
             (self.red, self.green, self.blue) = (RGB(red), RGB(green), RGB(blue))
             (self.purple, self.orange) = (RGB(purple), RGB(orange))
+            (self.teal, self.pink) = (RGB(teal), RGB(pink))
         }
     }
 
@@ -205,22 +206,28 @@ enum Theme: String, Codable, CaseIterable {
     private static let palettes: [Theme: Palette] = [
         .latte: Palette(
             background: 0xeff1f5, other: 0xe6e9ef, text: 0x4c4f69, muted: 0x5c5f77, link: 0x1e66f5, border: 0xbcc0cc,
-            field: 0xccd0da, red: 0xd20f39, green: 0x40a02b, blue: 0x1e66f5, purple: 0x8839ef, orange: 0xfe640b),
+            field: 0xccd0da, red: 0xd20f39, green: 0x40a02b, blue: 0x1e66f5, purple: 0x8839ef, orange: 0xfe640b,
+            teal: 0x179299, pink: 0xea76cb),
         .rosePineDawn: Palette(
             background: 0xfaf4ed, other: 0xfffaf3, text: 0x575279, muted: 0x656084, link: 0x286983, border: 0xcecacd,
-            field: 0xdfdad9, red: 0xb4637a, green: 0x56949f, blue: 0x286983, purple: 0x907aa9, orange: 0xd7827e),
+            field: 0xdfdad9, red: 0xb4637a, green: 0x56949f, blue: 0x286983, purple: 0x907aa9, orange: 0xd7827e,
+            teal: 0x56949f, pink: 0xd7827e),
         .githubLight: Palette(
             background: 0xffffff, other: 0xf6f8fa, text: 0x1f2328, muted: 0x59636e, link: 0x0969da, border: 0xc8d1da,
-            field: 0xdae0e7, red: 0xcf222e, green: 0x1a7f37, blue: 0x0969da, purple: 0x8250df, orange: 0xbc4c00),
+            field: 0xdae0e7, red: 0xcf222e, green: 0x1a7f37, blue: 0x0969da, purple: 0x8250df, orange: 0xbc4c00,
+            teal: 0x127e81, pink: 0xbf3989),
         .frappe: Palette(
             background: 0x303446, other: 0x292c3c, text: 0xc6d0f5, muted: 0xa5adce, link: 0x8caaee, border: 0x51576d,
-            field: 0x414559, red: 0xe78284, green: 0xa6d189, blue: 0x8caaee, purple: 0xca9ee6, orange: 0xef9f76),
+            field: 0x414559, red: 0xe78284, green: 0xa6d189, blue: 0x8caaee, purple: 0xca9ee6, orange: 0xef9f76,
+            teal: 0x81c8be, pink: 0xf4b8e4),
         .macchiato: Palette(
             background: 0x24273a, other: 0x1e2030, text: 0xcad3f5, muted: 0xa5adcb, link: 0x8aadf4, border: 0x494d64,
-            field: 0x363a4f, red: 0xed8796, green: 0xa6da95, blue: 0x8aadf4, purple: 0xc6a0f6, orange: 0xf5a97f),
+            field: 0x363a4f, red: 0xed8796, green: 0xa6da95, blue: 0x8aadf4, purple: 0xc6a0f6, orange: 0xf5a97f,
+            teal: 0x8bd5ca, pink: 0xf5bde6),
         .mocha: Palette(
             background: 0x1e1e2e, other: 0x181825, text: 0xcdd6f4, muted: 0xa6adc8, link: 0x89b4fa, border: 0x45475a,
-            field: 0x313244, red: 0xf38ba8, green: 0xa6e3a1, blue: 0x89b4fa, purple: 0xcba6f7, orange: 0xfab387),
+            field: 0x313244, red: 0xf38ba8, green: 0xa6e3a1, blue: 0x89b4fa, purple: 0xcba6f7, orange: 0xfab387,
+            teal: 0x94e2d5, pink: 0xf5c2e7),
     ]
 }
 
@@ -242,11 +249,57 @@ extension Preferences {
     /// Behind a row. Opaque, which is quicker to draw. Every other row is `odd`.
     func background(of row: Row, odd: Bool) -> UIColor {
         color { [self] palette in
-            let plain = odd && alternates ? palette.other : palette.background
-            if row.own {
-                return highlightsOwn ? plain.under(ownColor ?? palette.green, 0.18) : plain
+            if let highlighted = highlight(of: row, palette) { return highlighted }
+            return odd && alternates ? palette.other : palette.background
+        }
+    }
+
+    /// The colour of the label above an announcement or a raid, on its highlight.
+    func labelColor(of row: Row) -> UIColor {
+        color { [self] palette in
+            let color = eventColor(of: row, palette) ?? palette.muted
+            return color.readable(on: highlight(of: row, palette) ?? palette.background)
+        }
+    }
+
+    /// A colour of the theme that can be read on the highlight of a row.
+    func textColor(_ pick: KeyPath<Theme.Palette, RGB>, on row: Row) -> UIColor {
+        color { [self] palette in
+            palette[keyPath: pick].readable(on: highlight(of: row, palette) ?? palette.background)
+        }
+    }
+
+    /// Behind a row that stands out, as in the desktop app.
+    private func highlight(of row: Row, _ palette: Theme.Palette) -> RGB? {
+        let tint: (RGB, Double)? = if let color = eventColor(of: row, palette) {
+            if case .event(_, false) = row.kind { (color, 0.18) } else { (color, 0.22) }
+        } else if row.hold != nil {
+            (palette.blue, 0.18)
+        } else if row.own {
+            highlightsOwn ? (ownColor ?? palette.green, 0.18) : nil
+        } else if row.first {
+            (palette.purple, 0.18)
+        } else if row.mentionsMe, highlightsMentions {
+            (mentionColor ?? palette.red, 0.2)
+        } else {
+            nil
+        }
+        return tint.map { palette.background.under($0.0, $0.1) }
+    }
+
+    /// Of an announcement, a raid, a subscription and the like.
+    private func eventColor(of row: Row, _ palette: Theme.Palette) -> RGB? {
+        switch row.kind {
+        case .announcement(let name):
+            switch name {
+            case "BLUE": palette.blue
+            case "GREEN": palette.green
+            case "ORANGE": palette.orange
+            case "PURPLE": palette.purple
+            default: palette.teal
             }
-            return row.mentionsMe && highlightsMentions ? plain.under(mentionColor ?? palette.red, 0.2) : plain
+        case .event(_, let raid): raid ? palette.blue : palette.pink
+        default: nil
         }
     }
 }

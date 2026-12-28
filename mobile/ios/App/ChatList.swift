@@ -358,6 +358,11 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     ) -> UIContextMenuConfiguration? {
         guard let index = indexes.first else { return nil }
         let row = chat.rows[index.item].row
+        // A held message is not in the chat: it can only be decided about.
+        if let hold = row.hold {
+            guard case .signedIn = AccountModel.shared.state, hold.status == .pending else { return nil }
+            return UIContextMenuConfiguration(actionProvider: { [weak self] _ in UIMenu(children: self?.review(row) ?? []) })
+        }
         var actions: [UIAction] = []
         if case .signedIn = AccountModel.shared.state {
             if !row.id.isEmpty, !row.deleted {
@@ -402,6 +407,42 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         return UIContextMenuConfiguration(actionProvider: { _ in UIMenu(children: actions) })
     }
 
+    /// What a moderator can do about a message that AutoMod holds.
+    private func review(_ row: Row) -> [UIAction] {
+        func action(
+            _ title: String.LocalizationValue, _ symbol: String, _ attributes: UIMenuElement.Attributes = [],
+            _ moderation: Moderation
+        ) -> UIAction {
+            UIAction(title: String(localized: title), image: UIImage(systemName: symbol), attributes: attributes) { [weak self, chat] _ in
+                Task {
+                    do {
+                        try await chat.moderate(moderation)
+                    } catch {
+                        self?.tell(error as? ModerationError ?? .Failed)
+                    }
+                }
+            }
+        }
+        return [
+            action("Allow", "checkmark", .init(), .allow(message: row.id)),
+            action("Deny", "xmark", .init(), .deny(message: row.id)),
+            action("Ban", "nosign", .destructive, .denyAndBan(message: row.id, login: row.login, userId: row.userId)),
+        ]
+    }
+
+    private func tell(_ error: ModerationError) {
+        let alert = UIAlertController(title: error.explanation, message: nil, preferredStyle: .alert)
+        if error == .SignedOut || error == .NotAllowed {
+            alert.addAction(UIAlertAction(title: String(localized: "Sign in"), style: .default) { _ in
+                SignInModel.shared.start()
+            })
+        }
+        alert.addAction(UIAlertAction(title: String(localized: "OK"), style: .cancel))
+        var shown = window?.rootViewController
+        while let above = shown?.presentedViewController { shown = above }
+        shown?.present(alert, animated: true)
+    }
+
     func collectionView(_ view: UICollectionView, numberOfItemsInSection section: Int) -> Int { chat.rows.count }
 
     func collectionView(_ view: UICollectionView, cellForItemAt index: IndexPath) -> UICollectionViewCell {
@@ -426,7 +467,6 @@ final class MessageCell: UICollectionViewCell {
     }
 
     private let text = TextView()
-    private let stripe = UIView()
     private let line = UIView()
     private var blocks: [PreviewView] = []
     private var odd = false
@@ -437,10 +477,7 @@ final class MessageCell: UICollectionViewCell {
         text.contentMode = .redraw
         text.frame = contentView.bounds
         text.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        stripe.frame = CGRect(x: 0, y: 0, width: 2, height: contentView.bounds.height)
-        stripe.autoresizingMask = .flexibleHeight
         contentView.addSubview(text)
-        contentView.addSubview(stripe)
         let thin = 1 / traitCollection.displayScale
         line.frame = CGRect(x: 0, y: contentView.bounds.height - thin, width: contentView.bounds.width, height: thin)
         line.autoresizingMask = [.flexibleWidth, .flexibleTopMargin]
@@ -474,9 +511,9 @@ final class MessageCell: UICollectionViewCell {
         }
         for link in row.links { Previews.shared.load(link, maxSize: row.preferences.maxImageSize) }
         text.setNeedsDisplay()
-        stripe.backgroundColor = row.stripe
         contentView.alpha = row.row.deleted ? 0.4 : 1
-        accessibilityLabel = [row.row.name, row.row.text].filter { !$0.isEmpty }.joined(separator: ": ")
+        let event = if case .event(let text, _) = row.row.kind { text } else { "" }
+        accessibilityLabel = [event, row.row.name, row.row.text].filter { !$0.isEmpty }.joined(separator: ": ")
         while shown.count > row.pictures.count { shown.removeLast().layer.removeFromSuperlayer() }
         CATransaction.begin()
         CATransaction.setDisableActions(true)

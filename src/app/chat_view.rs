@@ -17,6 +17,7 @@ use super::composer_view::render_composer;
 use super::live_events::AutoModAction;
 use super::message_row::{LineCtx, render_line};
 use super::moderation::ModClickFn;
+use super::pinned_message::render_pinned_message;
 use super::status_bar::{AuthNotice, STATUS_ROW_HEIGHT, chat_status_rows, render_status_bar};
 use crate::chat::{self, ChatTab, ReplyTarget};
 use crate::config;
@@ -216,7 +217,7 @@ impl App {
 pub(super) struct ChatRenderArgs {
     pub(super) tab: Entity<ChatTab>,
     hovered_row: Option<usize>,
-    scrolling: Scrolling,
+    pub(super) scrolling: Scrolling,
     pub(super) message_input: Entity<TextareaState>,
     pub(super) nick_list: Entity<ListState<NickDelegate<TextareaMode>>>,
     pub(super) authorized: bool,
@@ -241,6 +242,8 @@ pub(super) struct ChatHandlers {
     pub(super) on_thread: OnThreadFn,
     /// `None` when signed out: there is nobody to send as.
     pub(super) on_copy_send: Option<OnThreadFn>,
+    /// Gets the id of the message to pin. `None` for those who may not.
+    pub(super) on_pin: Option<OnThreadFn>,
     pub(super) on_row_hover: OnRowHoverFn,
     pub(super) on_mod_click: ModClickFn,
     pub(super) on_automod: AutoModActionFn,
@@ -278,6 +281,12 @@ impl ChatHandlers {
                 let app = app.clone();
                 Rc::new(move |text, _window, cx| {
                     update(&app, cx, |this, cx| this.copy_and_send(text, cx));
+                })
+            }),
+            on_pin: (signed_in && tab.read(cx).can_moderate()).then(|| -> OnThreadFn {
+                let app = app.clone();
+                Rc::new(move |id, _window, cx| {
+                    update(&app, cx, |this, cx| this.pin_message(&tab, id, cx));
                 })
             }),
             on_row_hover: Rc::new({
@@ -383,13 +392,19 @@ fn render_chat(
     let status_rows = chat_status_rows(&args, cx);
     let status_height = STATUS_ROW_HEIGHT * status_rows.len() as f32;
     let status_bar = render_status_bar(status_rows, colors, cx);
+    let pinned = render_pinned_message(&args, &handlers, styles, cx);
+    if pinned.is_none() {
+        args.tab
+            .update(cx, |tab, cx| tab.set_pin_space(px(0.0), cx));
+    }
 
     v_flex()
         .size_full()
         .relative()
         .child(
-            // The status bar floats over the end of the transcript, so that
-            // showing and hiding it does not move the messages.
+            // The pinned message and the status bar float over the ends of the
+            // transcript, so that showing and hiding them does not move the
+            // messages.
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -402,6 +417,7 @@ fn render_chat(
                     window,
                     cx,
                 ))
+                .children(pinned)
                 .children(status_bar.map(|bar| {
                     div()
                         .absolute()
@@ -452,6 +468,7 @@ fn render_message_list(
     // only present while scrolled up: following new messages would flash it.
     let scrolled_up = scroller.read(cx).is_scrolled_up();
     let tab = args.tab.clone();
+    let pin_space = tab.read(cx).pin_space;
     let hovered_row = args.hovered_row;
     let scrolling = args.scrolling;
     // The font family is inherited from the window root (the theme's UI font,
@@ -499,7 +516,11 @@ fn render_message_list(
                 .pb(px(0.0))
                 .px(px(0.0)),
         )
-        .with_list_style(StyleRefinement::default().pt(px(3.0)).pb(px(6.0))),
+        .with_list_style(
+            StyleRefinement::default()
+                .pt(px(3.0) + pin_space)
+                .pb(px(6.0)),
+        ),
     )
 }
 

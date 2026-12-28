@@ -19,6 +19,13 @@ pub(super) enum Outcome {
     Done,
     /// This notice in the tab.
     Notice(String),
+    /// The message with this id is pinned now.
+    Pinned(String),
+    /// The pinned message with this id is unpinned at this time, in unix
+    /// milliseconds, or when the stream ends.
+    PinEnds(String, Option<u64>),
+    /// The message with this id is not pinned any more.
+    Unpinned(String),
     /// The user with this id and name was blocked, or no longer is.
     Blocked {
         id: String,
@@ -196,6 +203,18 @@ impl App {
                 let mut notice = match result {
                     Ok(Outcome::Done) => None,
                     Ok(Outcome::Notice(text)) => Some(text),
+                    Ok(Outcome::Pinned(id)) => {
+                        tab.update(cx, |tab, cx| tab.show_pinned(&id, cx));
+                        None
+                    }
+                    Ok(Outcome::PinEnds(id, ends_at)) => {
+                        tab.update(cx, |tab, cx| tab.set_pin_end(&id, ends_at, cx));
+                        None
+                    }
+                    Ok(Outcome::Unpinned(id)) => {
+                        tab.update(cx, |tab, cx| tab.remove_pin(&id, cx));
+                        None
+                    }
                     Ok(Outcome::Blocked { id, name, blocked }) => {
                         block = Some((id, blocked));
                         let state = if blocked { "now" } else { "no longer" };

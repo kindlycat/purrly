@@ -739,6 +739,34 @@ fn first_msg_header(muted_color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// What a click on the sender's name in a line does: it inserts a mention of
+/// them into the message box at the cursor; Shift+click starts a reply to their
+/// message instead, unless it was deleted.
+pub(super) fn name_click(
+    handlers: &ChatHandlers,
+    deleted: bool,
+) -> impl Fn(&str, Point<Pixels>, Modifiers, &mut Window, &mut gpui_kit::App) + 'static {
+    let on_name_click = handlers.on_name_click.clone();
+    move |tag, _pos, modifiers, window, cx| {
+        if let Some(rest) = tag.strip_prefix("name:") {
+            let mut parts = rest.splitn(3, '\u{1f}');
+            let name = parts.next().unwrap_or_default().to_string();
+            let id = parts.next().unwrap_or_default().to_string();
+            let body = parts.next().unwrap_or_default().to_string();
+            cx.stop_propagation();
+            if modifiers.shift && deleted {
+                return;
+            }
+            let target = ReplyTarget {
+                id,
+                display_name: name.clone(),
+                body,
+            };
+            on_name_click(&name, target, modifiers.shift, window, cx);
+        }
+    }
+}
+
 /// The message itself plus any image / clip preview below it.
 fn message_body(
     row: &LineRow,
@@ -825,8 +853,6 @@ fn message_body(
             preview = Some(preview_note(None, text.into(), cx));
         }
     }
-    let on_name_click = ctx.handlers.on_name_click.clone();
-    let deleted = row.deleted;
     div()
         .flex_1()
         .min_w_0()
@@ -834,29 +860,7 @@ fn message_body(
             ChatLine::new(("chat-line", ix), items)
                 .external_emotes(external_emotes)
                 .scrolling(ctx.scrolling)
-                .on_tag_click(
-                    // Clicking the sender's name inserts a mention of them into
-                    // the message box at the cursor; Shift+click starts a reply
-                    // to their message instead, unless it was deleted.
-                    move |tag, _pos, modifiers, window, cx| {
-                        if let Some(rest) = tag.strip_prefix("name:") {
-                            let mut parts = rest.splitn(3, '\u{1f}');
-                            let name = parts.next().unwrap_or_default().to_string();
-                            let id = parts.next().unwrap_or_default().to_string();
-                            let body = parts.next().unwrap_or_default().to_string();
-                            cx.stop_propagation();
-                            if modifiers.shift && deleted {
-                                return;
-                            }
-                            let target = ReplyTarget {
-                                id,
-                                display_name: name.clone(),
-                                body,
-                            };
-                            on_name_click(&name, target, modifiers.shift, window, cx);
-                        }
-                    },
-                ),
+                .on_tag_click(name_click(ctx.handlers, row.deleted)),
         )
         .children(clips.into_iter().map(|(_, card)| card))
         .when_some(preview, |el, preview| {
@@ -982,7 +986,12 @@ fn hover_buttons(
         .on_copy_send
         .as_ref()
         .filter(|_| settings.copy_send_button);
-    if !show_reply && !settings.copy_button && on_copy_send.is_none() {
+    let on_pin = ctx
+        .handlers
+        .on_pin
+        .as_ref()
+        .filter(|_| !row.deleted && !row.id.is_empty());
+    if !show_reply && !settings.copy_button && on_copy_send.is_none() && on_pin.is_none() {
         return None;
     }
     let target = ReplyTarget {
@@ -1052,10 +1061,18 @@ fn hover_buttons(
                 el.child(
                     canvas(
                         |_, _, _| {},
-                        |bounds, (), _, _| crate::ui::chatline::cover_emotes_with_strip(bounds),
+                        |bounds, (), _, _| crate::ui::chatline::cover_emotes_around(bounds, PILL),
                     )
                     .absolute()
                     .inset_0(),
+                )
+            })
+            .when_some(on_pin.cloned(), |el, on_pin| {
+                let id = row.id.clone();
+                el.child(
+                    button(("pin-btn", ix), gpui_kit::assets::IconName::Pin)
+                        .tooltip("Pin for everyone")
+                        .on_click(move |_: &ClickEvent, window, cx| on_pin(id.clone(), window, cx)),
                 )
             })
             .when(show_reply, |el| {

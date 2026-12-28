@@ -15,6 +15,7 @@ use crate::net::retry::retry;
 use crate::twitch::Helix;
 use crate::twitch::irc::{IrcClient, IrcEvent};
 use crate::twitch::oauth::{self, Tokens};
+use crate::twitch::pins::{self, Moderator};
 
 /// Spawn the IRC connection and API loading for a tab. Returns a task that
 /// feeds events into the entity.
@@ -251,6 +252,41 @@ impl ChatTab {
                     });
                 }
             }));
+        }
+    }
+
+    /// Shows the message pinned in the channel with this id and its changes,
+    /// unless already doing so.
+    pub(super) fn follow_pin(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        if self
+            .pin_task
+            .as_ref()
+            .is_some_and(|(id, _)| *id == channel_id)
+        {
+            return;
+        }
+        let http = cx.http_client();
+        let changes = pins::follow(http, channel_id.clone(), self.pin_moderator.clone());
+        let task = cx.spawn(async move |weak, cx| {
+            while let Ok(pin) = changes.recv().await {
+                let _ = weak.update(cx, |tab, cx| {
+                    tab.state.set_pin(pin);
+                    cx.notify();
+                });
+            }
+        });
+        self.pin_task = Some((channel_id, task));
+    }
+
+    /// Loads the pinned message as `moderator` from now on.
+    pub fn follow_pin_as(&mut self, moderator: Moderator, cx: &mut Context<Self>) {
+        let user_id = Some(&moderator.user_id);
+        if self.pin_moderator.as_ref().map(|m| &m.user_id) == user_id {
+            return;
+        }
+        self.pin_moderator = Some(moderator);
+        if let Some((channel_id, _)) = self.pin_task.take() {
+            self.follow_pin(channel_id, cx);
         }
     }
 

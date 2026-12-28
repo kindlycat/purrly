@@ -19,6 +19,7 @@ struct PurrlyApp: App {
     var body: some Scene {
         WindowGroup {
             TabsView(tabs: tabs)
+                .task { await prepareKeyboard() }
         }
         .onChange(of: phase) {
             if phase == .background {
@@ -31,6 +32,14 @@ struct PurrlyApp: App {
                 client.cameToForeground()
             }
         }
+    }
+
+    /// Has the system make what it needs for the keyboard. Otherwise it does so
+    /// when the first menu is opened, which then takes noticeably longer.
+    private func prepareKeyboard() async {
+        try? await Task.sleep(for: .seconds(1))
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        _ = scene?.keyWindow?.rootViewController?.view.keyboardLayoutGuide.layoutFrame
     }
 }
 

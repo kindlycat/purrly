@@ -730,6 +730,61 @@ fn all_pages_of_live_followed_channels_are_loaded() {
 }
 
 #[test]
+fn all_followed_channels_are_loaded_with_their_pictures() {
+    let fake = Arc::new(FakeHttp::default());
+    let page = |logins: &[&str], cursor: &str| {
+        let channels = logins.iter().map(|login| {
+            serde_json::json!({
+                "broadcaster_id": format!("id-{login}"), "broadcaster_login": login,
+                "broadcaster_name": login.to_uppercase(), "followed_at": "",
+            })
+        });
+        let channels: Vec<_> = channels.collect();
+        serde_json::json!({ "data": channels, "pagination": { "cursor": cursor } }).to_string()
+    };
+    let (first, second) = (page(&["dan", "bob"], "next"), page(&["bob", "cat"], ""));
+    fake.answer("channels/followed", &[(200, &first), (200, &second)]);
+    let user = r#"{"data":[{"id":"id-cat","login":"cat","display_name":"CAT",
+        "profile_image_url":"https://img/cat"}]}"#;
+    fake.answer("helix/users", &[(200, user)]);
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let account = Keeper::default().account(never);
+    account.set(Some(saved("good")));
+    let all = smol::block_on(follows::all(&account, &http)).unwrap();
+    let found: Vec<_> = all
+        .iter()
+        .map(|c| (c.login.as_str(), c.name.as_str()))
+        .collect();
+    assert_eq!(found, [("bob", "BOB"), ("cat", "CAT"), ("dan", "DAN")]);
+    assert_eq!(
+        (all[0].picture.as_str(), all[1].picture.as_str()),
+        ("", "https://img/cat")
+    );
+    assert_eq!(fake.times_asked("after=next"), 1);
+}
+
+#[test]
+fn a_search_goes_on_until_nothing_more_is_found() {
+    let fake = Arc::new(FakeHttp::default());
+    let found = r#"{"data":[{"broadcaster_login":"cat","display_name":"Cat"}],
+        "pagination":{"cursor":"more"}}"#;
+    let end = r#"{"data":[],"pagination":{"cursor":"more"}}"#;
+    fake.answer("search/channels", &[(200, found), (200, end)]);
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let account = Keeper::default().account(never);
+    account.set(Some(saved("good")));
+    let search = |after| smol::block_on(follows::search(&account, &http, "cat", after)).unwrap();
+    let first = search(None);
+    assert_eq!(
+        (first.channels.len(), first.next.as_deref()),
+        (1, Some("more"))
+    );
+    let last = search(first.next.as_deref());
+    assert_eq!((last.channels.len(), last.next), (0, None));
+    assert_eq!(fake.times_asked("query=cat&after=more"), 1);
+}
+
+#[test]
 fn a_sign_in_that_ended_is_noticed_when_loading_followed_channels() {
     let fake = Arc::new(FakeHttp::default());
     fake.answer("streams/followed", &[(401, "{}")]);

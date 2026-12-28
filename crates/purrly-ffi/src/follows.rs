@@ -1,7 +1,7 @@
 //! The channels that the account follows and that are live, and the search for
 //! others.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use http_client::{HttpClient, http::StatusCode};
@@ -92,20 +92,33 @@ impl From<FoundChannel> for ChannelSuggestion {
     }
 }
 
-/// Channels that fit `query`, the best first.
+/// Some of the channels that a search finds.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FoundChannels {
+    pub channels: Vec<ChannelSuggestion>,
+    /// To ask for more, if there are any.
+    pub next: Option<String>,
+}
+
+/// Channels that fit `query`, the best first. `after` is the `next` of those
+/// that are known already.
 pub async fn search(
     account: &Arc<Account>,
     http: &Arc<dyn HttpClient>,
     query: &str,
-) -> Result<Vec<ChannelSuggestion>, FollowsError> {
+    after: Option<&str>,
+) -> Result<FoundChannels, FollowsError> {
     let helix = account.helix(http).ok_or(FollowsError::Failed)?;
-    let mut found = helix.search_channels(query, None).await.map_err(|error| {
+    let found = helix.search_channels(query, after).await;
+    let mut found = found.map_err(|error| {
         check_sign_in(&error, account, http);
         FollowsError::Failed
     })?;
     sort_found(&mut found.items, query);
-    let channels = found.items.into_iter().map(ChannelSuggestion::from);
-    Ok(channels.collect())
+    Ok(FoundChannels {
+        channels: found.items.into_iter().map(Into::into).collect(),
+        next: found.cursor,
+    })
 }
 
 /// Twitch also finds channels by their description, often before those whose
@@ -151,6 +164,71 @@ pub async fn live(
         }
     }
     channels.sort_by_key(|channel| std::cmp::Reverse(channel.viewers));
+    Ok(channels)
+}
+
+/// A channel that the account follows, live or not.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FollowedChannel {
+    pub login: String,
+    pub name: String,
+    /// The address of the channel's picture. Empty when it is not known.
+    pub picture: String,
+}
+
+/// Nobody can follow more channels than fit into these.
+const MAX_FOLLOWED_PAGES: usize = 50;
+
+/// All channels that the account follows, by name.
+pub async fn all(
+    account: &Arc<Account>,
+    http: &Arc<dyn HttpClient>,
+) -> Result<Vec<FollowedChannel>, FollowsError> {
+    let user = account.current().ok_or(FollowsError::Failed)?.id;
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut after = None;
+    // Loaded next to each other, while the next page is on its way.
+    let mut pictures = Vec::new();
+    for _ in 0..MAX_FOLLOWED_PAGES {
+        let helix = account.helix(http).ok_or(FollowsError::Failed)?;
+        let page = match helix.followed_channels(&user, after.as_deref()).await {
+            Ok(page) => page,
+            Err(error) => {
+                check_sign_in(&error, account, http);
+                return Err(FollowsError::Failed);
+            }
+        };
+        let ids: Vec<_> = page
+            .items
+            .iter()
+            .map(|c| c.broadcaster_id.clone())
+            .collect();
+        pictures.push(smol::spawn(async move { helix.users_by_ids(&ids).await }));
+        let new = page.items.into_iter();
+        found.extend(new.filter(|channel| seen.insert(channel.broadcaster_id.clone())));
+        after = page.cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    let mut users = HashMap::new();
+    for loaded in pictures {
+        // The channels are worth showing without them.
+        users.extend(loaded.await.unwrap_or_default());
+    }
+    let mut channels: Vec<_> = found
+        .into_iter()
+        .map(|channel| FollowedChannel {
+            name: NameStyle::current().full(&channel.broadcaster_name, &channel.broadcaster_login),
+            login: channel.broadcaster_login,
+            picture: users
+                .remove(&channel.broadcaster_id)
+                .map(|user| user.profile_image_url)
+                .unwrap_or_default(),
+        })
+        .collect();
+    channels.sort_by_cached_key(|channel| channel.name.to_lowercase());
     Ok(channels)
 }
 

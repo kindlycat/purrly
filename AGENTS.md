@@ -25,7 +25,7 @@ A Twitch chat desktop app.
 
 - `session.rs`: runs an open channel and turns its state into updates
 - `account.rs`: signing in, and the tokens of the account
-- `follows.rs`: the followed channels that are live, and the search for others
+- `follows.rs`: the followed channels, which of them are live, and the search for others
 - `options.rs`: the settings that the core needs
 - `preview.rs`: previews of links
 - `row.rs`: what is shown for a line of the chat
@@ -44,7 +44,7 @@ A Twitch chat desktop app.
 `mobile/ios/App/` is the iOS app:
 
 - `Tabs.swift`, `Chat.swift`: the open channels and the screen of one
-- `OpenChannel.swift`: opening a channel by its name, or from the followed ones that are live
+- `OpenChannel.swift`: opening a channel by its name, by a search, or from the followed ones
 - `Player.swift`: the stream, in Twitch's player
 - `PlayerStyle.swift`: another look for that player
 - `NativePlayer.swift`, `PlayerControls.swift`: the stream in the player of the system, and our buttons over it

@@ -117,10 +117,19 @@ struct ChatView: View {
             }
             .overlay(alignment: .bottom) {
                 if chat.offersNewest {
-                    Button("Newest messages", systemImage: "arrow.down") { chat.list?.scrollToEnd() }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
-                        .padding()
+                    let colors = preferences.values
+                    Button { chat.list?.scrollToEnd() } label: {
+                        Label("Newest messages", systemImage: "arrow.down")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Color(colors.color(\.text)))
+                            .padding(.horizontal, 16)
+                            .frame(height: 40)
+                            .background(Color(colors.color(\.field)), in: .capsule)
+                            .overlay { Capsule().strokeBorder(Color(colors.color(\.border))) }
+                            .contentShape(.capsule)
+                    }
+                    .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
+                    .padding()
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {

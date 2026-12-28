@@ -149,12 +149,16 @@ struct TabsView: View {
                         ContentUnavailableView {
                             Label("No channels", systemImage: "bubble.left.and.bubble.right")
                         } actions: {
-                            Button("Open a channel") { adding = true }.buttonStyle(.borderedProminent)
+                            Button("Open a channel") { adding = true }
+                                .buttonStyle(.borderedProminent)
+                                // Not in the color of the texts around it.
+                                .foregroundStyle(Color(model.values.color(\.background)))
                         }
                     }
                 }
                 .frame(width: sideways && stream != nil ? 300 : nil)
-                .foregroundStyle(Color(model.values.color(\.text)), Color(model.values.color(\.muted)))
+                // Without a second color, which symbols and steppers would be filled with.
+                .foregroundStyle(Color(model.values.color(\.text)))
             }
         }
         .background(Color(model.values.color(\.bar)).ignoresSafeArea())

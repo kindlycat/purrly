@@ -166,23 +166,17 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var playerSection: some View {
-        Section {
+        Section("Player") {
             Picker("Player", selection: $player) {
                 Text("Twitch").tag(PlayerKind.twitch)
                 Text("Native").tag(PlayerKind.native)
             }
             .pickerStyle(.inline)
             .labelsHidden()
-        } header: {
-            Text("Player")
-        } footer: {
-            Text("Twitch does not support the native player: it may stop working.")
         }
         if player == .twitch {
-            Section {
-                Toggle("Restyle Twitch's player", isOn: $stylesPlayer)
-            } footer: {
-                Text("Smaller texts, a large pause button in the middle, and no buttons to follow or subscribe over the video.")
+            Section("Overlay") {
+                Toggle("Restyle Twitch's overlay", isOn: $stylesPlayer)
             }
         }
     }

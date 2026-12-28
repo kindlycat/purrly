@@ -23,8 +23,6 @@ struct NativePlayer: View {
 
     /// Where the choice of the quality is kept.
     static let qualityKey = "quality"
-    /// Twitch gives more than 1080 only to those who are signed in.
-    static let qualities = [1440, 1080, 720, 480, 360, 160]
     /// Enough for the width of an upright phone.
     static let defaultQuality = 720
 

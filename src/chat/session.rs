@@ -16,7 +16,7 @@ use crate::twitch::Helix;
 use crate::twitch::irc::{IrcClient, IrcEvent};
 use crate::twitch::oauth::{self, Tokens};
 use crate::twitch::pins::{self, Moderator};
-use crate::twitch::predictions::{self, Prediction, Status};
+use crate::twitch::{polls, predictions};
 
 /// Spawn the IRC connection and API loading for a tab. Returns a task that
 /// feeds events into the entity.
@@ -76,6 +76,44 @@ pub fn start(
             }
         }));
     });
+}
+
+/// Applies the `changes` of a prediction or poll to the tab, and redraws it every
+/// second while the time left is shown, until `shown_until`: then it goes away.
+fn show_rounds<T: 'static>(
+    changes: async_channel::Receiver<Option<T>>,
+    shown_until: fn(&ChatTab, &gpui_kit::App) -> Option<u64>,
+    apply: fn(&mut ChatTab, Option<T>),
+    cx: &mut Context<ChatTab>,
+) -> Task<()> {
+    cx.spawn(async move |weak, cx| {
+        loop {
+            let Ok(until) = weak.read_with(cx, shown_until) else {
+                return;
+            };
+            let second = async {
+                let Some(until) = until else {
+                    return smol::future::pending().await;
+                };
+                let left = until.saturating_sub(crate::time::now_ms());
+                let wait = std::time::Duration::from_millis(left.clamp(1, 1000));
+                cx.background_executor().timer(wait).await;
+                None
+            };
+            let change = async { Some(changes.recv().await) };
+            let change = match smol::future::or(change, second).await {
+                Some(Ok(change)) => Some(change),
+                Some(Err(_)) => return,
+                None => None,
+            };
+            let _ = weak.update(cx, |tab, cx| {
+                if let Some(change) = change {
+                    apply(tab, change);
+                }
+                cx.notify();
+            });
+        }
+    })
 }
 
 impl ChatTab {
@@ -287,47 +325,50 @@ impl ChatTab {
             return;
         }
         let changes = predictions::follow(cx.http_client(), channel_id.clone());
-        let task = cx.spawn(async move |weak, cx| {
-            loop {
-                // The time left to bet is shown in seconds, and then the
-                // prediction goes away.
-                let left = weak.read_with(cx, |tab, cx| {
-                    let shown = tab.shown_prediction(cx)?;
-                    let left = shown.closes_at.saturating_sub(crate::time::now_ms());
-                    (shown.status == Status::Active).then_some(left)
-                });
-                let Ok(left) = left else {
-                    return;
-                };
-                let second = async {
-                    let Some(left) = left else {
-                        return smol::future::pending().await;
-                    };
-                    let wait = std::time::Duration::from_millis(left.clamp(1, 1000));
-                    cx.background_executor().timer(wait).await;
-                    None
-                };
-                let change = async { Some(changes.recv().await) };
-                let change = match smol::future::or(change, second).await {
-                    Some(Ok(prediction)) => Some(prediction),
-                    Some(Err(_)) => return,
-                    None => None,
-                };
-                let _ = weak.update(cx, |tab, cx| {
-                    if let Some(prediction) = change {
-                        let is_over =
-                            |p: &Option<Prediction>| p.as_ref().is_some_and(|p| p.status.is_over());
-                        // The result starts collapsed, like a new card.
-                        if is_over(&prediction) && !is_over(&tab.state.prediction) {
-                            tab.expanded_prediction = None;
-                        }
-                        tab.state.prediction = prediction;
-                    }
-                    cx.notify();
-                });
-            }
-        });
+        let task = show_rounds(
+            changes,
+            |tab, cx| tab.shown_prediction(cx)?.shown_until(),
+            |tab, prediction| {
+                if let Some(new) = &prediction {
+                    let was_over = tab.prediction.as_ref().map(|p| p.status.is_over());
+                    tab.collapse_result(&new.id, new.status.is_over(), was_over);
+                }
+                tab.state.prediction = prediction;
+            },
+            cx,
+        );
         self.prediction_task = Some((channel_id, task));
+    }
+
+    /// Shows the poll of the channel with this id and its changes, unless already
+    /// doing so.
+    pub(super) fn follow_poll(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        let followed = self.poll_task.as_ref();
+        if followed.is_some_and(|(id, _)| *id == channel_id) {
+            return;
+        }
+        let changes = polls::follow(cx.http_client(), channel_id.clone());
+        let task = show_rounds(
+            changes,
+            |tab, cx| tab.shown_poll(cx)?.shown_until(),
+            |tab, poll| {
+                if let Some(new) = &poll {
+                    let was_over = tab.poll.as_ref().map(|p| p.status.is_over());
+                    tab.collapse_result(&new.id, new.status.is_over(), was_over);
+                }
+                tab.state.poll = poll;
+            },
+            cx,
+        );
+        self.poll_task = Some((channel_id, task));
+    }
+
+    /// Collapses the prediction or poll with this id when its result comes, so
+    /// that it starts like a new card.
+    fn collapse_result(&mut self, id: &str, is_over: bool, was_over: Option<bool>) {
+        if is_over && was_over != Some(true) {
+            self.expanded_rounds.remove(id);
+        }
     }
 
     /// Loads the pinned message as `moderator` from now on.

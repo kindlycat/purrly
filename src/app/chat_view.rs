@@ -18,6 +18,7 @@ use super::live_events::AutoModAction;
 use super::message_row::{LineCtx, render_line};
 use super::moderation::ModClickFn;
 use super::pinned_message::render_pinned_message;
+use super::poll::render_poll;
 use super::prediction::render_prediction;
 use super::status_bar::{AuthNotice, STATUS_ROW_HEIGHT, chat_status_rows, render_status_bar};
 use crate::chat::{self, ChatTab, ReplyTarget};
@@ -442,7 +443,7 @@ fn render_chat(
 const TOP: Pixels = px(2.0);
 
 /// The cards that float over the top of the chat, if there are any: the
-/// prediction and the pinned message.
+/// prediction, the poll and the pinned message.
 fn render_top_cards(
     args: &ChatRenderArgs,
     handlers: &ChatHandlers,
@@ -450,8 +451,9 @@ fn render_top_cards(
     cx: &mut Context<App>,
 ) -> Option<AnyElement> {
     let prediction = render_prediction(args, cx);
+    let poll = render_poll(args, cx);
     let pinned = render_pinned_message(args, handlers, styles, cx);
-    if prediction.is_none() && pinned.is_none() {
+    if prediction.is_none() && poll.is_none() && pinned.is_none() {
         args.tab
             .update(cx, |tab, cx| tab.set_top_space(px(0.0), cx));
         return None;
@@ -481,6 +483,7 @@ fn render_top_cards(
             .gap(px(4.0))
             .child(measure)
             .children(prediction)
+            .children(poll)
             .children(pinned)
             .into_any_element(),
     )

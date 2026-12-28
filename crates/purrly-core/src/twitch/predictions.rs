@@ -6,22 +6,17 @@
 //! none is shown. Betting needs a sign-in to twitch.tv, so it is not possible.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
-use async_channel::{Receiver, Sender};
+use async_channel::Receiver;
 use http_client::HttpClient;
 use serde_json::{Value, json};
 
 use super::gql::{self, text_of, unix_ms};
-use super::hermes::{self, SUBSCRIBE_TIMEOUT, Watch};
-use crate::net::retry::retry;
+use super::rounds::{self, Round};
 use crate::time::now_ms;
 
 const TOPIC: &str = "predictions-channel-v1";
-
-/// How long the result is shown, in milliseconds.
-const RESULT_TIME: u64 = 2 * 60 * 1000;
 
 const QUERY: &str = "query($id: ID!) { channel(id: $id) { \
     activePredictionEvents { ...Prediction } \
@@ -134,10 +129,17 @@ impl Prediction {
             .iter()
             .find_map(|list| Self::read(&channel[*list][0]));
         let last = || {
-            Self::read(&channel["resolvedPredictionEvents"]["edges"][0]["node"])
-                .filter(|last| last.ended_at.is_some_and(|end| end + RESULT_TIME > now))
+            Self::read(&channel["resolvedPredictionEvents"]["edges"][0]["node"]).filter(|last| {
+                last.ended_at
+                    .is_some_and(|end| end + Self::RESULT_TIME > now)
+            })
         };
         Ok(running.or_else(last))
+    }
+
+    /// Until when there is something to see, if that is known.
+    pub fn shown_until(&self) -> Option<u64> {
+        (self.status == Status::Active).then_some(self.closes_at)
     }
 
     /// Whether there is something to see at the time `now`: viewers can still bet,
@@ -149,14 +151,31 @@ impl Prediction {
             Status::Locked | Status::Canceled => false,
         }
     }
+}
 
-    /// Whether this one, which came later, is not older than `shown`.
-    fn follows(&self, shown: &Self) -> bool {
-        if self.id == shown.id {
-            self.status >= shown.status
-        } else {
-            self.created_at >= shown.created_at
-        }
+impl Round for Prediction {
+    type Status = Status;
+
+    const RESULT_TIME: u64 = 2 * 60 * 1000;
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn started_at(&self) -> u64 {
+        self.created_at
+    }
+
+    fn ended_at(&self) -> Option<u64> {
+        self.ended_at
+    }
+
+    fn status(&self) -> Status {
+        self.status
+    }
+
+    fn is_over(&self) -> bool {
+        self.status.is_over()
     }
 }
 
@@ -169,137 +188,25 @@ async fn fetch(http: &Arc<dyn HttpClient>, channel_id: &str) -> Result<Option<Pr
 /// is one, then every change, until the receiver is dropped. The result is taken
 /// away after a while.
 pub fn follow(http: Arc<dyn HttpClient>, channel_id: String) -> Receiver<Option<Prediction>> {
-    let (tx, rx) = async_channel::unbounded();
-    let watch = watch(&channel_id);
-    smol::spawn(async move {
-        let load = || retry(|| fetch(&http, &channel_id), || !tx.is_closed());
-        let report = report(&watch.signals, load, &tx, RESULT_TIME);
-        smol::future::or(report, tx.closed()).await;
+    rounds::follow(topic(&channel_id), read_event, move || {
+        let (http, channel_id) = (http.clone(), channel_id.clone());
+        async move { fetch(&http, &channel_id).await }
     })
-    .detach();
-    rx
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Signal {
-    /// What was loaded before may be outdated.
-    Outdated,
-    Changed(Box<Prediction>),
+fn topic(channel_id: &str) -> String {
+    format!("{TOPIC}.{channel_id}")
 }
 
-impl Signal {
-    fn read(message: &hermes::Message) -> Option<Self> {
-        match message {
-            hermes::Message::Subscribed => Some(Self::Outdated),
-            // `event-created` or `event-updated`.
-            hermes::Message::Event(event) => Prediction::read(&event["data"]["event"])
-                .map(|prediction| Self::Changed(Box::new(prediction))),
-        }
-    }
-}
-
-fn watch(channel_id: &str) -> Watch<Signal> {
-    hermes::watch(format!("{TOPIC}.{channel_id}"), Signal::read)
-}
-
-/// Reports the prediction to `out`: loads it at the start and when `signals` say
-/// that something may have been missed, and takes a result away after
-/// `result_time`. `load` gives `None` if it failed for good.
-async fn report<Fut: Future<Output = Option<Option<Prediction>>>>(
-    signals: &Receiver<Signal>,
-    load: impl Fn() -> Fut,
-    out: &Sender<Option<Prediction>>,
-    result_time: u64,
-) {
-    enum Next {
-        Signal(Signal),
-        Loaded(Option<Option<Prediction>>),
-        /// The result was shown long enough.
-        Over,
-    }
-    let mut current: Option<Prediction> = None;
-    // When the result that is shown is taken away.
-    let mut until = None;
-    // The one whose result was taken away: it must not come back.
-    let mut gone: Option<String> = None;
-    let mut outdated = true;
-    let mut first = true;
-    loop {
-        let signal = async {
-            match signals.recv().await {
-                Ok(signal) => Next::Signal(signal),
-                Err(_) => smol::future::pending().await,
-            }
-        };
-        let work = async {
-            if outdated {
-                if first {
-                    smol::Timer::after(SUBSCRIBE_TIMEOUT).await;
-                }
-                return Next::Loaded(load().await);
-            }
-            let Some(until) = until else {
-                return smol::future::pending().await;
-            };
-            let left = u64::saturating_sub(until, now_ms());
-            smol::Timer::after(Duration::from_millis(left)).await;
-            Next::Over
-        };
-        let next = smol::future::or(signal, work).await;
-        first = false;
-        let (new, ended_at) = match next {
-            Next::Signal(Signal::Outdated) => {
-                outdated = true;
-                continue;
-            }
-            // Not by its own time: the clock here may be wrong.
-            Next::Signal(Signal::Changed(new)) => (Some(*new), now_ms()),
-            Next::Loaded(loaded) => {
-                outdated = false;
-                let Some(new) = loaded else {
-                    continue;
-                };
-                let ended_at = new.as_ref().and_then(|new| new.ended_at);
-                (new, ended_at.unwrap_or(u64::MAX).min(now_ms()))
-            }
-            Next::Over => {
-                until = None;
-                gone = current.take().map(|over| over.id);
-                if out.send(None).await.is_err() {
-                    return;
-                }
-                continue;
-            }
-        };
-        let was_over = current.as_ref().is_some_and(|shown| shown.status.is_over());
-        match (&new, &current) {
-            // A result stays for its time, also when it is not told any more.
-            (None, _) if was_over => continue,
-            (Some(new), _) if gone.as_ref() == Some(&new.id) => continue,
-            (Some(new), Some(shown)) if !new.follows(shown) => continue,
-            _ => {}
-        }
-        // It has all there is to know, so there is nothing left to load.
-        outdated = false;
-        let same = new.as_ref().map(|p| &p.id) == current.as_ref().map(|p| &p.id);
-        if !new.as_ref().is_some_and(|new| new.status.is_over()) {
-            until = None;
-        } else if !(same && was_over) {
-            until = Some(ended_at + result_time);
-        }
-        if new != current {
-            current = new.clone();
-            if out.send(new).await.is_err() {
-                return;
-            }
-        }
-    }
+/// Reads an `event-created` or `event-updated` of Hermes.
+fn read_event(event: &Value) -> Option<Prediction> {
+    Prediction::read(&event["data"]["event"])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use crate::twitch::hermes;
 
     const CREATED: u64 = 1_798_406_261_000;
 
@@ -320,9 +227,7 @@ mod tests {
     #[test]
     fn reads_a_message_of_hermes() {
         let event = from_hermes("RESOLVED", json!("b"));
-        let Some(Signal::Changed(read)) = Signal::read(&hermes::Message::Event(event)) else {
-            panic!("not read");
-        };
+        let read = read_event(&event).unwrap();
         assert_eq!((read.id.as_str(), read.title.as_str()), ("p", "Win?"));
         assert_eq!(read.status, Status::Resolved);
         assert_eq!(read.closes_at, CREATED + 120_000);
@@ -332,7 +237,7 @@ mod tests {
         assert_eq!((second.points, second.users), (100, 1));
 
         let unknown = from_hermes("NEW_STATUS", Value::Null);
-        assert_eq!(Signal::read(&hermes::Message::Event(unknown)), None);
+        assert_eq!(read_event(&unknown), None);
     }
 
     #[test]
@@ -366,7 +271,7 @@ mod tests {
         let none = answer(json!([]), json!([]));
         let last = read(&none, CREATED + 1000).unwrap();
         assert_eq!(last.winner.as_deref(), Some("a"));
-        assert_eq!(read(&none, CREATED + RESULT_TIME), None);
+        assert_eq!(read(&none, CREATED + Prediction::RESULT_TIME), None);
         let no_channel = json!({ "data": { "channel": null } });
         assert_eq!(read(&no_channel, CREATED), None);
         let error = json!({ "errors": [{ "message": "service timeout" }], "data": null });
@@ -396,104 +301,6 @@ mod tests {
         assert!(!current(Status::Canceled, 9));
     }
 
-    /// Runs [`report`] with a server that answers `answer`, while `check` runs.
-    fn reporting<Fut: Future<Output = ()>>(
-        answer: &RefCell<Option<Option<Prediction>>>,
-        check: impl FnOnce(Sender<Signal>, Receiver<Option<Prediction>>) -> Fut,
-    ) {
-        let (signal, signals) = async_channel::unbounded();
-        let (out, reported) = async_channel::unbounded();
-        // As after subscribing.
-        signal.try_send(Signal::Outdated).unwrap();
-        let load = || async { answer.borrow().clone() };
-        let run = async {
-            report(&signals, load, &out, 200).await;
-            panic!("ended");
-        };
-        let limit = async {
-            smol::Timer::after(Duration::from_secs(10)).await;
-            panic!("hangs");
-        };
-        smol::block_on(smol::future::or(
-            check(signal, reported),
-            smol::future::or(run, limit),
-        ));
-    }
-
-    async fn settle() {
-        smol::Timer::after(Duration::from_millis(50)).await;
-    }
-
-    #[test]
-    fn a_prediction_goes_on_to_its_result_and_away() {
-        let active = prediction("a", Status::Active, 1);
-        let answer = RefCell::new(Some(Some(active.clone())));
-        reporting(&answer, async |signal, reported| {
-            let change = |new: &Prediction| {
-                let new = Box::new(new.clone());
-                signal.try_send(Signal::Changed(new)).unwrap();
-            };
-            assert_eq!(reported.recv().await.unwrap(), Some(active.clone()));
-            let locked = prediction("a", Status::Locked, 1);
-            change(&locked);
-            assert_eq!(reported.recv().await.unwrap(), Some(locked));
-            // A late answer does not open it again, nor does a failed one end it.
-            signal.try_send(Signal::Outdated).unwrap();
-            settle().await;
-            answer.replace(None);
-            signal.try_send(Signal::Outdated).unwrap();
-            settle().await;
-            assert!(reported.is_empty());
-
-            let resolved = prediction("a", Status::Resolved, 1);
-            change(&resolved);
-            assert_eq!(reported.recv().await.unwrap(), Some(resolved.clone()));
-            // The server does not tell it any more, but it stays for its time.
-            answer.replace(Some(None));
-            signal.try_send(Signal::Outdated).unwrap();
-            settle().await;
-            assert!(reported.is_empty());
-            assert_eq!(reported.recv().await.unwrap(), None);
-            // And does not come back.
-            change(&resolved);
-            settle().await;
-            assert!(reported.is_empty());
-
-            let next = prediction("b", Status::Active, 2);
-            change(&next);
-            assert_eq!(reported.recv().await.unwrap(), Some(next));
-        });
-    }
-
-    #[test]
-    fn a_new_prediction_replaces_a_result() {
-        let resolved = prediction("a", Status::Resolved, 1);
-        let answer = RefCell::new(Some(Some(resolved.clone())));
-        reporting(&answer, async |signal, reported| {
-            assert_eq!(reported.recv().await.unwrap(), Some(resolved.clone()));
-            let next = prediction("b", Status::Active, 2);
-            let change = |new: &Prediction| Signal::Changed(Box::new(new.clone()));
-            signal.try_send(change(&next)).unwrap();
-            assert_eq!(reported.recv().await.unwrap(), Some(next));
-            // Its time does not take away the new one, and it does not return.
-            signal.try_send(change(&resolved)).unwrap();
-            smol::Timer::after(Duration::from_millis(300)).await;
-            assert!(reported.is_empty());
-        });
-    }
-
-    #[test]
-    fn one_that_ended_unnoticed_is_removed() {
-        let active = prediction("a", Status::Active, 1);
-        let answer = RefCell::new(Some(Some(active)));
-        reporting(&answer, async |signal, reported| {
-            assert!(reported.recv().await.unwrap().is_some());
-            answer.replace(Some(None));
-            signal.try_send(Signal::Outdated).unwrap();
-            assert_eq!(reported.recv().await.unwrap(), None);
-        });
-    }
-
     #[test]
     #[ignore = "needs the network"]
     fn the_services_of_the_website_still_answer() {
@@ -503,12 +310,7 @@ mod tests {
             let answer = gql::ask(&http, QUERY, json!({ "id": "12826" }));
             let answer = answer.await.unwrap();
             assert!(answer["errors"].is_null(), "{}", answer["errors"]);
-            let watch = watch("12826");
-            let answer = smol::future::or(async { watch.signals.recv().await.ok() }, async {
-                smol::Timer::after(Duration::from_secs(20)).await;
-                None
-            });
-            assert_eq!(answer.await, Some(Signal::Outdated));
+            hermes::assert_subscribes(topic("12826")).await;
         });
     }
 }

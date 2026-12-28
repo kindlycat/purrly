@@ -15,6 +15,7 @@ use crate::bounded::BoundedMap;
 use crate::twitch::EmoteRegistry;
 use crate::twitch::irc::{Announcement, ChatMessage, IrcEvent, UserNotice};
 use crate::twitch::pins::PinnedMessage;
+use crate::twitch::polls::Poll;
 use crate::twitch::predictions::Prediction;
 
 /// Somebody who wrote in the channel.
@@ -163,6 +164,8 @@ pub struct ChatState {
     pub pin: Option<Pin>,
     /// The prediction that runs in the channel or has just ended.
     pub prediction: Option<Prediction>,
+    /// The poll that runs in the channel or has just ended.
+    pub poll: Option<Poll>,
     /// Stream index of `lines[0]`: how many lines have been dropped from the
     /// front of the transcript so far. Keeps a line's position (and so the
     /// alternating row background derived from it) fixed while the scrollback
@@ -231,6 +234,7 @@ impl ChatState {
             lines: Vec::new(),
             pin: None,
             prediction: None,
+            poll: None,
             line_base: 0,
             senders: Vec::new(),
             user_colors: Default::default(),

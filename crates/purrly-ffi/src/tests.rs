@@ -26,6 +26,7 @@ use crate::preview::{LinkPreview, PreviewError, is_image_link, preview};
 use crate::row::{Part, Row, RowKind};
 use crate::session::{Input, Session, forward};
 use crate::stream::{ClipError, make_clip};
+use crate::suggest::WrittenMention;
 
 /// A status and a body.
 type Answer = (u16, String);
@@ -758,6 +759,18 @@ fn names_and_emotes_are_suggested_while_typing() {
             (22, 6, "https://e/sadKap".to_string())
         ]
     );
+
+    // Bob has not written here.
+    let (answer, mentions) = async_channel::bounded(1);
+    let text = "\u{1f600} @ANN, @bob me@ann".to_string();
+    let input = Input::MentionsIn { text, answer };
+    chat.inputs.try_send(input).unwrap();
+    let ann = WrittenMention {
+        start: 3,
+        length: 4,
+        color: 0xff0000,
+    };
+    assert_eq!(mentions.recv_blocking().unwrap(), [ann]);
 
     let (answer, whose) = async_channel::bounded(1);
     chat.inputs.try_send(Input::Panel(answer)).unwrap();

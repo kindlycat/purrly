@@ -1,9 +1,11 @@
 //! What the word being typed may become.
 
 use purrly_core::chat::completion::{
-    TokenKind, bare_word, best_matches, emoji_matches, nickname_matches, token_prefix, token_range,
+    TokenKind, bare_word, best_matches, emoji_matches, mention_words, nickname_matches,
+    token_prefix, token_range,
 };
 use purrly_core::chat::fragments::{Fragment, written_emotes};
+use purrly_core::chat::line::parse_color;
 use purrly_core::chat::state::ChatState;
 use purrly_core::emotes::effects::Effects;
 use purrly_core::emotes::emoji;
@@ -53,6 +55,32 @@ pub struct EmoteImage {
     pub height: u32,
     /// For `emote_size` and `draw_effects`; 0 for none.
     pub effects: u32,
+}
+
+/// An `@name` in a typed text.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct WrittenMention {
+    /// Where it is written, in UTF-16 units.
+    pub start: u32,
+    pub length: u32,
+    /// The colour of that user, as `0xrrggbb`.
+    pub color: u32,
+}
+
+/// The mentions in `text` of users whose colour is known.
+pub fn mentions_in(text: &str, state: &ChatState) -> Vec<WrittenMention> {
+    let units = |text: &str| text.encode_utf16().count() as u32;
+    let mentions = mention_words(text).into_iter();
+    mentions
+        .filter_map(|(range, name)| {
+            let color = state.user_colors.get(&name.to_lowercase())?;
+            Some(WrittenMention {
+                start: units(&text[..range.start]),
+                length: units(&text[range]),
+                color: parse_color(color)?,
+            })
+        })
+        .collect()
 }
 
 /// The emotes that `text` is shown as when `user_id` sends it.

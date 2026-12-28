@@ -23,6 +23,9 @@ final class Draft: ObservableObject {
     /// Emotes that are to be shown, as they are written, until their pictures are there.
     private var awaited: Set<String> = []
     private var loaded: AnyCancellable?
+    /// The text whose mentions were last coloured.
+    private var colored: String?
+    private var preferences: AnyCancellable?
 
     init(_ channel: Channel) {
         self.channel = channel
@@ -31,6 +34,10 @@ final class Draft: ObservableObject {
                 guard let self, !self.awaited.isEmpty else { return }
                 Task { await self.showEmotes() }
             }
+        }
+        // Told before it has changed, so not at once.
+        preferences = PreferencesModel.shared.$values.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.colorMentions() }
         }
     }
 
@@ -42,15 +49,20 @@ final class Draft: ObservableObject {
         if row != nil { field?.becomeFirstResponder() }
     }
 
-    /// Writes `@name` where the cursor is.
+    /// Writes `@name` where the cursor is. Does not open the keyboard.
     func mention(_ name: String) {
         guard let field else { return }
-        field.becomeFirstResponder()
+        field.unmarkText()
         let text = field.text as NSString, cursor = field.selectedRange
         let isSpace = { (at: Int) in [9, 10, 32].contains(text.character(at: at)) }
         let before = cursor.location == 0 || isSpace(cursor.location - 1) ? "" : " "
         let after = cursor.upperBound < text.length && isSpace(cursor.upperBound) ? "" : " "
-        field.insertText(before + "@" + name + after)
+        let new = NSAttributedString(string: before + "@" + name + after)
+        var change = Change(field)
+        change.replace(cursor, with: new)
+        change.apply(to: field)
+        field.selectedRange = NSRange(location: cursor.location + new.length, length: 0)
+        edited()
     }
 
     /// The text in the field or its cursor changed.
@@ -64,6 +76,7 @@ final class Draft: ObservableObject {
             text = plain
             problem = nil
         }
+        if field.markedTextRange == nil, colored != text { colorMentions() }
         // Not amid a character that is being composed from several keys.
         let selected = field.selectedRange
         let complete = selected.length == 0 && field.markedTextRange == nil
@@ -141,6 +154,36 @@ final class Draft: ObservableObject {
             return NSAttributedString(attachment: EmoteRoom([text], [part]))
         }
         return NSAttributedString(string: text)
+    }
+
+    /// Shows the mentions in the colours of the users, if that is wanted.
+    fileprivate func colorMentions() {
+        guard let field else { return }
+        let asked = Plain(field.attributedText).text
+        colored = asked
+        Task {
+            let wanted = PreferencesModel.shared.values.colorsMentions && asked.contains("@")
+            let found = wanted ? await channel.mentionsIn(text: asked) : []
+            guard field.markedTextRange == nil else { return colored = nil }
+            let plain = Plain(field.attributedText)
+            // Otherwise it is asked again for the new text.
+            guard plain.text == asked else { return }
+            let preferences = PreferencesModel.shared.values
+            // In place, which leaves the cursor and what can be undone alone.
+            let storage = field.textStorage
+            storage.beginEditing()
+            storage.addAttribute(
+                .foregroundColor, value: UIColor.label, range: NSRange(location: 0, length: storage.length))
+            for mention in found {
+                let whole = NSRange(location: Int(mention.start), length: Int(mention.length))
+                guard let range = plain.inField(whole) else { continue }
+                storage.addAttribute(
+                    .foregroundColor, value: preferences.nameColor(mention.color, on: \.field), range: range)
+            }
+            storage.endEditing()
+            field.typingAttributes = MessageField.look
+            written = field.attributedText
+        }
     }
 
     /// Shows all emotes in the text as pictures, also what may still be
@@ -686,6 +729,8 @@ private struct MessageField: UIViewRepresentable {
         field.accessibilityLabel = String(localized: "Message")
         field.showEmotes = { [weak draft] in draft?.showAllEmotes() }
         draft.field = field
+        // The settings may have changed since it was written.
+        draft.colorMentions()
         return field
     }
 

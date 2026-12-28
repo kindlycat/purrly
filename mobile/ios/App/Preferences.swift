@@ -233,6 +233,12 @@ extension Preferences {
 
     func color(_ pick: KeyPath<Theme.Palette, RGB>) -> UIColor { color { $0[keyPath: pick] } }
 
+    /// The colour of a user's name, made readable on its background if that is wanted.
+    func nameColor(_ color: UInt32, on background: KeyPath<Theme.Palette, RGB>) -> UIColor {
+        let rgb = RGB(color)
+        return adjustsNames ? self.color { rgb.readable(on: $0[keyPath: background]) } : rgb.color
+    }
+
     /// Behind a row. Opaque, which is quicker to draw. Every other row is `odd`.
     func background(of row: Row, odd: Bool) -> UIColor {
         color { [self] palette in

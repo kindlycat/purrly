@@ -84,19 +84,36 @@ final class LaidRow: @unchecked Sendable {
         layout.drawGlyphs(forGlyphRange: layout.glyphRange(for: container), at: padding)
     }
 
-    func link(at point: CGPoint) -> URL? {
+    func link(at point: CGPoint) -> URL? { attribute(RowText.link, at: point) as? URL }
+
+    /// The user whose name is there, as they are to be mentioned.
+    func name(at point: CGPoint) -> String? { attribute(RowText.name, at: point) as? String }
+
+    private func attribute(_ key: NSAttributedString.Key, at point: CGPoint) -> Any? {
         let point = CGPoint(x: point.x - padding.x, y: point.y - padding.y)
         let glyph = layout.glyphIndex(for: point, in: container)
         let bounds = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
         guard bounds.insetBy(dx: -8, dy: -4).contains(point) else { return nil }
         let index = layout.characterIndexForGlyph(at: glyph)
-        return storage.attribute(RowText.link, at: index, effectiveRange: nil) as? URL
+        return storage.attribute(key, at: index, effectiveRange: nil)
     }
+}
+
+/// A user's name as it is shown, unless that is no name to mention.
+private func mentionName(_ shown: some StringProtocol, login: String) -> String? {
+    if login.isEmpty { return nil }
+    return shown.lowercased() == login.lowercased() ? String(shown) : login
+}
+
+extension Row {
+    /// The sender, as they are to be mentioned.
+    var mentionName: String? { Purrly.mentionName(name, login: login) }
 }
 
 /// The text of a row, with room for its pictures.
 private struct RowText {
     static let link = NSAttributedString.Key("purrly.link")
+    static let name = NSAttributedString.Key("purrly.name")
 
     struct Picture {
         let at: Int
@@ -162,7 +179,10 @@ private struct RowText {
                 picture(badge, CGSize(width: side, height: side))
                 add(" ", small, color)
             }
-            add(row.name + (row.kind == .action ? " " : ": "), bold, nameColor(row.color))
+            let start = string.length
+            add(row.name, bold, nameColor(row.color))
+            if let name = row.mentionName { mark(name, from: start) }
+            add(row.kind == .action ? " " : ": ", bold, nameColor(row.color))
         }
         add(row.parts, color)
     }
@@ -178,8 +198,10 @@ private struct RowText {
             case .link(let text, let url, _):
                 add(text, font, preferences.color(\.link), url: URL(string: url))
                 last = nil
-            case .mention(let text, _, let mentioned):
+            case .mention(let text, let login, let mentioned):
+                let start = string.length
                 add(text, bold, mentioned == nil || !preferences.colorsMentions ? color : nameColor(mentioned))
+                if let name = mentionName(text.trimmingPrefix("@"), login: login) { mark(name, from: start) }
                 last = nil
             case .emote(_, _, let url, let width, let height, let overlay, let effects, _):
                 let ratio = height > 0 ? CGFloat(width) / CGFloat(height) : 1
@@ -199,6 +221,11 @@ private struct RowText {
                 }
             }
         }
+    }
+
+    /// Makes a tap on what was added since `start` mention this user.
+    private func mark(_ name: String, from start: Int) {
+        string.addAttribute(Self.name, value: name, range: NSRange(location: start, length: string.length - start))
     }
 
     private mutating func add(_ text: String, _ font: UIFont, _ color: UIColor, url: URL? = nil) {
@@ -227,10 +254,8 @@ private struct RowText {
         return CGRect(x: 0, y: -below, width: size.width, height: size.height)
     }
 
-    /// The colour of a name, made readable if that is wanted.
     private func nameColor(_ rgb: UInt32?) -> UIColor {
-        guard let rgb = rgb.map(RGB.init) else { return muted }
-        return preferences.adjustsNames ? preferences.color { rgb.readable(on: $0.background) } : rgb.color
+        rgb.map { preferences.nameColor($0, on: \.background) } ?? muted
     }
 }
 

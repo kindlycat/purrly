@@ -33,7 +33,9 @@ use crate::channel::{Changed, ChannelListener, Connection, History, SendError, U
 use crate::options;
 use crate::panel::PanelFor;
 use crate::row::row;
-use crate::suggest::{Suggestions, WrittenEmote, emotes_in, suggestions};
+use crate::suggest::{
+    Suggestions, WrittenEmote, WrittenMention, emotes_in, mentions_in, suggestions,
+};
 
 pub enum Input {
     Irc(Box<IrcEvent>),
@@ -53,6 +55,10 @@ pub enum Input {
     EmotesIn {
         text: String,
         answer: Sender<Vec<WrittenEmote>>,
+    },
+    MentionsIn {
+        text: String,
+        answer: Sender<Vec<WrittenMention>>,
     },
     /// Asks for the id of the channel; `None` while it is not known.
     ChannelId(Sender<Option<String>>),
@@ -235,6 +241,10 @@ impl Session {
             Input::EmotesIn { text, answer } => {
                 let id = self.account.current().map(|account| account.id);
                 let _ = answer.try_send(emotes_in(&text, &self.state, id.as_deref()));
+                return;
+            }
+            Input::MentionsIn { text, answer } => {
+                let _ = answer.try_send(mentions_in(&text, &self.state));
                 return;
             }
             Input::ChannelId(answer) => {

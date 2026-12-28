@@ -301,6 +301,9 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
                 if block == nil, isImageLink(url: url.absoluteString) { return show(ImageViewer(url)) }
                 return UIApplication.shared.open(url)
             }
+            if case .signedIn = AccountModel.shared.state, block == nil, let name = row.name(at: point) {
+                return chat.draft.mention(name)
+            }
         }
         // Closes the keyboard.
         window?.endEditing(true)
@@ -324,9 +327,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
                     chat.draft.reply(to: row)
                 })
             }
-            if !row.login.isEmpty {
-                // As it is shown, unless that is no name to mention.
-                let name = row.name.lowercased() == row.login.lowercased() ? row.name : row.login
+            if let name = row.mentionName {
                 actions.append(UIAction(title: String(localized: "Mention"), image: UIImage(systemName: "at")) { [chat] _ in
                     chat.draft.mention(name)
                 })

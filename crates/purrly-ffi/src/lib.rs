@@ -35,7 +35,7 @@ pub use panel::{EmoteGroup, EmoteTab, PanelEmote};
 pub use preview::{ClipCard, LinkPreview, PreviewError};
 pub use row::{Part, Reply, Row, RowKind};
 pub use stream::{ClipError, StreamError, StreamInfo, StreamPlaylist};
-pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote};
+pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote, WrittenMention};
 
 uniffi::setup_scaffolding!();
 

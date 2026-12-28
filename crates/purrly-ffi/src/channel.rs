@@ -13,7 +13,7 @@ use crate::moderation::{Moderation, ModerationError, moderate};
 use crate::panel::{EmoteGroup, emote_groups};
 use crate::row::Row;
 use crate::session::{Input, Session, forward};
-use crate::suggest::{Suggestions, WrittenEmote};
+use crate::suggest::{Suggestions, WrittenEmote, WrittenMention};
 
 /// Told about the changes of a channel, at most every 100 ms, one after the
 /// other, and never on the main thread.
@@ -246,6 +246,13 @@ impl Channel {
     pub async fn emotes_in(&self, text: String) -> Vec<WrittenEmote> {
         let (answer, found) = async_channel::bounded(1);
         let _ = self.inputs.try_send(Input::EmotesIn { text, answer });
+        found.recv().await.unwrap_or_default()
+    }
+
+    /// The mentions in a typed text of users whose colour is known.
+    pub async fn mentions_in(&self, text: String) -> Vec<WrittenMention> {
+        let (answer, found) = async_channel::bounded(1);
+        let _ = self.inputs.try_send(Input::MentionsIn { text, answer });
         found.recv().await.unwrap_or_default()
     }
 

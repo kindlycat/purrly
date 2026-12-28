@@ -62,8 +62,9 @@ final class Keychain: AccountKeeper {
     }
 }
 
-/// Signs in, or shows who is signed in.
-struct AccountButton: View {
+/// The menu at the end of the tabs. Also shows what belongs to signing in.
+struct MainMenu: View {
+    let openChannel: () -> Void
     @ObservedObject private var account = AccountModel.shared
     @ObservedObject private var signIn = SignInModel.shared
     @ObservedObject private var player = PlayerAccount.shared
@@ -73,40 +74,43 @@ struct AccountButton: View {
     var body: some View {
         Group {
             if signIn.running {
-                ProgressView().frame(width: 44, height: 44)
-            } else if case .signedIn(_, let name) = account.state {
-                Menu {
-                    Section("Signed in as \(name)") {
-                        Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
-                            client.signOut()
-                            player.signOut()
-                        }
-                    }
-                    Section("Stream") {
-                        if player.signedIn {
-                            Button("Sign out of the player", systemImage: "play.slash") { player.signOut() }
-                        } else {
-                            Button("Sign in to the player", systemImage: "play.rectangle") { player.signingIn = true }
-                        }
-                    }
-                    settingsButton
-                } label: { icon("person.crop.circle.fill") }
-                .accessibilityLabel("Account: \(name)")
+                ProgressView().frame(width: 22, height: 44)
             } else {
                 Menu {
-                    Button("Sign in to Twitch", systemImage: "person.crop.circle") { signIn.start() }
-                    settingsButton
-                } label: { icon("person.crop.circle") }
-                .accessibilityLabel("Account and settings")
+                    Button("New tab", systemImage: "plus", action: openChannel)
+                    Button("Settings", systemImage: "gearshape") { settings = true }
+                    if case .signedIn(_, let name) = account.state {
+                        Section("Signed in as \(name)") {
+                            Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
+                                client.signOut()
+                                player.signOut()
+                            }
+                        }
+                    } else {
+                        Button("Sign in to Twitch", systemImage: "person.crop.circle") { signIn.start() }
+                        // From one of its pages, or left from an earlier sign-in.
+                        if player.signedIn {
+                            Button(
+                                "Sign out of Twitch's website", systemImage: "rectangle.portrait.and.arrow.right",
+                                role: .destructive
+                            ) { player.signOut() }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis").rotationEffect(.degrees(90))
+                        // As wide as the dots, not as before they were turned.
+                        .frame(width: 4).padding(.leading, 5).padding(.trailing, 12).frame(height: 44)
+                        .contentShape(.rect)
+                }
+                // In the order above, also when it opens upwards.
+                .menuOrder(.fixed)
+                .accessibilityLabel("Menu")
             }
         }
         .sheet(isPresented: $signIn.showsPage, onDismiss: signIn.pageClosed) {
             if let address = signIn.address {
                 SignInPage(title: "Sign in to Twitch", address: address)
             }
-        }
-        .sheet(isPresented: $player.signingIn) {
-            SignInPage(title: "Sign in to the player", address: PlayerAccount.signInPage)
         }
         .fullScreenCover(isPresented: $settings) { SettingsView() }
         .alert("The sign-in was not completed", isPresented: $signIn.failed) {
@@ -126,14 +130,6 @@ struct AccountButton: View {
                 expired = account.state == .expired
             }
         }
-    }
-
-    private var settingsButton: some View {
-        Button("Settings", systemImage: "gearshape") { settings = true }
-    }
-
-    private func icon(_ name: String) -> some View {
-        Image(systemName: name).font(.title3).frame(width: 44, height: 44)
     }
 }
 

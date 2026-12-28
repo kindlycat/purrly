@@ -537,11 +537,9 @@ private let lowDelay = """
 @MainActor
 final class PlayerAccount: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     static let shared = PlayerAccount()
-    static let signInPage = URL(string: "https://www.twitch.tv/login")!
     @Published private(set) var signedIn = false
     /// Counts sign-ins and sign-outs, after which the player has to load again.
     @Published private(set) var changes = 0
-    @Published var signingIn = false
     private let store = WKWebsiteDataStore.default()
     /// Whether it is known if the user was signed in when the app started.
     private var known = false
@@ -556,8 +554,9 @@ final class PlayerAccount: NSObject, ObservableObject, WKHTTPCookieStoreObserver
         Task { @MainActor in
             let has = await token() != nil
             if has, !signedIn, known { changes += 1 }
-            if has { signingIn = false }
-            (signedIn, known) = (has, true)
+            // Told often, mostly about other cookies.
+            if signedIn != has { signedIn = has }
+            known = true
         }
     }
 

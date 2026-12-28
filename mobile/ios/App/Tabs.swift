@@ -204,7 +204,6 @@ struct TabsView: View {
 
     private var bar: some View {
         HStack(spacing: 0) {
-            AccountButton()
             ScrollViewReader { scroller in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
@@ -229,7 +228,7 @@ struct TabsView: View {
                                     tab: chat.id, tabs: tabs, dragged: $dragged, show: { scroller.scrollTo($0) }))
                         }
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 4)
                 }
                 .onChange(of: tabs.selected, initial: true) {
                     scroller.scrollTo(tabs.selected)
@@ -243,14 +242,14 @@ struct TabsView: View {
                 // While another channel plays, this changes to the one shown.
                 let watching = stream == chat.id
                 Button { watched = watching ? nil : chat.id } label: {
-                    Image(systemName: watching ? "play.rectangle.fill" : "play.rectangle").frame(width: 44, height: 44)
+                    Image(systemName: watching ? "play.rectangle.fill" : "play.rectangle")
+                        // With those of the menu: 12 points between all that is seen.
+                        .padding(.leading, 6).padding(.trailing, 5).frame(height: 44)
+                        .contentShape(.rect)
                 }
                 .accessibilityLabel(watching ? "Show only the chat" : "Watch the stream")
             }
-            Button { adding = true } label: {
-                Image(systemName: "plus").frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Open a channel")
+            MainMenu { adding = true }
         }
         .frame(height: 44)
     }

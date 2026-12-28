@@ -7,9 +7,20 @@ final class Chat: ObservableObject, Identifiable {
     @Published private(set) var connection = Connection.connecting
     @Published private(set) var history = History.loading
     /// Whether the newest message is out of view.
-    @Published var scrolledUp = false {
-        didSet { if scrolledUp != oldValue { channel.setScrolledUp(scrolledUp: scrolledUp) } }
+    var scrolledUp = false {
+        didSet {
+            guard scrolledUp != oldValue else { return }
+            channel.setScrolledUp(scrolledUp: scrolledUp)
+            // Not at once: the list also sets it while the views are updated, and
+            // after a change in between SwiftUI may miss all later ones.
+            DispatchQueue.main.async { [self] in
+                if offersNewest != scrolledUp { offersNewest = scrolledUp }
+            }
+        }
     }
+
+    /// The same, for the button that leads back to it.
+    @Published private(set) var offersNewest = false
 
     /// Whether somebody mentioned the user since this was last shown.
     @Published var mentioned = false
@@ -88,21 +99,24 @@ struct ChatView: View {
     @ObservedObject var chat: Chat
     @ObservedObject private var preferences = PreferencesModel.shared
     @State private var keyboard = false
-    /// Changes when the phone is turned, and with it the room below.
-    @Environment(\.verticalSizeClass) private var height
+    /// The room that the system keeps free at the bottom.
+    @State private var below: CGFloat = 0
 
-    /// How far the message field reaches into the room that the system keeps free
-    /// at the bottom: to just above the line for the home gesture.
-    private var lowered: CGFloat {
-        _ = height
-        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
-        return keyboard ? 0 : max(0, (scene?.keyWindow?.safeAreaInsets.bottom ?? 0) - 10)
-    }
+    /// How far the message field reaches into it: to just above the line for the
+    /// home gesture.
+    private var lowered: CGFloat { keyboard ? 0 : max(0, below - 10) }
 
     var body: some View {
         ChatListView(chat: chat)
+            // Also when the phone is turned. Not to be read in `body`: the window
+            // would lay out its views while they are updated, after which SwiftUI
+            // no longer notices changes of the chat.
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
+                let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+                below = scene?.windows.first?.safeAreaInsets.bottom ?? 0
+            }
             .overlay(alignment: .bottom) {
-                if chat.scrolledUp {
+                if chat.offersNewest {
                     Button("Newest messages", systemImage: "arrow.down") { chat.list?.scrollToEnd() }
                         .buttonStyle(.borderedProminent)
                         .buttonBorderShape(.capsule)

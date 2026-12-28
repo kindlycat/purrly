@@ -266,7 +266,7 @@ struct TabsView: View {
         .environment(\.wideSide, wideSide)
         .environment(\.bottomRoom, bottomRoom)
         .background {
-            Color(model.values.color(\.bar)).ignoresSafeArea()
+            Color(model.values.color(\.background)).ignoresSafeArea()
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in findInsets() }
         }
         // Turned from one side to the other, the size stays the same.
@@ -523,12 +523,12 @@ private struct TabButton: View {
                 name(selected: selected, mentioned: mentioned)
                     .font(.subheadline.weight(selected ? .semibold : .regular))
                 if tabs.live.contains(chat.id) {
-                    Circle().fill(.red).frame(width: 6, height: 6).accessibilityLabel("Live")
+                    Circle().fill(Color(model.values.color(\.red))).frame(width: 6, height: 6).accessibilityLabel("Live")
                 }
             }
             .padding(.horizontal, 12)
             .frame(height: 32)
-            .background(selected ? Color(model.values.color(\.field)) : .clear, in: .capsule)
+            .background(selected ? Color(model.values.color(\.border)) : .clear, in: .capsule)
             .contentShape([.dragPreview, .contextMenuPreview], .capsule)
             .frame(height: TabsView.barHeight)
             .contentShape(.rect)
@@ -545,7 +545,7 @@ private struct TabButton: View {
         if mentioned {
             Text(chat.id).foregroundStyle(Color(model.values.color(\.red)))
         } else {
-            Text(chat.id).foregroundStyle(selected ? .primary : .secondary)
+            Text(chat.id).foregroundStyle(Color(model.values.color(selected ? \.text : \.muted)))
         }
     }
 }

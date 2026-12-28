@@ -81,7 +81,7 @@ struct EmotePanel: View {
                     if groups == nil {
                         ProgressView()
                     } else if shown.isEmpty {
-                        Text(search.isEmpty ? "No emotes here" : "Nothing found").foregroundStyle(.secondary)
+                        Text(search.isEmpty ? "No emotes here" : "Nothing found").foregroundStyle(Color(preferences.values.color(\.muted)))
                     }
                 }
                 .frame(height: inPlace == nil && !expanded ? height : nil)

@@ -499,7 +499,7 @@ final class MessageCell: UICollectionViewCell {
         text.row = row
         self.odd = odd
         text.backgroundColor = background ?? row.preferences.background(of: row.row, odd: odd)
-        line.backgroundColor = row.preferences.color(\.border)
+        line.backgroundColor = row.preferences.color(\.separator)
         line.isHidden = !row.preferences.lines
         while blocks.count > row.blocks.count { blocks.removeLast().removeFromSuperview() }
         for (index, block) in row.blocks.enumerated() {

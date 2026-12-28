@@ -82,6 +82,8 @@ final class Draft: ObservableObject {
 
     var isEmpty: Bool { text.allSatisfy(\.isWhitespace) }
 
+    func dismissProblem() { problem = nil }
+
     func reply(to row: Row?) {
         replyTo = row
         problem = nil
@@ -224,7 +226,7 @@ final class Draft: ObservableObject {
             let storage = field.textStorage
             storage.beginEditing()
             storage.addAttribute(
-                .foregroundColor, value: UIColor.label, range: NSRange(location: 0, length: storage.length))
+                .foregroundColor, value: preferences.color(\.text), range: NSRange(location: 0, length: storage.length))
             for mention in found {
                 let whole = NSRange(location: Int(mention.start), length: Int(mention.length))
                 guard let range = plain.inField(whole) else { continue }
@@ -378,19 +380,11 @@ struct Composer: View {
     var body: some View {
         let signedIn = if case .signedIn = account.state { true } else { false }
         let showsEmotes = signedIn && draft.showsEmotes
-        let belowSuggestions = signedIn && !draft.suggestions.isEmpty && draft.replyTo == nil && draft.problem == nil
+        let belowSuggestions = signedIn && !draft.suggestions.isEmpty && draft.replyTo == nil
         VStack(spacing: 0) {
             if signedIn {
                 if !draft.suggestions.isEmpty { suggestions }
                 if let row = draft.replyTo { reply(row) }
-                if let problem = draft.problem {
-                    Text(problem)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 6)
-                }
             }
             // In the same place in both cases: it shows the settings and the sign-in.
             HStack(alignment: .bottom, spacing: 8) {
@@ -419,7 +413,7 @@ struct Composer: View {
         Button { signIn.start() } label: {
             Text("Sign in to chat")
                 .font(Font(MessageField.font))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(Color(preferences.values.color(\.muted)))
                 .padding(MessageField.padding)
                 .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
                 .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 19))
@@ -435,7 +429,7 @@ struct Composer: View {
                 .overlay(alignment: .topLeading) {
                     if draft.text.isEmpty {
                         Text("Message")
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(Color(preferences.values.color(\.muted)))
                             .padding(MessageField.padding)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
@@ -445,7 +439,7 @@ struct Composer: View {
             if let left = charsLeft(typed: draft.text), left < 50 {
                 Text(verbatim: "\(left)")
                     .font(.caption2.monospacedDigit())
-                    .foregroundStyle(left < 0 ? .red : .secondary)
+                    .foregroundStyle(Color(preferences.values.color(left < 0 ? \.red : \.muted)))
                     .frame(height: 38)
                     .accessibilityLabel("\(Int(left)) characters left")
             }
@@ -468,7 +462,7 @@ struct Composer: View {
 
     private func reply(_ row: Row) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "arrowshape.turn.up.left").foregroundStyle(.secondary)
+            Image(systemName: "arrowshape.turn.up.left").foregroundStyle(Color(preferences.values.color(\.muted)))
             Text("\(Text(row.name).bold()) \(row.text)").lineLimit(1)
             Spacer(minLength: 0)
             Button { draft.reply(to: nil) } label: {
@@ -806,7 +800,9 @@ private final class EmoteTextView: UITextView {
 private struct MessageField: UIViewRepresentable {
     static let padding = EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
     static var font: UIFont { .preferredFont(forTextStyle: .body) }
-    static var look: [NSAttributedString.Key: Any] { [.font: font, .foregroundColor: UIColor.label] }
+    static var look: [NSAttributedString.Key: Any] {
+        [.font: font, .foregroundColor: PreferencesModel.shared.values.color(\.text)]
+    }
     let draft: Draft
     let send: () -> Void
 

@@ -32,15 +32,17 @@ struct ThreadView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(thread.rows, id: \.key) { MessageRow(row: $0, look: look, background: \.background) }
+                    ForEach(thread.rows, id: \.key) { MessageRow(row: $0, look: look, background: \.field) }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 8)
+                .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 10))
+                .padding(10)
             }
-            .background(Color(preferences.values.color(\.background)))
             .navigationTitle("Thread")
             .navigationBarTitleDisplayMode(.inline)
         }
+        .sheetColors()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }

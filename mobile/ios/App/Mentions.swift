@@ -35,17 +35,21 @@ struct MentionsView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(mentions ?? []) { mention in
                         button(mention)
-                        Divider()
+                        if mention.id != mentions?.last?.id {
+                            Color(preferences.values.color(\.separator)).frame(height: 1).padding(.horizontal, 10)
+                        }
                     }
                 }
+                .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 10))
+                .padding(10)
             }
             .overlay {
                 if mentions?.isEmpty == true { ContentUnavailableView("No recent mentions", systemImage: "at") }
             }
-            .background(Color(preferences.values.color(\.background)))
             .navigationTitle("Mentions")
             .navigationBarTitleDisplayMode(.inline)
         }
+        .sheetColors()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         // More may come while it is open.
@@ -62,10 +66,10 @@ struct MentionsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: "#\(mention.chat.id)")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(preferences.values.color(\.muted)))
                     .padding(.horizontal, 4)
                 // The whole of it is tapped, not its links.
-                MessageRow(row: mention.row, look: look, background: \.background)
+                MessageRow(row: mention.row, look: look, background: \.field)
                     .allowsHitTesting(false)
             }
             .padding(.horizontal, 8)

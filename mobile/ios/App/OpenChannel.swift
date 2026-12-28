@@ -137,6 +137,7 @@ struct OpenChannelView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .keepsTitleWhileSearching()
+        .sheetColors()
         .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search channels")
         // The button next to the field is enough to start over. SwiftUI has no way
         // to say so, and overrides what `appearance` says.
@@ -215,54 +216,58 @@ private struct ChannelList: View, Equatable {
     var body: some View {
         let content = content, searched = !search.query.isEmpty
         List {
-            if searched {
-                Button { open(search.query, true) } label: {
-                    Label { Text("Open \(search.query)").lineLimit(1) } icon: { Image(systemName: "arrow.right.circle") }
+            Group {
+                if searched {
+                    Button { open(search.query, true) } label: {
+                        Label { Text("Open \(search.query)").lineLimit(1) } icon: { Image(systemName: "arrow.right.circle") }
+                    }
+                } else if !search.recent.isEmpty {
+                    recent
+                    // Not over the list, where it would take the taps.
+                    if hasNoFollows { state.frame(maxWidth: .infinity).listRowSeparator(.hidden) }
                 }
-            } else if !search.recent.isEmpty {
-                recent
-                // Not over the list, where it would take the taps.
-                if hasNoFollows { state.frame(maxWidth: .infinity).listRowSeparator(.hidden) }
-            }
-            if !content.live.isEmpty {
-                Section("Live channels you follow") {
-                    ForEach(content.live, id: \.login) { channel in
-                        Button { open(channel.login, searched) } label: { LiveChannelRow(channel: channel) }
+                if !content.live.isEmpty {
+                    Section("Live channels you follow") {
+                        ForEach(content.live, id: \.login) { channel in
+                            Button { open(channel.login, searched) } label: { LiveChannelRow(channel: channel) }
+                                .buttonStyle(.plain)
+                        }
+                    }
+                }
+                if !content.others.isEmpty {
+                    // Without the live ones, if it is known who they are.
+                    Section(follows.live == nil ? "Channels you follow" : "Offline channels you follow") {
+                        ForEach(content.others, id: \.login) { channel in
+                            Button { open(channel.login, searched) } label: {
+                                ChannelRow(name: channel.name, picture: channel.picture)
+                            }
                             .buttonStyle(.plain)
-                    }
-                }
-            }
-            if !content.others.isEmpty {
-                // Without the live ones, if it is known who they are.
-                Section(follows.live == nil ? "Channels you follow" : "Offline channels you follow") {
-                    ForEach(content.others, id: \.login) { channel in
-                        Button { open(channel.login, searched) } label: {
-                            ChannelRow(name: channel.name, picture: channel.picture)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
-            }
-            if follows.failed, !(content.live.isEmpty && content.others.isEmpty) {
-                Text("The list could not be updated. Pull down to try again.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            if searched, !content.found.isEmpty || search.next != nil {
-                Section("Channels") {
-                    ForEach(content.found, id: \.login) { channel in
-                        Button { open(channel.login, true) } label: {
-                            ChannelRow(
-                                name: channel.name, picture: channel.picture, game: channel.live ? channel.game : "",
-                                live: channel.live)
+                if follows.failed, !(content.live.isEmpty && content.others.isEmpty) {
+                    Text("The list could not be updated. Pull down to try again.")
+                        .font(.footnote)
+                        .foregroundStyle(Color(PreferencesModel.shared.values.color(\.muted)))
+                }
+                if searched, !content.found.isEmpty || search.next != nil {
+                    Section("Channels") {
+                        ForEach(content.found, id: \.login) { channel in
+                            Button { open(channel.login, true) } label: {
+                                ChannelRow(
+                                    name: channel.name, picture: channel.picture, game: channel.live ? channel.game : "",
+                                    live: channel.live)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                        if let next = search.next { more(next) }
                     }
-                    if let next = search.next { more(next) }
                 }
             }
+            .listRowBackground(Color.clear)
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
         .refreshable { if login != nil { await follows.load() } }
         .overlay { if !searched, search.recent.isEmpty, hasNoFollows { state } }
         // Nothing moves when the keyboard opens. It closes to show what it covers.
@@ -293,7 +298,7 @@ private struct ChannelList: View, Equatable {
                                 .font(.subheadline)
                                 .padding(.horizontal, 12)
                                 .frame(height: 34)
-                                .background(Color(.secondarySystemFill), in: .capsule)
+                                .background(Color(PreferencesModel.shared.values.color(\.field)), in: .capsule)
                                 .contentShape(.capsule)
                         }
                         .buttonStyle(.plain)
@@ -329,12 +334,14 @@ private struct ChannelList: View, Equatable {
                 Text("Sign in to see them.")
             } actions: {
                 Button("Sign in to Twitch", action: signIn).buttonStyle(.borderedProminent)
+                    .foregroundStyle(Color(PreferencesModel.shared.values.color(\.popup)))
             }
         } else if follows.failed {
             ContentUnavailableView {
                 Label("The channels you follow could not be loaded", systemImage: "wifi.exclamationmark")
             } actions: {
                 Button("Try again") { Task { await follows.load() } }.buttonStyle(.borderedProminent)
+                    .foregroundStyle(Color(PreferencesModel.shared.values.color(\.popup)))
             }
         } else if follows.all != nil {
             ContentUnavailableView("You do not follow any channels", systemImage: "heart")
@@ -369,17 +376,17 @@ private struct LiveChannelRow: View {
                 HStack(spacing: 4) {
                     Text(verbatim: channel.name).font(.subheadline.weight(.semibold))
                     Spacer(minLength: 4)
-                    Circle().fill(.red).frame(width: 6, height: 6)
+                    Circle().fill(Color(PreferencesModel.shared.values.color(\.red))).frame(width: 6, height: 6)
                     Text(Int(channel.viewers), format: .number.notation(.compactName))
                         .font(.caption)
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(PreferencesModel.shared.values.color(\.muted)))
                         .fixedSize()
                         .accessibilityLabel("\(Int(channel.viewers)) viewers")
                 }
                 Text(verbatim: channel.title).font(.footnote)
                 if !channel.game.isEmpty {
-                    Text(verbatim: channel.game).font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: channel.game).font(.caption).foregroundStyle(Color(PreferencesModel.shared.values.color(\.muted)))
                 }
             }
             .lineLimit(1)
@@ -403,13 +410,13 @@ private struct ChannelRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: name).font(.subheadline.weight(.semibold))
                 if !game.isEmpty {
-                    Text(verbatim: game).font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: game).font(.caption).foregroundStyle(Color(PreferencesModel.shared.values.color(\.muted)))
                 }
             }
             .lineLimit(1)
             Spacer(minLength: 4)
             if live {
-                Circle().fill(.red).frame(width: 6, height: 6).accessibilityLabel("Live")
+                Circle().fill(Color(PreferencesModel.shared.values.color(\.red))).frame(width: 6, height: 6).accessibilityLabel("Live")
             }
         }
         .contentShape(.rect)
@@ -425,7 +432,7 @@ private struct StreamPicture: View {
 
     var body: some View {
         ZStack {
-            Color(.secondarySystemFill)
+            Color(PreferencesModel.shared.values.color(\.field))
             if let image { Image(uiImage: image).resizable().scaledToFill() }
         }
         .accessibilityHidden(true)

@@ -137,6 +137,8 @@ struct RGB: Codable, Hashable {
 
     var color: UIColor { UIColor(red: red, green: green, blue: blue, alpha: 1) }
 
+    var isLight: Bool { max(red, green, blue) + min(red, green, blue) > 1 }
+
     /// With so much of `other` over it.
     func under(_ other: RGB, _ share: Double) -> RGB {
         func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * share }
@@ -182,21 +184,50 @@ enum Theme: String, Codable, CaseIterable {
         }
     }
 
+    /// The colours of a theme, mixed as the desktop app uses them, see its
+    /// `ui/style.rs`.
     struct Palette {
-        let background, other, text, muted, link, border, bar, field, red, green, blue, purple, orange, teal, pink: RGB
+        /// Of the chat and the bars around it, a bit darker than the theme's own,
+        /// which sheets have.
+        let background, popup: RGB
+        /// Of every other message, if they alternate.
+        let other: RGB
+        /// The message field and the cards in sheets.
+        let field: RGB
+        /// Buttons with a text.
+        let secondary: RGB
+        /// Around things, and behind the selected tab.
+        let border: RGB
+        /// Lines between messages.
+        let separator: RGB
+        /// The cards of predictions and polls: what appears by itself stands out more.
+        let notice, noticeBorder, noticeControl: RGB
+        let text, muted, link, red, green, blue, purple, orange, teal, pink, yellow: RGB
 
-        /// `other` is the background of every other message, if they alternate.
         init(
-            background: UInt32, other: UInt32, text: UInt32, muted: UInt32, link: UInt32, border: UInt32,
-            field: UInt32, red: UInt32, green: UInt32, blue: UInt32, purple: UInt32, orange: UInt32, teal: UInt32, pink: UInt32
+            background: UInt32, text: UInt32, muted: UInt32, link: UInt32, border: UInt32, secondary: UInt32,
+            red: UInt32, green: UInt32, blue: UInt32, purple: UInt32, orange: UInt32, teal: UInt32, pink: UInt32,
+            yellow: UInt32
         ) {
-            self.background = RGB(background)
-            self.other = RGB(background).under(RGB(other), 0.6)
             (self.text, self.muted, self.link) = (RGB(text), RGB(muted), RGB(link))
-            (self.border, self.bar, self.field) = (RGB(border), RGB(other), RGB(field))
             (self.red, self.green, self.blue) = (RGB(red), RGB(green), RGB(blue))
             (self.purple, self.orange) = (RGB(purple), RGB(orange))
-            (self.teal, self.pink) = (RGB(teal), RGB(pink))
+            (self.teal, self.pink, self.yellow) = (RGB(teal), RGB(pink), RGB(yellow))
+            (self.border, self.secondary) = (RGB(border), RGB(secondary))
+            let base = RGB(background)
+            let light = base.isLight
+            popup = base
+            // As much on a light theme would be a dull grey.
+            let content = base.under(RGB(0), light ? 0.03 : 0.08)
+            self.background = content
+            other = content.under(self.secondary, 0.35)
+            field = content.under(self.secondary, 0.67)
+            separator = content.under(self.border, 0.6)
+            // On a warm background a cold accent would give a dull grey.
+            let tint = base.red > base.blue ? self.yellow : self.link
+            notice = base.under(tint, light ? 0.1 : 0.12)
+            noticeBorder = notice.under(tint, 0.6)
+            noticeControl = notice.under(tint, 0.16)
         }
     }
 
@@ -205,30 +236,45 @@ enum Theme: String, Codable, CaseIterable {
     // From `themes/`.
     private static let palettes: [Theme: Palette] = [
         .latte: Palette(
-            background: 0xeff1f5, other: 0xe6e9ef, text: 0x4c4f69, muted: 0x5c5f77, link: 0x1e66f5, border: 0xbcc0cc,
-            field: 0xccd0da, red: 0xd20f39, green: 0x40a02b, blue: 0x1e66f5, purple: 0x8839ef, orange: 0xfe640b,
-            teal: 0x179299, pink: 0xea76cb),
+            background: 0xeff1f5, text: 0x4c4f69, muted: 0x5c5f77, link: 0x1e66f5, border: 0xbcc0cc,
+            secondary: 0xccd0da, red: 0xd20f39, green: 0x40a02b, blue: 0x1e66f5, purple: 0x8839ef, orange: 0xfe640b,
+            teal: 0x179299, pink: 0xea76cb, yellow: 0xdf8e1d),
         .rosePineDawn: Palette(
-            background: 0xfaf4ed, other: 0xfffaf3, text: 0x575279, muted: 0x656084, link: 0x286983, border: 0xcecacd,
-            field: 0xdfdad9, red: 0xb4637a, green: 0x56949f, blue: 0x286983, purple: 0x907aa9, orange: 0xd7827e,
-            teal: 0x56949f, pink: 0xd7827e),
+            background: 0xfaf4ed, text: 0x575279, muted: 0x656084, link: 0x286983, border: 0xcecacd,
+            secondary: 0xdfdad9, red: 0xb4637a, green: 0x56949f, blue: 0x286983, purple: 0x907aa9, orange: 0xd7827e,
+            teal: 0x56949f, pink: 0xd7827e, yellow: 0xea9d34),
         .githubLight: Palette(
-            background: 0xffffff, other: 0xf6f8fa, text: 0x1f2328, muted: 0x59636e, link: 0x0969da, border: 0xc8d1da,
-            field: 0xdae0e7, red: 0xcf222e, green: 0x1a7f37, blue: 0x0969da, purple: 0x8250df, orange: 0xbc4c00,
-            teal: 0x127e81, pink: 0xbf3989),
+            background: 0xffffff, text: 0x1f2328, muted: 0x59636e, link: 0x0969da, border: 0xc8d1da,
+            secondary: 0xdae0e7, red: 0xcf222e, green: 0x1a7f37, blue: 0x0969da, purple: 0x8250df, orange: 0xbc4c00,
+            teal: 0x127e81, pink: 0xbf3989, yellow: 0x9a6700),
         .frappe: Palette(
-            background: 0x303446, other: 0x292c3c, text: 0xc6d0f5, muted: 0xa5adce, link: 0x8caaee, border: 0x51576d,
-            field: 0x414559, red: 0xe78284, green: 0xa6d189, blue: 0x8caaee, purple: 0xca9ee6, orange: 0xef9f76,
-            teal: 0x81c8be, pink: 0xf4b8e4),
+            background: 0x303446, text: 0xc6d0f5, muted: 0xa5adce, link: 0x8caaee, border: 0x51576d,
+            secondary: 0x414559, red: 0xe78284, green: 0xa6d189, blue: 0x8caaee, purple: 0xca9ee6, orange: 0xef9f76,
+            teal: 0x81c8be, pink: 0xf4b8e4, yellow: 0xe5c890),
         .macchiato: Palette(
-            background: 0x24273a, other: 0x1e2030, text: 0xcad3f5, muted: 0xa5adcb, link: 0x8aadf4, border: 0x494d64,
-            field: 0x363a4f, red: 0xed8796, green: 0xa6da95, blue: 0x8aadf4, purple: 0xc6a0f6, orange: 0xf5a97f,
-            teal: 0x8bd5ca, pink: 0xf5bde6),
+            background: 0x24273a, text: 0xcad3f5, muted: 0xa5adcb, link: 0x8aadf4, border: 0x494d64,
+            secondary: 0x363a4f, red: 0xed8796, green: 0xa6da95, blue: 0x8aadf4, purple: 0xc6a0f6, orange: 0xf5a97f,
+            teal: 0x8bd5ca, pink: 0xf5bde6, yellow: 0xeed49f),
         .mocha: Palette(
-            background: 0x1e1e2e, other: 0x181825, text: 0xcdd6f4, muted: 0xa6adc8, link: 0x89b4fa, border: 0x45475a,
-            field: 0x313244, red: 0xf38ba8, green: 0xa6e3a1, blue: 0x89b4fa, purple: 0xcba6f7, orange: 0xfab387,
-            teal: 0x94e2d5, pink: 0xf5c2e7),
+            background: 0x1e1e2e, text: 0xcdd6f4, muted: 0xa6adc8, link: 0x89b4fa, border: 0x45475a,
+            secondary: 0x313244, red: 0xf38ba8, green: 0xa6e3a1, blue: 0x89b4fa, purple: 0xcba6f7, orange: 0xfab387,
+            teal: 0x94e2d5, pink: 0xf5c2e7, yellow: 0xf9e2af),
     ]
+}
+
+extension View {
+    /// The colours of the popups of the desktop app.
+    func sheetColors() -> some View { modifier(SheetColors()) }
+}
+
+private struct SheetColors: ViewModifier {
+    @ObservedObject private var preferences = PreferencesModel.shared
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(Color(preferences.values.color(\.text)))
+            .presentationBackground(Color(preferences.values.color(\.popup)))
+    }
 }
 
 extension Preferences {

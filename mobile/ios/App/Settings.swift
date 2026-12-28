@@ -11,20 +11,25 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                look
-                tabs
-                messages
-                previews
-                sending
-                emotes
-                playerSection
+                Group {
+                    look
+                    tabs
+                    messages
+                    previews
+                    sending
+                    emotes
+                    playerSection
+                }
+                .listRowBackground(Color(model.values.color(\.field)))
             }
+            .scrollContentBackground(.hidden)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
         }
+        .sheetColors()
         .onDisappear(perform: useProxy)
     }
 
@@ -147,7 +152,7 @@ struct SettingsView: View {
             Text("Emotes")
         } footer: {
             if model.values.usesProxy, !isProxyAddress(address: proxy) {
-                Text("Must be an http:// or https:// address with a host and no path.").foregroundStyle(.red)
+                Text("Must be an http:// or https:// address with a host and no path.").foregroundStyle(Color(model.values.color(\.red)))
             } else {
                 Text("The proxy is for 7TV, BetterTTV and FrankerFaceZ.")
             }

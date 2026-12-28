@@ -45,6 +45,8 @@ struct ModerationView: View {
         ("1s", 1), ("10s", 10), ("1m", 60), ("10m", 600), ("30m", 1800), ("1h", 3600), ("2h", 7200), ("3h", 10800),
     ]
 
+    @ObservedObject private var preferences = PreferencesModel.shared
+
     private var row: Row { message.row }
 
     var body: some View {
@@ -61,20 +63,20 @@ struct ModerationView: View {
                                 action("Delete message", "trash") { .delete(message: row.id) }
                             }
                         }
-                        .background(Color(.secondarySystemFill), in: .rect(cornerRadius: 12))
+                        .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 12))
                     }
                     if message.canBan {
                         timeout
                         VStack(spacing: 0) {
                             action("Permanently ban", "nosign") { .ban(login: row.login, userId: row.userId) }
-                                .foregroundStyle(.red)
+                                .foregroundStyle(Color(preferences.values.color(\.red)))
                             Divider().padding(.leading, 16)
                             // Always there: Twitch does not tell moderators who is banned.
                             action("Remove timeout or ban", "arrow.uturn.backward") {
                                 .unban(login: row.login, userId: row.userId)
                             }
                         }
-                        .background(Color(.secondarySystemFill), in: .rect(cornerRadius: 12))
+                        .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 12))
                     }
                 }
                 .disabled(running)
@@ -85,6 +87,7 @@ struct ModerationView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         }
         .scrollBounceBehavior(.basedOnSize)
+        .sheetColors()
         .presentationDetents([.height(height)])
         .presentationDragIndicator(.visible)
     }
@@ -96,7 +99,7 @@ struct ModerationView: View {
                 if !row.text.isEmpty {
                     Text(verbatim: row.text)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(preferences.values.color(\.muted)))
                         .lineLimit(5)
                 }
             }
@@ -123,14 +126,14 @@ struct ModerationView: View {
             if badTimeout {
                 Text("Type seconds, or like 10m or 1h30m. Two weeks at most.")
                     .font(.footnote)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Color(preferences.values.color(\.red)))
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 64), spacing: 8)], spacing: 8) {
                 ForEach(Self.timeouts, id: \.secs) { time in
                     Button { run(timeout(time.secs)) } label: {
                         Text(verbatim: time.label)
                             .frame(maxWidth: .infinity, minHeight: 40)
-                            .background(Color(.secondarySystemFill), in: .capsule)
+                            .background(Color(preferences.values.color(\.field)), in: .capsule)
                             .contentShape(.capsule)
                     }
                     .buttonStyle(.plain)
@@ -139,7 +142,7 @@ struct ModerationView: View {
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
-        .background(Color(.secondarySystemFill), in: .rect(cornerRadius: 12))
+        .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 12))
     }
 
     private func action(_ title: LocalizedStringKey, _ symbol: String, _ action: @escaping () -> Moderation) -> some View {
@@ -156,7 +159,7 @@ struct ModerationView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(error.explanation)
             .font(.footnote)
-            .foregroundStyle(.red)
+            .foregroundStyle(Color(preferences.values.color(\.red)))
             if error == .SignedOut || error == .NotAllowed { Button("Sign in", action: signIn) }
         }
     }

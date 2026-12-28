@@ -59,6 +59,7 @@ A Twitch chat desktop app.
 - `Account.swift`: signing in, and the account in the Keychain
 - `Layouter.swift`: lays out messages, in the background
 - `ChatList.swift`: the list that shows them
+- `StatusRows.swift`: the connection and other troubles, over the end of the list
 - `TopCards.swift`: the pinned message, the prediction and the poll over the top of the list
 - `Composer.swift`: the message field, with replies and suggestions
 - `MessageRow.swift`: a message outside of that list

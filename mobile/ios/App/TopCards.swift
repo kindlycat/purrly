@@ -90,10 +90,14 @@ struct TopCards: View {
 /// The look of a card, with a line at its top that says what it is.
 private struct Card<Label: View, Buttons: View, Content: View>: View {
     let symbol: String
+    /// It is one that appears by itself.
+    var isNotice = false
     @ViewBuilder let label: Label
     @ViewBuilder let buttons: Buttons
     @ViewBuilder let content: Content
     @ObservedObject private var preferences = PreferencesModel.shared
+
+    private var radius: CGFloat { isNotice ? 12 : 8 }
 
     var body: some View {
         let colors = preferences.values
@@ -114,10 +118,12 @@ private struct Card<Label: View, Buttons: View, Content: View>: View {
         .padding(.leading, 10)
         .padding(.trailing, 2)
         .padding(.bottom, 8)
-        .background(Color(colors.color(\.bar)), in: .rect(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color(colors.color(\.border))) }
+        .background(Color(colors.color(isNotice ? \.notice : \.field)), in: .rect(cornerRadius: radius))
+        .overlay {
+            if isNotice { RoundedRectangle(cornerRadius: radius).strokeBorder(Color(colors.color(\.noticeBorder))) }
+        }
         // Taps beside the buttons do not reach the messages below.
-        .contentShape(.rect(cornerRadius: 10))
+        .contentShape(.rect(cornerRadius: radius))
         .onTapGesture {}
         .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
     }
@@ -174,7 +180,7 @@ private struct RoundCard: View {
     let hide: () -> Void
 
     var body: some View {
-        Card(symbol: isPoll ? "chart.bar.fill" : "trophy.fill") {
+        Card(symbol: isPoll ? "chart.bar.fill" : "trophy.fill", isNotice: true) {
             state
         } buttons: {
             if !round.isOver {
@@ -245,7 +251,7 @@ private struct OptionRow: View {
                 Color(colors.color(option.pink ? \.purple : \.blue)).opacity(0.35).frame(width: room.size.width * share)
             }
         }
-        .background(Color(colors.color(\.field)))
+        .background(Color(colors.color(\.noticeControl)))
         .clipShape(.rect(cornerRadius: 6))
         .opacity(lost ? 0.6 : 1)
         .accessibilityElement(children: .combine)
@@ -289,9 +295,9 @@ private struct PinCard: View {
         } content: {
             Group {
                 if expanded {
-                    Scrolled(height: 150) { MessageRow(row: pin.row, look: look, background: \.bar) }
+                    Scrolled(height: 150) { MessageRow(row: pin.row, look: look, background: \.field) }
                 } else {
-                    MessageRow(row: pin.row, look: look, background: \.bar, lines: 1, isCut: $isCut)
+                    MessageRow(row: pin.row, look: look, background: \.field, lines: 1, isCut: $isCut)
                 }
             }
             // The row has some room at its sides itself.

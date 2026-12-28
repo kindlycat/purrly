@@ -62,6 +62,8 @@ final class Chat: ObservableObject, Identifiable {
     func close() { channel.close() }
     func reconnect() { channel.reconnect() }
     func retryHistory() { channel.retryHistory() }
+    /// Until they fail to load again.
+    func dismissHistory() { history = .loaded }
     func moderate(_ action: Moderation) async throws { try await channel.moderate(action: action) }
 
     func showThread(_ id: String) {
@@ -154,29 +156,17 @@ struct ChatView: View {
                 // they would cover all messages.
                 if room.height == 0 || hasRoom { TopCards(chat: chat, page: $page) }
             }
+            // Over the end of the chat, so that no message moves when they come
+            // and go.
             .overlay(alignment: .bottom) {
-                if chat.offersNewest {
-                    let colors = preferences.values
-                    Button { chat.list?.scrollToEnd() } label: {
-                        Label("Newest messages", systemImage: "arrow.down")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(Color(colors.color(\.text)))
-                            .padding(.horizontal, 16)
-                            .frame(height: 40)
-                            .background(Color(colors.color(\.field)), in: .capsule)
-                            .overlay { Capsule().strokeBorder(Color(colors.color(\.border))) }
-                            .contentShape(.capsule)
-                    }
-                    .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
-                    .padding()
+                VStack(spacing: 0) {
+                    if chat.offersNewest { newest }
+                    StatusRows(chat: chat, draft: chat.draft)
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    status
-                    Composer(draft: chat.draft, openChannel: openChannel, showMentions: showMentions) { chat.list?.scrollToEnd() }
-                }
-                .background(Color(preferences.values.color(\.bar)))
+                Composer(draft: chat.draft, openChannel: openChannel, showMentions: showMentions) { chat.list?.scrollToEnd() }
+                    .background(Color(preferences.values.color(\.background)))
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
                 keepHeight(note)
@@ -184,6 +174,22 @@ struct ChatView: View {
             .sheet(item: $page) { TwitchPageView(page: $0) }
             .sheet(item: $chat.moderated) { ModerationView(message: $0, chat: chat) }
             .sheet(item: $chat.thread) { ThreadView(thread: $0) }
+    }
+
+    private var newest: some View {
+        let colors = preferences.values
+        return Button { chat.list?.scrollToEnd() } label: {
+            Label("Newest messages", systemImage: "arrow.down")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Color(colors.color(\.text)))
+                .padding(.horizontal, 16)
+                .frame(height: 40)
+                .background(Color(colors.color(\.field)), in: .capsule)
+                .overlay { Capsule().strokeBorder(Color(colors.color(\.border))) }
+                .contentShape(.capsule)
+        }
+        .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
+        .padding()
     }
 
     /// Keeps how high the keyboard is below the message field, for the emote panel.
@@ -194,29 +200,6 @@ struct ChatView: View {
         let height = screen.bounds.maxY - frame.minY
         // With a connected keyboard there is only a low bar.
         if height > 200 { UserDefaults.standard.set(height, forKey: EmotePanel.keyboardHeight) }
-    }
-
-    @ViewBuilder private var status: some View {
-        switch (chat.connection, chat.history) {
-        case (.disconnected, _):
-            notice("No connection to the chat", action: "Retry") { chat.reconnect() }
-        case (_, .failed):
-            notice("Earlier messages could not be loaded", action: "Retry") { chat.retryHistory() }
-        case (.connecting, _):
-            notice("Connecting…")
-        default: EmptyView()
-        }
-    }
-
-    private func notice(_ text: LocalizedStringKey, action: LocalizedStringKey? = nil, run: @escaping () -> Void = {}) -> some View {
-        HStack {
-            Text(text)
-            Spacer()
-            if let action { Button(action, action: run) }
-        }
-        .font(.footnote)
-        .padding(.horizontal, 12)
-        .frame(minHeight: 44)
     }
 }
 

@@ -136,7 +136,8 @@ struct TabsView: View {
             if let stream {
                 PlayerView(channel: stream, fills: sideways || fullScreen, fullScreen: $fullScreen)
                     .ignoresSafeArea(.keyboard)
-                    .background { if sideways || fullScreen { Color.black.ignoresSafeArea() } }
+                    // Also behind the clock.
+                    .background { Color.black.ignoresSafeArea() }
             }
             if !fullScreen {
                 VStack(spacing: 0) {
@@ -163,6 +164,7 @@ struct TabsView: View {
             if !liveCheck.signedIn { tabs.forgetLive() }
             if liveCheck.signedIn, liveCheck.active { await tabs.followLive(sorts: liveCheck.sorts) }
         }
+        .onChange(of: stream != nil, initial: true) { StatusBar.setWhite(stream != nil) }
         .statusBarHidden(fullScreen)
         .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
         // Closed: it is not to start when the channel is opened again.
@@ -252,6 +254,34 @@ struct TabsView: View {
             MainMenu { adding = true }
         }
         .frame(height: 44)
+    }
+}
+
+/// The clock and the battery at the top.
+@MainActor
+private enum StatusBar {
+    private static var white = false
+    private static var changed: AnyClass?
+
+    /// Makes them white in light themes too. SwiftUI only offers that together with
+    /// its navigation bar, so its view controller is made to answer differently.
+    static func setWhite(_ white: Bool) {
+        self.white = white
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            guard let controller = scene.windows.first?.rootViewController, let type = object_getClass(controller) else {
+                continue
+            }
+            let selector = #selector(getter: UIViewController.preferredStatusBarStyle)
+            if changed != type, let method = class_getInstanceMethod(type, selector) {
+                let style: @convention(block) (UIViewController) -> Int = { _ in
+                    let style = MainActor.assumeIsolated { Self.white ? UIStatusBarStyle.lightContent : .default }
+                    return style.rawValue
+                }
+                class_replaceMethod(type, selector, imp_implementationWithBlock(style), method_getTypeEncoding(method))
+                changed = type
+            }
+            controller.setNeedsStatusBarAppearanceUpdate()
+        }
     }
 }
 

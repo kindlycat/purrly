@@ -239,7 +239,11 @@ final class Draft: ObservableObject {
 /// Where messages are written.
 struct Composer: View {
     @ObservedObject var draft: Draft
+    /// Whether nothing is below it, so that it is between the round corners of the
+    /// screen.
+    let atBottom: Bool
     let sent: () -> Void
+    @Environment(\.verticalSizeClass) private var height
     @ObservedObject private var account = AccountModel.shared
     @ObservedObject private var signIn = SignInModel.shared
     @ObservedObject private var preferences = PreferencesModel.shared
@@ -297,7 +301,8 @@ struct Composer: View {
         }
         .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 19))
         .padding(.vertical, 6)
-        .padding(.horizontal, 12)
+        // The corners are not in the way when the phone is held sideways.
+        .padding(.horizontal, atBottom && !draft.showsEmotes && height != .compact ? 24 : 12)
     }
 
     private func send() {

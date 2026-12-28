@@ -135,7 +135,7 @@ struct ChatView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     status
-                    Composer(draft: chat.draft) { chat.list?.scrollToEnd() }
+                    Composer(draft: chat.draft, atBottom: !keyboard && below > 0) { chat.list?.scrollToEnd() }
                 }
                 .padding(.bottom, -lowered)
                 .background(Color(preferences.values.color(\.bar)))

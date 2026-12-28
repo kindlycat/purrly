@@ -30,7 +30,7 @@ pub struct Connection {
     silence_limit: Duration,
     /// When the server has been silent for too long.
     deadline: Instant,
-    changes: Receiver<()>,
+    changes: Receiver<online::Change>,
 }
 
 /// Opens a WebSocket; `None` when that fails or the server stops answering.
@@ -93,7 +93,7 @@ impl Connection {
         enum Wake {
             Readable(std::io::Result<()>),
             Silent,
-            NetworkChanged,
+            NetworkChanged(online::Change),
         }
         loop {
             match self.ws.read() {
@@ -122,7 +122,7 @@ impl Connection {
                     },
                     async {
                         match self.changes.recv().await {
-                            Ok(()) => Wake::NetworkChanged,
+                            Ok(change) => Wake::NetworkChanged(change),
                             Err(_) => smol::future::pending().await,
                         }
                     },
@@ -132,8 +132,9 @@ impl Connection {
             match wake {
                 Wake::Readable(Ok(())) => {}
                 Wake::Readable(Err(_)) | Wake::Silent => return None,
+                Wake::NetworkChanged(online::Change::Renew) => return None,
                 // It may be dead without the system knowing: ask for an answer.
-                Wake::NetworkChanged => {
+                Wake::NetworkChanged(online::Change::Check) => {
                     self.deadline = self.deadline.min(Instant::now() + CHECK_TIMEOUT);
                     if !self.send(Message::Ping(Default::default())).await {
                         return None;
@@ -172,7 +173,7 @@ impl Connection {
 /// The waits between attempts to connect.
 pub struct Backoff {
     delay: Duration,
-    changes: Receiver<()>,
+    changes: Receiver<online::Change>,
 }
 
 impl Default for Backoff {

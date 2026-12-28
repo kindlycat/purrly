@@ -410,6 +410,8 @@ enum SessionEnd {
     Closed,
     /// The connection was lost or failed; reconnect.
     Lost { reason: String, had_data: bool },
+    /// To be opened anew at once.
+    Renew,
     /// The access token expired, or Twitch refused it.
     TokenRejected,
 }
@@ -454,9 +456,11 @@ async fn connection_loop(
                 }
             }
         };
+        let renew = matches!(end, SessionEnd::Renew);
         let (reason, had_data, rejected) = match end {
             SessionEnd::Closed => return,
             SessionEnd::Lost { reason, had_data } => (reason, had_data, false),
+            SessionEnd::Renew => ("connecting anew".into(), true, false),
             SessionEnd::TokenRejected => ("refreshing credentials".into(), false, true),
         };
         // Tabs opened while connecting have to hear about the failure too.
@@ -477,6 +481,9 @@ async fn connection_loop(
         // backoff, so a later drop starts again at 1s.
         if had_data {
             attempt = 0;
+        }
+        if renew {
+            continue;
         }
         let delay_ms = RECONNECT_DELAYS_MS[attempt.min(RECONNECT_DELAYS_MS.len() - 1)];
         attempt = attempt.saturating_add(1);
@@ -644,7 +651,7 @@ async fn run_session<S>(
     write_stream: S,
     channels: &mut Channels,
     commands: &async_channel::Receiver<IrcCommand>,
-    changes: &async_channel::Receiver<()>,
+    changes: &async_channel::Receiver<online::Change>,
     ping_interval: Duration,
 ) -> SessionEnd
 where
@@ -673,7 +680,7 @@ async fn serve<S>(
     (read_stream, write_stream): (S, S),
     channels: &mut Channels,
     commands: &async_channel::Receiver<IrcCommand>,
-    changes: &async_channel::Receiver<()>,
+    changes: &async_channel::Receiver<online::Change>,
     ping_interval: Duration,
     had_data: &mut bool,
 ) -> std::io::Result<SessionEnd>
@@ -713,7 +720,7 @@ where
             WriteRead(std::io::Result<usize>),
             Cmd(Result<IrcCommand, async_channel::RecvError>),
             ChannelsDue,
-            NetworkChanged,
+            NetworkChanged(online::Change),
             Tick,
         }
 
@@ -740,7 +747,7 @@ where
                         smol::future::or(
                             async {
                                 match changes.recv().await {
-                                    Ok(()) => Race::NetworkChanged,
+                                    Ok(change) => Race::NetworkChanged(change),
                                     Err(_) => smol::future::pending().await,
                                 }
                             },
@@ -822,9 +829,10 @@ where
             }
             // Joined or left at the top of the loop.
             Race::ChannelsDue => {}
+            Race::NetworkChanged(online::Change::Renew) => return Ok(SessionEnd::Renew),
             // The connections may be dead without the system knowing: the next
             // check comes soon and expects an answer.
-            Race::NetworkChanged => {
+            Race::NetworkChanged(online::Change::Check) => {
                 write_line(&mut read_write_half, PING).await?;
                 write_line(&mut write_half, PING).await?;
                 for heartbeat in [&mut read_heartbeat, &mut write_heartbeat] {
@@ -1673,7 +1681,7 @@ mod connection_tests {
                 };
                 let (_tx, commands) = async_channel::unbounded();
                 let (change, changes) = async_channel::unbounded();
-                change.try_send(()).unwrap();
+                change.try_send(online::Change::Check).unwrap();
                 let mut channels = Channels::default();
                 // Without the change nothing would be checked for an hour.
                 let interval = Duration::from_secs(3600);
@@ -1690,6 +1698,21 @@ mod connection_tests {
                 let end = smol::future::or(smol::future::or(session, servers), time_is_up).await;
                 assert_eq!(end.is_none(), answers, "{end:?}");
             }
+        });
+    }
+
+    #[test]
+    fn a_session_is_renewed_without_a_check() {
+        smol::block_on(async {
+            let (read, _server_read) = socket_pair().await;
+            let (write, _server_write) = socket_pair().await;
+            let (_tx, commands) = async_channel::unbounded();
+            let (change, changes) = async_channel::unbounded();
+            change.try_send(online::Change::Renew).unwrap();
+            let mut channels = Channels::default();
+            let interval = Duration::from_secs(3600);
+            let end = run_session(read, write, &mut channels, &commands, &changes, interval).await;
+            assert!(matches!(end, SessionEnd::Renew), "{end:?}");
         });
     }
 

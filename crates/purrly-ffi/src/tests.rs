@@ -873,6 +873,27 @@ fn moderators_are_told_that_they_are() {
 }
 
 #[test]
+fn messages_tell_whether_the_sender_moderates() {
+    let chat = chat(vec![vec![]]);
+    let badges = [
+        "",
+        "vip/1",
+        "moderator/1",
+        "lead_moderator/1",
+        "broadcaster/1,vip/1",
+    ];
+    for (i, badges) in badges.iter().enumerate() {
+        let text = message(&i.to_string(), 1000, "hello");
+        chat.receive(&text.replace("@color", &format!("@badges={badges};color")));
+    }
+    chat.app.wait("the messages", |app| {
+        let rows = app.rows.lock().unwrap();
+        let moderate: Vec<_> = rows.iter().map(|row| row.moderates).collect();
+        moderate == [false, false, true, true, true]
+    });
+}
+
+#[test]
 fn moderating_takes_the_permission() {
     let fake = Arc::new(FakeHttp::default());
     let user = r#"{"data":[{"id":"9","login":"bob","display_name":"Bob"}]}"#;

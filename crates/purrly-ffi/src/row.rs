@@ -29,6 +29,8 @@ pub struct Row {
     pub color: Option<u32>,
     /// The images of the sender's badges.
     pub badges: Vec<String>,
+    /// The sender is the broadcaster or a moderator.
+    pub moderates: bool,
     pub parts: Vec<Part>,
     /// The message as plain text.
     pub text: String,
@@ -139,6 +141,12 @@ pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
         user_id: line.user_id.clone(),
         color: line.color.as_deref().and_then(parse_color),
         badges: line.badges.clone(),
+        // Not from the images, which may not be loaded yet.
+        moderates: line
+            .source
+            .badges
+            .iter()
+            .any(|(set, _)| matches!(set.as_str(), "moderator" | "lead_moderator" | "broadcaster")),
         parts: parts(&line.fragments, colors),
         text: line.text.clone(),
         reply: line.reply.as_ref().map(|reply| Reply {

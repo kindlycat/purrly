@@ -5,13 +5,16 @@ struct ModeratedMessage: Identifiable {
     let row: Row
     var id: UInt64 { row.key }
 
-    /// Whether it can be pinned and deleted.
+    /// Whether it can be pinned.
     var isThere: Bool { !row.id.isEmpty && !row.deleted }
+    /// The messages of other moderators and the broadcaster can only be pinned.
+    var canDelete: Bool { isThere && (row.own || !row.moderates) }
+    var canBan: Bool { !row.own && !row.moderates }
 
     /// `nil` if there is nothing to do about it.
     init?(_ row: Row) {
         self.row = row
-        if row.login.isEmpty || (row.own && !isThere) { return nil }
+        if row.login.isEmpty || (!canBan && !isThere) { return nil }
     }
 }
 
@@ -42,12 +45,14 @@ struct ModerationView: View {
                     if message.isThere {
                         VStack(spacing: 0) {
                             action("Pin message", "pin") { .pin(message: row.id) }
-                            Divider().padding(.leading, 16)
-                            action("Delete message", "trash") { .delete(message: row.id) }
+                            if message.canDelete {
+                                Divider().padding(.leading, 16)
+                                action("Delete message", "trash") { .delete(message: row.id) }
+                            }
                         }
                         .background(Color(.secondarySystemFill), in: .rect(cornerRadius: 12))
                     }
-                    if !row.own {
+                    if message.canBan {
                         timeout
                         VStack(spacing: 0) {
                             action("Permanently ban", "nosign") { .ban(login: row.login, userId: row.userId) }

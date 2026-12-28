@@ -47,6 +47,12 @@ final class Tabs: ObservableObject {
         save()
     }
 
+    /// The one that is `step` places to the right of `chat`.
+    func neighbor(of chat: Chat, by step: Int) -> Chat? {
+        guard let index = chats.firstIndex(where: { $0 === chat }), chats.indices.contains(index + step) else { return nil }
+        return chats[index + step]
+    }
+
     /// Moves the tab `id` to the place of `other`. While live channels are kept
     /// first, only among those that are live, or among the others.
     func move(_ id: String, to other: String) {
@@ -144,7 +150,7 @@ struct TabsView: View {
                     bar
                     Divider()
                     if let chat = tabs.current {
-                        ChatView(chat: chat).id(chat.id)
+                        ChatView(chat: chat, tabs: tabs).id(chat.id)
                     } else {
                         ContentUnavailableView {
                             Label("No channels", systemImage: "bubble.left.and.bubble.right")

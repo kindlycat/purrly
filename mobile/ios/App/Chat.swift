@@ -97,6 +97,7 @@ final class Chat: ObservableObject, Identifiable {
 
 struct ChatView: View {
     @ObservedObject var chat: Chat
+    let tabs: Tabs
     @ObservedObject private var preferences = PreferencesModel.shared
     @State private var keyboard = false
     /// The room that the system keeps free at the bottom.
@@ -107,7 +108,7 @@ struct ChatView: View {
     private var lowered: CGFloat { keyboard ? 0 : max(0, below - 10) }
 
     var body: some View {
-        ChatListView(chat: chat)
+        ChatListView(chat: chat, tabs: tabs)
             // Also when the phone is turned. Not to be read in `body`: the window
             // would lay out its views while they are updated, after which SwiftUI
             // no longer notices changes of the chat.
@@ -174,6 +175,7 @@ struct ChatView: View {
 
 private struct ChatListView: UIViewRepresentable {
     let chat: Chat
-    func makeUIView(context: Context) -> ChatList { ChatList(chat: chat) }
+    let tabs: Tabs
+    func makeUIView(context: Context) -> ChatList { ChatList(chat: chat, tabs: tabs) }
     func updateUIView(_ list: ChatList, context: Context) {}
 }

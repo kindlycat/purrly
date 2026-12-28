@@ -2,19 +2,24 @@ import Combine
 import UIKit
 
 /// The list of messages. Follows the newest one unless the user scrolls up.
+/// Swiping it sideways changes to the next tab.
 final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelegate {
     enum Part { case added, changed, dropped }
 
     private let chat: Chat
+    private let tabs: Tabs
     private let stack = Stack()
     private let list: UICollectionView
     private var link: CADisplayLink?
     private var preferences: AnyCancellable?
     /// Whether the list is moved by us, and not by the user.
     private var moves = false
+    /// The list that was swiped away for this one, until this is on the screen.
+    private var left: Left?
 
-    init(chat: Chat) {
+    init(chat: Chat, tabs: Tabs) {
         self.chat = chat
+        self.tabs = tabs
         list = UICollectionView(frame: .zero, collectionViewLayout: stack)
         super.init(frame: .zero)
         stack.heights = { [unowned chat] in chat.rows.map(\.height) }
@@ -25,6 +30,12 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         list.register(MessageCell.self, forCellWithReuseIdentifier: "message")
         list.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
         addSubview(list)
+        clipsToBounds = true
+        let swipe = UIPanGestureRecognizer(target: self, action: #selector(swiped))
+        swipe.maximumNumberOfTouches = 1
+        addGestureRecognizer(swipe)
+        if Self.left?.next == chat.id { left = Self.left }
+        Self.left = nil
         chat.list = self
         chat.scrolledUp = false
         NotificationCenter.default.addObserver(self, selector: #selector(pictureLoaded), name: Pictures.loaded, object: nil)
@@ -32,10 +43,12 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         preferences = PreferencesModel.shared.$values.receive(on: DispatchQueue.main).sink { [weak self] values in
             MainActor.assumeIsolated {
                 self?.list.backgroundColor = values.color(\.background)
+                self?.backgroundColor = values.color(\.background)
                 self?.setNeedsLayout()
             }
         }
         list.backgroundColor = PreferencesModel.shared.values.color(\.background)
+        backgroundColor = list.backgroundColor
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (list: ChatList, _) in list.setNeedsLayout() }
     }
 
@@ -55,6 +68,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         chat.layouter.set(
             width: bounds.width, look: Look(preferences: preferences, fontSize: fontSize))
         if follows { scrollToEnd() }
+        slideIn()
     }
 
     override func didMoveToWindow() {
@@ -160,6 +174,83 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         let insets = scroll.adjustedContentInset
         chat.scrolledUp = scroll.contentSize.height + insets.top + insets.bottom - scroll.bounds.height > 40
         return true
+    }
+
+    // MARK: Swiping
+
+    /// A list that was swiped away.
+    private struct Left {
+        let next: String
+        let picture: UIView
+        /// 1 if the next tab is to the right, or -1.
+        let step: Int
+        /// How far it was moved.
+        let offset: CGFloat
+    }
+
+    private static var left: Left?
+
+    override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+        guard let swipe = gesture as? UIPanGestureRecognizer, swipe.view === self else { return true }
+        let speed = swipe.velocity(in: self)
+        return abs(speed.x) > abs(speed.y) * 1.5
+    }
+
+    @objc private func swiped(_ swipe: UIPanGestureRecognizer) {
+        let moved = swipe.translation(in: self).x
+        let step = moved < 0 ? 1 : -1
+        let next = tabs.neighbor(of: chat, by: step)
+        // Hardly moves where there is no other tab.
+        let offset = next == nil ? moved / 5 : moved
+        switch swipe.state {
+        case .began, .changed:
+            move(to: offset)
+        case .ended:
+            // Where it would come to rest: a quick swipe may be short.
+            let rest = moved + swipe.velocity(in: self).x * 0.2
+            if let next, rest * moved > 0, abs(rest) > bounds.width / 2,
+               let picture = list.snapshotView(afterScreenUpdates: false) {
+                Self.left = Left(next: next.id, picture: picture, step: step, offset: offset)
+                tabs.selected = next.id
+            } else {
+                slide(from: offset)
+            }
+        case .cancelled, .failed:
+            slide(from: offset)
+        default: break
+        }
+    }
+
+    /// Moves in from the side, and the list that was there before out.
+    private func slideIn() {
+        guard let left else { return }
+        self.left = nil
+        let width = bounds.width * CGFloat(left.step)
+        left.picture.frame.origin = CGPoint(x: -width, y: 0)
+        addSubview(left.picture)
+        slide(from: width + left.offset) { left.picture.removeFromSuperview() }
+    }
+
+    /// Moves what is shown without changing its frame, which the layout sets.
+    private func move(to offset: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.sublayerTransform = CATransform3DMakeTranslation(offset, 0, 0)
+        CATransaction.commit()
+    }
+
+    /// Lets what is shown slide from `offset` to its place.
+    private func slide(from offset: CGFloat, done: @escaping () -> Void = {}) {
+        move(to: 0)
+        CATransaction.begin()
+        CATransaction.setCompletionBlock(done)
+        let slide = CABasicAnimation(keyPath: "sublayerTransform.translation.x")
+        slide.fromValue = offset
+        slide.toValue = 0
+        slide.duration = 0.25
+        slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(slide, forKey: "slide")
+        CATransaction.commit()
     }
 
     // MARK: Pictures

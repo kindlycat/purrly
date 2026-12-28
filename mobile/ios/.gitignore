@@ -2,3 +2,5 @@
 xcuserdata/
 *.xcworkspace/
 Local.xcconfig
+# Xcode makes the scheme by itself
+xcshareddata/

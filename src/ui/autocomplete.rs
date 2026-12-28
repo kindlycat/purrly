@@ -18,11 +18,11 @@ use gpui_kit::*;
 
 use super::emote_image::EmoteImage;
 use crate::chat::NameStyle;
-pub use purrly_core::chat::completion::text_before;
 use purrly_core::chat::completion::{
     TokenKind, bare_word, best_matches, emoji_matches, last_word_start, nickname_matches,
     token_prefix, token_range,
 };
+pub use purrly_core::chat::completion::{mention_words, text_before};
 pub use purrly_core::chat::fragments::emote_words;
 use purrly_core::chat::state::Sender;
 
@@ -67,36 +67,6 @@ pub fn word_before_trailing_space(text: &str) -> Option<(Range<usize>, &str)> {
     let word_start = last_word_start(&text[..trimmed_len]);
     let word = &text[word_start..trimmed_len];
     (!word.is_empty()).then_some((word_start..trimmed_len, word))
-}
-
-/// Every `@name` mention in `text` (a `@` followed by letters, digits or
-/// underscores), with the range of the `@name` part and the name without the
-/// `@`: `"hi @alice, @bob"` → `(3..9, "alice")`, `(11..15, "bob")`. Any
-/// punctuation after the name stays outside the range. Used to turn pasted
-/// mentions into mention tokens.
-pub fn mention_words(text: &str) -> Vec<(Range<usize>, &str)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(at) = text[i..].find('@') {
-        let start = i + at;
-        // Like chat, `@` starts a mention only at a word boundary (not in
-        // `foo@bar` or an email address).
-        if start > 0 && !text[..start].ends_with(char::is_whitespace) {
-            i = start + 1;
-            continue;
-        }
-        let rest = &text[start + 1..];
-        let len = rest
-            .char_indices()
-            .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
-            .map(|(i, _)| i)
-            .unwrap_or(rest.len());
-        if len > 0 {
-            out.push((start..start + 1 + len, &rest[..len]));
-        }
-        i = start + 1 + len;
-    }
-    out
 }
 
 /// Applies a completion to the word before the cursor. Emote completions become
@@ -956,8 +926,8 @@ fn command_matches(mut names: Vec<String>, prefix: &str) -> Vec<String> {
 mod tests {
     use super::{
         COMMAND_ROW_HEIGHT, MAX_ROWS_HEIGHT, ROW_HEIGHT, TokenKind, bare_word, command_matches,
-        emote_words, is_inside_word, match_range, max_list_height, mention_words, sent_matches,
-        token_prefix, token_range, word_before_trailing_space,
+        emote_words, is_inside_word, match_range, max_list_height, sent_matches, token_prefix,
+        token_range, word_before_trailing_space,
     };
 
     #[test]
@@ -1040,23 +1010,6 @@ mod tests {
         // Takes no arguments: Enter runs it.
         assert!(matches("shield").is_empty());
         assert!(matches("x").is_empty());
-    }
-
-    #[test]
-    fn mention_words_finds_mentions_at_word_boundaries() {
-        assert_eq!(
-            mention_words("hi @alice, @bob"),
-            vec![(3..9, "alice"), (11..15, "bob")]
-        );
-        assert_eq!(mention_words("@start"), vec![(0..6, "start")]);
-        assert_eq!(
-            mention_words("foo@bar"),
-            Vec::<(std::ops::Range<usize>, &str)>::new()
-        );
-        assert_eq!(
-            mention_words("@"),
-            Vec::<(std::ops::Range<usize>, &str)>::new()
-        );
     }
 
     #[test]

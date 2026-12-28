@@ -161,6 +161,36 @@ pub fn emoji_matches(prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// Every `@name` mention in `text` (a `@` followed by letters, digits or
+/// underscores), with the range of the `@name` part and the name without the
+/// `@`: `"hi @alice, @bob"` → `(3..9, "alice")`, `(11..15, "bob")`. Any
+/// punctuation after the name stays outside the range. Used to turn pasted
+/// mentions into mention tokens.
+pub fn mention_words(text: &str) -> Vec<(Range<usize>, &str)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(at) = text[i..].find('@') {
+        let start = i + at;
+        // Like chat, `@` starts a mention only at a word boundary (not in
+        // `foo@bar` or an email address).
+        if start > 0 && !text[..start].ends_with(char::is_whitespace) {
+            i = start + 1;
+            continue;
+        }
+        let rest = &text[start + 1..];
+        let len = rest
+            .char_indices()
+            .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        if len > 0 {
+            out.push((start..start + 1 + len, &rest[..len]));
+        }
+        i = start + 1 + len;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +257,22 @@ mod tests {
         assert_eq!(token_prefix("/ban @bo"), Some((TokenKind::Mention, "bo")));
         assert_eq!(token_range("  /ti", TokenKind::Command), Some(2..5));
         assert_eq!(token_range("hi /ti", TokenKind::Command), None);
+    }
+
+    #[test]
+    fn mention_words_finds_mentions_at_word_boundaries() {
+        assert_eq!(
+            mention_words("hi @alice, @bob"),
+            vec![(3..9, "alice"), (11..15, "bob")]
+        );
+        assert_eq!(mention_words("@start"), vec![(0..6, "start")]);
+        assert_eq!(
+            mention_words("foo@bar"),
+            Vec::<(std::ops::Range<usize>, &str)>::new()
+        );
+        assert_eq!(
+            mention_words("@"),
+            Vec::<(std::ops::Range<usize>, &str)>::new()
+        );
     }
 }

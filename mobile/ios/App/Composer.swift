@@ -382,6 +382,13 @@ struct Composer: View {
         .padding(.leading, 12)
     }
 
+    /// Users have their own colours, if that is wanted.
+    private func color(_ suggestion: Suggestion) -> Color {
+        let values = preferences.values
+        guard values.colorsMentions, let color = suggestion.color else { return .primary }
+        return Color(values.nameColor(color, on: \.field))
+    }
+
     private var suggestions: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 4) {
@@ -391,7 +398,8 @@ struct Composer: View {
                             if let url = suggestion.image {
                                 SuggestedEmote(url: url, name: suggestion.label)
                             } else {
-                                Text(suggestion.label).font(.subheadline)
+                                Text(suggestion.label).font(.subheadline.bold())
+                                    .foregroundStyle(color(suggestion))
                                     .padding(.horizontal, 10)
                                     .frame(minWidth: 44)
                                     .frame(height: 36)

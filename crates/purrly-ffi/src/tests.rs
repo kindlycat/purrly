@@ -743,6 +743,13 @@ fn names_and_emotes_are_suggested_while_typing() {
         |texts: &[&str], replaces| (texts.iter().map(|t| t.to_string()).collect(), replaces);
     // In UTF-16, where this emoji takes two.
     assert_eq!(chat.suggested("\u{1f600} @a"), found(&["@Ann"], 2));
+    let (answer, users) = async_channel::bounded(1);
+    let text = "@a".to_string();
+    chat.inputs
+        .try_send(Input::Suggest { text, answer })
+        .unwrap();
+    let users = users.recv_blocking().unwrap().found;
+    assert_eq!(users[0].color, Some(0xff0000));
     assert_eq!(chat.suggested("hi :kap"), found(&["Kappa", "sadKap"], 4));
     assert_eq!(chat.suggested("hi kap"), found(&["Kappa"], 3));
     for text in ["", "k", "Kappa ", "/kap", ":"] {

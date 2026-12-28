@@ -34,6 +34,8 @@ pub struct Suggestion {
     pub label: String,
     /// The image of an emote.
     pub image: Option<String>,
+    /// The colour of a user as `0xrrggbb`, if it is known.
+    pub color: Option<u32>,
 }
 
 /// An emote in a typed text, with its codes and the emotes drawn over it.
@@ -148,6 +150,7 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
                     .filter(|url| !url.is_empty()),
                 label: name.clone(),
                 text: name,
+                color: None,
             }
         };
         names.into_iter().map(emote).collect::<Vec<_>>()
@@ -156,10 +159,14 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
         TokenKind::Mention => {
             let (names, labels) =
                 nickname_matches(&state.senders, prefix, options::get().name_style);
-            let user = |(name, label)| Suggestion {
-                text: format!("@{name}"),
-                label,
-                image: None,
+            let user = |(name, label): (String, String)| {
+                let color = state.user_colors.get(&name.to_lowercase());
+                Suggestion {
+                    text: format!("@{name}"),
+                    label,
+                    image: None,
+                    color: color.and_then(|color| parse_color(color)),
+                }
             };
             names.into_iter().zip(labels).map(user).collect()
         }
@@ -174,6 +181,7 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
                     label: format!("{text} {code}"),
                     text,
                     image: None,
+                    color: None,
                 })
             });
             let emoji: Vec<_> = emoji.collect();

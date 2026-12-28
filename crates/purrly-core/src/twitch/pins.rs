@@ -3,35 +3,23 @@
 //! The official API tells it only to those who moderate the channel. For
 //! everyone else it comes from what twitch.tv itself uses, without signing in:
 //! GraphQL has the current pin, and the "Hermes" WebSocket says when it changes.
-//! Neither is documented, so they may stop working at any time; then no pin is
-//! shown. The user's token must never be sent to them.
+//! If they stop working, no pin is shown.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use async_channel::{Receiver, Sender};
-use http_client::{AsyncBody, HttpClient, Request, http};
+use http_client::HttpClient;
 use serde_json::{Value, json};
 
 use super::Helix;
-use super::helix::read_response;
+use super::gql::{self, text_of, unix_ms};
+use super::hermes::{self, SUBSCRIBE_TIMEOUT, Watch};
 use super::irc::ChatMessage;
-use crate::net::retry::{StatusError, retry};
-use crate::net::ws;
+use crate::net::retry::retry;
 
-/// The client id of twitch.tv, the same for everyone. Both services refuse
-/// those of other apps.
-const WEB_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
-const GQL_URL: &str = "https://gql.twitch.tv/gql";
-const HERMES_URL: &str = "wss://hermes.twitch.tv/v1";
 const TOPIC: &str = "pinned-chat-updates-v1";
-
-/// How long the first request waits for the subscription, which makes another
-/// one needless.
-const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 const QUERY: &str = "query($id: ID!) { channel(id: $id) { pinnedChatMessages(first: 1) { \
     edges { node { id endsAt pinnedBy { login displayName } pinnedMessage { id \
@@ -114,15 +102,6 @@ impl PinnedMessage {
     }
 }
 
-fn text_of(value: &Value) -> String {
-    value.as_str().unwrap_or_default().to_string()
-}
-
-fn unix_ms(value: &Value) -> Option<u64> {
-    let time = value.as_str()?.parse::<jiff::Timestamp>().ok()?;
-    u64::try_from(time.as_millisecond()).ok()
-}
-
 type EmoteRanges = Vec<(String, Vec<(usize, usize)>)>;
 
 /// The text of a message given in fragments, and where its emotes are, as in
@@ -156,19 +135,7 @@ async fn fetch_public(
     http: &Arc<dyn HttpClient>,
     channel_id: &str,
 ) -> Result<Option<PinnedMessage>> {
-    let body = json!({ "query": QUERY, "variables": { "id": channel_id } });
-    let request = Request::builder()
-        .method(http::Method::POST)
-        .uri(GQL_URL)
-        .header("Client-Id", WEB_CLIENT_ID)
-        .header("Content-Type", "application/json")
-        .body(AsyncBody::from(body.to_string()))?;
-    let (status, bytes) = read_response(http.send(request).await?).await?;
-    if !status.is_success() {
-        let body = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).into_owned();
-        return Err(StatusError { status, body }.into());
-    }
-    let answer = serde_json::from_slice(&bytes).context("bad json from GraphQL")?;
+    let answer = gql::ask(http, QUERY, json!({ "id": channel_id })).await?;
     PinnedMessage::from_gql(&answer)
 }
 
@@ -188,7 +155,7 @@ pub fn follow(
     moderator: Option<Moderator>,
 ) -> Receiver<Option<PinnedMessage>> {
     let (tx, rx) = async_channel::unbounded();
-    let watch = watch(channel_id.clone());
+    let watch = watch(&channel_id);
     smol::spawn(async move {
         let fetch = || async {
             if let Some(Moderator { helix, user_id }) = &moderator
@@ -216,6 +183,24 @@ enum Signal {
     Changed,
     /// The pin with this id was removed.
     Unpinned(String),
+}
+
+fn watch(channel_id: &str) -> Watch<Signal> {
+    hermes::watch(format!("{TOPIC}.{channel_id}"), Signal::read)
+}
+
+impl Signal {
+    fn read(message: &hermes::Message) -> Option<Self> {
+        let event = match message {
+            hermes::Message::Subscribed => return Some(Self::Changed),
+            hermes::Message::Event(event) => event,
+        };
+        match event["type"].as_str()? {
+            "pin-message" | "update-message" => Some(Self::Changed),
+            "unpin-message" => Some(Self::Unpinned(text_of(&event["data"]["id"]))),
+            _ => None,
+        }
+    }
 }
 
 /// Reports the pin to `out`: loads it at the start and when `signals` say that
@@ -289,209 +274,6 @@ async fn report<Fut: Future<Output = Option<PinnedMessage>>>(
             if out.send(pin).await.is_err() {
                 return;
             }
-        }
-    }
-}
-
-/// The interest in a channel's pin; dropping it ends it.
-struct Watch {
-    id: u64,
-    commands: Sender<Command>,
-    signals: Receiver<Signal>,
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        let _ = self.commands.try_send(Command::Leave(self.id));
-    }
-}
-
-enum Command {
-    Watch(Watcher),
-    /// Ends the interest with this id.
-    Leave(u64),
-}
-
-struct Watcher {
-    id: u64,
-    channel_id: String,
-    signals: Sender<Signal>,
-}
-
-/// Follows changes of a channel's pin over one connection shared by all
-/// channels.
-fn watch(channel_id: String) -> Watch {
-    static COMMANDS: OnceLock<Sender<Command>> = OnceLock::new();
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let commands = COMMANDS.get_or_init(|| {
-        let (tx, rx) = async_channel::unbounded();
-        smol::spawn(keep_connected(rx)).detach();
-        tx
-    });
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let (tx, signals) = async_channel::unbounded();
-    let _ = commands.try_send(Command::Watch(Watcher {
-        id,
-        channel_id,
-        signals: tx,
-    }));
-    Watch {
-        id,
-        commands: commands.clone(),
-        signals,
-    }
-}
-
-#[derive(Default)]
-struct Watchers(Vec<Watcher>);
-
-impl Watchers {
-    fn apply(&mut self, command: Command) {
-        match command {
-            Command::Watch(watcher) => self.0.push(watcher),
-            Command::Leave(id) => self.0.retain(|watcher| watcher.id != id),
-        }
-    }
-
-    fn signal(&self, channel_id: &str, signal: &Signal) {
-        for watcher in self.0.iter().filter(|w| w.channel_id == channel_id) {
-            // Fails only for a channel that is just closing.
-            let _ = watcher.signals.try_send(signal.clone());
-        }
-    }
-}
-
-/// Keeps a connection open while there is someone to follow pins for.
-async fn keep_connected(commands: Receiver<Command>) {
-    let mut watchers = Watchers::default();
-    let mut backoff = ws::Backoff::new();
-    loop {
-        while watchers.0.is_empty() {
-            let Ok(command) = commands.recv().await else {
-                return;
-            };
-            watchers.apply(command);
-        }
-        let started = Instant::now();
-        run_session(&mut watchers, &commands).await;
-        if !watchers.0.is_empty() {
-            backoff.wait(started).await;
-        }
-    }
-}
-
-/// The channels subscribed to in a session, with the ids of the subscriptions.
-#[derive(Default)]
-struct Subscriptions {
-    ids: BTreeMap<String, String>,
-    created: u64,
-}
-
-impl Subscriptions {
-    /// What to send to follow the channels of `watchers` and no others.
-    fn update(&mut self, watchers: &Watchers) -> Vec<Value> {
-        let wanted = |channel: &str| watchers.0.iter().any(|w| w.channel_id == channel);
-        let mut messages = Vec::new();
-        self.ids.retain(|channel, id| {
-            let keep = wanted(channel);
-            if !keep {
-                messages.push(request("unsubscribe", json!({ "id": id })));
-            }
-            keep
-        });
-        for watcher in &watchers.0 {
-            let channel = &watcher.channel_id;
-            if self.ids.contains_key(channel) {
-                continue;
-            }
-            self.created += 1;
-            let id = format!("pin{:018}", self.created);
-            let topic = format!("{TOPIC}.{channel}");
-            let subscription = json!({ "id": id, "type": "pubsub", "pubsub": { "topic": topic } });
-            messages.push(request("subscribe", subscription));
-            self.ids.insert(channel.clone(), id);
-        }
-        messages
-    }
-
-    /// The channel a message of the server is about, and what it says.
-    fn read(&self, message: &Value) -> Option<(&str, Signal)> {
-        let (subscription, signal) = match message["type"].as_str()? {
-            // From here on no change is missed: what was loaded before may be
-            // outdated.
-            "subscribeResponse" => {
-                let response = &message["subscribeResponse"];
-                (response["result"] == "ok").then_some(())?;
-                (&response["subscription"], Signal::Changed)
-            }
-            "notification" => {
-                let notification = &message["notification"];
-                let event: Value = serde_json::from_str(notification["pubsub"].as_str()?).ok()?;
-                let signal = match event["type"].as_str()? {
-                    "pin-message" | "update-message" => Signal::Changed,
-                    "unpin-message" => Signal::Unpinned(text_of(&event["data"]["id"])),
-                    _ => return None,
-                };
-                (&notification["subscription"], signal)
-            }
-            _ => return None,
-        };
-        let id = subscription["id"].as_str()?;
-        let (channel, _) = self.ids.iter().find(|(_, known)| *known == id)?;
-        Some((channel, signal))
-    }
-}
-
-fn request(kind: &str, content: Value) -> Value {
-    json!({
-        "type": kind,
-        "id": format!("{kind}-{}", content["id"].as_str().unwrap_or_default()),
-        kind: content,
-        "timestamp": jiff::Timestamp::now().to_string(),
-    })
-}
-
-/// Follows the pins until the connection is lost or nobody is left.
-async fn run_session(watchers: &mut Watchers, commands: &Receiver<Command>) {
-    let url = format!("{HERMES_URL}?clientId={WEB_CLIENT_ID}");
-    let Some(mut ws) = ws::connect(&url).await else {
-        return;
-    };
-    let Some(welcome) = ws.read_json().await.filter(|v| v["type"] == "welcome") else {
-        return;
-    };
-    // The server sends something at least this often.
-    let keepalive = welcome["welcome"]["keepaliveSec"].as_u64().unwrap_or(15);
-    ws.set_silence_limit(Duration::from_secs(keepalive.max(1) * 2));
-
-    let mut subscriptions = Subscriptions::default();
-    loop {
-        while let Ok(command) = commands.try_recv() {
-            watchers.apply(command);
-        }
-        if watchers.0.is_empty() {
-            return;
-        }
-        for message in subscriptions.update(watchers) {
-            if !ws.send_json(&message).await {
-                return;
-            }
-        }
-        let message = smol::future::or(async { Ok(ws.read_json().await) }, async {
-            Err(commands.recv().await)
-        })
-        .await;
-        match message {
-            Ok(Some(message)) => {
-                if message["type"] == "reconnect" {
-                    return;
-                }
-                if let Some((channel, signal)) = subscriptions.read(&message) {
-                    watchers.signal(channel, &signal);
-                }
-            }
-            Err(Ok(command)) => watchers.apply(command),
-            Ok(None) | Err(Err(_)) => return,
         }
     }
 }
@@ -658,55 +440,16 @@ mod tests {
     }
 
     #[test]
-    fn channels_share_subscriptions() {
-        let mut watchers = Watchers::default();
-        let mut signals = Vec::new();
-        for (id, channel) in [(1, "10"), (2, "10"), (3, "20")] {
-            let (tx, rx) = async_channel::unbounded();
-            signals.push(rx);
-            watchers.apply(Command::Watch(Watcher {
-                id,
-                channel_id: channel.into(),
-                signals: tx,
-            }));
+    fn tells_what_happened_to_the_pin() {
+        let read = |event: Value| Signal::read(&hermes::Message::Event(event));
+        let unpinned = json!({ "type": "unpin-message", "data": { "id": "p" } });
+        assert_eq!(read(unpinned), Some(Signal::Unpinned("p".into())));
+        for kind in ["pin-message", "update-message"] {
+            assert_eq!(read(json!({ "type": kind })), Some(Signal::Changed));
         }
-        let mut subscriptions = Subscriptions::default();
-        let sent = subscriptions.update(&watchers);
-        let topics: Vec<_> = sent
-            .iter()
-            .map(|message| message["subscribe"]["pubsub"]["topic"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            topics,
-            ["pinned-chat-updates-v1.10", "pinned-chat-updates-v1.20"]
-        );
-        assert!(subscriptions.update(&watchers).is_empty());
-
-        let first = sent[0]["subscribe"]["id"].clone();
-        let event = |event: Value| {
-            json!({ "type": "notification", "notification": {
-                "subscription": { "id": first }, "pubsub": event.to_string(),
-            } })
-        };
-        let unpinned = event(json!({ "type": "unpin-message", "data": { "id": "p" } }));
-        let (channel, signal) = subscriptions.read(&unpinned).unwrap();
-        assert_eq!((channel, &signal), ("10", &Signal::Unpinned("p".into())));
-        watchers.signal(channel, &signal);
-        assert_eq!(
-            signals.iter().map(|s| s.len()).collect::<Vec<_>>(),
-            [1, 1, 0]
-        );
-        let pinned = event(json!({ "type": "pin-message", "data": { "id": "q" } }));
-        assert_eq!(subscriptions.read(&pinned), Some(("10", Signal::Changed)));
-        assert_eq!(subscriptions.read(&json!({ "type": "keepalive" })), None);
-
-        // Only when the last one leaves.
-        watchers.apply(Command::Leave(1));
-        assert!(subscriptions.update(&watchers).is_empty());
-        watchers.apply(Command::Leave(2));
-        let sent = subscriptions.update(&watchers);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0]["unsubscribe"]["id"], first);
+        assert_eq!(read(json!({ "type": "other" })), None);
+        let subscribed = Signal::read(&hermes::Message::Subscribed);
+        assert_eq!(subscribed, Some(Signal::Changed));
     }
 
     #[test]
@@ -716,7 +459,7 @@ mod tests {
             let http: Arc<dyn HttpClient> = Arc::new(crate::net::http::ReqwestClient);
             // Twitch's own channel.
             fetch_public(&http, "12826").await.unwrap();
-            let watch = watch("12826".into());
+            let watch = watch("12826");
             let answer = smol::future::or(async { watch.signals.recv().await.ok() }, async {
                 smol::Timer::after(Duration::from_secs(20)).await;
                 None

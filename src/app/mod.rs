@@ -20,6 +20,7 @@ mod message_row;
 mod moderation;
 mod pasta_popup;
 mod pinned_message;
+mod prediction;
 pub mod presets;
 mod sent_history;
 mod side_panel;

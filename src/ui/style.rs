@@ -167,11 +167,14 @@ pub fn search_field(input: &Entity<InputState>, colors: &ThemeColor) -> Input {
         .bg(raised_bg(colors))
 }
 
+/// The corners of a [`popup`].
+pub const POPUP_RADIUS: Pixels = px(12.0);
+
 /// The panel of a popup.
 pub fn popup(colors: &ThemeColor) -> Div {
     v_flex()
         .occlude()
-        .rounded(px(12.0))
+        .rounded(POPUP_RADIUS)
         .bg(colors.background)
         .border_1()
         .border_color(line(colors))

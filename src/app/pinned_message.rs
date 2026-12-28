@@ -1,4 +1,4 @@
-//! The pinned message, floating over the top of the chat.
+//! The pinned message, a card over the top of the chat.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName;
@@ -8,14 +8,14 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::App;
-use super::chat_view::{ChatHandlers, ChatRenderArgs, ChatRowStyles, LineRow};
+use super::chat_view::{ChatHandlers, ChatRenderArgs, ChatRowStyles, LineRow, top_card};
 use super::commands::Outcome;
 use super::message_row::{line_items, name_click};
 use crate::chat::{ChatTab, NameStyle};
 use crate::command::parse_duration;
 use crate::config;
 use crate::time::now_ms;
-use crate::ui::chatline::{ChatLine, cover_emotes_around};
+use crate::ui::chatline::ChatLine;
 use crate::ui::style;
 
 /// How many lines of text it shows when expanded; the rest of a longer one is
@@ -24,9 +24,6 @@ const MAX_LINES: f32 = 4.0;
 
 /// Width of the part where a line that is too long fades out.
 const FADE: Pixels = px(32.0);
-
-/// Space above it.
-const TOP: Pixels = px(2.0);
 
 /// The times that Twitch takes, in seconds.
 const TIME_RANGE: std::ops::RangeInclusive<u64> = 30..=1800;
@@ -433,39 +430,12 @@ pub(super) fn render_pinned_message(
             })
             .into_any_element()
     };
-    let tab = args.tab.clone();
-    // First in the card: the emotes of the chat are registered by now, and
-    // those of the pinned message, which are not to be covered, are not yet.
-    let cover = canvas(
-        move |bounds, _, cx| {
-            let space = bounds.size.height + TOP;
-            if tab.read(cx).pin_space != space {
-                // Changes made while drawing would not be drawn.
-                cx.defer(move |cx| tab.update(cx, |tab, cx| tab.set_pin_space(space, cx)));
-            }
-        },
-        |bounds, (), _, _| cover_emotes_around(bounds, style::BLOCK_RADIUS),
-    )
-    .absolute()
-    .inset_0();
-    Some(
-        v_flex()
-            .absolute()
-            .top(TOP)
-            .left(px(style::EDGE))
-            .right(px(style::EDGE))
-            .occlude()
-            .px(px(style::BLOCK_PADDING))
-            .py(px(6.0))
-            .gap(px(3.0))
-            .rounded(style::BLOCK_RADIUS)
-            .bg(background)
-            .shadow_md()
-            .child(cover)
-            .child(header)
-            .child(message)
-            .into_any_element(),
-    )
+    let card = v_flex()
+        .bg(background)
+        .shadow_md()
+        .child(header)
+        .child(message);
+    Some(top_card(card, style::BLOCK_RADIUS).into_any_element())
 }
 
 #[cfg(test)]

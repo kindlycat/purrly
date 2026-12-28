@@ -229,6 +229,19 @@ async fn run_session(watchers: &mut Watchers, commands: &Receiver<Command>) {
     }
 }
 
+/// Checks that the server takes a subscription to `topic`. Needs the network.
+#[cfg(test)]
+pub(super) async fn assert_subscribes(topic: String) {
+    let watch = watch(topic, |message| {
+        Some(matches!(message, Message::Subscribed))
+    });
+    let answer = smol::future::or(async { watch.signals.recv().await.ok() }, async {
+        smol::Timer::after(Duration::from_secs(20)).await;
+        None
+    });
+    assert_eq!(answer.await, Some(true));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

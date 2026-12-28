@@ -26,6 +26,7 @@ use gpui_kit::*;
 
 use crate::twitch::irc::{ChatMessage, IrcClient};
 use crate::twitch::pins::{Moderator, PinnedMessage};
+use crate::twitch::polls::Poll;
 use crate::twitch::predictions::Prediction;
 use emote_sets::CachedSets;
 use recent::RecentMessages;
@@ -126,12 +127,17 @@ struct HiddenPins(HashSet<String>);
 
 impl Global for HiddenPins {}
 
-/// The ids of the predictions that the user hid, like [`HiddenPins`], and whether
-/// it was the result: that is shown even if the prediction was hidden before.
+/// The ids of the predictions and polls that the user hid, like [`HiddenPins`],
+/// and whether it was the result: that is shown even if the rest was hidden before.
 #[derive(Default)]
-struct HiddenPredictions(HashSet<(String, bool)>);
+struct HiddenRounds(HashSet<(String, bool)>);
 
-impl Global for HiddenPredictions {}
+impl Global for HiddenRounds {}
+
+fn is_round_hidden(id: &str, result: bool, cx: &gpui_kit::App) -> bool {
+    cx.try_global::<HiddenRounds>()
+        .is_some_and(|hidden| hidden.0.contains(&(id.to_string(), result)))
+}
 
 fn blocked_users(cx: &gpui_kit::App) -> &HashSet<String> {
     static NOBODY: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
@@ -193,10 +199,13 @@ pub struct ChatTab {
     pub pin_overflows: bool,
     /// Task following the channel's predictions, and the channel's id.
     prediction_task: Option<(String, Task<()>)>,
-    /// The id of the prediction whose outcomes are all shown.
-    expanded_prediction: Option<String>,
+    /// Task following the channel's polls, and the channel's id.
+    poll_task: Option<(String, Task<()>)>,
+    /// The ids of the prediction and the poll whose options are shown.
+    expanded_rounds: HashSet<String>,
     /// Space above the first message, which the cards over the top of the chat
-    /// would cover: the pinned message and the prediction, while collapsed.
+    /// would cover: the pinned message, the prediction and the poll,
+    /// while collapsed.
     pub top_space: gpui_kit::Pixels,
     /// The recent-messages fetch of the current connection; replacing or
     /// dropping it cancels the previous one.
@@ -254,7 +263,8 @@ impl ChatTab {
             expanded_pin: None,
             pin_overflows: false,
             prediction_task: None,
-            expanded_prediction: None,
+            poll_task: None,
+            expanded_rounds: HashSet::new(),
             top_space: gpui_kit::px(0.0),
             recent_task: None,
             recent_catch_up: false,
@@ -335,6 +345,7 @@ impl ChatTab {
                 // For the rest it is loaded with the channel, or remembered.
                 ChatEvent::ChannelId(id) => {
                     self.follow_prediction(id.clone(), cx);
+                    self.follow_poll(id.clone(), cx);
                     self.follow_pin(id, cx);
                 }
                 ChatEvent::Whisper(whisper) => cx.emit(ChatTabEvent::Whisper(Rc::new(*whisper))),
@@ -646,40 +657,47 @@ impl ChatTab {
     /// The prediction while viewers can bet, and then its result, unless the user
     /// hid it.
     pub fn shown_prediction(&self, cx: &gpui_kit::App) -> Option<&Prediction> {
-        let hidden = cx.try_global::<HiddenPredictions>();
         self.prediction
             .as_ref()
             .filter(|shown| shown.is_current(crate::time::now_ms()))
-            .filter(|shown| {
-                let key = (shown.id.clone(), shown.status.is_over());
-                !hidden.is_some_and(|hidden| hidden.0.contains(&key))
-            })
+            .filter(|shown| !is_round_hidden(&shown.id, shown.status.is_over(), cx))
     }
 
-    /// Hides the prediction with this id, or its result, see
-    /// [`HiddenPredictions`].
-    pub fn hide_prediction(&mut self, id: String, result: bool, cx: &mut Context<Self>) {
-        let hidden = cx.default_global::<HiddenPredictions>();
-        hidden.0.insert((id, result));
+    /// The poll, and then its result, unless the user hid it.
+    pub fn shown_poll(&self, cx: &gpui_kit::App) -> Option<&Poll> {
+        self.poll
+            .as_ref()
+            .filter(|shown| shown.is_current(crate::time::now_ms()))
+            .filter(|shown| !is_round_hidden(&shown.id, shown.status.is_over(), cx))
+    }
+
+    /// Hides the prediction or poll with this id, or its result, see
+    /// [`HiddenRounds`].
+    pub fn hide_round(&mut self, id: String, result: bool, cx: &mut Context<Self>) {
+        cx.default_global::<HiddenRounds>().0.insert((id, result));
         cx.notify();
     }
 
-    pub fn is_prediction_expanded(&self, id: &str) -> bool {
-        self.expanded_prediction.as_deref() == Some(id)
+    pub fn is_round_expanded(&self, id: &str) -> bool {
+        self.expanded_rounds.contains(id)
+    }
+
+    pub fn toggle_round_expanded(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.expanded_rounds.remove(&id) {
+            self.expanded_rounds.insert(id);
+        }
+        cx.notify();
     }
 
     /// Whether one of the cards at the top of the chat is shown in full.
     pub fn is_top_card_expanded(&self, cx: &gpui_kit::App) -> bool {
-        let pin = self.shown_pin(cx);
-        let prediction = self.shown_prediction(cx);
-        pin.is_some_and(|pin| self.is_pin_expanded(&pin.line.id))
-            || prediction.is_some_and(|shown| self.is_prediction_expanded(&shown.id))
-    }
-
-    pub fn toggle_prediction_expanded(&mut self, id: String, cx: &mut Context<Self>) {
-        let expanded = self.is_prediction_expanded(&id);
-        self.expanded_prediction = (!expanded).then_some(id);
-        cx.notify();
+        let rounds = [
+            self.shown_prediction(cx).map(|shown| &shown.id),
+            self.shown_poll(cx).map(|shown| &shown.id),
+        ];
+        self.shown_pin(cx)
+            .is_some_and(|pin| self.is_pin_expanded(&pin.line.id))
+            || rounds.iter().flatten().any(|id| self.is_round_expanded(id))
     }
 
     /// Appends a system notice line (e.g. the result of a chat command).
@@ -838,6 +856,7 @@ impl ChatTab {
         self.seven_topics.clear();
         self.pin_task = None;
         self.prediction_task = None;
+        self.poll_task = None;
         self.irc = None;
         self.events_task = None;
     }

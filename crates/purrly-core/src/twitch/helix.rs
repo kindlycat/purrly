@@ -199,6 +199,22 @@ pub struct FollowedStream {
     pub thumbnail_url: String,
 }
 
+/// A channel that the user follows, live or not (Helix `/channels/followed`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct FollowedChannel {
+    pub broadcaster_id: String,
+    pub broadcaster_login: String,
+    pub broadcaster_name: String,
+}
+
+/// A part of a long list.
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// For the next part, if there is one.
+    pub cursor: Option<String>,
+}
+
 /// One page of followed channels plus the cursor for the next page.
 pub struct FollowedStreamsPage {
     pub streams: Vec<FollowedStream>,
@@ -649,14 +665,50 @@ impl Helix {
         })
     }
 
-    /// The channels whose name or description fits `query`, live or not.
-    pub async fn search_channels(&self, query: &str) -> Result<Vec<FoundChannel>> {
+    /// All channels the signed-in user follows (`user:read:follows`), the
+    /// latest follow first.
+    pub async fn followed_channels(
+        &self,
+        user_id: &str,
+        after: Option<&str>,
+    ) -> Result<Page<FollowedChannel>> {
         let url = format!(
-            "{API}/search/channels?first=20&query={}",
+            "{API}/channels/followed?user_id={}&first=100",
+            crate::twitch::oauth::urlencode(user_id)
+        );
+        self.page(url, after).await
+    }
+
+    /// The channels whose name or description fits `query`, live or not.
+    pub async fn search_channels(
+        &self,
+        query: &str,
+        after: Option<&str>,
+    ) -> Result<Page<FoundChannel>> {
+        let url = format!(
+            "{API}/search/channels?first=30&query={}",
             crate::twitch::oauth::urlencode(query)
         );
-        let found: Data<Vec<FoundChannel>> = self.get_json(&url).await?;
-        Ok(found.data)
+        self.page(url, after).await
+    }
+
+    /// The part of the list at `url` that follows the cursor `after`.
+    async fn page<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        mut url: String,
+        after: Option<&str>,
+    ) -> Result<Page<T>> {
+        if let Some(cursor) = after {
+            url.push_str("&after=");
+            url.push_str(&crate::twitch::oauth::urlencode(cursor));
+        }
+        let data: PagedData<Vec<T>> = self.get_json(&url).await?;
+        let cursor = data.pagination.cursor.filter(|c| !c.is_empty());
+        Ok(Page {
+            // An empty part is the last, whatever Twitch says.
+            cursor: cursor.filter(|_| !data.data.is_empty()),
+            items: data.data,
+        })
     }
 
     pub async fn user_by_login(&self, login: &str) -> Result<Option<User>> {

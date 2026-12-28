@@ -99,12 +99,13 @@ pub async fn search(
     query: &str,
 ) -> Result<Vec<ChannelSuggestion>, FollowsError> {
     let helix = account.helix(http).ok_or(FollowsError::Failed)?;
-    let mut found = helix.search_channels(query).await.map_err(|error| {
+    let mut found = helix.search_channels(query, None).await.map_err(|error| {
         check_sign_in(&error, account, http);
         FollowsError::Failed
     })?;
-    sort_found(&mut found, query);
-    Ok(found.into_iter().map(ChannelSuggestion::from).collect())
+    sort_found(&mut found.items, query);
+    let channels = found.items.into_iter().map(ChannelSuggestion::from);
+    Ok(channels.collect())
 }
 
 /// Twitch also finds channels by their description, often before those whose

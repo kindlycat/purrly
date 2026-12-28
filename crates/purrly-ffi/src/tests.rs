@@ -572,7 +572,9 @@ fn signing_in_is_kept() {
     let sign_in = SignIn::new(http.clone(), account.clone());
     let address = sign_in.address();
     assert!(address.starts_with("https://id.twitch.tv/oauth2/authorize?"));
-    assert!(address.contains("chat%3Aedit") && !address.contains("moderat"));
+    assert!(address.contains("chat%3Aedit"));
+    // Only the desktop app does more.
+    assert!(!address.contains("channel%3Amoderate"));
     smol::block_on(sign_in.use_code("code")).unwrap();
     assert_eq!(http.times_asked("oauth2/token"), 2);
     assert_eq!(*keeper.told.lock().unwrap(), [ann()]);

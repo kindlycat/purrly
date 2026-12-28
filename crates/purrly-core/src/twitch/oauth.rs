@@ -25,9 +25,11 @@ pub const SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows u
 pub const EVENT_SCOPES: &str = "user:read:follows channel:moderate moderator:manage:automod";
 
 /// What the mobile apps ask for: those of [`SCOPES`] that reading and writing
-/// in chat takes, and [`CLIP_SCOPES`].
-pub const MOBILE_SCOPES: &str =
-    "chat:read chat:edit user:read:chat user:read:follows user:read:emotes clips:edit";
+/// in chat takes, [`MODERATION_SCOPES`] and [`CLIP_SCOPES`].
+pub const MOBILE_SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows user:read:emotes moderator:manage:banned_users moderator:manage:chat_messages clips:edit";
+
+/// Those of [`SCOPES`] that pinning and deleting messages, timeouts and bans take.
+pub const MODERATION_SCOPES: &str = "moderator:manage:banned_users moderator:manage:chat_messages";
 
 /// What making a clip takes. The desktop app does not make any.
 pub const CLIP_SCOPES: &str = "clips:edit";

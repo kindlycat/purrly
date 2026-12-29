@@ -39,6 +39,11 @@ final class Chat: ObservableObject, Identifiable {
     @Published var moderated: ModeratedMessage?
     /// The thread that is shown in a sheet.
     @Published var thread: MessageThread?
+    /// The page of Twitch that is shown in a sheet. Kept here, as the cards that
+    /// open it may be left out while it is shown.
+    @Published var page: TwitchPage?
+    /// Whether the list is high enough for the cards while the user types.
+    @Published var hasRoom = true
 
     private(set) var rows: [LaidRow] = []
     /// How many rows were dropped so far.
@@ -142,20 +147,9 @@ struct ChatView: View {
     let openChannel: () -> Void
     let showMentions: () -> Void
     @ObservedObject private var preferences = PreferencesModel.shared
-    @ObservedObject private var room = Keyboard.shared
-    /// Whether the list is high enough for the cards while the user types.
-    @State private var hasRoom = true
-    /// Kept here, as the cards that open it may be left out while it is shown.
-    @State private var page: TwitchPage?
 
     var body: some View {
         ChatListView(chat: chat, tabs: tabs)
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { hasRoom = $0.height >= 240 }
-            .overlay(alignment: .top) {
-                // With the keyboard and the stream, or on a phone held sideways,
-                // they would cover all messages.
-                if room.height == 0 || hasRoom { TopCards(chat: chat, page: $page) }
-            }
             // Over the end of the chat, so that no message moves when they come
             // and go.
             .overlay(alignment: .bottom) {
@@ -171,7 +165,7 @@ struct ChatView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
                 keepHeight(note)
             }
-            .sheet(item: $page) { TwitchPageView(page: $0) }
+            .sheet(item: $chat.page) { TwitchPageView(page: $0) }
             .sheet(item: $chat.moderated) { ModerationView(message: $0, chat: chat) }
             .sheet(item: $chat.thread) { ThreadView(thread: $0) }
     }

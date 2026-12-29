@@ -28,11 +28,33 @@ private extension Date {
     init(unixMilliseconds time: UInt64) { self.init(timeIntervalSince1970: Double(time) / 1000) }
 }
 
+/// The cards as the list of messages holds them, so that they move with it.
+struct ListCards: View {
+    @ObservedObject var chat: Chat
+    @ObservedObject private var keyboard = Keyboard.shared
+    @ObservedObject private var preferences = PreferencesModel.shared
+
+    var body: some View {
+        let colors = preferences.values
+        // With the keyboard and the stream, or on a phone held sideways, they
+        // would cover all messages.
+        Group {
+            if keyboard.height == 0 || chat.hasRoom {
+                TopCards(chat: chat)
+            } else {
+                Color.clear.frame(height: 0).onAppear { chat.topSpace = 0 }
+            }
+        }
+        // Not passed on from the views around the list.
+        .foregroundStyle(Color(colors.color(\.text)))
+        .tint(Color(colors.color(\.link)))
+    }
+}
+
 /// The cards over the top of the chat: the prediction, the poll and the pinned
 /// message. They cover messages, so that these do not move.
 struct TopCards: View {
     @ObservedObject var chat: Chat
-    @Binding var page: TwitchPage?
     @ObservedObject private var hidden = HiddenCards.shared
     /// Changes when the time of a card is over.
     @State private var now = Date.now
@@ -57,7 +79,6 @@ struct TopCards: View {
         }
         // Without the cards nothing may be left, also if one was shown in full.
         .onChange(of: ids.isEmpty, initial: true) { if ids.isEmpty { chat.topSpace = 0 } }
-        .onDisappear { chat.topSpace = 0 }
         .task(id: [chat.cards.prediction?.end, chat.cards.poll?.end]) {
             now = .now
             let ends = [chat.cards.prediction?.end, chat.cards.poll?.end].compactMap { $0 }.sorted()
@@ -83,7 +104,7 @@ struct TopCards: View {
     private func card(_ round: Round, _ kind: Kind) -> some View {
         RoundCard(
             round: round, isPoll: kind == .poll, expanded: isExpanded(round.id),
-            takePart: { page = .chat(chat.id) }, hide: { hidden.hide(round) })
+            takePart: { chat.page = .chat(chat.id) }, hide: { hidden.hide(round) })
     }
 }
 

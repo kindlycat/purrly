@@ -1,4 +1,5 @@
 import Combine
+import SwiftUI
 import UIKit
 
 /// The list of messages. Follows the newest one unless the user scrolls up.
@@ -10,6 +11,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     private let tabs: Tabs
     private let stack = Stack()
     private let list: UICollectionView
+    private let cards: UIHostingController<ListCards>
     private var link: CADisplayLink?
     private var preferences: AnyCancellable?
     /// Whether the list is moved by us, and not by the user.
@@ -24,6 +26,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         self.chat = chat
         self.tabs = tabs
         list = UICollectionView(frame: .zero, collectionViewLayout: stack)
+        cards = UIHostingController(rootView: ListCards(chat: chat))
         super.init(frame: .zero)
         stack.heights = { [unowned chat] in chat.rows.map(\.height) }
         list.dataSource = self
@@ -33,6 +36,17 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         list.register(MessageCell.self, forCellWithReuseIdentifier: "message")
         list.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
         addSubview(list)
+        // As high as the cards, so that touches below them reach the list.
+        cards.sizingOptions = .intrinsicContentSize
+        cards.safeAreaRegions = []
+        cards.view.backgroundColor = .clear
+        cards.view.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(cards.view)
+        NSLayoutConstraint.activate([
+            cards.view.topAnchor.constraint(equalTo: topAnchor),
+            cards.view.leadingAnchor.constraint(equalTo: leadingAnchor),
+            cards.view.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
         clipsToBounds = true
         let swipe = UIPanGestureRecognizer(target: self, action: #selector(swiped))
         swipe.maximumNumberOfTouches = 1
@@ -62,6 +76,11 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         moves = true
         defer { moves = false }
         list.frame = bounds
+        let hasRoom = bounds.height >= 240
+        // Not at once, as with `scrolledUp`.
+        DispatchQueue.main.async { [chat] in
+            if chat.hasRoom != hasRoom { chat.hasRoom = hasRoom }
+        }
         let preferences = PreferencesModel.shared.values
         // Follows the text size of the phone, too.
         let fontSize = UIFontMetrics(forTextStyle: .subheadline)

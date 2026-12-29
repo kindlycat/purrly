@@ -43,7 +43,8 @@ class Draft(private val channel: Channel) {
 
     /** Whether the field is to get the keyboard once it shows this. */
     private var wantsKeyboard = false
-    private var sending = false
+    var sending by mutableStateOf(false)
+        private set
 
     /** How many messages were sent, after which the recent emotes may differ. */
     var sentCount by mutableStateOf(0)

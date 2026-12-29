@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -119,6 +120,7 @@ fun Composer(chat: Chat?, sideways: Boolean, screens: Screens, sent: () -> Unit)
                     Text("Sign in to chat", color = colors.muted)
                 }
             }
+            SendButton(draft, signedIn, sent)
         }
         Below(draft.takeIf { signedIn }, sideways)
     }
@@ -202,6 +204,20 @@ private fun Field(draft: Draft, modifier: Modifier, sent: () -> Unit) {
                 Modifier.size(24.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun SendButton(draft: Draft, signedIn: Boolean, sent: () -> Unit) {
+    val enabled = signedIn && draft.text.isNotBlank() && !draft.sending
+    Box(
+        Modifier.size(40.dp).clip(CircleShape).clickable(enabled, role = Role.Button) { draft.send(sent) },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painterResource(R.drawable.send_outline), "Send", Modifier.size(24.dp),
+            tint = if (enabled) colors.link else colors.muted.copy(alpha = 0.5f),
+        )
     }
 }
 

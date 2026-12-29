@@ -470,8 +470,7 @@ struct Composer: View {
 
     private func sendButton(signedIn: Bool) -> some View {
         Button(action: send) {
-            Image(systemName: "arrow.up.circle.fill")
-                .font(.title)
+            Image(.send)
                 .frame(width: 38, height: 38)
                 .contentShape(.rect)
         }

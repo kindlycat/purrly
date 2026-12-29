@@ -756,7 +756,8 @@ fn names_and_emotes_are_suggested_while_typing() {
     let users = users.recv_blocking().unwrap().found;
     assert_eq!(users[0].color, Some(0xff0000));
     assert_eq!(chat.suggested("hi :kap"), found(&["Kappa", "sadKap"], 4));
-    assert_eq!(chat.suggested("hi kap"), found(&["Kappa"], 3));
+    assert_eq!(chat.suggested("hi kap"), found(&["Kappa", "sadKap"], 3));
+    assert_eq!(chat.suggested("dka"), found(&["sadKap"], 3));
     for text in ["", "k", "Kappa ", "/kap", ":"] {
         assert_eq!(chat.suggested(text).0, [""; 0], "{text}");
     }

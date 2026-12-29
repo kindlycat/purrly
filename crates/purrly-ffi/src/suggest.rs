@@ -135,13 +135,9 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
     let Some((kind, prefix, range)) = typed else {
         return Suggestions::default();
     };
-    let emotes = |only_start: bool| {
+    let emotes = || {
         let names = state.registry.names_for(user_id).cloned().collect();
-        let mut names = best_matches(names, prefix, MAX);
-        if only_start {
-            let prefix = prefix.to_lowercase();
-            names.retain(|name| name.to_lowercase().starts_with(&prefix));
-        }
+        let names = best_matches(names, prefix, MAX);
         let emote = |name: String| {
             let known = state.registry.get(&name);
             Suggestion {
@@ -185,13 +181,12 @@ pub fn suggestions(text: &str, state: &ChatState, user_id: Option<&str>) -> Sugg
                 })
             });
             let emoji: Vec<_> = emoji.collect();
-            let mut found = emotes(false);
+            let mut found = emotes();
             found.truncate(MAX - emoji.len());
             found.extend(emoji);
             found
         }
-        // Not those that only contain it: they would come up at every word.
-        TokenKind::BareEmote if prefix.chars().count() >= MIN_BARE => emotes(true),
+        TokenKind::BareEmote if prefix.chars().count() >= MIN_BARE => emotes(),
         TokenKind::BareEmote | TokenKind::Command => Vec::new(),
     };
     found.truncate(MAX);

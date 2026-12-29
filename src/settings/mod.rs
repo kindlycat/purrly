@@ -127,9 +127,6 @@ struct Controls {
     /// Applies the limit typed into `scrollback_input` after a pause.
     scrollback_task: Option<Task<()>>,
     preview_max_input: Entity<InputState>,
-    proxy_input: Entity<InputState>,
-    /// Applies the address typed into `proxy_input` after a pause.
-    proxy_task: Option<Task<()>>,
     /// One colour picker per theme slot: (slot key, label, picker).
     theme_pickers: Vec<(&'static str, &'static str, Entity<ColorPickerState>)>,
     /// One name field per preset.
@@ -329,31 +326,6 @@ impl Controls {
         )
         .detach();
 
-        let proxy_url = config::settings().proxy_url.clone();
-        let proxy_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(crate::net::proxy::DEFAULT_URL));
-        proxy_input.update(cx, |state, cx| {
-            state.set_value(proxy_url, window, cx);
-        });
-        cx.subscribe_in(
-            &proxy_input,
-            window,
-            |this, _, event: &InputEvent, _window, cx| {
-                if let InputEvent::Change = event {
-                    // Not with every letter: requests would go to the hosts
-                    // that a half-typed address names.
-                    this.controls.proxy_task = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(TYPING_DELAY).await;
-                        let _ = this.update(cx, |this, cx| {
-                            this.apply_proxy_address(cx);
-                            cx.notify();
-                        });
-                    }));
-                }
-            },
-        )
-        .detach();
-
         // Theme colour pickers: each starts at the override when set, else
         // the theme's current colour.
         let mut overrides = config::settings().theme.clone();
@@ -409,8 +381,6 @@ impl Controls {
             scrollback_input,
             scrollback_task: None,
             preview_max_input,
-            proxy_input,
-            proxy_task: None,
             theme_pickers,
             preset_inputs,
             active_preset,
@@ -448,7 +418,6 @@ impl SettingsWindow {
         .detach();
         // The window may be closed before what was typed is applied.
         cx.on_release(|this, cx| {
-            this.apply_proxy_address(cx);
             this.apply_scrollback(cx);
         })
         .detach();
@@ -481,20 +450,8 @@ impl SettingsWindow {
 
     /// Applies what was typed in the last moment without waiting any longer.
     fn apply_typed(&mut self, cx: &App) {
-        if self.controls.proxy_task.take().is_some() {
-            self.apply_proxy_address(cx);
-        }
         if self.controls.scrollback_task.take().is_some() {
             self.apply_scrollback(cx);
-        }
-    }
-
-    /// Uses the proxy address in the text field from now on.
-    fn apply_proxy_address(&self, cx: &App) {
-        let address = self.controls.proxy_input.read(cx).value().to_string();
-        if address != config::settings().proxy_url {
-            config::update_settings(|s| s.proxy_url = address);
-            config::settings().apply_proxy();
         }
     }
 

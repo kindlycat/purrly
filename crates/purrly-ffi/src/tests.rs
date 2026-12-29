@@ -1116,7 +1116,7 @@ fn rows_are_made_again_when_the_options_change() {
         names,
         max_rows: MAX_ROWS as u32,
         allow_duplicates: true,
-        proxy: None,
+        proxy: false,
     };
     options(Names::Login).apply();
     chat.inputs.try_send(Input::Options).unwrap();

@@ -34,7 +34,7 @@ pub use decode::{Decoded, DecodedFrame, decode_image};
 pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
 pub use follows::{ChannelSuggestion, FollowedChannel, FollowsError, FoundChannels, LiveChannel};
 pub use moderation::{Moderation, ModerationError, timeout_secs};
-pub use options::{Names, Options, is_proxy_address};
+pub use options::{Names, Options};
 pub use panel::{EmoteGroup, EmoteTab, PanelEmote};
 pub use preview::{ClipCard, LinkPreview, PreviewError};
 pub use row::{Highlight, Hold, HoldStatus};

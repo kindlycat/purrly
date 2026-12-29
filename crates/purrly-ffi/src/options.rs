@@ -13,8 +13,8 @@ pub struct Options {
     pub max_rows: u32,
     /// Get messages past Twitch that are the same as the one before.
     pub allow_duplicates: bool,
-    /// The proxy for 7TV, BetterTTV and FrankerFaceZ, if one is to be used.
-    pub proxy: Option<String>,
+    /// Whether 7TV, BetterTTV and FrankerFaceZ are reached through the proxy.
+    pub proxy: bool,
 }
 
 /// Which names are shown of users whose display name differs from their login.
@@ -52,16 +52,6 @@ impl Options {
         });
         ROWS.store(MIN_ROWS.max(self.max_rows as usize), Ordering::Relaxed);
         ALLOW_DUPLICATES.store(self.allow_duplicates, Ordering::Relaxed);
-        proxy::apply(
-            self.proxy.is_some(),
-            self.proxy.as_deref().unwrap_or_default(),
-        );
+        proxy::apply(self.proxy);
     }
-}
-
-/// Whether `address` can be used as the proxy: `http://` or `https://` with a
-/// host and no path.
-#[uniffi::export]
-pub fn is_proxy_address(address: String) -> bool {
-    proxy::is_valid_base(&address)
 }

@@ -18,8 +18,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -197,6 +195,9 @@ object Pictures {
     }
 }
 
+/** How many first frames are downloaded at once. As many as the core lets through. */
+private const val FETCHES = 12
+
 /**
  * The first frames of the emotes that the panel lists, a bit smaller. They are
  * shown until the rest is decoded, so that nothing is blank while scrolling. Only
@@ -210,6 +211,18 @@ object Stills {
     private val scope = MainScope()
     private var loading: Job? = null
 
+    /** The emotes in view. */
+    private var shown = emptyList<String>()
+
+    /** Those listed that were not downloaded, in this order. */
+    private val missing = ArrayDeque<String>()
+
+    /** Those whose first frame was asked for by itself since the list was shown. */
+    private val fetched = mutableSetOf<String>()
+
+    /** How many of these are being downloaded. */
+    private var fetching = 0
+
     /** What the open panel lists, and what to call when some of it is there. */
     private var listed = emptySet<String>()
     private var ready: () -> Unit = {}
@@ -217,24 +230,35 @@ object Stills {
     fun still(url: String): Bitmap? = cache.get(url)
 
     /**
-     * Decodes those of `urls` that are downloaded, and stops with others that it
-     * was asked for before. Calls `ready` each time some are there.
+     * Decodes those of `urls` that are downloaded, downloads only the first frames
+     * of the others, a few at a time, and stops with others that it was asked for
+     * before. Calls `ready` each time some are there.
      */
     fun load(urls: List<String>, ready: () -> Unit) {
         loading?.cancel()
         listed = urls.toSet()
         this.ready = ready
-        val missing = urls.take(1500).filter { still(it) == null }
-        if (missing.isEmpty()) return
+        fetched.clear()
+        missing.clear()
+        val absent = urls.take(1500).filter { still(it) == null }
+        if (absent.isEmpty()) return
         loading = scope.launch {
-            val files = withContext(Dispatchers.IO) { client.savedImages(missing) }
-            val found = missing.zip(files).mapNotNull { (url, file) -> file?.let { url to it } }
-            for (some in found.chunked(72)) {
-                val decoded = some.chunked(24).map { part ->
-                    async(Dispatchers.Default) { part.map { (url, file) -> url to decode(file) } }
-                }.awaitAll().flatten()
-                for ((url, still) in decoded) if (still != null) cache.put(url, still)
-                ready()
+            val files = withContext(Dispatchers.IO) { client.savedImages(absent) }
+            missing.addAll(absent.filterIndexed { index, _ -> files[index] == null })
+            fetchNext()
+            val found = absent.zip(files).mapNotNull { (url, file) -> file?.let { url to it } }
+            val rest = ArrayDeque(found.chunked(24))
+            repeat(3) {
+                launch {
+                    while (true) {
+                        val batch = rest.removeFirstOrNull() ?: break
+                        val decoded = withContext(Dispatchers.Default) {
+                            batch.map { (url, file) -> url to decode(file) }
+                        }
+                        for ((url, still) in decoded) if (still != null) cache.put(url, still)
+                        ready()
+                    }
+                }
             }
         }
     }
@@ -251,15 +275,48 @@ object Stills {
         }
     }
 
+    /** Tells which emotes are in view now: they go before the others. */
+    fun shows(urls: List<String>) {
+        shown = urls
+        fetchNext()
+    }
+
+    private fun fetchNext() {
+        while (fetching < FETCHES) {
+            val url = shown.firstOrNull(::wants) ?: nextMissing() ?: return
+            fetched.add(url)
+            fetching++
+            scope.launch {
+                val file = client.stillImage(url)
+                fetching--
+                if (file != null) arrived(url, file)
+                fetchNext()
+            }
+        }
+    }
+
+    private fun wants(url: String) = url in listed && url !in fetched && still(url) == null
+
+    private fun nextMissing(): String? {
+        while (true) {
+            val url = missing.removeFirstOrNull() ?: return null
+            if (wants(url)) return url
+        }
+    }
+
     /** When the panel closes. What is decoded is kept for the next time. */
     fun stop() {
         loading?.cancel()
         listed = emptySet()
+        shown = emptyList()
+        missing.clear()
         ready = {}
     }
 
     private fun decode(file: String): Bitmap? = runCatching {
         ImageDecoder.decodeBitmap(ImageDecoder.createSource(File(file))) { decoder, info, _ ->
+            // For so many small ones, bitmaps of the graphics memory take several times as long.
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             val scale = 72f / max(info.size.width, info.size.height)
             if (scale < 1) {
                 decoder.setTargetSize(

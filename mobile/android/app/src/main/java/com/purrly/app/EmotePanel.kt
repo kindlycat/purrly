@@ -4,11 +4,15 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.drawable.AnimatedImageDrawable
+import android.graphics.drawable.Drawable
 import android.os.SystemClock
 import android.text.TextPaint
 import android.text.TextUtils
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
@@ -61,9 +65,17 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import uniffi.purrly_ffi.EmoteGroup
 import uniffi.purrly_ffi.EmoteTab
 import uniffi.purrly_ffi.PanelEmote
+import uniffi.purrly_ffi.PanelImage
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -209,6 +221,12 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
     private var scrolled = 0
     private var last = 0L
 
+    /** In how many of the next steps to tell what is in view: it changes a bit later. */
+    private var settling = 0
+
+    /** Images that could not be loaded, not asked for again while the panel is open. */
+    private val missing = mutableSetOf<String>()
+
     /** Whether emotes go by too fast to load all of them. */
     private var flies = false
     private val pictureLoaded: () -> Unit = { cells().forEach { it.find(loads = !flies) } }
@@ -218,7 +236,7 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
         override fun getItemViewType(at: Int) = if (items[at] is String) 0 else 1
 
         override fun onCreateViewHolder(parent: ViewGroup, type: Int): ViewHolder {
-            val view = if (type == 0) TitleView(context) else EmoteCell(context)
+            val view = if (type == 0) TitleView(context) else EmoteCell(context, missing) { pictureLoaded() }
             val height = (if (type == 0) 28 else 44) * density
             view.layoutParams = GridLayoutManager.LayoutParams(LayoutParams.MATCH_PARENT, height.toInt())
             if (view is EmoteCell) {
@@ -245,7 +263,7 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
     }
 
     init {
-        followPictures(pictureLoaded, ::step)
+        followPictures(pictureLoaded) { step() }
         layoutManager = grid
         adapter = emotes
         itemAnimator = null
@@ -255,6 +273,10 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
         clipToPadding = false
         grid.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
             override fun getSpanSize(at: Int) = if (items.getOrNull(at) is String) grid.spanCount else 1
+        }.apply {
+            // Without these, the place of an item is counted from the first one.
+            isSpanIndexCacheEnabled = true
+            isSpanGroupIndexCacheEnabled = true
         }
     }
 
@@ -267,6 +289,7 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
         items = new.flatMap { listOfNotNull<Any>(it.title.ifEmpty { null }) + it.emotes }
         emotes.notifyDataSetChanged()
         if (moved) grid.scrollToPosition(0)
+        settling = 3
         loadStills()
     }
 
@@ -274,17 +297,21 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
         if (isAttachedToWindow) Stills.load(groups.flatMap { group -> group.emotes.mapNotNull { it.image } }, pictureLoaded)
     }
 
-    private fun step(now: Long) {
+    private fun step() {
         val time = SystemClock.uptimeMillis()
         val flew = flies
         // More than three times the height of the panel each second.
         flies = abs(scrolled) / density * 1000 / max(1, time - last) > 800
+        if (scrolled != 0) settling = 3
         scrolled = 0
         last = time
-        for (cell in cells()) {
-            if (flew && !flies) cell.find(loads = true)
-            cell.step(now)
+        if (settling > 0) {
+            settling--
+            val urls = cells().mapNotNull { it.emote?.image }
+            client.panelShows(urls)
+            Stills.shows(urls)
         }
+        if (flew && !flies) cells().forEach { it.find(loads = true) }
     }
 
     private fun cells() = (0 until childCount).mapNotNull { getChildAt(it) as? EmoteCell }
@@ -297,17 +324,22 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
         val room = MeasureSpec.getSize(width) - paddingLeft - paddingRight
         val count = max(1, (room / (46 * density)).toInt())
         if (grid.spanCount != count) grid.spanCount = count
+        // A few rows of emotes are kept for reuse.
+        recycledViewPool.setMaxRecycledViews(1, 3 * count)
         super.onMeasure(width, height)
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        settling = 3
         loadStills()
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        client.panelShows(emptyList())
         Stills.stop()
+        SpareImages.clear()
     }
 }
 
@@ -331,45 +363,139 @@ private class TitleView(context: Context) : View(context) {
     }
 }
 
-private class EmoteCell(context: Context) : View(context) {
+/**
+ * Images that were scrolled out of view, to be there at once when they come back.
+ * Each is only in one cell at a time. Only used on the main thread.
+ */
+private object SpareImages {
+    private val images = LruCache<String, Drawable>(150)
+
+    fun keep(url: String, image: Drawable) {
+        images.put(url, image)
+    }
+
+    fun take(url: String): Drawable? = images.remove(url)
+
+    fun clear() = images.evictAll()
+}
+
+/** What was read of a file; without an image if that is not possible. */
+private class ReadImage(val image: Drawable?)
+
+/**
+ * Its image moves by itself: the system decodes each frame when it is shown, so
+ * that it starts at once. Copies of an emote do not move in step, as in the chat.
+ */
+@SuppressLint("ViewConstructor")
+private class EmoteCell(
+    context: Context,
+    private val missing: MutableSet<String>,
+    /** Has the cells ask again for what they lack. */
+    private val askAgain: () -> Unit,
+) : View(context) {
     var emote: PanelEmote? = null
         private set
-    private var picture: Picture? = null
+    private var image: Drawable? = null
     private var still: Bitmap? = null
-    private var missing = false
-    private var frame = 0
+
+    /** What is being loaded for this cell. */
+    private var loading: String? = null
+
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val letters = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
 
     fun show(new: PanelEmote, color: Int, loads: Boolean) {
-        emote = new
         letters.color = color
         contentDescription = new.text
-        picture = null
-        still = null
-        missing = false
+        if (new.image != emote?.image) {
+            drop()
+            still = null
+        }
+        emote = new
         find(loads)
         invalidate()
     }
 
-    /** Shows the first frame until all is there, which is loaded if `loads`. */
-    fun find(loads: Boolean) {
-        val url = emote?.image ?: return
-        if (picture != null) return
-        picture = Pictures.picture(url, loads = loads)
-        if (picture == null) {
-            val found = Stills.still(url)
-            val gone = found == null && Pictures.isMissing(url)
-            if (found === still && gone == missing) return
-            still = found
-            missing = gone
-        }
+    private fun drop() {
+        val old = image ?: return
+        (old as? AnimatedImageDrawable)?.stop()
+        old.callback = null
+        image = null
+        emote?.image?.let { SpareImages.keep(it, old) }
+    }
+
+    private fun use(new: Drawable) {
+        image = new
+        new.callback = this
+        move()
         invalidate()
     }
 
-    fun step(now: Long) {
-        val picture = picture ?: return
-        if (picture.isAnimated && picture.frameAt(now) != frame) invalidate()
+    private fun shows(url: String) = emote?.image == url && isAttachedToWindow
+
+    /** Shows the first frame until the image is there, which is loaded if `loads`. */
+    fun find(loads: Boolean) {
+        val url = emote?.image ?: return
+        if (image != null) return
+        SpareImages.take(url)?.let { return use(it) }
+        val found = Stills.still(url)
+        if (found !== still) {
+            still = found
+            invalidate()
+        }
+        if (loads && loading != url && url !in missing) load(url)
+    }
+
+    private fun load(url: String) {
+        loading = url
+        scope.launch {
+            val got = client.panelImage(url)
+            val read = (got as? PanelImage.File)?.let { file ->
+                Stills.arrived(url, file.path)
+                decoding.withPermit {
+                    // It may have been scrolled out of view meanwhile.
+                    if (shows(url)) ReadImage(withContext(Dispatchers.Default) { decode(file.path) }) else null
+                }
+            }
+            if (got == PanelImage.Missing || (read != null && read.image == null)) missing.add(url)
+            if (loading == url) loading = null
+            val found = read?.image
+            when {
+                !shows(url) -> if (found != null) SpareImages.keep(url, found)
+                image != null -> {}
+                found != null -> use(found)
+                url in missing -> invalidate()
+                // Back in view since it was given up.
+                else -> askAgain()
+            }
+        }
+    }
+
+    private fun decode(file: String): Drawable? = runCatching {
+        ImageDecoder.decodeDrawable(ImageDecoder.createSource(File(file))) { decoder, info, _ ->
+            val scale = Pictures.height.toFloat() / info.size.height
+            if (scale < 1) decoder.setTargetSize(max(1, (info.size.width * scale).toInt()), Pictures.height)
+        }
+    }.getOrNull()
+
+    private fun move() {
+        val animation = image as? AnimatedImageDrawable ?: return
+        animation.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+        // The time stands still when nothing should move.
+        if (Pictures.now != 0L) animation.start()
+    }
+
+    // The system calls back only for what a view says is its own.
+    override fun verifyDrawable(who: Drawable) = who === image || super.verifyDrawable(who)
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        move()
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        (image as? AnimatedImageDrawable)?.stop()
     }
 
     private val room = RectF()
@@ -378,19 +504,32 @@ private class EmoteCell(context: Context) : View(context) {
         val emote = emote ?: return
         val density = resources.displayMetrics.density
         room.set(3 * density, 6 * density, width - 3 * density, height - 6 * density)
-        val picture = picture
+        val image = image
         val still = still
-        if (picture != null) {
-            frame = picture.frameAt(Pictures.now)
-            canvas.drawWithin(picture.frame(frame), room, paint)
+        if (image != null) {
+            val scale = min(room.width() / image.intrinsicWidth, room.height() / image.intrinsicHeight)
+            val halfWidth = image.intrinsicWidth * scale / 2
+            val halfHeight = image.intrinsicHeight * scale / 2
+            image.setBounds(
+                (room.centerX() - halfWidth).toInt(), (room.centerY() - halfHeight).toInt(),
+                (room.centerX() + halfWidth).toInt(), (room.centerY() + halfHeight).toInt(),
+            )
+            image.draw(canvas)
         } else if (still != null) {
             canvas.drawWithin(still, room, paint)
-        } else if (emote.image == null || missing) {
+        } else if (emote.image == null || emote.image in missing) {
             // An emoji, or the name of what cannot be shown.
             letters.textSize = (if (emote.image == null) 28 else 11) * density
             val needed = letters.measureText(emote.text)
             letters.textSize *= min(1f, max(0.3f, (width - 4 * density) / max(1f, needed)))
             canvas.drawText(emote.text, width / 2f, (height - letters.ascent() - letters.descent()) / 2, letters)
         }
+    }
+
+    private companion object {
+        val scope = MainScope()
+
+        /** For a few to be decoded at a time. */
+        val decoding = Semaphore(3)
     }
 }

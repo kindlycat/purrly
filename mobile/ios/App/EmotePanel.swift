@@ -133,6 +133,8 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
     private var last: (y: CGFloat, at: CFTimeInterval) = (0, 0)
     /// Whether emotes go by too fast to load all of them.
     private var flies = false
+    /// In how many of the next steps to tell what is in view: it changes a bit later.
+    private var settling = 0
 
     init() {
         layout.minimumInteritemSpacing = 0
@@ -159,6 +161,7 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
         self.groups = groups
         list.reloadData()
         list.contentOffset = .zero
+        settling = 3
         loadStills()
     }
 
@@ -181,7 +184,11 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
         super.didMoveToWindow()
         link?.invalidate()
         link = nil
-        guard window != nil else { return Stills.shared.stop() }
+        guard window != nil else {
+            Pictures.shared.panelShows([])
+            return Stills.shared.stop()
+        }
+        settling = 3
         loadStills()
         let link = CADisplayLink(target: self, selector: #selector(step))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
@@ -195,8 +202,14 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
         // Points per second: more than three times the height of the panel.
         let flew = flies
         flies = abs(y - last.y) / max(time - last.at, 0.001) > 800
+        if y != last.y { settling = 3 }
         last = (y, time)
-        for case let cell as EmoteCell in list.visibleCells {
+        let cells = list.visibleCells.compactMap { $0 as? EmoteCell }
+        if settling > 0 {
+            settling -= 1
+            Pictures.shared.panelShows(cells.compactMap(\.url))
+        }
+        for cell in cells {
             if flew, !flies { cell.find() }
             cell.step(now)
         }
@@ -270,8 +283,12 @@ private final class EmoteCell: UICollectionViewCell {
     private let picture = UIView()
     private let label = UILabel()
     private var emote: PanelEmote?
+    var url: String? { emote?.image }
     private var shown: Picture?
     private var frameShown = 0
+    /// What is taken from the time, so that a start of an animation is played
+    /// from its beginning, and all of it goes on from there.
+    private var since: CFTimeInterval = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -301,13 +318,21 @@ private final class EmoteCell: UICollectionViewCell {
         find(loads: loads)
     }
 
-    /// Shows the first frame until all is there, which is loaded if `loads`.
+    /// Shows the first frame, then the start of the animation, until all is there,
+    /// which is loaded if `loads`.
     func find(loads: Bool = true) {
-        guard shown == nil, let emote, let url = emote.image else { return }
-        shown = Pictures.shared.picture(url, loads: loads)
+        guard shown?.isWhole != true, let emote, let url = emote.image else { return }
+        let found = Pictures.shared.startOrPicture(url, loads: loads)
+        // A start that is gone from its cache again stays on the screen.
+        if shown != nil, found == nil || found === shown { return }
+        let now = Pictures.now
+        // Where the start is, or the beginning. What was never cut short is in
+        // step with its copies.
+        since = if shown != nil { now - position(now) } else if found?.isWhole == false { now } else { 0 }
+        shown = found
         if let shown {
             label.text = nil
-            frameShown = shown.frame(at: Pictures.now)
+            frameShown = shown.frame(at: position(now))
             setFrame(shown.frames[frameShown])
         } else if let still = Stills.shared.still(url) {
             setFrame(still)
@@ -319,10 +344,18 @@ private final class EmoteCell: UICollectionViewCell {
 
     func step(_ now: CFTimeInterval) {
         guard let shown, shown.isAnimated else { return }
-        let frame = shown.frame(at: now)
+        let frame = shown.frame(at: position(now))
         guard frame != frameShown else { return }
         frameShown = frame
         setFrame(shown.frames[frame])
+    }
+
+    /// How far into the animation to be. A start waits at its end for the rest.
+    private func position(_ now: CFTimeInterval) -> CFTimeInterval {
+        // The time stands still when nothing should move.
+        guard now > 0, let shown else { return 0 }
+        let time = max(now - since, 0)
+        return shown.isWhole ? time : min(time, shown.length - 0.001)
     }
 
     private func setFrame(_ image: CGImage) {

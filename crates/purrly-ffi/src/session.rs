@@ -14,6 +14,7 @@ use purrly_core::chat::loading::{
 };
 use purrly_core::chat::outgoing::{chars_left, single_line};
 use purrly_core::chat::recent::RecentMessages;
+use purrly_core::chat::recent_emotes;
 use purrly_core::chat::state::{Changes, ChatEvent, ChatState, ConnectionState};
 use purrly_core::command::{ChatCommand, parse_command};
 use purrly_core::emotes::seventv::{self, SetUpdate, Topic};
@@ -35,6 +36,7 @@ use crate::cards::Cards;
 use crate::channel::{Changed, ChannelListener, Connection, History, SendError, Update};
 use crate::options;
 use crate::panel::PanelFor;
+use crate::recent;
 use crate::row::row;
 use crate::suggest::{
     Suggestions, WrittenEmote, WrittenMention, emotes_in, mentions_in, suggestions,
@@ -274,6 +276,7 @@ impl Session {
                     broadcaster_id: self.state.broadcaster_id.clone(),
                     user_id: self.account.current().map(|account| account.id),
                     account: self.account_emotes.clone(),
+                    registry: self.state.registry.clone(),
                 });
                 return;
             }
@@ -408,6 +411,10 @@ impl Session {
         };
         if reply_to.is_some_and(deleted) {
             return Err(SendError::ReplyToDeleted);
+        }
+        let used = recent_emotes::emotes_in(&text, &self.state.registry);
+        if !used.is_empty() {
+            recent::add(&self.state.login, &used);
         }
         Ok(self.state.outgoing(&text, options::allow_duplicates()))
     }

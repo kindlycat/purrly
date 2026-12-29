@@ -33,6 +33,7 @@ A Twitch chat desktop app.
 - `row.rs`: what is shown for a line of the chat
 - `cards.rs`: the pinned message, the prediction and the poll, shown over the top of the chat
 - `panel.rs`: what the emote panel lists
+- `recent.rs`: the emotes last sent, and the file they are kept in
 - `moderation.rs`: pinning and deleting messages, timeouts and bans, and lifting them
 - `effects.rs`: emotes with the effects of BetterTTV and FrankerFaceZ
 - `decode.rs`: the frames of emotes, for Android

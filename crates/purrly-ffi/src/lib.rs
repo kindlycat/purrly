@@ -13,6 +13,7 @@ mod moderation;
 mod options;
 mod panel;
 mod preview;
+mod recent;
 mod row;
 mod session;
 mod stream;

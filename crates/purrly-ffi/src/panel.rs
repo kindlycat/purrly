@@ -7,10 +7,14 @@ use purrly_core::chat::emote_sets::{AccountEmotes, channel_emote_sets, my_sub_em
 use purrly_core::emotes::{Emote, cached_set, emoji, ffz};
 use purrly_core::images::files::animated_url;
 use purrly_core::options;
-use purrly_core::twitch;
+use purrly_core::twitch::{self, EmoteRegistry};
+
+use crate::recent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum EmoteTab {
+    /// The emotes last sent in the channel, latest first.
+    Recent,
     /// The third-party emotes of the channel.
     Channel,
     /// Those of the channels that the user is subscribed to.
@@ -25,7 +29,8 @@ pub enum EmoteTab {
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct EmoteGroup {
     pub tab: EmoteTab,
-    /// Where they are from: a service, a channel, or a category of emoji.
+    /// Where they are from: a service, a channel, or a category of emoji. Empty
+    /// for the recent ones.
     pub title: String,
     pub emotes: Vec<PanelEmote>,
 }
@@ -46,6 +51,7 @@ pub struct PanelFor {
     pub broadcaster_id: Option<String>,
     pub user_id: Option<String>,
     pub account: Option<Arc<AccountEmotes>>,
+    pub registry: Arc<EmoteRegistry>,
 }
 
 /// All groups with something in them. Reads files.
@@ -57,6 +63,14 @@ pub fn emote_groups(of: &PanelFor) -> Vec<EmoteGroup> {
             groups.push(EmoteGroup { tab, title, emotes });
         }
     };
+
+    // Only those that the channel still has.
+    let names = recent::get(&of.login);
+    let known = names.iter().filter_map(|name| {
+        let url = of.registry.get(name)?.url().into_owned();
+        Some(panel_emote(name, url))
+    });
+    add(EmoteTab::Recent, "", known.collect());
 
     if let Some(id) = &of.broadcaster_id {
         let (ffz, bttv, seven) = channel_emote_sets(id);
@@ -125,16 +139,20 @@ fn own(emote: &Arc<twitch::Emote>) -> (&str, String) {
     (&emote.name, url)
 }
 
+fn panel_emote(name: &str, url: String) -> PanelEmote {
+    PanelEmote {
+        text: name.to_string(),
+        search: name.to_lowercase(),
+        image: Some(url),
+    }
+}
+
 /// By name, each once. Names that differ only in case are different emotes.
 fn sorted<'a>(emotes: impl Iterator<Item = (&'a str, String)>) -> Vec<PanelEmote> {
     let mut seen = HashSet::new();
     let mut emotes: Vec<_> = emotes
         .filter(|(name, _)| seen.insert(*name))
-        .map(|(name, url)| PanelEmote {
-            text: name.to_string(),
-            search: name.to_lowercase(),
-            image: Some(url),
-        })
+        .map(|(name, url)| panel_emote(name, url))
         .collect();
     emotes.sort_by(|a, b| (&a.search, &a.text).cmp(&(&b.search, &b.text)));
     emotes

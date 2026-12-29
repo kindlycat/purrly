@@ -793,6 +793,17 @@ fn names_and_emotes_are_suggested_while_typing() {
     let names: Vec<_> = twitch.emotes.iter().map(|e| e.text.as_str()).collect();
     assert_eq!(names, ["Kappa", "sadKap"]);
 
+    // What is sent comes first from then on, without a title.
+    chat.irc.try_send(IrcEvent::Connected).unwrap();
+    let sent = || chat.outgoing("hi sadKap", None);
+    chat.app.wait("a sent message", |_| sent().is_ok());
+    let (answer, whose) = async_channel::bounded(1);
+    chat.inputs.try_send(Input::Panel(answer)).unwrap();
+    let groups = emote_groups(&whose.recv_blocking().unwrap());
+    assert_eq!(groups[0].tab, EmoteTab::Recent);
+    assert_eq!(groups[0].title, "");
+    assert_eq!(groups[0].emotes[0].text, "sadKap");
+
     account.set(None);
     assert_eq!(chat.suggested(":kap").0, [""; 0]);
 }

@@ -21,6 +21,9 @@ class ChatList(context: Context, private val chat: Chat) : RecyclerView(context)
     private val layout = LinearLayoutManager(context)
     private var look = colors to PreferencesModel.values
     private var scale = 0f
+
+    /** What the rows are to look like here. `null` until it is known how wide they are. */
+    private var wanted: Look? = null
     private val density = resources.displayMetrics.density
 
     private val rowsAdapter = object : Adapter<ViewHolder>() {
@@ -38,7 +41,7 @@ class ChatList(context: Context, private val chat: Chat) : RecyclerView(context)
         }
 
         override fun onBindViewHolder(holder: ViewHolder, position: Int) {
-            (holder.itemView as RowView).show(chat.rows[position], chat.isOdd(position))
+            (holder.itemView as RowView).show(laid(position), chat.isOdd(position))
         }
 
         // It may have been kept for a while, and others came between.
@@ -46,6 +49,18 @@ class ChatList(context: Context, private val chat: Chat) : RecyclerView(context)
             val at = holder.bindingAdapterPosition
             if (at != NO_POSITION) (holder.itemView as RowView).setOdd(chat.isOdd(at))
         }
+    }
+
+    /**
+     * The row, laid out again here if it was for another look. The background gets
+     * to all of them later, so the text on the screen would move after the phone
+     * is turned.
+     */
+    private fun laid(position: Int): LaidRow {
+        val row = chat.rows[position]
+        val wanted = wanted ?: return row
+        if (row.look == wanted) return row
+        return LaidRow(row.row, wanted).also { chat.rows[position] = it }
     }
 
     init {
@@ -82,12 +97,16 @@ class ChatList(context: Context, private val chat: Chat) : RecyclerView(context)
     private fun lay() {
         if (width == 0) return
         val (palette, preferences) = look
-        chat.show(lookOf(context, width, preferences, palette))
+        val new = lookOf(context, width, preferences, palette)
+        wanted = new
+        chat.show(new)
     }
 
     override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
         super.onSizeChanged(width, height, oldWidth, oldHeight)
         lay()
+        // Those on the screen are shown anew, before they are drawn at this width.
+        if (oldWidth != 0 && width != oldWidth) rowsAdapter.notifyDataSetChanged()
         if (chat.scrolledUp) return
         // At once, so that nothing moves with the keyboard, and again when the rows
         // are laid out.

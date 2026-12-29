@@ -10,7 +10,7 @@ import android.os.Bundle
 import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 
 class MainActivity : ComponentActivity() {
@@ -18,7 +18,8 @@ class MainActivity : ComponentActivity() {
     @Suppress("UNUSED_EXPRESSION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        // Not the one of the activity, which sets the bars again when the phone is turned.
+        WindowCompat.enableEdgeToEdge(window)
         // The bar at the bottom has the colour of the message field's row.
         window.isNavigationBarContrastEnforced = false
         followMode(resources.configuration)

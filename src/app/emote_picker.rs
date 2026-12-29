@@ -36,7 +36,7 @@ pub(super) struct EmotePicker {
     /// The view of the item grid.
     grid: Option<Entity<EmoteGrid>>,
     /// The (channel tab, its registry version, panel tab, emoji style, emoji
-    /// tone) `items` was loaded for; re-loaded when any changes (or when
+    /// tone, recent emotes version) `items` was loaded for; re-loaded when any changes (or when
     /// the panel is reopened).
     pub(super) items_key: Option<EmoteItemsKey>,
     /// Scroll position of the emote panel's item grid.
@@ -139,11 +139,13 @@ impl Render for EmoteGrid {
 }
 
 /// Key the emote panel's item list is cached under: the channel tab and its
-/// registry version, the panel tab, and the emoji style and tone.
+/// registry version, the panel tab, the emoji style and tone, and the version of
+/// the recent emotes.
 pub(super) type EmoteItemsKey = (
     Option<(EntityId, u64, crate::ui::emote_panel::EmoteTab)>,
     String,
     u8,
+    u64,
     u64,
 );
 
@@ -221,6 +223,28 @@ fn push_effects(
 fn twitch_url(emote: &Arc<crate::twitch::Emote>) -> (String, String) {
     let url = crate::images::cache::animated_url(&emote.images.url_2x).into_owned();
     (emote.name.clone(), url)
+}
+
+/// The emotes of `names` that the channel still has, in that order.
+fn recent_items(names: Vec<String>, registry: &crate::twitch::EmoteRegistry) -> Vec<PanelItem> {
+    let known = names.into_iter().filter_map(|name| {
+        let known = registry.get(&name)?;
+        let url = known.url().into_owned();
+        Some(PanelItem {
+            tooltip: Some(EmoteTip::emote_scoped(
+                name.clone(),
+                known.source,
+                known.scope.clone(),
+                &url,
+            )),
+            search: name.to_lowercase(),
+            text: name.clone(),
+            name,
+            image: Some(url),
+            section: String::new(),
+        })
+    });
+    known.collect()
 }
 
 /// The third-party emotes of the channel with this id. Reads them from disk.
@@ -304,7 +328,7 @@ fn my_items(
 impl App {
     /// The account's usable Twitch sub emotes, grouped by the login of the
     /// channel that owns them, from the shared account emote store. Used by
-    /// the emote panel's "My emotes" tab.
+    /// the emote panel's "My" tab.
     fn my_sub_emote_groups(&self) -> Vec<(String, Vec<Arc<crate::twitch::Emote>>)> {
         let account = self.auth.account_emotes.borrow();
         let Some(account) = account.as_deref() else {
@@ -356,6 +380,12 @@ impl App {
         };
         let items_for = (channel.entity_id(), tab);
         let load: Box<dyn FnOnce() -> Vec<PanelItem> + Send> = match tab {
+            EmoteTab::Recent => {
+                let channel = channel.read(cx);
+                let names = config::recent_emotes(&channel.login);
+                let items = recent_items(names, &channel.registry);
+                return self.show_emote_panel_items(items_for, items, cx);
+            }
             EmoteTab::Emoji => {
                 let settings = crate::config::settings();
                 let tone = settings.emoji_tone;
@@ -510,6 +540,7 @@ pub(super) fn render_emote_panel_overlay(
         emoji_style.clone(),
         emoji_tone,
         crate::emotes::emoji::version(),
+        config::recent_emotes_version(),
     );
     if created || app.emote_picker.items_key.as_ref() != Some(&item_key) {
         // Load the list when the channel or panel tab changed; the

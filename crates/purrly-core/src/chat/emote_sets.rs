@@ -70,7 +70,7 @@ pub fn share(emotes: Vec<Emote>) -> Vec<Arc<Emote>> {
 /// entries of `mine`, from Helix `/chat/emotes/user`) by the login of the
 /// channel that owns them (`owner_id` resolved through `logins`). Each group
 /// is `(login, emotes)`; emotes whose owner unknown get a group keyed by the
-/// owner id (or `""`). Used by the emote panel's "My emotes" tab.
+/// owner id (or `""`). Used by the emote panel's "My" tab.
 pub fn my_sub_emote_groups(
     mine: &[Arc<Emote>],
     logins: &std::collections::HashMap<String, String>,

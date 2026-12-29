@@ -190,12 +190,15 @@ class MessageField(context: Context) : EditText(context) {
             val looks = emote.images.map { it.url to it.effects }
             val old = text.getSpans<EmoteSpan>(start, end)
                 .filter { text.getSpanStart(it) < end && text.getSpanEnd(it) > start }
-            if (old.size == 1 && old[0].looks == looks && text.getSpanStart(old[0]) == start && text.getSpanEnd(old[0]) == end) {
+            val standsIn = old.any { it.standsIn }
+            if (!standsIn && old.size == 1 && old[0].looks == looks &&
+                text.getSpanStart(old[0]) == start && text.getSpanEnd(old[0]) == end
+            ) {
                 continue
             }
             val written = text.substring(start, end)
             val writing = selectionStart <= end && start <= selectionEnd
-            if (!all && written !in awaited && (end == text.length || writing)) continue
+            if (!all && !standsIn && written !in awaited && (end == text.length || writing)) continue
             // The keyboard still changes it.
             if (!composed.isEmpty() && composed.first < end && composed.last >= start) continue
             val pictures = emote.images.mapNotNull { Pictures.picture(it.url, it.effects) }
@@ -209,13 +212,26 @@ class MessageField(context: Context) : EditText(context) {
         return missing
     }
 
-    private fun sizes(emote: WrittenEmote): List<EmoteSize> {
+    /**
+     * Covers a name that was chosen, at once. Until its picture is there, by the
+     * first frame of it, as shown where it was chosen.
+     */
+    fun cover(start: Int, written: String, url: String) {
+        val whole = Pictures.picture(url)
+        val picture = whole ?: Stills.still(url)?.let { Picture(listOf(it), longArrayOf(0)) } ?: return
+        val size = size(0u, picture.width.toFloat() / picture.height)
+        val span = EmoteSpan(written, listOf(url to 0u), listOf(picture), listOf(size), capHeight(), standsIn = whole == null)
+        text.setSpan(span, start, start + written.length, WHOLE)
+    }
+
+    private fun sizes(emote: WrittenEmote) = emote.images.map {
+        size(it.effects, if (it.height > 0u) it.width.toFloat() / it.height.toFloat() else 1f)
+    }
+
+    private fun size(effects: UInt, ratio: Float): EmoteSize {
         // As high as a line, so that the field does not grow.
         val height = paint.fontMetricsInt.run { descent - ascent }.toFloat()
-        return emote.images.map {
-            val ratio = if (it.height > 0u) it.width.toFloat() / it.height.toFloat() else 1f
-            sizeOf(it.effects, (height * min(ratio, 6f)).roundToInt().toFloat(), height)
-        }
+        return sizeOf(effects, (height * min(ratio, 6f)).roundToInt().toFloat(), height)
     }
 
     private fun capHeight() = Rect().also { paint.getTextBounds("H", 0, 1, it) }.height().toFloat()
@@ -309,6 +325,8 @@ private class EmoteSpan(
     private val pictures: List<Picture>,
     private val sizes: List<EmoteSize>,
     private val capHeight: Float,
+    /** Only the first frame, until the pictures are there. */
+    val standsIn: Boolean = false,
 ) : ReplacementSpan() {
     private val width = sizes.maxOf { it.width }
     private val drawn = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)

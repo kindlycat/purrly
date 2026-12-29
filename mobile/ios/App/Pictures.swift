@@ -21,6 +21,11 @@ final class Picture: @unchecked Sendable {
         return ends.firstIndex { time < $0 } ?? 0
     }
 
+    /// Only a first frame.
+    init(still: CGImage) {
+        (frames, ends) = ([still], [0])
+    }
+
     /// Slow: not for the main thread. `height` is in pixels. Stops after `length`
     /// seconds of an animation.
     init?(file: String, height: CGFloat, length: Double = .infinity) {

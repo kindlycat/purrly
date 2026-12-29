@@ -100,13 +100,14 @@ class Draft(private val channel: Channel) {
 
     /** Writes an emote or emoji from the panel where the cursor is. */
     fun insert(emote: PanelEmote) {
-        if (emote.image != null) return write(emote.text)
+        val image = emote.image
+        if (image != null) return write(emote.text, image)
         val field = field ?: return
         field.put(field.selectionStart, field.selectionEnd, emote.text)
     }
 
-    /** Writes a word where the cursor is. */
-    private fun write(word: String) {
+    /** Writes a word where the cursor is. With the `image` of an emote, that covers it. */
+    private fun write(word: String, image: String? = null) {
         val field = field ?: return
         val text = field.text
         val start = field.selectionStart
@@ -115,6 +116,7 @@ class Draft(private val channel: Channel) {
         val spaced = end < text.length && text[end].isWhitespace()
         val new = "$before$word" + if (spaced) "" else " "
         field.put(start, end, new, cursor = start + new.length + if (spaced) 1 else 0)
+        if (image != null) field.cover(start + before.length, word, image)
     }
 
     fun complete(suggestion: Suggestion) {
@@ -126,6 +128,7 @@ class Draft(private val channel: Channel) {
         val spaced = end < field.text.length && field.text[end] == ' '
         val new = suggestion.text + if (spaced) "" else " "
         field.put(start, end, new, cursor = start + suggestion.text.length + 1)
+        suggestion.image?.let { field.cover(start, suggestion.text, it) }
         suggestions = emptyList()
     }
 

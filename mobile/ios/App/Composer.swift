@@ -200,15 +200,17 @@ final class Draft: ObservableObject {
         edited()
     }
 
-    /// An emote as it is in the field: its picture, or its name until that is there.
+    /// An emote as it is in the field: its picture, or until that is there its
+    /// first frame, as shown where it was chosen. Its name if there is neither.
     private func written(_ text: String, image: String?) -> NSAttributedString {
-        if let url = image, let picture = Pictures.shared.picture(url) {
-            let first = picture.frames[0]
-            let part = EmoteRoom.Part(
-                url: url, effects: 0, picture: picture, ratio: CGFloat(first.width) / CGFloat(max(1, first.height)))
-            return NSAttributedString(attachment: EmoteRoom([text], [part]))
-        }
-        return NSAttributedString(string: text)
+        guard let url = image else { return NSAttributedString(string: text) }
+        let whole = Pictures.shared.picture(url)
+        guard let picture = whole ?? Stills.shared.still(url).map({ Picture(still: $0) })
+        else { return NSAttributedString(string: text) }
+        let first = picture.frames[0]
+        let part = EmoteRoom.Part(
+            url: url, effects: 0, picture: picture, ratio: CGFloat(first.width) / CGFloat(max(1, first.height)))
+        return NSAttributedString(attachment: EmoteRoom([text], [part], standsIn: whole == nil))
     }
 
     /// Shows the mentions in the colours of the users, if that is wanted.
@@ -268,12 +270,13 @@ final class Draft: ObservableObject {
             guard let range = plain.inField(whole) else { continue }
             let text = (plain.text as NSString).substring(with: whole)
             let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
-            if range.length == 1, let room = change.room(range.location), room.words == words,
+            let standsIn = (range.lowerBound..<range.upperBound).contains { change.room($0)?.standsIn == true }
+            if !standsIn, range.length == 1, let room = change.room(range.location), room.words == words,
                room.parts.map(\.look) == emote.images.map({ .init(url: $0.url, effects: $0.effects) }) {
                 continue
             }
             let writing = cursor.location <= range.upperBound && range.lowerBound <= cursor.upperBound
-            guard all || waited.contains(text) || (range.upperBound < length && !writing) else { continue }
+            guard all || standsIn || waited.contains(text) || (range.upperBound < length && !writing) else { continue }
             var parts: [EmoteRoom.Part] = [], missing = false
             for image in emote.images {
                 if let picture = Pictures.shared.picture(image.url, effects: image.effects) {
@@ -595,10 +598,13 @@ private final class EmoteRoom: NSTextAttachment {
     let words: [String]
     let parts: [Part]
     let sizes: [EmoteSize]
+    /// Only the first frame, until the pictures are there.
+    let standsIn: Bool
 
-    init(_ words: [String], _ parts: [Part]) {
+    init(_ words: [String], _ parts: [Part], standsIn: Bool = false) {
         self.words = words
         self.parts = parts
+        self.standsIn = standsIn
         // As high as a line, so that the field does not grow.
         let font = MessageField.font, height = font.lineHeight.rounded()
         sizes = parts.map { $0.size(height) }

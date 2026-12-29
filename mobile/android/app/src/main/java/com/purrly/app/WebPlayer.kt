@@ -33,6 +33,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -63,10 +64,11 @@ fun WebPlayer(
         player.cameBack()
         onStopOrDispose { player.left() }
     }
-    AndroidView(modifier = Modifier.fillMaxSize(), factory = { player.web }, onRelease = { player.close() })
+    // A web view would paint its black beyond its bounds.
+    AndroidView(modifier = Modifier.fillMaxSize().clipToBounds(), factory = { player.web }, onRelease = { player.close() })
     player.whole?.let { whole ->
         // Twitch's own full screen.
-        key(whole) { AndroidView(modifier = Modifier.fillMaxSize().background(Color.Black), factory = { whole }) }
+        key(whole) { AndroidView(modifier = Modifier.fillMaxSize().clipToBounds().background(Color.Black), factory = { whole }) }
     }
     // Twitch's player has no button for it. Shown for a while after a tap, like the
     // buttons of the player.
@@ -118,6 +120,8 @@ private class PlayerPage(private val context: Context, styled: Boolean) {
     private var blank: WebView? = null
 
     init {
+        // Without it, the page gets a height of 0, and so does the player in it.
+        web.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         web.setBackgroundColor(android.graphics.Color.BLACK)
         web.settings.apply {
             javaScriptEnabled = true

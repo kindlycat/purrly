@@ -16,6 +16,11 @@ pub enum Moderation {
     /// Pins the message with this id until the stream ends, in place of the one
     /// pinned so far.
     Pin { message: String },
+    /// Unpins the pinned message with this id.
+    Unpin { message: String },
+    /// Unpins the pinned message with this id after `secs` from now, 30 to 1800,
+    /// or when the stream ends.
+    PinDuration { message: String, secs: Option<u64> },
     /// Deletes the message with this id.
     Delete { message: String },
     /// Mutes a user for so many seconds; see `timeout_secs`. `user_id` may be
@@ -107,6 +112,10 @@ async fn run(helix: &Helix, channel: &str, me: &str, action: Moderation) -> anyh
     }
     let (login, user_id, change) = match action {
         Moderation::Pin { message } => return helix.pin_message(channel, me, &message).await,
+        Moderation::Unpin { message } => return helix.unpin_message(channel, me, &message).await,
+        Moderation::PinDuration { message, secs } => {
+            return helix.set_pin_duration(channel, me, &message, secs).await;
+        }
         Moderation::Delete { message } => {
             return helix.delete_chat_message(channel, me, &message).await;
         }

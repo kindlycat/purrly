@@ -82,6 +82,10 @@ pub enum Input {
     SevenTv(Arc<SetUpdate>),
     EmojiLoaded,
     Pin(Box<Option<PinnedMessage>>),
+    /// The user unpinned the message with this id.
+    Unpinned(String),
+    /// The user chose when the pinned message with this id is unpinned.
+    PinEnds(String, Option<u64>),
     Prediction(Option<Prediction>),
     Poll(Option<Poll>),
     /// AutoMod holds a message.
@@ -332,6 +336,19 @@ impl Session {
             Input::EmojiLoaded => self.state.emoji_loaded(),
             Input::Pin(pin) => {
                 self.state.set_pin(*pin);
+                return;
+            }
+            Input::Unpinned(id) => {
+                if self.state.pin.as_ref().is_some_and(|pin| pin.line.id == id) {
+                    self.state.set_pin(None);
+                }
+                return;
+            }
+            Input::PinEnds(id, ends_at) => {
+                let pin = self.state.pin.as_mut();
+                if let Some(pin) = pin.filter(|pin| pin.line.id == id) {
+                    pin.ends_at = ends_at;
+                }
                 return;
             }
             Input::Prediction(prediction) => {

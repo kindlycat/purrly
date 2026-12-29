@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use http_client::HttpClient;
 use purrly_core::chat::emote_sets::AccountEmotes;
 use purrly_core::chat::outgoing;
+use purrly_core::time::now_ms;
 use purrly_core::twitch::irc::IrcClient;
 
 use crate::account::{Account, Member, Saved};
@@ -243,10 +244,19 @@ impl Channel {
         let id = id.recv().await.ok().flatten();
         let id = id.ok_or(ModerationError::Failed)?;
         let reviewed = action.reviewed();
+        let pinned = match &action {
+            Moderation::Unpin { message } => Some(Input::Unpinned(message.clone())),
+            Moderation::PinDuration { message, secs } => {
+                let ends_at = secs.map(|secs| now_ms() + secs * 1000);
+                Some(Input::PinEnds(message.clone(), ends_at))
+            }
+            _ => None,
+        };
         moderate(&self.account, &self.http, &id, action).await?;
         // Twitch tells it too, but maybe not to a connection that just broke.
-        if let Some((message, status)) = reviewed {
-            let _ = self.inputs.try_send(Input::Reviewed(message, status));
+        let reviewed = reviewed.map(|(message, status)| Input::Reviewed(message, status));
+        if let Some(input) = reviewed.or(pinned) {
+            let _ = self.inputs.try_send(input);
         }
         Ok(())
     }

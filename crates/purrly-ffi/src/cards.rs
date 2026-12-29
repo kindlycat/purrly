@@ -22,6 +22,9 @@ pub struct Pin {
     pub row: Row,
     /// Who pinned it, as names are shown. Empty when unknown.
     pub by: String,
+    /// When it is unpinned by itself, in unix milliseconds; `None` for the end
+    /// of the stream.
+    pub ends_at: Option<u64>,
 }
 
 /// A prediction or a poll. It can only be watched: Twitch lets no other app take
@@ -61,6 +64,7 @@ impl Cards {
             pin: state.pin.as_ref().map(|pin| Pin {
                 row: row(0, &pin.line, &state.user_colors),
                 by: NameStyle::current().full(&pin.by_name, &pin.by_login),
+                ends_at: pin.ends_at,
             }),
             prediction: prediction.filter(|p| p.is_current(now)).map(Round::from),
             poll: poll.filter(|p| p.is_current(now)).map(Round::from),

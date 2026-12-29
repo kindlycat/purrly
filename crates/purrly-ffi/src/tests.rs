@@ -919,6 +919,7 @@ fn moderating_takes_the_permission() {
     fake.answer("moderation/bans", &[(200, "{}"), (400, refused), (500, "")]);
     fake.answer("moderation/chat", &[(204, "")]);
     fake.answer("chat/pins", &[(204, "")]);
+    fake.answer("chat/pins", &[(204, "")]);
     let http: Arc<dyn HttpClient> = fake.clone();
     let account = Keeper::default().account(never);
     let run = |action| smol::block_on(moderate(&account, &http, "5", action));
@@ -945,9 +946,25 @@ fn moderating_takes_the_permission() {
         }),
         Ok(())
     );
-    assert_eq!(run(Moderation::Pin { message }), Ok(()));
+    assert_eq!(
+        run(Moderation::Pin {
+            message: message.clone()
+        }),
+        Ok(())
+    );
     let of = "broadcaster_id=5&moderator_id=7&message_id=a";
     assert_eq!(fake.times_asked(of), 2);
+    let secs = Some(600);
+    assert_eq!(
+        run(Moderation::PinDuration {
+            message: message.clone(),
+            secs
+        }),
+        Ok(())
+    );
+    assert_eq!(run(Moderation::Unpin { message }), Ok(()));
+    assert_eq!(fake.times_asked(of), 4);
+    assert_eq!(fake.times_asked("duration_seconds=600"), 1);
     // The id is only looked up when it is unknown.
     assert_eq!(run(ban("")), Ok(()));
     assert_eq!(fake.times_asked("helix/users"), 1);

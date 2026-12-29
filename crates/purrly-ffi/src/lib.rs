@@ -34,6 +34,7 @@ pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendEr
 pub use decode::{Decoded, DecodedFrame, decode_image};
 pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
 pub use follows::{ChannelSuggestion, FollowedChannel, FollowsError, FoundChannels, LiveChannel};
+pub use images::PanelImage;
 pub use moderation::{Moderation, ModerationError, timeout_secs};
 pub use options::{Names, Options};
 pub use panel::{EmoteGroup, EmoteTab, PanelEmote};
@@ -173,6 +174,25 @@ impl Client {
     /// there is none to be had.
     pub async fn image(&self, url: String) -> Option<String> {
         let path = self.images.file(url).await?;
+        path.to_str().map(str::to_string)
+    }
+
+    /// [`Client::image`] for the emote panel: not downloaded if the emote is out of
+    /// view before its turn, see [`Client::panel_shows`].
+    pub async fn panel_image(&self, url: String) -> PanelImage {
+        self.images.panel_file(&url).await
+    }
+
+    /// Tells that the emote panel shows the emotes at `urls` now, and no others.
+    pub fn panel_shows(&self, urls: Vec<String>) {
+        files::panel_shows(&urls.into_iter().collect());
+    }
+
+    /// A file with the first frame of the emote at `url`, which is there much
+    /// sooner than all of an animation. The whole image if it does not move.
+    /// `None` when there is none, or when the image was downloaded before.
+    pub async fn still_image(&self, url: String) -> Option<String> {
+        let path = self.images.still(&url).await?;
         path.to_str().map(str::to_string)
     }
 

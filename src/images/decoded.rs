@@ -4,7 +4,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::cache::{cached_image_path, image_cache_dir, is_cached};
+use super::cache::{
+    Downloaded, MAX_CONCURRENT_STILLS, cached_image_path, end_download, image_cache_dir, is_cached,
+    is_unavailable, refresh_after_download, start_download, start_panel_download, still_url,
+    take_panel_download,
+};
 use super::effects::{self, EffectLoader};
 use super::padding::{fit_frame, pad_fitted, pad_frame, pad_frames};
 use super::preview_files::{is_preview, read_small, store_small};
@@ -289,6 +293,11 @@ fn time_in_view(resource: &gpui_kit::Resource) -> std::time::Duration {
     })
 }
 
+/// Whether a part of the emote panel's grid is being drawn.
+pub(super) fn is_in_panel() -> bool {
+    IN_PANEL.get()
+}
+
 /// Runs `f`, which draws a part of the emote panel's grid.
 pub fn in_panel<R>(f: impl FnOnce() -> R) -> R {
     let prev = IN_PANEL.with(|p| p.replace(true));
@@ -315,28 +324,92 @@ pub fn begin_panel_pass(cx: &mut gpui_kit::App) {
     cx.defer(evict_unseen_images);
 }
 
-/// Call while the emote panel is closed: its images are off screen.
+/// Call while the emote panel is closed: its images are off screen. Its first
+/// frames are kept for the next time.
 pub fn panel_closed() {
     SEEN.with_borrow_mut(|seen| seen.panel_frame = None);
     FIRST_FRAMES.with_borrow_mut(|first| {
-        if first.task.is_some() {
-            *first = FirstFrames::default();
-        }
+        first.task = None;
+        first.shown.clear();
+        first.missing.clear();
     });
+    purrly_core::images::files::panel_shows(&Default::default());
+}
+
+/// Call when the emote panel's grid is drawn, with the emotes in view: they are
+/// downloaded before the others, of which only the first frames are.
+pub fn panel_shows<'a>(urls: impl Iterator<Item = &'a str>, cx: &mut gpui_kit::App) {
+    let shown: Vec<String> = urls.map(str::to_string).collect();
+    purrly_core::images::files::panel_shows(&shown.iter().cloned().collect());
+    FIRST_FRAMES.with_borrow_mut(|first| first.shown = shown);
+    fetch_first_frames(cx);
 }
 
 /// How many bytes of [`FirstFrames`] are kept. Those of a channel with a
 /// thousand emotes take about 25 MB.
 const FIRST_FRAMES_BYTES: usize = 48 * 1024 * 1024;
 
-/// The first frames of all the emotes that the open emote panel lists. They are
-/// drawn until more is decoded, so that nothing is blank however far the list
-/// jumps, as it does with a mouse wheel.
+/// The first frames of all the emotes that the emote panel lists, and of those it
+/// listed before while there is room. They are drawn until more is decoded, so
+/// that nothing is blank when the panel opens, or however far the list jumps, as
+/// it does with a mouse wheel.
 #[derive(Default)]
 struct FirstFrames {
     frames: std::collections::HashMap<PathBuf, Arc<gpui_kit::RenderImage>>,
+    /// The files of all that the panel lists, also of those not downloaded yet.
+    listed: std::collections::HashSet<PathBuf>,
+    /// The emotes in view.
+    shown: Vec<String>,
+    /// Those listed that were not downloaded, in this order.
+    missing: std::collections::VecDeque<String>,
+    /// The files of those whose first frame was asked for by itself.
+    fetched: std::collections::HashSet<PathBuf>,
+    /// How many of these are being downloaded.
+    fetching: usize,
     /// Decodes them; kept when it is done, until the panel closes.
     task: Option<gpui_kit::Task<()>>,
+}
+
+impl FirstFrames {
+    /// Whether there is no room for more. Makes some first, if necessary, by
+    /// dropping those that are not listed any more.
+    fn is_full(&mut self, limit: usize) -> bool {
+        let bytes = |frames: &std::collections::HashMap<_, Arc<gpui_kit::RenderImage>>| {
+            frames.values().map(|i| decoded_bytes(i)).sum::<usize>()
+        };
+        if bytes(&self.frames) < limit {
+            return false;
+        }
+        self.frames.retain(|path, _| self.listed.contains(path));
+        bytes(&self.frames) >= limit
+    }
+
+    /// The emote whose first frame is to be downloaded next, those in view first.
+    fn next_missing(&mut self) -> Option<String> {
+        let shown = std::mem::take(&mut self.shown);
+        let next = shown.iter().find(|url| self.fetch(url)).cloned();
+        self.shown = shown;
+        if next.is_some() {
+            return next;
+        }
+        loop {
+            let url = self.missing.pop_front()?;
+            if self.fetch(&url) {
+                return Some(url);
+            }
+        }
+    }
+
+    /// Whether the first frame of the emote at `url` is to be downloaded, which is
+    /// said only once.
+    fn fetch(&mut self, url: &str) -> bool {
+        cached_image_path(url).is_some_and(|path| {
+            self.listed.contains(&path)
+                && !self.frames.contains_key(&path)
+                && !is_cached(url)
+                && self.fetched.insert(path)
+        })
+    }
 }
 
 thread_local! {
@@ -344,19 +417,35 @@ thread_local! {
 }
 
 /// Decodes the first frames of the emotes at `urls`, which the emote panel lists
-/// from now on. Skips those that are not downloaded.
-pub fn load_first_frames<'a>(urls: impl Iterator<Item = &'a str>, cx: &mut gpui_kit::App) {
+/// from now on. Those that are not downloaded follow with [`panel_shows`] and
+/// [`load_first_frame`]: only the ones in view, unless `all`.
+pub fn load_first_frames<'a>(
+    urls: impl Iterator<Item = &'a str>,
+    all: bool,
+    cx: &mut gpui_kit::App,
+) {
     /// How many are decoded by one thread at a time, and by how many threads.
     const BATCH: usize = 32;
     const THREADS: usize = 4;
-    let paths: Vec<PathBuf> = urls
-        .filter(|url| is_cached(url))
-        .filter_map(cached_image_path)
-        .collect();
+    let mut listed = std::collections::HashSet::new();
+    let mut paths = Vec::new();
+    let mut missing = std::collections::VecDeque::new();
+    for url in urls {
+        let Some(path) = cached_image_path(url) else {
+            continue;
+        };
+        if is_cached(url) {
+            paths.push(path.clone());
+        } else if all {
+            missing.push_back(url.to_string());
+        }
+        listed.insert(path);
+    }
     FIRST_FRAMES.with_borrow_mut(|first| {
-        // Those of another tab of the panel are not needed any more.
-        let listed: std::collections::HashSet<&PathBuf> = paths.iter().collect();
-        first.frames.retain(|path, _| listed.contains(path));
+        first.listed = listed;
+        first.missing = missing;
+        first.shown.clear();
+        first.fetched.clear();
     });
     let task = cx.spawn(async move |cx| {
         for paths in paths.chunks(BATCH * THREADS) {
@@ -382,8 +471,7 @@ pub fn load_first_frames<'a>(urls: impl Iterator<Item = &'a str>, cx: &mut gpui_
                         .into_iter()
                         .map(|(image, path)| (path, Arc::new(image)));
                     first.frames.extend(frames);
-                    let bytes: usize = first.frames.values().map(|i| decoded_bytes(i)).sum();
-                    full = bytes >= FIRST_FRAMES_BYTES;
+                    full = first.is_full(FIRST_FRAMES_BYTES);
                 });
             }
             // Those in view may be among them.
@@ -396,7 +484,156 @@ pub fn load_first_frames<'a>(urls: impl Iterator<Item = &'a str>, cx: &mut gpui_
     FIRST_FRAMES.with_borrow_mut(|first| first.task = Some(task));
 }
 
-/// The first frame of an emote that the open emote panel lists, once decoded.
+/// Decodes the first frame of the emote at `url`, which was just downloaded, if
+/// the emote panel lists it: it may have been scrolled past, and come back.
+pub(super) fn load_first_frame(url: &str, cx: &mut gpui_kit::App) {
+    let Some(path) = cached_image_path(url) else {
+        return;
+    };
+    let wanted = FIRST_FRAMES.with_borrow_mut(|first| {
+        first.listed.contains(&path)
+            && !first.frames.contains_key(&path)
+            && !first.is_full(FIRST_FRAMES_BYTES)
+    });
+    if !wanted {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let file = path.clone();
+        let decoded = cx
+            .background_executor()
+            .spawn(async move { decode_first(&file) });
+        let Some(image) = decoded.await else {
+            return;
+        };
+        FIRST_FRAMES.with_borrow_mut(|first| first.frames.insert(path, Arc::new(image)));
+        cx.update(crate::app::emote_picker::notify_grid_view);
+    })
+    .detach();
+}
+
+/// The first frame of the emote at `url`, which the emote panel draws while the
+/// whole of it is not downloaded.
+pub fn still(url: &str) -> Option<Arc<gpui_kit::RenderImage>> {
+    let path = cached_image_path(url)?;
+    FIRST_FRAMES.with_borrow(|first| first.frames.get(&path).cloned())
+}
+
+/// Downloads the first frames of what the emote panel lists, a few at a time.
+/// They are small files of their own, so all of them can be there before they are
+/// scrolled to.
+fn fetch_first_frames(cx: &mut gpui_kit::App) {
+    loop {
+        let next = FIRST_FRAMES.with_borrow_mut(|first| {
+            if first.fetching >= MAX_CONCURRENT_STILLS {
+                return None;
+            }
+            let next = first.next_missing()?;
+            first.fetching += 1;
+            Some(next)
+        });
+        let Some(url) = next else {
+            return;
+        };
+        cx.spawn(async move |cx| {
+            let fetched = fetch_first_frame(&url, cx).await;
+            FIRST_FRAMES.with_borrow_mut(|first| {
+                first.fetching -= 1;
+                let path = cached_image_path(&url);
+                match (fetched, path) {
+                    (FirstFetched::Frame(image), Some(path)) => {
+                        // That of the whole image may have been faster.
+                        if first.is_full(FIRST_FRAMES_BYTES) {
+                            first.missing.clear();
+                        } else {
+                            first.frames.entry(path).or_insert(Arc::new(image));
+                        }
+                    }
+                    (FirstFetched::TryAgain, Some(path)) => {
+                        first.fetched.remove(&path);
+                        if first.listed.contains(&path) && first.task.is_some() {
+                            first.missing.push_back(url);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            cx.update(|cx| {
+                crate::app::emote_picker::notify_grid_view(cx);
+                fetch_first_frames(cx);
+            });
+        })
+        .detach();
+    }
+}
+
+/// What came of [`fetch_first_frame`].
+enum FirstFetched {
+    Frame(gpui_kit::RenderImage),
+    Nothing,
+    TryAgain,
+}
+
+/// Downloads and decodes the first frame of the emote at `url`.
+async fn fetch_first_frame(url: &str, cx: &mut gpui_kit::AsyncApp) -> FirstFetched {
+    let http = cx.update(|cx| cx.http_client());
+    let mut file = None;
+    if let Some(still) = still_url(url) {
+        if is_cached(&still) {
+            file = cached_image_path(&still);
+        } else if let Some(download) = start_download(&still) {
+            match download.as_still().run(http.clone()).await {
+                Downloaded::Ready { .. } => file = cached_image_path(&still),
+                Downloaded::TryAgain => return FirstFetched::TryAgain,
+                Downloaded::Failed | Downloaded::Dropped => {}
+            }
+        } else if !is_unavailable(&still) {
+            // On its way already, for what was listed before.
+            return FirstFetched::Nothing;
+        }
+    }
+    if let Some(file) = file {
+        let image = cx.background_executor().spawn(async move {
+            // Some emotes start with an empty frame.
+            let is_empty =
+                |image: &gpui_kit::RenderImage| image.as_bytes(0).is_none_or(is_transparent);
+            decode_first(&file).filter(|image| !is_empty(image))
+        });
+        return image
+            .await
+            .map_or(FirstFetched::Nothing, FirstFetched::Frame);
+    }
+    // One that does not move has no other image. It must not wait for others that
+    // do.
+    if !is_cached(url) {
+        take_panel_download(url);
+        let Some(download) = start_panel_download(url) else {
+            // On its way already.
+            return FirstFetched::Nothing;
+        };
+        let downloaded = download.as_still().run(http).await;
+        if !end_download(url) {
+            // Something else waits for it too.
+            cx.update(refresh_after_download);
+        }
+        match downloaded {
+            Downloaded::Ready { .. } => {}
+            Downloaded::TryAgain => return FirstFetched::TryAgain,
+            Downloaded::Failed | Downloaded::Dropped => return FirstFetched::Nothing,
+        }
+    }
+    let Some(file) = cached_image_path(url) else {
+        return FirstFetched::Nothing;
+    };
+    let image = cx
+        .background_executor()
+        .spawn(async move { decode_first(&file) });
+    image
+        .await
+        .map_or(FirstFetched::Nothing, FirstFetched::Frame)
+}
+
+/// The first frame of an emote that the emote panel lists, once decoded.
 pub fn first_frame(resource: &gpui_kit::Resource) -> Option<Arc<gpui_kit::RenderImage>> {
     let gpui_kit::Resource::Path(path) = resource else {
         return None;
@@ -445,6 +682,9 @@ fn evict_unseen_images(cx: &mut gpui_kit::App) {
 pub(super) fn drop_changed(resource: gpui_kit::Resource, cx: &mut gpui_kit::App) {
     for changed in SEEN.with_borrow(|seen| seen.made_from(&resource)) {
         drop_decoded(changed, cx);
+    }
+    if let gpui_kit::Resource::Path(path) = &resource {
+        FIRST_FRAMES.with_borrow_mut(|first| first.frames.remove(path.as_ref()));
     }
     drop_decoded(resource, cx);
 }
@@ -960,9 +1200,11 @@ fn use_opening(
         time_in_view(resource)
     };
     let mut short = short_opening(resource);
-    // With nothing to draw yet, the first frame is decoded by itself.
+    // With nothing to draw yet, the first frame is decoded by itself. Only the
+    // panel draws those of [`FirstFrames`].
     let nothing = before == Decoded::Nothing && short.is_none();
-    let at_first = if nothing && length == OPENING && first_frame(resource).is_none() {
+    let at_first = if nothing && length == OPENING && !(in_panel && first_frame(resource).is_some())
+    {
         std::time::Duration::ZERO
     } else {
         length
@@ -1230,12 +1472,51 @@ pub fn preview_decoded(resource: &gpui_kit::Resource, cx: &mut gpui_kit::App) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        DecodeLimits, LARGE_PREVIEW_BYTES, SeenImages, decode_animation, decode_first,
+        DecodeLimits, FirstFrames, LARGE_PREVIEW_BYTES, SeenImages, decode_animation, decode_first,
         decode_preview, decode_within, pad_frame, wait_for_turn,
     };
     use crate::emotes::effects::Effects;
     use image::{Delay, Frame, RgbaImage};
     use std::time::Duration;
+
+    #[test]
+    fn first_frames_of_before_make_room_for_the_listed_ones() {
+        let mut first = FirstFrames::default();
+        for path in ["/before", "/listed"] {
+            let frame = Frame::new(RgbaImage::new(5, 5));
+            let image = gpui_kit::RenderImage::new(smallvec::smallvec![frame]);
+            first.frames.insert(path.into(), image.into());
+        }
+        first.listed.insert("/listed".into());
+        assert!(!first.is_full(201));
+        assert_eq!(first.frames.len(), 2);
+        assert!(!first.is_full(200));
+        assert!(
+            first
+                .frames
+                .keys()
+                .eq([&std::path::PathBuf::from("/listed")])
+        );
+        assert!(first.is_full(100));
+    }
+
+    #[test]
+    fn the_first_frames_in_view_are_downloaded_first() {
+        let url = |id: &str| format!("https://cdn.7tv.app/emote/first-frame-test-{id}/2x.webp");
+        let mut first = FirstFrames::default();
+        for id in ["a", "b", "c"] {
+            let path = crate::images::cache::cached_image_path(&url(id)).unwrap();
+            first.listed.insert(path);
+            first.missing.push_back(url(id));
+        }
+        // One that is not listed any more, and one that is.
+        first.shown = vec![url("z"), url("c")];
+        for id in ["c", "a", "b"] {
+            assert_eq!(first.next_missing(), Some(url(id)));
+        }
+        assert_eq!(first.next_missing(), None);
+        assert_eq!(first.shown.len(), 2);
+    }
 
     #[test]
     fn copies_with_effects_are_found_by_their_file() {

@@ -91,9 +91,11 @@ impl Element for EmoteImage {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        // Any other source is an image that is still being downloaded.
-        let ImageSource::Resource(resource) = &self.source else {
-            return None;
+        let resource = match &self.source {
+            ImageSource::Resource(resource) => resource,
+            ImageSource::Render(image) => return Some(image.clone()),
+            // An image that is still being downloaded.
+            _ => return None,
         };
         if !matches!(self.animate, Animate::Layer(EmoteLayer::Panel)) {
             return decoded::use_padded(resource, window, cx);

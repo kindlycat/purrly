@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use http_client::{AsyncBody, HttpClient, Request, http};
+use http_client::{AsyncBody, HttpClient, Request, RequestTimeout, http};
 
 use super::fetch::{FetchError, no_response, status_error};
+use super::queue::Queue;
 use crate::bounded::BoundedMap;
 
 /// How long a cached image file is considered fresh before it is refreshed
@@ -129,6 +130,31 @@ pub fn animated_url(url: &str) -> std::borrow::Cow<'_, str> {
         return format!("{PREFIX}{id}/default/{theme}/{scale}").into();
     }
     url.into()
+}
+
+/// The URL of only the first frame of an animated emote, a small part of the
+/// size. There may be nothing at it when the emote does not move. `None` when it
+/// is known not to, or for other images.
+pub fn still_url(url: &str) -> Option<String> {
+    if let Some(rest) = url.strip_prefix("https://cdn.7tv.app/emote/") {
+        let (id, file) = rest.split_once('/')?;
+        let scale = file.strip_suffix(".webp")?;
+        return (!scale.ends_with("_static"))
+            .then(|| format!("https://cdn.7tv.app/emote/{id}/{scale}_static.webp"));
+    }
+    if let Some(rest) = url.strip_prefix("https://cdn.betterttv.net/emote/") {
+        let (id, file) = rest.split_once('/')?;
+        return (!file.contains('/'))
+            .then(|| format!("https://cdn.betterttv.net/emote/{id}/static/{file}"));
+    }
+    if let Some(rest) = url.strip_prefix("https://cdn.frankerfacez.com/emote/") {
+        let (id, scale) = rest.split_once("/animated/")?;
+        return Some(format!("https://cdn.frankerfacez.com/emote/{id}/{scale}"));
+    }
+    const TWITCH: &str = "https://static-cdn.jtvnw.net/emoticons/v2/";
+    let (head, theme, scale) = split3(url.strip_prefix(TWITCH)?)?;
+    let id = head.strip_suffix("/default")?;
+    Some(format!("{TWITCH}{id}/static/{theme}/{scale}"))
 }
 
 /// Splits `<a>/<b>/<c>`, where `<a>` may itself contain `/`.
@@ -300,28 +326,132 @@ pub fn locate(url: &str) -> Located {
 
 /// How many image downloads may run at once. Rendering a long emote list
 /// requests every image in one frame; without a cap they would all hit the
-/// CDN at the same time. The rest queue behind the permits.
-const MAX_CONCURRENT_DOWNLOADS: usize = 15;
+/// CDN at the same time. The rest wait, see [`Queue`]. More at once would each
+/// be slower, and hold up the first frames.
+const MAX_CONCURRENT_DOWNLOADS: usize = 10;
 
-fn download_permits() -> &'static tokio::sync::Semaphore {
-    static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    PERMITS.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS))
+static DOWNLOADS: Queue = Queue::new(MAX_CONCURRENT_DOWNLOADS);
+
+/// How many first frames may be downloaded at once, besides the other images:
+/// they are small, and there to be shown while those are on their way.
+pub const MAX_CONCURRENT_STILLS: usize = 12;
+
+static STILLS: Queue = Queue::new(MAX_CONCURRENT_STILLS);
+
+/// Lets the download of `url` go next, if it waits: it is asked for again.
+pub fn hurry_download(url: &str) {
+    DOWNLOADS.hurry(url);
+    STILLS.hurry(url);
+}
+
+/// The images that only the emote panel has asked for, until [`end_download`].
+fn panel_downloads() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static PANEL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    PANEL.get_or_init(Default::default)
+}
+
+/// [`start_download`] for the emote panel. Ends with [`Downloaded::Dropped`] when
+/// the panel does not show the emote any more before it is its turn, unless
+/// something else has asked for it too.
+pub fn start_panel_download(url: &str) -> Option<Download> {
+    let path = cached_image_path(url)?;
+    if !claim_download(url) {
+        hurry_download(url);
+        return None;
+    }
+    if let Ok(mut panel) = panel_downloads().lock() {
+        panel.insert(url.to_string());
+    }
+    Some(Download::new(url, path))
+}
+
+/// Tells which emotes the panel shows now. Drops the downloads that wait for the
+/// others, see [`start_panel_download`].
+pub fn panel_shows(shown: &std::collections::HashSet<String>) {
+    if let Ok(mut panel) = panel_downloads().lock() {
+        panel.retain(|url| {
+            let dropped = !shown.contains(url) && DOWNLOADS.cancel(url);
+            if dropped {
+                // At once, so that it can be asked for again.
+                release_download(url);
+            }
+            !dropped
+        });
+    }
+}
+
+/// Drops the download of `url` if only the emote panel waits for it, to start it
+/// again with [`Download::as_still`].
+pub fn take_panel_download(url: &str) {
+    if let Ok(mut panel) = panel_downloads().lock()
+        && panel.contains(url)
+        && DOWNLOADS.cancel(url)
+    {
+        panel.remove(url);
+        release_download(url);
+    }
+}
+
+/// Not only the emote panel waits for `url` from now on.
+pub fn keep_download(url: &str) {
+    if let Ok(mut panel) = panel_downloads().lock() {
+        panel.remove(url);
+    }
+}
+
+/// To be called when a [`Download`] has ended, unless it was dropped: it may have
+/// been started again since. Tells whether only the emote panel had asked for it.
+pub fn end_download(url: &str) -> bool {
+    let panel = panel_downloads().lock();
+    panel.is_ok_and(|mut panel| panel.remove(url))
 }
 
 /// A download that nobody else has started.
 pub struct Download {
     url: String,
     path: PathBuf,
+    queue: &'static Queue,
+    /// Whether it goes after all others.
+    last: bool,
+}
+
+impl Download {
+    fn new(url: &str, path: PathBuf) -> Self {
+        Self {
+            url: url.to_string(),
+            path,
+            queue: &DOWNLOADS,
+            last: false,
+        }
+    }
+
+    /// For an image that is there but old: goes after those that are missing.
+    pub fn as_refresh(self) -> Self {
+        Self { last: true, ..self }
+    }
+
+    /// For the first frame of an emote, see [`still_url`]: does not wait for
+    /// whole images.
+    pub fn as_still(self) -> Self {
+        Self {
+            queue: &STILLS,
+            ..self
+        }
+    }
 }
 
 /// Claims the download of `url` (at most one at a time per session); `None`
-/// when it is already claimed, failed for good, or is not kept on disk.
+/// when it is already claimed, failed for good, or is not kept on disk. One that
+/// is claimed and still waits goes next.
 pub fn start_download(url: &str) -> Option<Download> {
     let path = cached_image_path(url)?;
-    claim_download(url).then(|| Download {
-        url: url.to_string(),
-        path,
-    })
+    keep_download(url);
+    if !claim_download(url) {
+        hurry_download(url);
+        return None;
+    }
+    Some(Download::new(url, path))
 }
 
 /// How a [`Download`] ended.
@@ -333,26 +463,28 @@ pub enum Downloaded {
     TryAgain,
     /// Asking again would fail the same way.
     Failed,
+    /// It was not its turn yet when the emote panel had no use for it any more.
+    /// The image may be asked for again.
+    Dropped,
 }
 
 impl Download {
-    /// Downloads the image into its file. Waits for one of
-    /// [`MAX_CONCURRENT_DOWNLOADS`] permits first. After a failure that may pass
+    /// Downloads the image into its file. Waits for its turn in the queue first,
+    /// see [`MAX_CONCURRENT_DOWNLOADS`]. After a failure that may pass
     /// (e.g. while offline), it only returns once it is time to try again.
     pub async fn run(self, http: Arc<dyn HttpClient>) -> Downloaded {
-        let Self { url, path } = self;
+        let Self {
+            url,
+            path,
+            queue,
+            last,
+        } = self;
         let result = {
-            let Ok(_permit) = download_permits().acquire().await else {
-                release_download(&url);
-                return Downloaded::Failed;
+            let Some(_turn) = queue.turn(&url, last).await else {
+                // Released by who took it out of the queue.
+                return Downloaded::Dropped;
             };
-            // Bound the whole transfer: a stalled connection must not hold a
-            // permit (and so block the download queue) forever.
-            let timeout = async {
-                smol::Timer::after(DOWNLOAD_TIMEOUT).await;
-                Err(FetchError::Transient)
-            };
-            futures_lite::future::or(timeout, download_to(&http, &url, &path)).await
+            download_to(&http, &url, &path).await
         };
         match result {
             Ok(Saved::No) => {
@@ -407,8 +539,13 @@ const DOWNLOAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs
 /// The largest emote, badge or emoji file that is downloaded.
 const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 
+/// How long an image download goes on without anything arriving. A stalled
+/// connection must not hold a turn, and so block the queue. As long as something
+/// does arrive, a large image is not given up on a slow connection.
+const DOWNLOAD_STALL: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Upper bound for one image download (connection + body).
-const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Whether `url`'s image is already available locally (in memory or the
 /// on-disk image cache), without starting a download. Returns false for URLs
@@ -478,6 +615,19 @@ fn claim_download(url: &str) -> bool {
     })
 }
 
+/// Whether there is no image at `url` to be had, or none that is kept on disk.
+pub fn is_unavailable(url: &str) -> bool {
+    if cached_image_path(url).is_none() {
+        return true;
+    }
+    let claimed = claimed_downloads().lock();
+    claimed.is_ok_and(|claimed| {
+        claimed
+            .get(url)
+            .is_some_and(|claim| *claim != Claim::Active)
+    })
+}
+
 /// Releases the claim on `url`, so a later `image_source` call may download it
 /// again.
 fn release_download(url: &str) {
@@ -495,6 +645,8 @@ async fn download_to(
         .method(http::Method::GET)
         .uri(url)
         .extension(crate::net::http::MaxBodyBytes(MAX_FILE_BYTES))
+        .extension(crate::net::http::StallTimeout(DOWNLOAD_STALL))
+        .extension(RequestTimeout(DOWNLOAD_TIMEOUT))
         .body(AsyncBody::empty())
         .map_err(|_| FetchError::Permanent)?;
     let resp = http.send(req).await.map_err(no_response)?;
@@ -734,6 +886,23 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_drops_only_what_nobody_else_waits_for() {
+        use super::{end_download, start_download, start_panel_download};
+        let url = |id: &str| format!("https://cdn.7tv.app/emote/panel-test-{id}/2x.webp");
+        let (own, shared) = (url("own"), url("shared"));
+        assert!(start_panel_download(&own).is_some());
+        assert!(start_panel_download(&shared).is_some());
+        assert!(start_download(&shared).is_none());
+        // Those that do not wait in the queue go on.
+        super::panel_shows(&Default::default());
+        assert!(end_download(&own));
+        assert!(!end_download(&own));
+        assert!(!end_download(&shared));
+        super::release_download(&own);
+        super::release_download(&shared);
+    }
+
+    #[test]
     fn a_renewed_image_is_stale_until_it_is_written_again() {
         use super::Saved;
         let dir = std::env::temp_dir().join(format!("purrly-renew-{}", std::process::id()));
@@ -807,6 +976,38 @@ mod tests {
         );
         let ffz = "https://cdn.frankerfacez.com/emote/1/2";
         assert_eq!(super::animated_url(ffz), ffz);
+    }
+
+    #[test]
+    fn animated_emotes_have_a_still_url() {
+        let still = |url: &str| super::still_url(&format!("https://{url}"));
+        for (url, expected) in [
+            (
+                "cdn.7tv.app/emote/A/2x.webp",
+                "cdn.7tv.app/emote/A/2x_static.webp",
+            ),
+            (
+                "cdn.betterttv.net/emote/A/2x.webp",
+                "cdn.betterttv.net/emote/A/static/2x.webp",
+            ),
+            (
+                "cdn.frankerfacez.com/emote/1/animated/2",
+                "cdn.frankerfacez.com/emote/1/2",
+            ),
+            (
+                "static-cdn.jtvnw.net/emoticons/v2/25/default/dark/2.0",
+                "static-cdn.jtvnw.net/emoticons/v2/25/static/dark/2.0",
+            ),
+        ] {
+            let found = still(url).unwrap();
+            assert_eq!(found, format!("https://{expected}"));
+            // The still one has none itself, and gets a file of its own.
+            assert_eq!(super::still_url(&found), None);
+            let path = cached_image_path(&found);
+            assert!(path.is_some());
+            assert_ne!(path, cached_image_path(&format!("https://{url}")));
+        }
+        assert_eq!(still("static-cdn.jtvnw.net/badges/v1/abc/3"), None);
     }
 
     #[test]

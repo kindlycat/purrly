@@ -20,7 +20,7 @@ A Twitch chat desktop app.
 - `chat/`: the state of a channel's chat, and what its messages consist of
 - `twitch/`: IRC, EventSub, Helix API, sign-in
 - `emotes/`: 7TV, BTTV, FFZ, emoji
-- `images/`: image downloads and the files they are kept in
+- `images/`: image downloads, the order they run in, and the files they are kept in
 - `net/`: HTTP, WebSocket, proxy, retries
 
 `crates/purrly-ffi/src/` is what the mobile apps see of the core, through UniFFI:

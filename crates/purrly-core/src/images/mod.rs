@@ -5,3 +5,4 @@ pub mod effects;
 pub mod fetch;
 pub mod files;
 pub mod preview;
+mod queue;

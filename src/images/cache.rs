@@ -3,7 +3,7 @@
 
 pub use purrly_core::images::files::*;
 
-use super::decoded::{drop_changed, note_visible};
+use super::decoded::{drop_changed, is_in_panel, load_first_frame, note_visible};
 
 /// Returns an image source for `url`: the cached file when present. Otherwise
 /// a download into the cache is started, and the source draws nothing until the
@@ -15,12 +15,12 @@ pub fn image_source(url: &str, cx: &mut gpui_kit::App) -> gpui_kit::ImageSource 
     let source: gpui_kit::ImageSource = match locate(url) {
         Located::File { path, stale } => {
             if stale {
-                spawn_download(url, cx);
+                spawn_download(url, true, cx);
             }
             path.into()
         }
         Located::Missing => {
-            spawn_download(url, cx);
+            spawn_download(url, false, cx);
             (|_: &mut gpui_kit::Window, _: &mut gpui_kit::App| None).into()
         }
         Located::Remote => url.to_string().into(),
@@ -33,23 +33,50 @@ pub fn image_source(url: &str, cx: &mut gpui_kit::App) -> gpui_kit::ImageSource 
 
 /// Starts one background download for `url` (at most one at a time per
 /// session), and repaints when it lands. The repaint asks for the image again
-/// when the download failed for a passing reason.
-fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
-    let Some(download) = start_download(url) else {
+/// when the download failed for a passing reason. An image that is there but
+/// `stale` goes last.
+fn spawn_download(url: &str, stale: bool, cx: &mut gpui_kit::App) {
+    let download = if is_in_panel() {
+        start_panel_download(url)
+    } else {
+        start_download(url)
+    };
+    let Some(mut download) = download else {
         return;
     };
+    if stale {
+        download = download.as_refresh();
+    }
     let http = cx.http_client();
+    let url = url.to_string();
     cx.spawn(async move |cx| {
-        let replaced = match download.run(http).await {
-            Downloaded::Ready { replaced } => replaced,
-            Downloaded::TryAgain => None,
-            Downloaded::Failed => return,
+        let downloaded = download.run(http).await;
+        if matches!(downloaded, Downloaded::Dropped) {
+            // Asked for again once it is in view.
+            return;
+        }
+        let only_panel = end_download(&url);
+        let (ready, replaced) = match downloaded {
+            Downloaded::Ready { replaced } => (true, replaced),
+            Downloaded::TryAgain => (false, None),
+            // The panel has the name to show then.
+            Downloaded::Failed if only_panel => {
+                return cx.update(crate::app::emote_picker::notify_grid_view);
+            }
+            Downloaded::Failed | Downloaded::Dropped => return,
         };
         cx.update(|cx| {
             if let Some(path) = replaced {
                 drop_changed(gpui_kit::Resource::Path(path.into()), cx);
             }
-            refresh_after_download(cx);
+            if ready {
+                load_first_frame(&url, cx);
+            }
+            if only_panel {
+                crate::app::emote_picker::notify_grid_view(cx);
+            } else {
+                refresh_after_download(cx);
+            }
         });
     })
     .detach();
@@ -62,7 +89,7 @@ fn spawn_download(url: &str, cx: &mut gpui_kit::App) {
 /// tooltip is open (e.g. hovering an emote whose big image was just
 /// downloaded) that made it close and reopen. Notify the overlay (which draws
 /// the tooltip) and, when a chat image lands, the body view.
-fn refresh_after_download(cx: &mut gpui_kit::App) {
+pub(super) fn refresh_after_download(cx: &mut gpui_kit::App) {
     crate::ui::emote_tip::notify_overlay_view(cx);
     crate::app::body::notify_body_view(cx);
     crate::app::emote_picker::notify_grid_view(cx);

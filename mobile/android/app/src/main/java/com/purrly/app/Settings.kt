@@ -19,41 +19,31 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import uniffi.purrly_ffi.Names
-import uniffi.purrly_ffi.isProxyAddress
 import java.text.NumberFormat
 import java.time.LocalDate
 import java.time.LocalTime
@@ -172,49 +162,9 @@ private fun Previews(values: Preferences) = Section(
 }
 
 @Composable
-private fun Emotes(values: Preferences) {
-    // The address of the proxy as it is typed.
-    var proxy by remember { mutableStateOf(values.proxy) }
-    val typed by rememberUpdatedState(proxy)
-
-    // Not at every letter: a change connects anew.
-    fun useProxy() {
-        val address = typed.trim()
-        if (isProxyAddress(address)) PreferencesModel.change { copy(proxy = address) }
-    }
-    DisposableEffect(Unit) { onDispose { useProxy() } }
-    val bad = values.usesProxy && !isProxyAddress(proxy.trim())
-    Section(
-        "Emotes",
-        if (bad) {
-            "Must be an http:// or https:// address with a host and no path."
-        } else {
-            "The proxy is for 7TV, BetterTTV and FrankerFaceZ."
-        },
-        isError = bad,
-    ) {
-        Toggle("Animate emotes", values.animatesEmotes) { copy(animatesEmotes = it) }
-        Toggle("Enable proxy", values.usesProxy) { copy(usesProxy = it) }
-        if (values.usesProxy) {
-            val focus = LocalFocusManager.current
-            OutlinedTextField(
-                value = proxy,
-                onValueChange = { proxy = it },
-                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                label = { Text("Address") },
-                singleLine = true,
-                isError = bad,
-                keyboardOptions = KeyboardOptions(
-                    capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
-                    keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done,
-                ),
-                keyboardActions = KeyboardActions(onDone = {
-                    useProxy()
-                    focus.clearFocus()
-                }),
-            )
-        }
-    }
+private fun Emotes(values: Preferences) = Section("Emotes", "The proxy is for 7TV, BetterTTV and FrankerFaceZ.") {
+    Toggle("Animate emotes", values.animatesEmotes) { copy(animatesEmotes = it) }
+    Toggle("Enable proxy", values.usesProxy) { copy(usesProxy = it) }
 }
 
 @Composable

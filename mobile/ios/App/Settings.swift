@@ -4,8 +4,6 @@ struct SettingsView: View {
     @AppStorage(PlayerKind.key) private var player = PlayerKind.twitch
     @AppStorage(playerStyleKey) private var stylesPlayer = false
     @ObservedObject private var model = PreferencesModel.shared
-    /// The address of the proxy as it is typed.
-    @State private var proxy = PreferencesModel.shared.values.proxy
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -30,7 +28,6 @@ struct SettingsView: View {
             }
         }
         .sheetColors()
-        .onDisappear(perform: useProxy)
     }
 
     @ViewBuilder private var look: some View {
@@ -140,29 +137,11 @@ struct SettingsView: View {
         Section {
             Toggle("Animate emotes", isOn: $model.values.animatesEmotes)
             Toggle("Enable proxy", isOn: $model.values.usesProxy)
-            if model.values.usesProxy {
-                TextField("Address", text: $proxy)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .submitLabel(.done)
-                    .onSubmit(useProxy)
-            }
         } header: {
             Text("Emotes")
         } footer: {
-            if model.values.usesProxy, !isProxyAddress(address: proxy) {
-                Text("Must be an http:// or https:// address with a host and no path.").foregroundStyle(Color(model.values.color(\.red)))
-            } else {
-                Text("The proxy is for 7TV, BetterTTV and FrankerFaceZ.")
-            }
+            Text("The proxy is for 7TV, BetterTTV and FrankerFaceZ.")
         }
-    }
-
-    /// Not at every letter: a change connects anew.
-    private func useProxy() {
-        let address = proxy.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isProxyAddress(address: address) { model.values.proxy = address }
     }
 
     @ViewBuilder private var playerSection: some View {

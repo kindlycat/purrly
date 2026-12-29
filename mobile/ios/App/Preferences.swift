@@ -39,7 +39,6 @@ struct Preferences: Codable, Equatable {
 
     var animatesEmotes = true
     var usesProxy = false
-    var proxy = "https://ext.rte.net.ru:8443"
 
     /// What of it the core needs.
     var options: Options {
@@ -49,7 +48,7 @@ struct Preferences: Codable, Equatable {
         case .login: .login
         }
         return Options(
-            names: names, maxRows: UInt32(maxRows), allowDuplicates: allowsDuplicates, proxy: usesProxy ? proxy : nil)
+            names: names, maxRows: UInt32(maxRows), allowDuplicates: allowsDuplicates, proxy: usesProxy)
     }
 
     private static let key = "preferences"

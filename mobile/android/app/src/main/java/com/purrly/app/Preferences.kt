@@ -50,7 +50,6 @@ data class Preferences(
     val allowsDuplicates: Boolean = true,
     val animatesEmotes: Boolean = true,
     val usesProxy: Boolean = false,
-    val proxy: String = "https://ext.rte.net.ru:8443",
 ) {
     /** What of it the core needs. */
     val options
@@ -58,7 +57,7 @@ data class Preferences(
             names = names,
             maxRows = maxRows.toUInt(),
             allowDuplicates = allowsDuplicates,
-            proxy = if (usesProxy) proxy else null,
+            proxy = usesProxy,
         )
 
     fun save() = file.edit {
@@ -88,7 +87,6 @@ data class Preferences(
         putBoolean("allowsDuplicates", allowsDuplicates)
         putBoolean("animatesEmotes", animatesEmotes)
         putBoolean("usesProxy", usesProxy)
-        putString("proxy", proxy)
     }
 
     companion object {
@@ -126,7 +124,6 @@ data class Preferences(
                 allowsDuplicates = flag("allowsDuplicates", new.allowsDuplicates),
                 animatesEmotes = flag("animatesEmotes", new.animatesEmotes),
                 usesProxy = flag("usesProxy", new.usesProxy),
-                proxy = file.getString("proxy", null) ?: new.proxy,
             )
         }
 

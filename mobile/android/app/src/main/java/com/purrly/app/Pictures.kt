@@ -1,0 +1,271 @@
+package com.purrly.app
+
+import android.animation.ValueAnimator
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ImageDecoder
+import android.graphics.Paint
+import android.graphics.RectF
+import android.os.SystemClock
+import android.util.LruCache
+import android.view.View
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.findViewTreeLifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.purrly_ffi.decodeImage
+import java.io.File
+import java.lang.ref.WeakReference
+import java.nio.ByteBuffer
+import kotlin.math.max
+import kotlin.math.min
+
+/** The decoded frames of an emote or badge. */
+class Picture(private val frames: List<Bitmap>, private val ends: LongArray) {
+    val isAnimated get() = frames.size > 1
+    val width get() = frames[0].width
+    val height get() = frames[0].height
+    val bytes get() = frames.sumOf { it.allocationByteCount }
+
+    /** Which frame to show. All that show the same picture show the same one. */
+    fun frameAt(time: Long): Int {
+        if (!isAnimated) return 0
+        val found = ends.binarySearch(time % max(1, ends.last()) + 1)
+        return min(if (found >= 0) found else -found - 1, frames.size - 1)
+    }
+
+    fun frame(index: Int): Bitmap = frames[index]
+}
+
+/** The time between two looks at whether emotes have moved on. */
+private const val STEP_MILLIS = 33L
+
+/** Calls `step` whenever emotes may have moved on, while the app is on the screen. */
+suspend fun LifecycleOwner.animate(step: (now: Long) -> Unit) = repeatOnLifecycle(Lifecycle.State.STARTED) {
+    while (true) {
+        step(Pictures.now)
+        delay(STEP_MILLIS)
+    }
+}
+
+/** Calls `loaded` when a picture arrived, and `step` as `animate` does, while the view is in use. */
+fun View.followPictures(loaded: () -> Unit = {}, step: (now: Long) -> Unit) {
+    addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        private var job: Job? = null
+
+        override fun onViewAttachedToWindow(view: View) {
+            Pictures.listeners.add(loaded)
+            val owner = view.findViewTreeLifecycleOwner() ?: return
+            job = owner.lifecycleScope.launch { owner.animate(step) }
+        }
+
+        override fun onViewDetachedFromWindow(view: View) {
+            Pictures.listeners.remove(loaded)
+            job?.cancel()
+        }
+    })
+}
+
+/** Draws `bitmap` as large as it fits into `room`. */
+fun Canvas.drawWithin(bitmap: Bitmap, room: RectF, paint: Paint) {
+    val scale = min(room.width() / bitmap.width, room.height() / bitmap.height)
+    val width = bitmap.width * scale
+    val height = bitmap.height * scale
+    val left = room.centerX() - width / 2
+    val top = room.centerY() - height / 2
+    drawBitmap(bitmap, null, RectF(left, top, left + width, top + height), paint)
+}
+
+/**
+ * The pictures in use, each decoded once for all places that show it. Only used
+ * on the main thread.
+ */
+object Pictures {
+    /** Called when a picture arrived, or turned out to be missing. */
+    val listeners = mutableSetOf<() -> Unit>()
+
+    /** In pixels; to be set before the first picture. */
+    var height = 96
+
+    // What is on the screen is kept by its views in any case, see `shown`.
+    private val cache = object : LruCache<String, Picture>(48 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Picture) = value.bytes
+    }
+
+    /** Those that some view still has, also when there is no room for them in the cache. */
+    private val shown = HashMap<String, WeakReference<Picture>>()
+    private val loading = mutableSetOf<String>()
+
+    /** Not asked for again: there is none, or it can't be read. */
+    private val missing = mutableSetOf<String>()
+    private val scope = MainScope()
+
+    /**
+     * What is still to be decoded, two at a time. The latest comes first: it is in
+     * view, while others may have been scrolled past.
+     */
+    private val waiting = ArrayDeque<suspend () -> Unit>()
+    private var decoding = 0
+
+    /**
+     * The time that decides which frame is shown. It stands still when nothing
+     * should move, which is also so while the phone saves its battery.
+     */
+    val now
+        get() = if (PreferencesModel.values.animatesEmotes && ValueAnimator.areAnimatorsEnabled()) {
+            SystemClock.uptimeMillis()
+        } else {
+            0L
+        }
+
+    /** The picture at `url` if it is there. Otherwise it is loaded, if `loads`. */
+    fun picture(url: String, effects: UInt = 0u, loads: Boolean = true): Picture? {
+        val key = key(url, effects)
+        (cache.get(key) ?: shown[key]?.get())?.let { return it }
+        if (loads && key !in missing && loading.add(key)) load(url, effects)
+        return null
+    }
+
+    fun isMissing(url: String, effects: UInt = 0u) = key(url, effects) in missing
+
+    /** What could not be loaded may be there now. */
+    fun tryMissingAgain() {
+        missing.clear()
+        tell()
+    }
+
+    fun tell() = listeners.toList().forEach { it() }
+
+    private fun key(url: String, effects: UInt) = if (effects == 0u) url else "$effects $url"
+
+    private fun load(url: String, effects: UInt) {
+        scope.launch {
+            val key = key(url, effects)
+            val file = client.image(url)
+            var picture: Picture? = null
+            if (file != null) {
+                Stills.arrived(url, file)
+                val done = CompletableDeferred<Picture?>()
+                waiting.addLast { done.complete(withContext(Dispatchers.Default) { decode(file, effects) }) }
+                decodeNext()
+                picture = done.await()
+            }
+            loading.remove(key)
+            if (picture == null) missing.add(key) else keep(key, picture)
+            tell()
+        }
+    }
+
+    private fun keep(key: String, picture: Picture) {
+        cache.put(key, picture)
+        shown.values.removeAll { it.get() == null }
+        shown[key] = WeakReference(picture)
+    }
+
+    private fun decodeNext() {
+        if (decoding >= 2) return
+        val next = waiting.removeLastOrNull() ?: return
+        decoding++
+        scope.launch {
+            next()
+            decoding--
+            decodeNext()
+        }
+    }
+
+    private fun decode(file: String, effects: UInt): Picture? {
+        val image = decodeImage(file, height.toUInt(), effects) ?: return null
+        var time = 0L
+        val ends = LongArray(image.frames.size)
+        val frames = image.frames.mapIndexed { index, frame ->
+            time += frame.millis.toLong()
+            ends[index] = time
+            Bitmap.createBitmap(image.width.toInt(), image.height.toInt(), Bitmap.Config.ARGB_8888)
+                .apply { copyPixelsFromBuffer(ByteBuffer.wrap(frame.pixels)) }
+        }
+        return Picture(frames, ends)
+    }
+}
+
+/**
+ * The first frames of the emotes that the panel lists, a bit smaller. They are
+ * shown until the rest is decoded, so that nothing is blank while scrolling. Only
+ * used on the main thread.
+ */
+object Stills {
+    // About 1,500 emotes.
+    private val cache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    }
+    private val scope = MainScope()
+    private var loading: Job? = null
+
+    /** What the open panel lists, and what to call when some of it is there. */
+    private var listed = emptySet<String>()
+    private var ready: () -> Unit = {}
+
+    fun still(url: String): Bitmap? = cache.get(url)
+
+    /**
+     * Decodes those of `urls` that are downloaded, and stops with others that it
+     * was asked for before. Calls `ready` each time some are there.
+     */
+    fun load(urls: List<String>, ready: () -> Unit) {
+        loading?.cancel()
+        listed = urls.toSet()
+        this.ready = ready
+        val missing = urls.take(1500).filter { still(it) == null }
+        if (missing.isEmpty()) return
+        loading = scope.launch {
+            val files = withContext(Dispatchers.IO) { client.savedImages(missing) }
+            val found = missing.zip(files).mapNotNull { (url, file) -> file?.let { url to it } }
+            for (some in found.chunked(72)) {
+                val decoded = some.chunked(24).map { part ->
+                    async(Dispatchers.Default) { part.map { (url, file) -> url to decode(file) } }
+                }.awaitAll().flatten()
+                for ((url, still) in decoded) if (still != null) cache.put(url, still)
+                ready()
+            }
+        }
+    }
+
+    /**
+     * For an emote that was not downloaded before: its first frame need not wait
+     * for the rest either.
+     */
+    fun arrived(url: String, file: String) {
+        if (url !in listed || still(url) != null) return
+        scope.launch {
+            cache.put(url, withContext(Dispatchers.Default) { decode(file) } ?: return@launch)
+            ready()
+        }
+    }
+
+    /** When the panel closes. What is decoded is kept for the next time. */
+    fun stop() {
+        loading?.cancel()
+        listed = emptySet()
+        ready = {}
+    }
+
+    private fun decode(file: String): Bitmap? = runCatching {
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(File(file))) { decoder, info, _ ->
+            val scale = 72f / max(info.size.width, info.size.height)
+            if (scale < 1) {
+                decoder.setTargetSize(
+                    max(1, (info.size.width * scale).toInt()), max(1, (info.size.height * scale).toInt()),
+                )
+            }
+        }
+    }.getOrNull()
+}

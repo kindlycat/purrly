@@ -10,6 +10,8 @@ A Twitch chat desktop app.
 - Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - Build the core for the iOS app: `crates/purrly-ffi/build-ios.sh`, into `target/ios/`. Needed before the app is built, and after changes to the core.
 - Build the iOS app: open `mobile/ios/Purrly.xcodeproj`. For a phone, put `DEVELOPMENT_TEAM = <id>` into `mobile/ios/Local.xcconfig`.
+- Build the core for the Android app: `crates/purrly-ffi/build-android.sh`, into `target/android/`. Needed like the one for iOS.
+- Build the Android app: `./gradlew assembleRelease lintDebug` in `mobile/android/`, with JDK 21 in `JAVA_HOME` and the SDK in `ANDROID_HOME`; `installRelease` puts it on a phone or emulator.
 
 ## Structure
 
@@ -33,6 +35,7 @@ A Twitch chat desktop app.
 - `panel.rs`: what the emote panel lists
 - `moderation.rs`: pinning and deleting messages, timeouts and bans, and lifting them
 - `effects.rs`: emotes with the effects of BetterTTV and FrankerFaceZ
+- `decode.rs`: the frames of emotes, for Android
 - `stream.rs`: the video of a live channel, for a player of our own
 - `theme.rs`: the themes and the colors of highlighted rows
 
@@ -69,3 +72,36 @@ A Twitch chat desktop app.
 - `Moderation.swift`: the sheet to moderate a message and its sender
 - `EmotePanel.swift`: the emotes to choose from
 - `Pictures.swift`: decoded emotes and badges
+
+`mobile/android/app/src/main/java/com/purrly/app/` is the Android app, in Jetpack Compose but for the chat list:
+
+- `MainActivity.kt`: the window, also as a small one with only the stream
+- `App.kt`: the screen with the stream and the open channels, and what lies over them
+- `Tabs.kt`, `Chat.kt`: the open channels and the state of one
+- `OpenChannel.kt`: opening a channel by its name, by a search, or from the followed ones
+- `Player.kt`: the stream, in one of the two players
+- `WebPlayer.kt`, `PlayerStyle.kt`: Twitch's player, and another look for it
+- `NativePlayer.kt`, `PlayerControls.kt`: the stream in the player of the system, and our buttons over it
+- `TwitchPage.kt`: pages of Twitch's website, to follow and subscribe
+- `Settings.kt`: the settings
+- `Preferences.kt`: what they are saved as
+- `Theme.kt`: the colors of the theme
+- `Account.kt`: signing in, and the account, encrypted with a key of the system
+- `Layouter.kt`, `RowLayout.kt`: lay out messages, in the background
+- `ChatList.kt`: the list that shows them
+- `Previews.kt`: images and clips below messages
+- `ImageViewer.kt`: an image on the whole screen
+- `StatusRows.kt`: the connection and other troubles, over the end of the list
+- `TopCards.kt`: the pinned message, the prediction and the poll over the top of the list
+- `Composer.kt`: the row with the message field, replies and suggestions, and the menu of the app
+- `Draft.kt`, `MessageField.kt`: the message being written, and the field for it
+- `EmotePanel.kt`: the emotes to choose from
+- `MessageMenu.kt`: what can be done with a message
+- `MessageRow.kt`: a message outside of that list
+- `Thread.kt`: the sheet with the messages of a thread
+- `Mentions.kt`: the sheet with the messages that mention the user
+- `Moderation.kt`: the sheet to moderate a message and its sender
+- `MentionSound.kt`: the sound for mentions
+- `Pictures.kt`: decoded emotes and badges
+- `Dialogs.kt`: sheets, questions and other shared parts
+- `PurrlyApp.kt`: the app itself, and its connection to the core

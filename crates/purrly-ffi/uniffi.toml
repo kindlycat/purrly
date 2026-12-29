@@ -1,0 +1,7 @@
+# For the cleaner that Android has.
+[bindings.kotlin]
+android = true
+
+# The generated class has a `close` of its own.
+[bindings.kotlin.rename]
+"Channel.close" = "leave"

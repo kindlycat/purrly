@@ -17,7 +17,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -67,7 +69,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 private val tabs = listOf(
-    EmoteTab.CHANNEL to "Channel", EmoteTab.MINE to "My", EmoteTab.GLOBAL to "Global", EmoteTab.EFFECTS to "Fx",
+    EmoteTab.RECENT to "Recent", EmoteTab.CHANNEL to "Channel", EmoteTab.MINE to "My", EmoteTab.GLOBAL to "Global", EmoteTab.EFFECTS to "Fx",
     EmoteTab.EMOJI to "Emoji",
 )
 
@@ -78,7 +80,7 @@ fun EmotePanel(draft: Draft, modifier: Modifier = Modifier) {
     var groups by remember(draft) { mutableStateOf<List<EmoteGroup>?>(null) }
     var search by remember(draft) { mutableStateOf("") }
     var named by remember(draft) { mutableStateOf<PanelEmote?>(null) }
-    LaunchedEffect(draft) { groups = draft.emotes() }
+    LaunchedEffect(draft, draft.sentCount) { groups = draft.emotes() }
     DisposableEffect(draft) { onDispose { draft.searchesEmotes = false } }
 
     val word = search.trim().lowercase()
@@ -88,7 +90,9 @@ fun EmotePanel(draft: Draft, modifier: Modifier = Modifier) {
         if (word.isEmpty()) {
             groups.orEmpty().filter { it.tab == tabs[tab].first }
         } else {
-            groups.orEmpty().map { group -> group.copy(emotes = group.emotes.filter { word in it.search }) }
+            // The recent ones are all in another tab too.
+            groups.orEmpty().filter { it.tab != EmoteTab.RECENT }
+                .map { group -> group.copy(emotes = group.emotes.filter { word in it.search }) }
                 .filter { it.emotes.isNotEmpty() }
         }
     }
@@ -97,22 +101,30 @@ fun EmotePanel(draft: Draft, modifier: Modifier = Modifier) {
         if (search.isEmpty() && !draft.searchesEmotes) {
             Row(
                 Modifier.padding(horizontal = 12.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.field)
-                    .padding(2.dp),
+                    .padding(2.dp).height(IntrinsicSize.Min),
             ) {
                 for ((index, name) in tabs.withIndex()) {
                     val chosen = index == tab
-                    Text(
-                        name.second,
-                        Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
-                            .background(if (chosen) colors.border else colors.field)
-                            .clickable(role = Role.Tab) { Screen.emoteTab = index }
-                            .semantics { selected = chosen }
-                            .padding(vertical = 6.dp),
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
-                    )
+                    val look = Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
+                        .background(if (chosen) colors.border else colors.field)
+                        .clickable(role = Role.Tab) { Screen.emoteTab = index }
+                        .semantics { selected = chosen }
+                        .padding(vertical = 6.dp)
+                    if (name.first == EmoteTab.RECENT) {
+                        // As high as the tabs with text.
+                        Box(look.fillMaxHeight(), contentAlignment = Alignment.Center) {
+                            Icon(painterResource(R.drawable.clock), name.second, Modifier.size(17.dp), tint = colors.text)
+                        }
+                    } else {
+                        Text(
+                            name.second,
+                            look,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    }
                 }
             }
         }
@@ -131,7 +143,12 @@ fun EmotePanel(draft: Draft, modifier: Modifier = Modifier) {
             if (groups == null) {
                 CircularProgressIndicator()
             } else if (shown.isEmpty()) {
-                Text(if (search.isEmpty()) "No emotes here" else "Nothing found", color = colors.muted)
+                val empty = when {
+                    search.isNotEmpty() -> "Nothing found"
+                    tabs[tab].first == EmoteTab.RECENT -> "Emotes you send here show up in this tab."
+                    else -> "No emotes here"
+                }
+                Text(empty, color = colors.muted, textAlign = TextAlign.Center)
             }
         }
     }
@@ -246,7 +263,8 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
         val moved = new != groups
         groups = new
         this.palette = palette
-        items = new.flatMap { listOf<Any>(it.title) + it.emotes }
+        // The recent emotes have no title.
+        items = new.flatMap { listOfNotNull<Any>(it.title.ifEmpty { null }) + it.emotes }
         emotes.notifyDataSetChanged()
         if (moved) grid.scrollToPosition(0)
         loadStills()

@@ -6,7 +6,7 @@ struct EmotePanel: View {
     /// `nil` until they are read.
     @State private var groups: [EmoteGroup]?
     @State private var search = ""
-    @AppStorage("emoteTab") private var tab = 0
+    @AppStorage("emoteTab") private var tab = 1
     /// Where `keyboardHeight` is kept: 0 until the keyboard was shown.
     static let keyboardHeight = "keyboardHeight"
     @AppStorage(EmotePanel.keyboardHeight) private var keyboard = 0.0
@@ -17,7 +17,7 @@ struct EmotePanel: View {
     @ObservedObject private var preferences = PreferencesModel.shared
 
     private static let tabs: [(tab: EmoteTab, name: LocalizedStringKey)] = [
-        (.channel, "Channel"), (.mine, "My"), (.global, "Global"), (.effects, "Fx"), (.emoji, "Emoji"),
+        (.recent, "Recent"), (.channel, "Channel"), (.mine, "My"), (.global, "Global"), (.effects, "Fx"), (.emoji, "Emoji"),
     ]
 
     /// Those of the tab, or all that are searched for.
@@ -27,10 +27,17 @@ struct EmotePanel: View {
             let tab = Self.tabs[min(max(tab, 0), Self.tabs.count - 1)].tab
             return (groups ?? []).filter { $0.tab == tab }
         }
-        return (groups ?? []).compactMap { group in
+        // The recent ones are all in another tab too.
+        return (groups ?? []).filter { $0.tab != .recent }.compactMap { group in
             let found = group.emotes.filter { $0.search.contains(word) }
             return found.isEmpty ? nil : EmoteGroup(tab: group.tab, title: group.title, emotes: found)
         }
+    }
+
+    private var emptyText: LocalizedStringKey {
+        if !search.isEmpty { return "Nothing found" }
+        let recent = Self.tabs.indices.contains(tab) && Self.tabs[tab].tab == .recent
+        return recent ? "Emotes you send here show up in this tab." : "No emotes here"
     }
 
     /// Whether it takes all the room above the keyboard of its search field. Only
@@ -71,7 +78,13 @@ struct EmotePanel: View {
             .padding(.horizontal, 12)
             if search.isEmpty, !expanded {
                 Picker("Emotes", selection: $tab) {
-                    ForEach(Self.tabs.indices, id: \.self) { Text(Self.tabs[$0].name).tag($0) }
+                    ForEach(Self.tabs.indices, id: \.self) { index in
+                        if Self.tabs[index].tab == .recent {
+                            Image(systemName: "clock").accessibilityLabel(Text(Self.tabs[index].name)).tag(index)
+                        } else {
+                            Text(Self.tabs[index].name).tag(index)
+                        }
+                    }
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 12)
@@ -81,7 +94,7 @@ struct EmotePanel: View {
                     if groups == nil {
                         ProgressView()
                     } else if shown.isEmpty {
-                        Text(search.isEmpty ? "No emotes here" : "Nothing found").foregroundStyle(Color(preferences.values.color(\.muted)))
+                        Text(emptyText).foregroundStyle(Color(preferences.values.color(\.muted)))
                     }
                 }
                 .frame(height: inPlace == nil && !expanded ? height : nil)
@@ -89,7 +102,7 @@ struct EmotePanel: View {
         .frame(height: inPlace)
         .frame(maxHeight: expanded ? .infinity : nil)
         .geometryGroup()
-        .task { groups = await draft.emotes() }
+        .task(id: draft.sentCount) { groups = await draft.emotes() }
         .onChange(of: searching) { draft.searchesEmotes = searching }
         .onDisappear { draft.searchesEmotes = false }
     }
@@ -161,7 +174,6 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
         let width = bounds.width - layout.sectionInset.left - layout.sectionInset.right
         guard width > 44 else { return }
         layout.itemSize = CGSize(width: (width / (width / 46).rounded(.down)).rounded(.down), height: 44)
-        layout.headerReferenceSize = CGSize(width: bounds.width, height: 28)
     }
 
     // The link keeps its target, so it only exists while this is shown.
@@ -209,6 +221,12 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
     /// Cells are made ahead, and miss what arrives before they are in view.
     func collectionView(_ view: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt index: IndexPath) {
         (cell as? EmoteCell)?.find(loads: !flies)
+    }
+
+    func collectionView(
+        _ view: UICollectionView, layout: UICollectionViewLayout, referenceSizeForHeaderInSection section: Int
+    ) -> CGSize {
+        groups[section].title.isEmpty ? .zero : CGSize(width: view.bounds.width, height: 28)
     }
 
     func collectionView(

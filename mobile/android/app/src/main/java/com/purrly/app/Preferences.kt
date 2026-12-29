@@ -222,7 +222,7 @@ object Screen {
 
     /** In dp, without the bar of the system below it. 0 until it was shown. */
     var keyboardHeight by Kept("keyboardHeight", 0f)
-    var emoteTab by Kept("emoteTab", 0)
+    var emoteTab by Kept("emoteTab", 1)
 
     /** The height of the video, at most. 720 is enough for the width of an upright phone. */
     var quality by Kept("quality", 720)

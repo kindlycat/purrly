@@ -40,6 +40,8 @@ final class Draft: ObservableObject {
     @Published private(set) var replyTo: Row?
     @Published private(set) var problem: LocalizedStringKey?
     @Published private(set) var sending = false
+    /// How many messages were sent, after which the recent emotes may differ.
+    @Published private(set) var sentCount = 0
     /// Whether the emote panel is open.
     @Published var showsEmotes = false
     /// Whether the search field of that panel has the keyboard.
@@ -306,6 +308,7 @@ final class Draft: ObservableObject {
             return false
         }
         problem = nil
+        sentCount += 1
         return true
     }
 
@@ -322,6 +325,7 @@ final class Draft: ObservableObject {
             return false
         }
         problem = nil
+        sentCount += 1
         // Unless something else was written in the meantime.
         if text == sent.text {
             written = NSAttributedString()

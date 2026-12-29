@@ -45,6 +45,10 @@ class Draft(private val channel: Channel) {
     private var wantsKeyboard = false
     private var sending = false
 
+    /** How many messages were sent, after which the recent emotes may differ. */
+    var sentCount by mutableStateOf(0)
+        private set
+
     /** What the suggestions were asked for, and how much of it they replace. */
     private var asked = ""
     private var replaces = 0
@@ -207,6 +211,7 @@ class Draft(private val channel: Channel) {
             try {
                 channel.send(text, reply)
                 problem = null
+                sentCount++
                 sent()
             } catch (error: SendException) {
                 problem = explain(error)

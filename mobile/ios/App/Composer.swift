@@ -394,6 +394,7 @@ struct Composer: View {
                 } else {
                     signInField
                 }
+                sendButton(signedIn: signedIn)
             }
             // The suggestions have some room around them already.
             .padding(.top, belowSuggestions ? 0 : 6)
@@ -461,6 +462,18 @@ struct Composer: View {
 
     private func send() {
         Task { if await draft.send() { sent() } }
+    }
+
+    private func sendButton(signedIn: Bool) -> some View {
+        Button(action: send) {
+            Image(systemName: "arrow.up.circle.fill")
+                .font(.title)
+                .frame(width: 38, height: 38)
+                .contentShape(.rect)
+        }
+        .disabled(!signedIn || draft.isEmpty || draft.sending)
+        .accessibilityLabel("Send")
+        .geometryGroup()
     }
 
     private func reply(_ row: Row) -> some View {

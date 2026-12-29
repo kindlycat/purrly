@@ -2,10 +2,12 @@
 # Builds the core for Android phones (and the emulator of an Apple silicon Mac),
 # and the Kotlin code to use it, into `target/android/`:
 #   jniLibs/, kotlin/
-# Takes the cargo profile, `release` by default.
+# Takes the cargo profile, `release` by default. `--fast` is much quicker to
+# rebuild, and optimized too.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 profile="${1:-release}"
+profile="${profile#--}"
 target=aarch64-linux-android
 # The oldest Android the app runs on: see `minSdk` of the app.
 api=29

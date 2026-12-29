@@ -2,10 +2,12 @@
 # Builds the core for iPhones and the simulator, and the Swift code to use it,
 # into `target/ios/`:
 #   PurrlyCore.xcframework, PurrlyCore.swift
-# Takes the cargo profile, `release` by default.
+# Takes the cargo profile, `release` by default. `--fast` is much quicker to
+# rebuild, and optimized too.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 profile="${1:-release}"
+profile="${profile#--}"
 targets=(aarch64-apple-ios aarch64-apple-ios-sim)
 
 # Homebrew's Rust can only build for the Mac.

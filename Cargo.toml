@@ -60,7 +60,7 @@ codegen-units = 1
 strip = "symbols"
 
 # Optimized like release, but quick to rebuild: for everyday use.
-# `cargo run --profile fast`
+# `cargo run --profile fast`, and `--fast` of the scripts in `crates/purrly-ffi/`.
 [profile.fast]
 inherits = "release"
 lto = "off"

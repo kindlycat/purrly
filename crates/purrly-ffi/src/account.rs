@@ -68,6 +68,9 @@ pub trait Member: Send + Sync {
 
     /// The options changed in a way that rows may look different.
     fn use_options(&self) {}
+
+    /// What was saved of the emotes is gone.
+    fn reload(&self) {}
 }
 
 /// Gets new tokens instead of a refused access token.
@@ -180,6 +183,14 @@ impl Account {
         let emotes = lock(&self.emotes);
         let (of, emotes) = emotes.as_ref()?;
         (*of == id).then(|| emotes.clone())
+    }
+
+    pub fn tell_reload(&self) {
+        let members = lock(&self.members);
+        members
+            .iter()
+            .filter_map(Weak::upgrade)
+            .for_each(|member| member.reload());
     }
 
     pub fn tell_options(&self) {

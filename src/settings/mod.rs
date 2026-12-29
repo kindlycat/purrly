@@ -114,6 +114,8 @@ pub struct SettingsWindow {
     titlebar_should_move: bool,
     /// Auto-updater state shown in the About section.
     update: crate::updater::UpdateState,
+    /// Whether the cache was cleared since the window was opened.
+    cache_cleared: bool,
 }
 
 /// The stateful widgets. They hold their own values, so they are rebuilt when
@@ -434,6 +436,7 @@ impl SettingsWindow {
             refused_keys: None,
             titlebar_should_move: false,
             update: crate::updater::UpdateState::Idle,
+            cache_cleared: false,
         }
     }
 

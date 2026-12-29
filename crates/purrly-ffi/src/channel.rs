@@ -180,6 +180,10 @@ impl Member for Channel {
     fn use_options(&self) {
         let _ = self.inputs.try_send(Input::Options);
     }
+
+    fn reload(&self) {
+        let _ = self.inputs.try_send(Input::Reload);
+    }
 }
 
 #[uniffi::export]

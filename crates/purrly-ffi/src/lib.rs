@@ -126,6 +126,17 @@ impl Client {
         smol::unblock(move || account.set(None)).detach();
     }
 
+    /// Deletes the saved emotes, images and previews. The open channels load
+    /// their emotes again.
+    pub async fn clear_cache(&self) {
+        smol::unblock(|| {
+            files::clear_cache();
+            preview::clear();
+        })
+        .await;
+        self.account.tell_reload();
+    }
+
     /// Uses these options from now on, also for the rows that are there.
     pub fn set_options(&self, options: Options) {
         let proxy = net::proxy::base();

@@ -88,6 +88,8 @@ pub enum Input {
     Reviewed(String, AutoModStatus),
     /// The options changed, and with them maybe the look of all rows.
     Options,
+    /// The saved emotes were deleted.
+    Reload,
 }
 
 pub struct Found {
@@ -340,6 +342,10 @@ impl Session {
             Input::Held(hold) => self.state.push_automod(&hold),
             Input::Reviewed(message, status) => {
                 self.state.set_automod_status(&message, status);
+                return;
+            }
+            Input::Reload => {
+                self.load_emotes();
                 return;
             }
             Input::Options => {

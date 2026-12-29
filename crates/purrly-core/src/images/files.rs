@@ -224,6 +224,35 @@ fn delete_unless_shown(
     }
 }
 
+/// Deletes the files in `dir` and in its folders, which stay.
+pub fn delete_files(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // Links are not followed.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            delete_files(&entry.path());
+        } else {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Deletes the emote and badge images and sets, and the avatars. What is shown
+/// stays in memory; the rest is downloaded again when it is needed. Slow.
+pub fn clear_cache() {
+    delete_files(&crate::emotes::cache_dir());
+    delete_files(&super::avatar::dir());
+    if let Ok(mut names) = cached_image_names().lock()
+        && let Some(names) = names.as_mut()
+    {
+        names.clear();
+    }
+    // Forgets where images were, and what was loaded.
+    crate::emotes::renew_all();
+}
+
 /// Where the image of a URL is.
 pub enum Located {
     /// In this file. It is `stale` when it should be downloaded again, which is

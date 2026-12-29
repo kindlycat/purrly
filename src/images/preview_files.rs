@@ -77,6 +77,11 @@ pub fn store_preview(url: &str, bytes: &[u8]) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Deletes all preview files.
+pub fn clear_previews() {
+    forget(&prune_to_size(&preview_cache_dir(), 0));
+}
+
 /// Deletes the preview files older than [`PREVIEW_TTL_SECS`], and the oldest ones
 /// over [`PREVIEW_DISK_BYTES`].
 pub fn prune_previews() {

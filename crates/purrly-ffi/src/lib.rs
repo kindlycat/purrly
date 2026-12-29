@@ -18,6 +18,7 @@ mod stream;
 mod suggest;
 #[cfg(test)]
 mod tests;
+mod theme;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,10 +35,12 @@ pub use moderation::{Moderation, ModerationError, timeout_secs};
 pub use options::{Names, Options, is_proxy_address};
 pub use panel::{EmoteGroup, EmoteTab, PanelEmote};
 pub use preview::{ClipCard, LinkPreview, PreviewError};
-pub use row::{Hold, HoldStatus};
+pub use row::{Highlight, Hold, HoldStatus};
 pub use row::{Part, Reply, Row, RowKind};
 pub use stream::{ClipError, StreamError, StreamInfo, StreamPlaylist};
 pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote, WrittenMention};
+pub use theme::{HighlightColors, Theme, ThemeColors};
+pub use theme::{highlight_colors, mix_colors, readable_color, theme_colors};
 
 uniffi::setup_scaffolding!();
 

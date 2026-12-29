@@ -35,13 +35,13 @@ struct StatusRows: View {
     private static let height: CGFloat = 32
 
     private func row(_ severity: Severity, _ text: LocalizedStringKey, @ViewBuilder actions: () -> some View) -> some View {
-        let accent: KeyPath<Theme.Palette, RGB> = switch severity {
+        let accent: KeyPath<ThemeColors, UInt32> = switch severity {
         case .progress: \.muted
         case .warning: \.yellow
         case .error: \.red
         }
         // Opaque, as it covers messages.
-        let background = preferences.values.color { $0.background.under($0[keyPath: accent], 0.18) }
+        let background = preferences.values.color { mixColors(color: $0.background, other: $0[keyPath: accent], share: 0.18) }
         return HStack(spacing: 8) {
             Circle().fill(Color(preferences.values.color { $0[keyPath: accent] })).frame(width: 8, height: 8)
             Text(text).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)

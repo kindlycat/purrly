@@ -43,6 +43,25 @@ pub struct Row {
     pub first: bool,
     /// Set when AutoMod held the message for a moderator to review.
     pub hold: Option<Hold>,
+    /// Why the row stands out, if it does. The user may not want that for some.
+    pub highlight: Option<Highlight>,
+}
+
+/// For `highlight_colors`.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum Highlight {
+    /// `color` is Twitch's name for it, such as `PRIMARY` or `BLUE`.
+    Announcement {
+        color: String,
+    },
+    Raid,
+    /// Such as a subscription.
+    Event,
+    /// By AutoMod.
+    Held,
+    Own,
+    First,
+    Mention,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -71,10 +90,7 @@ pub enum RowKind {
     Action,
     /// From Purrly or Twitch, without a sender.
     Notice,
-    /// `color` is Twitch's name for it, such as `PRIMARY` or `BLUE`.
-    Announcement {
-        color: String,
-    },
+    Announcement,
     /// A subscription, gift, raid or watch streak, which `text` describes. The
     /// row's own text is what the user wrote with it, often nothing.
     Event {
@@ -138,10 +154,8 @@ pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
     let names = NameStyle::current();
     let kind = if line.system {
         RowKind::Notice
-    } else if let Some(color) = &line.announcement {
-        RowKind::Announcement {
-            color: color.clone(),
-        }
+    } else if line.announcement.is_some() {
+        RowKind::Announcement
     } else if let Some(text) = &line.event {
         RowKind::Event {
             text: text.clone(),
@@ -154,6 +168,7 @@ pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
     };
     Row {
         key,
+        highlight: highlight(line),
         kind,
         id: line.id.clone(),
         time: line.ts,
@@ -190,6 +205,32 @@ pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
             blocked: hold.blocked.clone(),
         }),
     }
+}
+
+/// The first reason counts, as in the desktop app.
+fn highlight(line: &Line) -> Option<Highlight> {
+    if !line.system {
+        if let Some(color) = &line.announcement {
+            let color = color.clone();
+            return Some(Highlight::Announcement { color });
+        }
+        if line.event.is_some() {
+            return Some(if line.raid {
+                Highlight::Raid
+            } else {
+                Highlight::Event
+            });
+        }
+    }
+    let reasons = [
+        (line.automod.is_some(), Highlight::Held),
+        (line.own, Highlight::Own),
+        (line.first_msg, Highlight::First),
+        (line.mentions_me, Highlight::Mention),
+    ];
+    reasons
+        .into_iter()
+        .find_map(|(so, reason)| so.then_some(reason))
 }
 
 fn parts(fragments: &[Fragment], colors: &HashMap<String, String>) -> Vec<Part> {
@@ -245,4 +286,30 @@ fn parts(fragments: &[Fragment], colors: &HashMap<String, String>) -> Vec<Part> 
         }
     }
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use purrly_core::chat::line::plain_line;
+
+    use super::{Highlight, highlight};
+
+    #[test]
+    fn the_first_reason_to_stand_out_counts() {
+        let mut line = plain_line("1", "Someone", "hi");
+        assert_eq!(highlight(&line), None);
+        line.mentions_me = true;
+        assert_eq!(highlight(&line), Some(Highlight::Mention));
+        line.first_msg = true;
+        assert_eq!(highlight(&line), Some(Highlight::First));
+        line.own = true;
+        assert_eq!(highlight(&line), Some(Highlight::Own));
+        line.event = Some("raids".to_string());
+        assert_eq!(highlight(&line), Some(Highlight::Event));
+        line.raid = true;
+        assert_eq!(highlight(&line), Some(Highlight::Raid));
+        line.announcement = Some("BLUE".to_string());
+        let color = "BLUE".to_string();
+        assert_eq!(highlight(&line), Some(Highlight::Announcement { color }));
+    }
 }

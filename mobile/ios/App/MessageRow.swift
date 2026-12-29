@@ -14,7 +14,7 @@ extension Look {
 struct MessageRow: UIViewRepresentable {
     let row: Row
     let look: Look
-    let background: KeyPath<Theme.Palette, RGB>
+    let background: KeyPath<ThemeColors, UInt32>
     /// At most so many, or all of them if that is 0.
     var lines = 0
     var isCut = Binding.constant(false)
@@ -36,7 +36,7 @@ struct MessageRow: UIViewRepresentable {
 final class MessageRowView: UIView {
     /// Told whether there was no room for all of the text.
     var told: (Bool) -> Void = { _ in }
-    var background: KeyPath<Theme.Palette, RGB> = \.background
+    var background: KeyPath<ThemeColors, UInt32> = \.background
     private let cell = MessageCell()
     private var content: (row: Row, look: Look, lines: Int)?
     private var laid: (row: LaidRow, width: CGFloat)?

@@ -34,6 +34,7 @@ A Twitch chat desktop app.
 - `moderation.rs`: pinning and deleting messages, timeouts and bans, and lifting them
 - `effects.rs`: emotes with the effects of BetterTTV and FrankerFaceZ
 - `stream.rs`: the video of a live channel, for a player of our own
+- `theme.rs`: the themes and the colors of highlighted rows
 
 `src/` is the desktop app:
 
@@ -52,7 +53,7 @@ A Twitch chat desktop app.
 - `NativePlayer.swift`, `PlayerControls.swift`: the stream in the player of the system, and our buttons over it
 - `TwitchPage.swift`: pages of Twitch's website, to follow and subscribe
 - `Settings.swift`: the settings
-- `Preferences.swift`: what they are saved as, and the themes
+- `Preferences.swift`: what they are saved as, and the colors of the theme
 - `Previews.swift`: images and clips below messages
 - `ImageViewer.swift`: an image on the whole screen
 - `MentionSound.swift`: the sound for mentions

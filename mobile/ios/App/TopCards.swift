@@ -139,14 +139,19 @@ private struct Card<Label: View, Buttons: View, Content: View>: View {
         .padding(.leading, 10)
         .padding(.trailing, 2)
         .padding(.bottom, 8)
-        .background(Color(colors.color(isNotice ? \.notice : \.field)), in: .rect(cornerRadius: radius))
+        .background {
+            // The shadow of the card only: on all of it, what is in it would cast
+            // its own onto it, the message as a box of another color.
+            RoundedRectangle(cornerRadius: radius)
+                .fill(Color(colors.color(isNotice ? \.notice : \.field)))
+                .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
+        }
         .overlay {
             if isNotice { RoundedRectangle(cornerRadius: radius).strokeBorder(Color(colors.color(\.noticeBorder))) }
         }
         // Taps beside the buttons do not reach the messages below.
         .contentShape(.rect(cornerRadius: radius))
         .onTapGesture {}
-        .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
     }
 }
 

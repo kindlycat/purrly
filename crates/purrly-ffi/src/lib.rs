@@ -5,6 +5,7 @@ mod account;
 mod automod;
 mod cards;
 mod channel;
+mod decode;
 mod effects;
 mod follows;
 mod images;
@@ -18,6 +19,7 @@ mod stream;
 mod suggest;
 #[cfg(test)]
 mod tests;
+mod theme;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,16 +30,19 @@ use purrly_core::{emotes, images::files, net, paths, twitch};
 pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
 pub use cards::{Cards, Pin, Round, RoundOption};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
+pub use decode::{Decoded, DecodedFrame, decode_image};
 pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
 pub use follows::{ChannelSuggestion, FollowedChannel, FollowsError, FoundChannels, LiveChannel};
 pub use moderation::{Moderation, ModerationError, timeout_secs};
 pub use options::{Names, Options, is_proxy_address};
 pub use panel::{EmoteGroup, EmoteTab, PanelEmote};
 pub use preview::{ClipCard, LinkPreview, PreviewError};
-pub use row::{Hold, HoldStatus};
+pub use row::{Highlight, Hold, HoldStatus};
 pub use row::{Part, Reply, Row, RowKind};
 pub use stream::{ClipError, StreamError, StreamInfo, StreamPlaylist};
 pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote, WrittenMention};
+pub use theme::{HighlightColors, Theme, ThemeColors};
+pub use theme::{highlight_colors, mix_colors, readable_color, theme_colors};
 
 uniffi::setup_scaffolding!();
 

@@ -44,10 +44,10 @@ struct SettingsView: View {
                 Text("Dark").tag(Preferences.Scheme.dark)
             }
             Picker("Light theme", selection: $model.values.lightTheme) {
-                ForEach(Theme.light, id: \.self) { Text(verbatim: $0.name).tag($0) }
+                ForEach(Theme.light, id: \.self) { Text(verbatim: $0.palette.name).tag($0) }
             }
             Picker("Dark theme", selection: $model.values.darkTheme) {
-                ForEach(Theme.dark, id: \.self) { Text(verbatim: $0.name).tag($0) }
+                ForEach(Theme.dark, id: \.self) { Text(verbatim: $0.palette.name).tag($0) }
             }
         }
         Section("Highlights") {
@@ -59,7 +59,7 @@ struct SettingsView: View {
     }
 
     /// Chooses a colour. `standard` is the one of the theme.
-    private func color(_ chosen: Binding<RGB?>, _ standard: KeyPath<Theme.Palette, RGB>) -> some View {
+    private func color(_ chosen: Binding<RGB?>, _ standard: KeyPath<ThemeColors, UInt32>) -> some View {
         HStack {
             let shown = Binding {
                 Color(chosen.wrappedValue?.color ?? model.values.color(standard))

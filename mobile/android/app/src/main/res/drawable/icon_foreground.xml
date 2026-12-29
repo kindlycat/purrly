@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- From `assets/icon.svg`, made smaller to fit into all shapes of icons. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="1024" android:viewportHeight="1024">
+    <group android:pivotX="512" android:pivotY="557" android:scaleX="0.72" android:scaleY="0.72" android:translateY="-45">
+        <path android:fillColor="#2D3042"
+            android:pathData="M 300 770 L 232 880 Q 228 894 244 890 L 430 812 Z" />
+        <path android:fillColor="#2D3042"
+            android:pathData="M 300 400 L 262 236 Q 260 220 276 226 L 452 330 Z" />
+        <path android:fillColor="#2D3042"
+            android:pathData="M 724 400 L 762 236 Q 764 220 748 226 L 572 330 Z" />
+        <path android:fillColor="#F4B8E4"
+            android:pathData="M 318 380 L 290 268 Q 289 260 297 263 L 420 334 Z" />
+        <path android:fillColor="#F4B8E4"
+            android:pathData="M 706 380 L 734 268 Q 735 260 727 263 L 604 334 Z" />
+        <path android:fillColor="#2D3042"
+            android:pathData="M 440 330 H 584 A 200 200 0 0 1 784 530 V 600 A 200 200 0 0 1 584 800 H 440 A 200 200 0 0 1 240 600 V 530 A 200 200 0 0 1 440 330 Z" />
+        <path android:fillColor="#CA9EE6"
+            android:pathData="M 364 548 a 44 52 0 1 0 88 0 a 44 52 0 1 0 -88 0 Z" />
+        <path android:fillColor="#CA9EE6"
+            android:pathData="M 572 548 a 44 52 0 1 0 88 0 a 44 52 0 1 0 -88 0 Z" />
+        <path android:fillColor="#EFF1F5"
+            android:pathData="M 407 534 a 15 17 0 1 0 30 0 a 15 17 0 1 0 -30 0 Z" />
+        <path android:fillColor="#EFF1F5"
+            android:pathData="M 615 534 a 15 17 0 1 0 30 0 a 15 17 0 1 0 -30 0 Z" />
+        <path android:fillColor="#F38BA8"
+            android:pathData="M 496 612 L 512 628 L 528 612 Z" />
+        <path android:strokeColor="#CA9EE6" android:strokeLineCap="round" android:strokeWidth="18"
+            android:pathData="M 512 628 L 512 650 M 512 650 Q 482 690 452 658 M 512 650 Q 542 690 572 658" />
+        <path android:fillColor="#F4B8E4" android:fillAlpha="0.75"
+            android:pathData="M 298 640 a 34 20 0 1 0 68 0 a 34 20 0 1 0 -68 0 Z" />
+        <path android:fillColor="#F4B8E4" android:fillAlpha="0.75"
+            android:pathData="M 658 640 a 34 20 0 1 0 68 0 a 34 20 0 1 0 -68 0 Z" />
+        <path android:strokeColor="#CA9EE6" android:strokeLineCap="round" android:strokeWidth="14"
+            android:pathData="M 268 596 L 176 574 M 264 640 L 170 646 M 756 596 L 848 574 M 760 640 L 854 646" />
+    </group>
+</vector>

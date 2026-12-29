@@ -28,7 +28,6 @@ import uniffi.purrly_ffi.EmoteSize
 import uniffi.purrly_ffi.WrittenEmote
 import uniffi.purrly_ffi.WrittenMention
 import kotlin.math.ceil
-import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -52,7 +51,13 @@ class MessageField(context: Context) : EditText(context) {
     private val density = resources.displayMetrics.density
 
     init {
-        followPictures { now -> if (emotes().any { it.moved(now) }) invalidate() }
+        followPictures { now ->
+            // Invalidating the view is not enough, as the editor keeps what it
+            // has drawn of the text. Setting a span again makes it draw that part anew.
+            for (emote in emotes().filter { it.moved(now) }) {
+                text.setSpan(emote, text.getSpanStart(emote), text.getSpanEnd(emote), WHOLE)
+            }
+        }
         background = null
         val (across, up) = (14 * density).roundToInt() to (8 * density).roundToInt()
         setPadding(across, up, across / 2, up)
@@ -205,7 +210,8 @@ class MessageField(context: Context) : EditText(context) {
     }
 
     private fun sizes(emote: WrittenEmote): List<EmoteSize> {
-        val height = (textSize * 28 / 15).roundToInt().toFloat()
+        // As high as a line, so that the field does not grow.
+        val height = paint.fontMetricsInt.run { descent - ascent }.toFloat()
         return emote.images.map {
             val ratio = if (it.height > 0u) it.width.toFloat() / it.height.toFloat() else 1f
             sizeOf(it.effects, (height * min(ratio, 6f)).roundToInt().toFloat(), height)
@@ -305,7 +311,6 @@ private class EmoteSpan(
     private val capHeight: Float,
 ) : ReplacementSpan() {
     private val width = sizes.maxOf { it.width }
-    private val height = sizes.maxOf { it.height }
     private val drawn = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private var frames = emptyList<Int>()
 
@@ -315,14 +320,8 @@ private class EmoteSpan(
     fun moved(now: Long) = pictures.any { it.isAnimated } && pictures.map { it.frameAt(now) } != frames
 
     override fun getSize(paint: Paint, text: CharSequence?, start: Int, end: Int, metrics: Paint.FontMetricsInt?): Int {
-        if (metrics != null) {
-            paint.getFontMetricsInt(metrics)
-            // Centred on the capital letters.
-            metrics.ascent = min(metrics.ascent, -((height + capHeight) / 2).roundToInt())
-            metrics.descent = max(metrics.descent, ((height - capHeight) / 2).roundToInt())
-            metrics.top = min(metrics.top, metrics.ascent)
-            metrics.bottom = max(metrics.bottom, metrics.descent)
-        }
+        // Those of the text, also for a line without any.
+        if (metrics != null) paint.getFontMetricsInt(metrics)
         return ceil(width).toInt()
     }
 

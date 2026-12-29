@@ -54,6 +54,13 @@ struct EmotePanel: View {
     /// Of the emotes, if the panel is as high as what is in it.
     private var height: CGFloat { room == .compact ? 120 : 250 }
 
+    /// Goes to the next tab with 1, or to the one before with -1.
+    private func swipe(_ step: Int) {
+        // Not while the tabs are hidden.
+        guard search.isEmpty, !expanded else { return }
+        tab = min(max(tab + step, 0), Self.tabs.count - 1)
+    }
+
     var body: some View {
         let shown = shown
         VStack(spacing: 6) {
@@ -89,7 +96,7 @@ struct EmotePanel: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 12)
             }
-            EmoteGrid(groups: shown, preferences: preferences.values, pick: draft.insert)
+            EmoteGrid(groups: shown, preferences: preferences.values, pick: draft.insert, swipe: swipe)
                 .overlay {
                     if groups == nil {
                         ProgressView()
@@ -113,17 +120,20 @@ private struct EmoteGrid: UIViewRepresentable {
     let groups: [EmoteGroup]
     let preferences: Preferences
     let pick: (PanelEmote) -> Void
+    let swipe: (Int) -> Void
 
     func makeUIView(context: Context) -> EmoteGridView { EmoteGridView() }
 
     func updateUIView(_ grid: EmoteGridView, context: Context) {
         grid.pick = pick
+        grid.swipe = swipe
         grid.show(groups, titles: preferences.color(\.muted))
     }
 }
 
 private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
     var pick: (PanelEmote) -> Void = { _ in }
+    var swipe: (Int) -> Void = { _ in }
     private var groups: [EmoteGroup] = []
     private var titles = UIColor.secondaryLabel
     private let layout = UICollectionViewFlowLayout()
@@ -150,6 +160,11 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
             UICollectionViewListCell.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
             withReuseIdentifier: "title")
         addSubview(list)
+        for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
+            let recognizer = UISwipeGestureRecognizer(target: self, action: #selector(swiped))
+            recognizer.direction = direction
+            list.addGestureRecognizer(recognizer)
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(pictureLoaded), name: Pictures.loaded, object: nil)
     }
 
@@ -213,6 +228,10 @@ private final class EmoteGridView: UIView, UICollectionViewDataSource, UICollect
             if flew, !flies { cell.find() }
             cell.step(now)
         }
+    }
+
+    @objc private func swiped(_ recognizer: UISwipeGestureRecognizer) {
+        swipe(recognizer.direction == .left ? 1 : -1)
     }
 
     @objc private func pictureLoaded() {

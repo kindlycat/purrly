@@ -14,7 +14,9 @@ import android.text.TextPaint
 import android.text.TextUtils
 import android.util.LruCache
 import android.util.TypedValue
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -149,6 +151,12 @@ fun EmotePanel(draft: Draft, modifier: Modifier = Modifier) {
                 update = {
                     it.pick = draft::insert
                     it.tellName = { emote -> named = emote }
+                    it.swipe = { step ->
+                        // Not while the tabs are hidden.
+                        if (search.isEmpty() && !draft.searchesEmotes) {
+                            Screen.emoteTab = (tab + step).coerceIn(tabs.indices)
+                        }
+                    }
                     it.show(shown, palette)
                 },
             )
@@ -209,6 +217,9 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
 
     /** Told the emote that was pressed for long. */
     var tellName: (PanelEmote) -> Unit = {}
+
+    /** Told of a swipe to the next tab with 1, or to the one before with -1. */
+    var swipe: (Int) -> Unit = {}
     private var groups = emptyList<EmoteGroup>()
 
     /** The title of a group, or an emote. */
@@ -264,6 +275,7 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
 
     init {
         followPictures(pictureLoaded) { step() }
+        addOnItemTouchListener(Swipes())
         layoutManager = grid
         adapter = emotes
         itemAnimator = null
@@ -277,6 +289,35 @@ private class EmoteGrid(context: Context) : RecyclerView(context) {
             // Without these, the place of an item is counted from the first one.
             isSpanIndexCacheEnabled = true
             isSpanGroupIndexCacheEnabled = true
+        }
+    }
+
+    /** Takes the touches that go sideways, so that they pick no emote. */
+    private inner class Swipes : SimpleOnItemTouchListener() {
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private var x = 0f
+        private var y = 0f
+        private var scrolls = false
+
+        override fun onInterceptTouchEvent(list: RecyclerView, event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                x = event.x
+                y = event.y
+                scrolls = false
+            }
+            if (event.actionMasked != MotionEvent.ACTION_MOVE || scrolls) return false
+            val across = abs(event.x - x)
+            val down = abs(event.y - y)
+            if (across > slop && across > 2 * down) return true
+            scrolls = down > slop
+            return false
+        }
+
+        override fun onTouchEvent(list: RecyclerView, event: MotionEvent) {
+            val across = event.x - x
+            if (event.actionMasked == MotionEvent.ACTION_UP && abs(across) > 48 * density) {
+                swipe(if (across < 0) 1 else -1)
+            }
         }
     }
 

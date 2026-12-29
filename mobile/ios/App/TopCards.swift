@@ -69,7 +69,12 @@ struct TopCards: View {
         VStack(spacing: 4) {
             if let prediction { card(prediction, .prediction) }
             if let poll { card(poll, .poll) }
-            if let pin { PinCard(pin: pin, expanded: isExpanded(pin.row.id)) { hidden.hide(pin) } }
+            if let pin {
+                PinCard(
+                    pin: pin, expanded: isExpanded(pin.row.id),
+                    change: chat.moderates ? { chat.changePin($0) } : nil
+                ) { hidden.hide(pin) }
+            }
         }
         .padding(.horizontal, 6)
         .padding(.top, ids.isEmpty ? 0 : 4)
@@ -291,10 +296,56 @@ private struct OptionRow: View {
     }
 }
 
+/// What a moderator can do about the pinned message.
+private struct PinMenu: View {
+    let pin: Pin
+    let change: (Moderation) -> Void
+
+    /// The times that can be chosen, in minutes.
+    private static let times: [UInt64] = [1, 5, 10, 15, 20, 30]
+
+    var body: some View {
+        Menu {
+            Section {
+                Menu("Unpin after", systemImage: "clock") {
+                    ForEach(Self.times, id: \.self) { minutes in
+                        Button("\(minutes) min") { after(minutes * 60) }
+                    }
+                    Button("When the stream ends") { after(nil) }
+                }
+                Button("Unpin for everyone", systemImage: "pin.slash", role: .destructive) {
+                    change(.unpin(message: pin.row.id))
+                }
+            } header: {
+                now
+            }
+        } label: {
+            Image(systemName: "shield")
+                .font(.footnote.weight(.semibold))
+                .frame(width: 40, height: 36)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Moderate the pinned message")
+    }
+
+    /// When it is unpinned as things are.
+    private var now: Text {
+        guard let end = pin.endsAt else { return Text("Pinned until the stream ends") }
+        return Text("Unpins at \(Date(unixMilliseconds: end).formatted(date: .omitted, time: .shortened))")
+    }
+
+    private func after(_ secs: UInt64?) {
+        change(.pinDuration(message: pin.row.id, secs: secs))
+    }
+}
+
 /// The pinned message. Until expanded it is a single line.
 private struct PinCard: View {
     let pin: Pin
     @Binding var expanded: Bool
+    /// For moderators, to unpin it now or later.
+    let change: ((Moderation) -> Void)?
     let hide: () -> Void
     @State private var isCut = false
     @ObservedObject private var preferences = PreferencesModel.shared
@@ -315,6 +366,7 @@ private struct PinCard: View {
         Card(symbol: "pin.fill") {
             pin.by.isEmpty ? Text("Pinned") : Text("Pinned by \(pin.by)")
         } buttons: {
+            if let change { PinMenu(pin: pin, change: change) }
             // Nothing to expand if all of it is shown.
             if expanded || isCut { ExpandButton(expanded: $expanded) }
             CardButton(symbol: "xmark", label: "Hide", run: hide)

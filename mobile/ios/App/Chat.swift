@@ -34,7 +34,9 @@ final class Chat: ObservableObject, Identifiable {
     @Published var mentioned = false
 
     /// Whether the user moderates the channel.
-    private(set) var moderates = false
+    @Published private(set) var moderates = false
+    /// Why the pinned message could not be changed.
+    @Published var pinProblem: ModerationError?
     /// The message that the sheet for moderators is open for.
     @Published var moderated: ModeratedMessage?
     /// The thread that is shown in a sheet.
@@ -70,6 +72,17 @@ final class Chat: ObservableObject, Identifiable {
     /// Until they fail to load again.
     func dismissHistory() { history = .loaded }
     func moderate(_ action: Moderation) async throws { try await channel.moderate(action: action) }
+
+    /// Unpins the pinned message, or changes for how long it is pinned.
+    func changePin(_ action: Moderation) {
+        Task {
+            do {
+                try await moderate(action)
+            } catch {
+                pinProblem = error as? ModerationError ?? .Failed
+            }
+        }
+    }
 
     func showThread(_ id: String) {
         var new = MessageThread(id: id)
@@ -168,6 +181,20 @@ struct ChatView: View {
             .sheet(item: $chat.page) { TwitchPageView(page: $0) }
             .sheet(item: $chat.moderated) { ModerationView(message: $0, chat: chat) }
             .sheet(item: $chat.thread) { ThreadView(thread: $0) }
+            .alert(
+                "The pinned message was not changed",
+                isPresented: Binding { chat.pinProblem != nil } set: { if !$0 { chat.pinProblem = nil } },
+                presenting: chat.pinProblem
+            ) { problem in
+                if problem == .SignedOut || problem == .NotAllowed {
+                    Button("Sign in") { SignInModel.shared.start() }
+                    Button("Cancel", role: .cancel) {}
+                } else {
+                    Button("OK", role: .cancel) {}
+                }
+            } message: { problem in
+                Text(problem.explanation)
+            }
     }
 
     private var newest: some View {

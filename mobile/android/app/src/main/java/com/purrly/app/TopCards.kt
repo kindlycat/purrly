@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -43,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import uniffi.purrly_ffi.Moderation
 import uniffi.purrly_ffi.Pin
 import uniffi.purrly_ffi.Round
 import uniffi.purrly_ffi.RoundOption
@@ -103,6 +107,15 @@ fun TopCards(chat: Chat, modifier: Modifier = Modifier) {
         if (ids.isEmpty()) chat.topSpace = 0
         onDispose { chat.topSpace = 0 }
     }
+    chat.pinProblem?.let { problem ->
+        val close = { chat.pinProblem = null }
+        val title = "The pinned message was not changed"
+        if (problem.needsSignIn) {
+            Question(title, "Sign in", close, problem.explanation, run = SignInModel::start)
+        } else {
+            Notice(title, problem.explanation, close)
+        }
+    }
     if (ids.isEmpty()) return
 
     fun toggle(id: String) {
@@ -117,7 +130,7 @@ fun TopCards(chat: Chat, modifier: Modifier = Modifier) {
         for ((round, isPoll) in listOf(prediction to false, poll to true)) {
             if (round != null) RoundCard(chat, round, isPoll, round.id in chat.expandedCards) { toggle(round.id) }
         }
-        if (pin != null) PinCard(pin, pin.row.id in chat.expandedCards) { toggle(pin.row.id) }
+        if (pin != null) PinCard(chat, pin, pin.row.id in chat.expandedCards) { toggle(pin.row.id) }
     }
 }
 
@@ -251,12 +264,61 @@ private fun details(option: RoundOption): String {
     }
 }
 
+/** The times that a pin can be given, in minutes. */
+private val pinTimes = listOf(1, 5, 10, 15, 20, 30)
+
+/** What a moderator can do about the pinned message. */
+@Composable
+private fun PinMenu(pin: Pin, change: (Moderation) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    // Whether the times are listed.
+    var timed by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    Box {
+        CardButton(R.drawable.moderate, "Moderate the pinned message") {
+            timed = false
+            open = true
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = colors.popup) {
+            @Composable
+            fun Item(title: String, icon: Int?, color: Color = colors.text, run: () -> Unit) = DropdownMenuItem(
+                text = { Text(title, color = color) },
+                leadingIcon = icon?.let { { Icon(painterResource(it), null, Modifier.size(20.dp), tint = color) } },
+                onClick = run,
+            )
+            fun send(action: Moderation) {
+                open = false
+                change(action)
+            }
+            val end = pin.endsAt?.toLong()
+            Text(
+                if (end == null) {
+                    "Pinned until the stream ends"
+                } else {
+                    "Unpins at ${DateUtils.formatDateTime(context, end, DateUtils.FORMAT_SHOW_TIME)}"
+                },
+                Modifier.padding(horizontal = 12.dp, vertical = 6.dp), color = colors.muted, fontSize = 12.sp,
+            )
+            if (timed) {
+                for (minutes in pinTimes) {
+                    Item("$minutes min", null) { send(Moderation.PinDuration(pin.row.id, (minutes * 60).toULong())) }
+                }
+                Item("When the stream ends", null) { send(Moderation.PinDuration(pin.row.id, null)) }
+            } else {
+                Item("Unpin after", R.drawable.clock) { timed = true }
+                Item("Unpin for everyone", R.drawable.close, colors.red) { send(Moderation.Unpin(pin.row.id)) }
+            }
+        }
+    }
+}
+
 /** The pinned message. Until expanded it is a single line. */
 @Composable
-private fun PinCard(pin: Pin, expanded: Boolean, toggle: () -> Unit) {
+private fun PinCard(chat: Chat, pin: Pin, expanded: Boolean, toggle: () -> Unit) {
     var isCut by remember(pin.row.id) { mutableStateOf(false) }
     val preferences = PreferencesModel.values.inSheet().copy(compact = true, time = TimeStyle.OFF)
     Card(R.drawable.pin, if (pin.by.isEmpty()) "Pinned" else "Pinned by ${pin.by}", notice = false, buttons = {
+        if (chat.moderates) PinMenu(pin, chat::changePin)
         // Nothing to expand if all of it is shown.
         if (expanded || isCut) ExpandButton(expanded, toggle)
         CardButton(R.drawable.close, "Hide") { HiddenCards.hide(pin) }

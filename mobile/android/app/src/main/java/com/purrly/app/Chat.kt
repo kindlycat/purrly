@@ -3,10 +3,13 @@ package com.purrly.app
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
 import uniffi.purrly_ffi.Cards
 import uniffi.purrly_ffi.Connection
 import uniffi.purrly_ffi.History
 import uniffi.purrly_ffi.Moderation
+import uniffi.purrly_ffi.ModerationException
 import uniffi.purrly_ffi.Row
 
 /** An open channel. Keeps its rows also while another one is shown. */
@@ -43,8 +46,12 @@ class Chat(name: String) {
     var mentioned by mutableStateOf(false)
 
     /** Whether the user moderates the channel. */
-    var moderates = false
+    var moderates by mutableStateOf(false)
         private set
+
+    /** Why the pinned message could not be changed. */
+    var pinProblem by mutableStateOf<ModerationException?>(null)
+    private val scope = MainScope()
 
     /** The message that the menu is open for. */
     var menu by mutableStateOf<Row?>(null)
@@ -88,6 +95,17 @@ class Chat(name: String) {
     fun retryHistory() = channel.retryHistory()
     suspend fun mentions() = layouter.mentions()
     suspend fun moderate(action: Moderation) = channel.moderate(action)
+
+    /** Unpins the pinned message, or changes for how long it is pinned. */
+    fun changePin(action: Moderation) {
+        scope.launch {
+            try {
+                moderate(action)
+            } catch (failed: ModerationException) {
+                pinProblem = failed
+            }
+        }
+    }
 
     /** Until they fail to load again. */
     fun dismissHistory() {

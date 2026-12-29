@@ -75,6 +75,8 @@ pub struct Settings {
     pub shortcut_reply: String,
     /// Shortcut that opens/closes the mentions archive.
     pub shortcut_mentions: String,
+    /// Shortcut that opens/closes the emote panel.
+    pub shortcut_emotes: String,
     /// Shortcut listing the sent messages.
     pub shortcut_sent: String,
     /// Shortcut that opens the active tab's stream in the browser.
@@ -351,6 +353,7 @@ impl Default for Settings {
             scrollback_lines: 1000,
             shortcut_reply: "secondary-r".to_string(),
             shortcut_mentions: "secondary-m".to_string(),
+            shortcut_emotes: "secondary-e".to_string(),
             shortcut_sent: "secondary-h".to_string(),
             shortcut_open_stream: "secondary-o".to_string(),
             shortcut_resync: "f5".to_string(),
@@ -582,6 +585,7 @@ impl Settings {
     fn with_globals_from(mut self, current: &Settings) -> Self {
         self.shortcut_reply = current.shortcut_reply.clone();
         self.shortcut_mentions = current.shortcut_mentions.clone();
+        self.shortcut_emotes = current.shortcut_emotes.clone();
         self.shortcut_sent = current.shortcut_sent.clone();
         self.shortcut_open_stream = current.shortcut_open_stream.clone();
         self.shortcut_resync = current.shortcut_resync.clone();

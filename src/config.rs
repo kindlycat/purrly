@@ -75,6 +75,8 @@ pub struct Settings {
     pub shortcut_reply: String,
     /// Shortcut that opens/closes the mentions archive.
     pub shortcut_mentions: String,
+    /// Shortcut that opens/closes the emote panel.
+    pub shortcut_emotes: String,
     /// Shortcut listing the sent messages.
     pub shortcut_sent: String,
     /// Shortcut that opens the active tab's stream in the browser.
@@ -351,6 +353,7 @@ impl Default for Settings {
             scrollback_lines: 1000,
             shortcut_reply: "secondary-r".to_string(),
             shortcut_mentions: "secondary-m".to_string(),
+            shortcut_emotes: "secondary-e".to_string(),
             shortcut_sent: "secondary-h".to_string(),
             shortcut_open_stream: "secondary-o".to_string(),
             shortcut_resync: "f5".to_string(),
@@ -582,6 +585,7 @@ impl Settings {
     fn with_globals_from(mut self, current: &Settings) -> Self {
         self.shortcut_reply = current.shortcut_reply.clone();
         self.shortcut_mentions = current.shortcut_mentions.clone();
+        self.shortcut_emotes = current.shortcut_emotes.clone();
         self.shortcut_sent = current.shortcut_sent.clone();
         self.shortcut_open_stream = current.shortcut_open_stream.clone();
         self.shortcut_resync = current.shortcut_resync.clone();
@@ -781,6 +785,52 @@ pub fn set_channel_ids(ids: std::collections::HashMap<String, String>) {
     }
 }
 
+/// The recent emotes of each channel, by login, and a number that changes with
+/// them.
+#[derive(Default)]
+struct RecentEmotes {
+    channels: std::collections::HashMap<String, Vec<String>>,
+    version: u64,
+}
+
+fn recent_emotes_cell() -> std::sync::MutexGuard<'static, RecentEmotes> {
+    static RECENT: std::sync::OnceLock<std::sync::Mutex<RecentEmotes>> = std::sync::OnceLock::new();
+    let recent = RECENT.get_or_init(Default::default);
+    recent.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The names of the emotes last sent in a channel, latest first.
+pub fn recent_emotes(login: &str) -> Vec<String> {
+    let recent = recent_emotes_cell();
+    let names = recent.channels.get(&login.to_lowercase());
+    names.cloned().unwrap_or_default()
+}
+
+/// Changes with [`add_recent_emotes`].
+pub fn recent_emotes_version() -> u64 {
+    recent_emotes_cell().version
+}
+
+/// Remembers the emotes sent in a channel and saves them.
+pub fn add_recent_emotes(login: &str, used: &[&str]) {
+    let login = login.to_lowercase();
+    let names = {
+        let mut recent = recent_emotes_cell();
+        recent.version += 1;
+        let names = recent.channels.entry(login.clone()).or_default();
+        purrly_core::chat::recent_emotes::add(names, used);
+        names.clone()
+    };
+    update_later(move |config| {
+        config.recent_emotes.insert(login, names);
+    });
+}
+
+/// Replaces the shared recent emotes (after loading the config).
+fn set_recent_emotes(channels: std::collections::HashMap<String, Vec<String>>) {
+    recent_emotes_cell().channels = channels;
+}
+
 /// Parses a `#rrggbb` or `#rrggbbaa` colour (the `#` is optional); `None` when
 /// malformed.
 pub fn parse_hex_color(hex: &str) -> Option<gpui_kit::Hsla> {
@@ -828,6 +878,8 @@ pub struct Config {
     /// per-channel emote/badge sets can be loaded at startup (before the
     /// user-by-login API call returns).
     pub channel_ids: std::collections::HashMap<String, String>,
+    /// Channel login -> the emotes last sent there, latest first.
+    pub recent_emotes: std::collections::HashMap<String, Vec<String>>,
     /// Update version the user chose to ignore ("Skip this version" on the
     /// update notice), so it is not shown again; installing from the
     /// About page still works.
@@ -995,6 +1047,7 @@ impl Config {
         let config = Self::read_file();
         set_settings(config.settings.clone());
         set_channel_ids(config.channel_ids.clone());
+        set_recent_emotes(config.recent_emotes.clone());
         set_last_account(config.account());
         set_presets(config.presets.clone(), config.active_preset);
         config
@@ -1183,7 +1236,7 @@ impl Config {
         // other owners: the settings window (and the side-tab drag) own
         // `settings`, the background updater owns `last_update_check`, the
         // update notice owns `ignored_update`, the chat tabs own
-        // `channel_ids`, preset operations own `presets` and `active_preset`,
+        // `channel_ids` and `recent_emotes`, preset operations own `presets` and `active_preset`,
         // and the background token refresh owns `tokens`.
         // Re-read the file and keep the newer value of each so a stale save
         // does not undo those changes.
@@ -1200,6 +1253,7 @@ impl Config {
         for (login, id) in on_disk.channel_ids {
             config.channel_ids.entry(login).or_insert(id);
         }
+        config.recent_emotes = on_disk.recent_emotes;
         config.tokens = Self::newer_tokens(self.tokens.as_ref(), on_disk.tokens.as_ref());
         let sign_in = |tokens: &Option<Tokens>| tokens.as_ref().map(|t| t.sign_in);
         if sign_in(&config.tokens) != sign_in(&self.tokens) {

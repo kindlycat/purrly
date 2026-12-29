@@ -7,6 +7,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use super::{App, OnCloseFn, OnPickFn};
+use crate::chat::ChatTab;
 use crate::config;
 use crate::ui::chatline::EmoteLayer;
 use crate::ui::emote_panel::{EmoteTab, GridLayout, PanelItem};
@@ -22,12 +23,12 @@ pub(super) struct EmotePicker {
     pub(super) tab: crate::ui::emote_panel::EmoteTab,
     /// The emote panel's search text field.
     pub(super) search: Option<Entity<InputState>>,
-    /// The emote panel's full item list for the selected tab, loaded when the
-    /// panel opens or the tab changes (searching filters it without touching
-    /// disk).
+    /// The emote panel's full item list: of the selected tab, or of all of them
+    /// for a search. Loaded when that changes; typing on filters it without
+    /// touching disk.
     items: Vec<PanelItem>,
-    /// The channel tab and panel tab `items` is for.
-    items_for: Option<(EntityId, EmoteTab)>,
+    /// The channel tab and panel tab `items` is for; no panel tab for all.
+    items_for: Option<(EntityId, Option<EmoteTab>)>,
     /// Reads the emotes to list from disk; dropping it cancels that.
     items_task: Option<Task<()>>,
     /// The rows of `items` that match the search; `None` after `items` was
@@ -35,8 +36,8 @@ pub(super) struct EmotePicker {
     layout: Option<GridLayout>,
     /// The view of the item grid.
     grid: Option<Entity<EmoteGrid>>,
-    /// The (channel tab, its registry version, panel tab, emoji style, emoji
-    /// tone) `items` was loaded for; re-loaded when any changes (or when
+    /// The (channel tab, its registry version, listed panel tab, emoji style, emoji
+    /// tone, recent emotes version) `items` was loaded for; re-loaded when any changes (or when
     /// the panel is reopened).
     pub(super) items_key: Option<EmoteItemsKey>,
     /// Scroll position of the emote panel's item grid.
@@ -139,11 +140,13 @@ impl Render for EmoteGrid {
 }
 
 /// Key the emote panel's item list is cached under: the channel tab and its
-/// registry version, the panel tab, and the emoji style and tone.
+/// registry version, the listed panel tab (`None` for all), the emoji style and tone, and the version of
+/// the recent emotes.
 pub(super) type EmoteItemsKey = (
-    Option<(EntityId, u64, crate::ui::emote_panel::EmoteTab)>,
+    Option<(EntityId, u64, Option<EmoteTab>)>,
     String,
     u8,
+    u64,
     u64,
 );
 
@@ -221,6 +224,64 @@ fn push_effects(
 fn twitch_url(emote: &Arc<crate::twitch::Emote>) -> (String, String) {
     let url = crate::images::cache::animated_url(&emote.images.url_2x).into_owned();
     (emote.name.clone(), url)
+}
+
+/// The items of one panel tab, or how to read them.
+enum Listing {
+    Ready(Vec<PanelItem>),
+    /// Reads them from disk, away from the UI thread.
+    Read(Box<dyn FnOnce() -> Vec<PanelItem> + Send>),
+}
+
+impl Listing {
+    fn read(self) -> Vec<PanelItem> {
+        match self {
+            Listing::Ready(items) => items,
+            Listing::Read(read) => read(),
+        }
+    }
+}
+
+/// The tabs a search looks in. The recent emotes are all in one of these too.
+const SEARCHED: [EmoteTab; 5] = [
+    EmoteTab::Channel,
+    EmoteTab::Mine,
+    EmoteTab::Global,
+    EmoteTab::Effects,
+    EmoteTab::Emoji,
+];
+
+/// The items of `tab` as a search lists them: their headings name the tab.
+fn found_in(tab: EmoteTab, mut items: Vec<PanelItem>) -> Vec<PanelItem> {
+    for item in &mut items {
+        item.section = match item.section.as_str() {
+            "" => tab.label().to_string(),
+            section => format!("{} · {section}", tab.label()),
+        };
+    }
+    items
+}
+
+/// The emotes of `names` that the channel still has, in that order.
+fn recent_items(names: Vec<String>, registry: &crate::twitch::EmoteRegistry) -> Vec<PanelItem> {
+    let known = names.into_iter().filter_map(|name| {
+        let known = registry.get(&name)?;
+        let url = known.url().into_owned();
+        Some(PanelItem {
+            tooltip: Some(EmoteTip::emote_scoped(
+                name.clone(),
+                known.source,
+                known.scope.clone(),
+                &url,
+            )),
+            search: name.to_lowercase(),
+            text: name.clone(),
+            name,
+            image: Some(url),
+            section: String::new(),
+        })
+    });
+    known.collect()
 }
 
 /// The third-party emotes of the channel with this id. Reads them from disk.
@@ -304,7 +365,7 @@ fn my_items(
 impl App {
     /// The account's usable Twitch sub emotes, grouped by the login of the
     /// channel that owns them, from the shared account emote store. Used by
-    /// the emote panel's "My emotes" tab.
+    /// the emote panel's "My" tab.
     fn my_sub_emote_groups(&self) -> Vec<(String, Vec<Arc<crate::twitch::Emote>>)> {
         let account = self.auth.account_emotes.borrow();
         let Some(account) = account.as_deref() else {
@@ -343,55 +404,33 @@ impl App {
         ))
     }
 
-    /// Loads the emote panel's full item list for `tab` (unfiltered; the
-    /// search filters it while rendering), in the background if it has to be
-    /// read from disk. Items carry the section they belong
-    /// to: the emote source (7TV, FrankerFaceZ, BetterTTV, Twitch) or the name
-    /// of the channel whose sub emotes they are; sections follow each other in
-    /// that fixed order.
-    fn load_emote_panel_items(&mut self, tab: EmoteTab, cx: &mut Context<Self>) {
+    /// Loads the emote panel's full item list for `tab`, or for all tabs
+    /// without one (unfiltered; the search filters it while rendering), in the
+    /// background if it has to be read from disk. Items carry the section they
+    /// belong to: the emote source (7TV, FrankerFaceZ, BetterTTV, Twitch) or
+    /// the name of the channel whose sub emotes they are; sections follow each
+    /// other in that fixed order.
+    fn load_emote_panel_items(&mut self, tab: Option<EmoteTab>, cx: &mut Context<Self>) {
         self.emote_picker.items_task = None;
         let Some(channel) = self.tabs.get(self.active).cloned() else {
             return;
         };
         let items_for = (channel.entity_id(), tab);
-        let load: Box<dyn FnOnce() -> Vec<PanelItem> + Send> = match tab {
-            EmoteTab::Emoji => {
-                let settings = crate::config::settings();
-                let tone = settings.emoji_tone;
-                let style = crate::emotes::emoji::Style::from_key(&settings.emoji_style);
-                let items = crate::emotes::emoji::all()
-                    .iter()
-                    .map(|e| crate::ui::emote_panel::emoji_item(e, tone, style))
-                    .collect();
-                return self.show_emote_panel_items(items_for, items, cx);
+        let listing = match tab {
+            Some(tab) => self.listing(tab, &channel, cx),
+            None => {
+                let listings = SEARCHED.map(|tab| (tab, self.listing(tab, &channel, cx)));
+                Listing::Read(Box::new(move || {
+                    let found = listings.into_iter();
+                    found
+                        .flat_map(|(tab, listing)| found_in(tab, listing.read()))
+                        .collect()
+                }))
             }
-            EmoteTab::Mine => {
-                let login = channel.read(cx).login.to_lowercase();
-                let items = my_items(self.my_sub_emote_groups(), &login);
-                return self.show_emote_panel_items(items_for, items, cx);
-            }
-            EmoteTab::Channel => {
-                let channel = channel.read(cx);
-                let id = channel
-                    .broadcaster_id
-                    .clone()
-                    .or_else(|| config::channel_id(&channel.login));
-                let Some(id) = id else {
-                    return self.show_emote_panel_items(items_for, Vec::new(), cx);
-                };
-                Box::new(move || channel_items(&id))
-            }
-            EmoteTab::Global => {
-                // Twitch's are in the shared account store.
-                let account = self.auth.account_emotes.borrow();
-                let twitch = account.as_deref().map(|account| account.global.clone());
-                Box::new(move || global_items(twitch.unwrap_or_default()))
-            }
-            EmoteTab::Effects => {
-                let user_id = self.config.user_id.clone();
-                Box::new(move || effect_items(user_id.as_deref()))
-            }
+        };
+        let load = match listing {
+            Listing::Ready(items) => return self.show_emote_panel_items(items_for, items, cx),
+            Listing::Read(load) => load,
         };
         self.emote_picker.items_task = Some(cx.spawn(async move |this, cx| {
             let items = smol::unblock(load).await;
@@ -402,10 +441,55 @@ impl App {
         }));
     }
 
+    /// The items of the panel tab `tab` in the channel tab `channel`.
+    fn listing(&self, tab: EmoteTab, channel: &Entity<ChatTab>, cx: &gpui_kit::App) -> Listing {
+        let channel = channel.read(cx);
+        match tab {
+            EmoteTab::Recent => {
+                let names = config::recent_emotes(&channel.login);
+                Listing::Ready(recent_items(names, &channel.registry))
+            }
+            EmoteTab::Emoji => {
+                let settings = crate::config::settings();
+                let tone = settings.emoji_tone;
+                let style = crate::emotes::emoji::Style::from_key(&settings.emoji_style);
+                let items = crate::emotes::emoji::all()
+                    .iter()
+                    .map(|e| crate::ui::emote_panel::emoji_item(e, tone, style))
+                    .collect();
+                Listing::Ready(items)
+            }
+            EmoteTab::Mine => {
+                let login = channel.login.to_lowercase();
+                Listing::Ready(my_items(self.my_sub_emote_groups(), &login))
+            }
+            EmoteTab::Channel => {
+                let id = channel
+                    .broadcaster_id
+                    .clone()
+                    .or_else(|| config::channel_id(&channel.login));
+                match id {
+                    Some(id) => Listing::Read(Box::new(move || channel_items(&id))),
+                    None => Listing::Ready(Vec::new()),
+                }
+            }
+            EmoteTab::Global => {
+                // Twitch's are in the shared account store.
+                let account = self.auth.account_emotes.borrow();
+                let twitch = account.as_deref().map(|account| account.global.clone());
+                Listing::Read(Box::new(move || global_items(twitch.unwrap_or_default())))
+            }
+            EmoteTab::Effects => {
+                let user_id = self.config.user_id.clone();
+                Listing::Read(Box::new(move || effect_items(user_id.as_deref())))
+            }
+        }
+    }
+
     /// Lists `items` in the emote panel from now on.
     fn show_emote_panel_items(
         &mut self,
-        items_for: (EntityId, EmoteTab),
+        items_for: (EntityId, Option<EmoteTab>),
         items: Vec<PanelItem>,
         cx: &mut Context<Self>,
     ) {
@@ -479,6 +563,8 @@ pub(super) fn render_emote_panel_overlay(
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search emotes…"));
         cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
             if let InputEvent::Change = ev {
+                // The results start at the top.
+                this.emote_picker.scroll = gpui_kit::ScrollHandle::new();
                 // The app is being updated here (`this` is already borrowed),
                 // so notify it directly instead of going through `update`.
                 this.changed(cx);
@@ -502,7 +588,10 @@ pub(super) fn render_emote_panel_overlay(
         .tabs
         .get(app.active)
         .map(|t| (t.entity_id(), t.read(cx).registry_version));
-    let key = channel.map(|(id, version)| (id, version, tab));
+    let query = query.trim().to_lowercase();
+    // A search looks in all tabs.
+    let listed = query.is_empty().then_some(tab);
+    let key = channel.map(|(id, version)| (id, version, listed));
     // The emoji tab's items depend on the style and tone too, so refresh
     // them when those settings change (checked on every render).
     let item_key = (
@@ -510,16 +599,16 @@ pub(super) fn render_emote_panel_overlay(
         emoji_style.clone(),
         emoji_tone,
         crate::emotes::emoji::version(),
+        config::recent_emotes_version(),
     );
     if created || app.emote_picker.items_key.as_ref() != Some(&item_key) {
-        // Load the list when the channel or panel tab changed; the
+        // Load the list when the channel or listed tab changed; the
         // search filters it below.
-        app.load_emote_panel_items(tab, cx);
+        app.load_emote_panel_items(listed, cx);
         app.emote_picker.items_key = Some(item_key);
     }
     let picker = &mut app.emote_picker;
-    let query = query.trim().to_lowercase();
-    let redraw = if picker.items_for == channel.map(|(id, _)| (id, tab)) {
+    let redraw = if picker.items_for == channel.map(|(id, _)| (id, listed)) {
         GridLayout::update(&mut picker.layout, &picker.items, &query, &picker.scroll)
     } else {
         // Empty until the emotes are read, rather than showing another tab's.
@@ -578,6 +667,7 @@ pub(super) fn render_emote_panel_overlay(
 
     let panel = crate::ui::emote_panel::render_panel(
         tab,
+        listed.is_none(),
         &search,
         grid.into(),
         redraw,
@@ -601,6 +691,21 @@ pub(super) fn render_emote_panel_overlay(
 }
 
 impl App {
+    /// Opens the emote panel with its search field focused, or closes it. It is
+    /// not opened while no message can be written.
+    pub(super) fn toggle_emote_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.emote_picker.open {
+            self.close_emote_panel(window, cx);
+        } else if self.can_write(cx) {
+            self.emote_picker.open = true;
+            // A new one is focused when the panel is first drawn.
+            if let Some(search) = self.emote_picker.search.clone() {
+                search.update(cx, |input, cx| input.focus(window, cx));
+            }
+            self.changed(cx);
+        }
+    }
+
     /// Closes the emote panel and dismisses its hover tooltip (the panel is
     /// gone, so no mouse move would report the pointer leaving the cell).
     pub(super) fn close_emote_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -614,6 +719,23 @@ impl App {
 mod tests {
     // Not `super::*`: gpui's glob brings its own `#[test]` along.
     use super::push_section;
+
+    #[test]
+    fn search_headings_name_the_tab() {
+        use crate::ui::emote_panel::EmoteTab;
+        let mut items = Vec::new();
+        push_section(
+            &mut items,
+            "7TV",
+            crate::emotes::EmoteSource::SevenTv,
+            None,
+            [("Pog".to_string(), String::new())],
+        );
+        let found = super::found_in(EmoteTab::Global, items.clone());
+        assert_eq!(found[0].section, "Global · 7TV");
+        items[0].section.clear();
+        assert_eq!(super::found_in(EmoteTab::Emoji, items)[0].section, "Emoji");
+    }
 
     #[test]
     fn emotes_that_differ_in_letter_case_are_all_listed() {

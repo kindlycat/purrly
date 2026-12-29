@@ -2,10 +2,12 @@
 //! listing the channel's emotes, the user's own/global emotes, and emoji,
 //! with a name search that filters the selected tab.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::theme::ThemeColor;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -24,6 +26,8 @@ pub type OnCloseFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 /// The panel's tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EmoteTab {
+    /// The emotes last sent in the current channel.
+    Recent,
     /// The current channel's 7TV / FFZ / BTTV emotes.
     #[default]
     Channel,
@@ -39,7 +43,8 @@ pub enum EmoteTab {
 }
 
 impl EmoteTab {
-    pub const ALL: [EmoteTab; 5] = [
+    pub const ALL: [EmoteTab; 6] = [
+        EmoteTab::Recent,
         EmoteTab::Channel,
         EmoteTab::Mine,
         EmoteTab::Global,
@@ -49,8 +54,9 @@ impl EmoteTab {
 
     pub fn label(self) -> &'static str {
         match self {
+            EmoteTab::Recent => "Recent",
             EmoteTab::Channel => "Channel",
-            EmoteTab::Mine => "My emotes",
+            EmoteTab::Mine => "My",
             EmoteTab::Global => "Global",
             EmoteTab::Effects => "Fx",
             EmoteTab::Emoji => "Emoji",
@@ -421,7 +427,8 @@ fn scroll_height(tab: EmoteTab) -> f32 {
     }
 }
 
-/// Renders the emote panel (search field, tab bar, item grid).
+/// Renders the emote panel (search field, tab bar, item grid). No tab is marked
+/// while `searching`, which looks in all of them.
 ///
 /// `grid` is the view that renders [`render_grid`]. It is not drawn anew for
 /// an animation step: a layer above it paints the animated emotes. With
@@ -429,6 +436,7 @@ fn scroll_height(tab: EmoteTab) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub fn render_panel(
     tab: EmoteTab,
+    searching: bool,
     search_input: &Entity<InputState>,
     grid: AnyView,
     redraw: bool,
@@ -460,7 +468,7 @@ pub fn render_panel(
             on_close(window, cx);
         })
         .child(style::search_field(search_input, colors))
-        .child(render_tabs(tab, colors, on_tab))
+        .child(render_tabs((!searching).then_some(tab), colors, on_tab))
         .children(tone_row)
         .child(
             div()
@@ -503,10 +511,12 @@ pub fn render_grid(
                 .py_4()
                 .text_xs()
                 .text_color(colors.muted_foreground)
-                .child(if layout.query.is_empty() {
-                    "No emotes available."
-                } else {
+                .child(if !layout.query.is_empty() {
                     "No matches."
+                } else if tab == EmoteTab::Recent {
+                    "Emotes you send here show up in this tab."
+                } else {
+                    "No emotes available."
                 })
                 .into_any_element(),
         ]
@@ -542,7 +552,7 @@ pub fn render_grid(
 
 /// The panel's tabs: joined buttons, with the open one filled. Each is as wide
 /// as its label and an equal share of the room that is left.
-fn render_tabs(tab: EmoteTab, colors: &ThemeColor, on_tab: &OnTabFn) -> Div {
+fn render_tabs(tab: Option<EmoteTab>, colors: &ThemeColor, on_tab: &OnTabFn) -> Div {
     style::capsule(colors)
         .w_full()
         .p(px(2.0))
@@ -556,13 +566,16 @@ fn render_tabs(tab: EmoteTab, colors: &ThemeColor, on_tab: &OnTabFn) -> Div {
                 .rounded_full()
                 .text_xs()
                 .map(|el| {
-                    if t == tab {
+                    if Some(t) == tab {
                         el.bg(colors.primary).text_color(colors.primary_foreground)
                     } else {
                         el.hover(|s| s.bg(colors.secondary_hover))
                     }
                 })
-                .child(t.label())
+                .map(|el| match t {
+                    EmoteTab::Recent => el.child(Icon::new(IconName::Clock).xsmall()),
+                    _ => el.child(t.label()),
+                })
                 .on_click(move |_, window, cx| on_tab(t, window, cx))
         }))
 }

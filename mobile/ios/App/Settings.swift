@@ -4,6 +4,7 @@ struct SettingsView: View {
     @AppStorage(PlayerKind.key) private var player = PlayerKind.twitch
     @AppStorage(playerStyleKey) private var stylesPlayer = false
     @ObservedObject private var model = PreferencesModel.shared
+    @State private var cacheCleared = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -17,6 +18,7 @@ struct SettingsView: View {
                     sending
                     emotes
                     playerSection
+                    cache
                 }
                 .listRowBackground(Color(model.values.color(\.field)))
             }
@@ -141,6 +143,30 @@ struct SettingsView: View {
             Text("Emotes")
         } footer: {
             Text("The proxy is for 7TV, BetterTTV and FrankerFaceZ.")
+        }
+    }
+
+    private var cache: some View {
+        Section {
+            Button(cacheCleared ? "Cache cleared" : "Clear cache") {
+                cacheCleared = true
+                Task { await clearCache() }
+            }
+            .disabled(cacheCleared)
+        } footer: {
+            Text("Saved emotes, badges, avatars and previews, downloaded again when needed.")
+        }
+    }
+
+    /// The sign-ins and the cache of the web pages stay.
+    private func clearCache() async {
+        await client.clearCache()
+        Previews.shared.clear()
+        Pictures.shared.tryMissingAgain()
+        URLCache.shared.removeAllCachedResponses()
+        let files = FileManager.default
+        for copy in (try? files.contentsOfDirectory(at: files.temporaryDirectory, includingPropertiesForKeys: nil)) ?? [] {
+            try? files.removeItem(at: copy)
         }
     }
 

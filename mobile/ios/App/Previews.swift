@@ -31,6 +31,11 @@ final class Previews: @unchecked Sendable {
         for url in urls { NotificationCenter.default.post(name: Self.changed, object: url) }
     }
 
+    /// What was looked up is looked up again.
+    func clear() {
+        lock.withLock { states.removeAll() }
+    }
+
     /// Unless that was done already.
     func load(_ url: String, maxSize: Int) {
         let key = Self.key(url, maxSize)

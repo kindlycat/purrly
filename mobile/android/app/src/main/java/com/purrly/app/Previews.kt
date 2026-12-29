@@ -63,6 +63,9 @@ object Previews {
         for (url in urls) tell(url)
     }
 
+    /** What was looked up is looked up again. */
+    fun clear() = synchronized(states) { states.clear() }
+
     /** Unless that was done already. */
     fun load(url: String, maxSize: Int) {
         val key = key(url, maxSize)

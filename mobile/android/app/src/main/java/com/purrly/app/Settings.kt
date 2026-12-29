@@ -1,5 +1,6 @@
 package com.purrly.app
 
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,12 +39,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.purrly_ffi.Names
+import java.io.File
 import java.text.NumberFormat
 import java.time.LocalDate
 import java.time.LocalTime
@@ -87,6 +94,7 @@ fun SettingsScreen(close: () -> Unit) {
                     ToggleLine("Restyle Twitch's overlay", Screen.stylesPlayer) { Screen.stylesPlayer = it }
                 }
             }
+            Cache()
         }
     }
 }
@@ -165,6 +173,29 @@ private fun Previews(values: Preferences) = Section(
 private fun Emotes(values: Preferences) = Section("Emotes", "The proxy is for 7TV, BetterTTV and FrankerFaceZ.") {
     Toggle("Animate emotes", values.animatesEmotes) { copy(animatesEmotes = it) }
     Toggle("Enable proxy", values.usesProxy) { copy(usesProxy = it) }
+}
+
+@Composable
+private fun Cache() {
+    val context = LocalContext.current
+    var cleared by remember { mutableStateOf(false) }
+    Section("Cache", "Saved emotes, badges, avatars and previews, downloaded again when needed.") {
+        val clear = Modifier.clickable(enabled = !cleared, role = Role.Button) {
+            cleared = true
+            // Goes on when the settings are closed.
+            MainScope().launch { clearCache(context.applicationContext) }
+        }
+        Line(if (cleared) "Cache cleared" else "Clear cache", clear) {}
+    }
+}
+
+/** The sign-ins and the cache of the web pages stay. */
+private suspend fun clearCache(context: Context) {
+    client.clearCache()
+    Previews.clear()
+    Pictures.tryMissingAgain()
+    // Copies of shared images.
+    withContext(Dispatchers.IO) { File(context.cacheDir, "shared").deleteRecursively() }
 }
 
 @Composable

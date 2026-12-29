@@ -632,6 +632,21 @@ pub(super) fn render_emote_panel_overlay(
 }
 
 impl App {
+    /// Opens the emote panel with its search field focused, or closes it. It is
+    /// not opened while no message can be written.
+    pub(super) fn toggle_emote_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.emote_picker.open {
+            self.close_emote_panel(window, cx);
+        } else if self.can_write(cx) {
+            self.emote_picker.open = true;
+            // A new one is focused when the panel is first drawn.
+            if let Some(search) = self.emote_picker.search.clone() {
+                search.update(cx, |input, cx| input.focus(window, cx));
+            }
+            self.changed(cx);
+        }
+    }
+
     /// Closes the emote panel and dismisses its hover tooltip (the panel is
     /// gone, so no mouse move would report the pointer leaving the cell).
     pub(super) fn close_emote_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {

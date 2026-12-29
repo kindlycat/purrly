@@ -14,6 +14,8 @@ actions!(
         IgnoreTab,
         ReplyMentions,
         ToggleMentions,
+        /// Open the emote panel, or close it.
+        ToggleEmotePanel,
         /// Open the list of sent messages above the message box, or close it.
         ToggleSentMessages,
         TogglePin,

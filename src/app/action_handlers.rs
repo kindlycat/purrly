@@ -6,7 +6,8 @@ use gpui_kit::*;
 use super::App;
 use super::presets::{CHAT_APP, PresetOp, run_preset_op};
 use crate::actions::{
-    OpenTabStream, ReplyMentions, ResyncEmotes, SelectTab, ToggleMentions, ToggleSentMessages,
+    OpenTabStream, ReplyMentions, ResyncEmotes, SelectTab, ToggleEmotePanel, ToggleMentions,
+    ToggleSentMessages,
 };
 
 /// Focuses the message box in every window, once the current update (which
@@ -94,6 +95,16 @@ pub(super) fn register_actions(cx: &mut Context<App>) {
             if opened {
                 show_opened_list(weak_mentions.clone(), cx);
             }
+        }
+    });
+
+    // Cmd+E: open or close the emote panel.
+    let weak_emotes = cx.weak_entity();
+    gpui_kit::App::on_action(cx, move |_: &ToggleEmotePanel, cx: &mut gpui_kit::App| {
+        if let Some(app) = weak_emotes.upgrade() {
+            app.update(cx, |this, cx| {
+                this.defer_in_window(cx, App::toggle_emote_panel);
+            });
         }
     });
 

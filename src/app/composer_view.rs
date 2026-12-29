@@ -187,17 +187,7 @@ fn render_message_box(args: &ChatRenderArgs, cx: &mut Context<App>) -> impl Into
                 // An open panel can still be closed.
                 .disabled(!args.can_write && !args.emote_panel_open)
                 .tooltip("Emotes")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.emote_picker.open {
-                        this.close_emote_panel(window, cx);
-                    } else {
-                        this.emote_picker.open = true;
-                        if let Some(search) = this.emote_picker.search.clone() {
-                            search.update(cx, |input, cx| input.focus(window, cx));
-                        }
-                        this.changed(cx);
-                    }
-                })),
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_emote_panel(window, cx))),
             ),
         )
         .children(render_chars_left(message_input, cx))

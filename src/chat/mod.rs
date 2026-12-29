@@ -4,7 +4,8 @@
 mod session;
 
 use purrly_core::chat::{
-    emote_sets, fragments, line, loading, names, recent, sent_history, state, timestamp,
+    emote_sets, fragments, line, loading, names, recent, recent_emotes, sent_history, state,
+    timestamp,
 };
 
 pub use emote_sets::{AccountEmotes, channel_emote_sets, global_registry, my_sub_emote_groups};
@@ -293,6 +294,10 @@ impl ChatTab {
     }
 
     fn outgoing(&mut self, text: &str) -> String {
+        let used = recent_emotes::emotes_in(text, &self.state.registry);
+        if !used.is_empty() {
+            crate::config::add_recent_emotes(&self.state.login, &used);
+        }
         let allow_duplicate = crate::config::settings().allow_duplicate_messages;
         self.state.outgoing(text, allow_duplicate)
     }

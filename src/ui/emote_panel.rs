@@ -2,10 +2,12 @@
 //! listing the channel's emotes, the user's own/global emotes, and emoji,
 //! with a name search that filters the selected tab.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::theme::ThemeColor;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -24,6 +26,8 @@ pub type OnCloseFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 /// The panel's tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EmoteTab {
+    /// The emotes last sent in the current channel.
+    Recent,
     /// The current channel's 7TV / FFZ / BTTV emotes.
     #[default]
     Channel,
@@ -39,7 +43,8 @@ pub enum EmoteTab {
 }
 
 impl EmoteTab {
-    pub const ALL: [EmoteTab; 5] = [
+    pub const ALL: [EmoteTab; 6] = [
+        EmoteTab::Recent,
         EmoteTab::Channel,
         EmoteTab::Mine,
         EmoteTab::Global,
@@ -49,8 +54,9 @@ impl EmoteTab {
 
     pub fn label(self) -> &'static str {
         match self {
+            EmoteTab::Recent => "Recent",
             EmoteTab::Channel => "Channel",
-            EmoteTab::Mine => "My emotes",
+            EmoteTab::Mine => "My",
             EmoteTab::Global => "Global",
             EmoteTab::Effects => "Fx",
             EmoteTab::Emoji => "Emoji",
@@ -503,10 +509,12 @@ pub fn render_grid(
                 .py_4()
                 .text_xs()
                 .text_color(colors.muted_foreground)
-                .child(if layout.query.is_empty() {
-                    "No emotes available."
-                } else {
+                .child(if !layout.query.is_empty() {
                     "No matches."
+                } else if tab == EmoteTab::Recent {
+                    "Emotes you send here show up in this tab."
+                } else {
+                    "No emotes available."
                 })
                 .into_any_element(),
         ]
@@ -562,7 +570,10 @@ fn render_tabs(tab: EmoteTab, colors: &ThemeColor, on_tab: &OnTabFn) -> Div {
                         el.hover(|s| s.bg(colors.secondary_hover))
                     }
                 })
-                .child(t.label())
+                .map(|el| match t {
+                    EmoteTab::Recent => el.child(Icon::new(IconName::Clock).xsmall()),
+                    _ => el.child(t.label()),
+                })
                 .on_click(move |_, window, cx| on_tab(t, window, cx))
         }))
 }

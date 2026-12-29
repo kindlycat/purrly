@@ -8,6 +8,7 @@ pub mod loading;
 pub mod names;
 pub mod outgoing;
 pub mod recent;
+pub mod recent_emotes;
 pub mod sent_history;
 pub mod state;
 pub mod timestamp;

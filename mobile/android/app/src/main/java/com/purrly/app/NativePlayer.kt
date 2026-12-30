@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
 import android.os.SystemClock
 import android.view.SurfaceView
 import androidx.compose.foundation.layout.Box
@@ -30,20 +31,30 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.LivePlaybackSpeedControl
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
@@ -58,6 +69,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import uniffi.purrly_ffi.StreamException
 import uniffi.purrly_ffi.StreamInfo
+import uniffi.purrly_ffi.StreamPlaylist
+import uniffi.purrly_ffi.StreamPlaylists
 import java.io.IOException
 import java.io.InterruptedIOException
 
@@ -78,7 +91,8 @@ fun NativePlayer(
         stream.report = { told(it) }
         onDispose { stream.close() }
     }
-    LaunchedEffect(channel, Screen.quality) { stream.show(channel, Screen.quality) }
+    LaunchedEffect(Screen.quality, Screen.qualityLimit) { stream.choose(Screen.quality, Screen.qualityLimit) }
+    LaunchedEffect(channel) { stream.show(channel) }
     LaunchedEffect(channel) {
         while (true) {
             // What is known stays when it cannot be loaded.
@@ -111,13 +125,44 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     private var delayed by mutableLongStateOf(0)
     val isBehind get() = delayed > 0
 
+    /** Whether [goLive] would get much closer to what is live, such as after a stop. */
+    private var lags by mutableStateOf(false)
+    val isLive get() = !isBehind && !lags
+
+    /** By how much it would, at each of the last seconds. */
+    private val gains = ArrayDeque<Long>()
+
     /** The heights of the video that the channel has, the best first. Empty until they are known. */
     var qualities by mutableStateOf(emptyList<Int>())
         private set
+    val qualityName get() = if (isAuto && qualities.isEmpty()) "Auto" else "${shownQuality}p"
+
+    /** Whether the quality follows the connection. One that the user chose stays. */
+    var isAuto by mutableStateOf(true)
+        private set
+
+    /** The height of the video, at most. */
     private var quality by mutableIntStateOf(0)
 
+    /** The height that a slow connection has lowered it to, if it has. */
+    private var lowered by mutableStateOf<Int?>(null)
+
+    /** When the stream was waited for, a second at a time. */
+    private val waited = ArrayDeque<Long>()
+
+    /** Since when it was not. */
+    private var steadySince = 0L
+
+    /** How long it has to be steady before a better quality is tried. */
+    private var triesAfter = LEAST_STEADY
+    private var triedAt = NEVER
+
     /** The height of the video that is shown, chosen the way the core does. */
-    val shownQuality get() = qualities.firstOrNull { it <= quality } ?: qualities.lastOrNull() ?: quality
+    val shownQuality: Int
+        get() {
+            val limit = lowered ?: quality
+            return qualities.firstOrNull { it <= limit } ?: qualities.lastOrNull() ?: limit
+        }
 
     /** Of the width of the video to its height. */
     var ratio by mutableFloatStateOf(16f / 9)
@@ -139,11 +184,27 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     /** Whether some of the stream was shown since it was loaded. */
     private var hasPlayed = false
 
+    /** Whether it went to the newest video since it stopped (see [skipWhileStopped]). */
+    private var hasSkipped = false
+
+    /** For how many seconds it has been stopped. */
+    private var stopped = 0
+
+    /** Those of the stream that is loaded. */
+    @Volatile
+    private var playlists: StreamPlaylists? = null
+
+    /** Where the stream goes on after an ad, in seconds. */
+    private var liveFrom = 0.0
+
+    private val speed = CatchUpSpeed()
+
     init {
-        val sources = DataSource.Factory { StreamSource(quality) { found -> scope.launch { qualities = found } } }
+        val sources = DataSource.Factory { StreamSource(playlists) { found -> scope.launch { told(found) } } }
         val sound = AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build()
-        player = ExoPlayer.Builder(context)
+        player = ExoPlayer.Builder(context, Renderers(context))
             .setMediaSourceFactory(HlsMediaSource.Factory(sources).setLoadErrorHandlingPolicy(Retries()))
+            .setLivePlaybackSpeedControl(speed)
             // Pauses for calls and other apps, and when headphones are pulled out.
             .setAudioAttributes(sound, true)
             .setHandleAudioBecomingNoisy(true)
@@ -166,19 +227,27 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         scope.launch { watch() }
     }
 
-    fun show(channel: String, quality: Int) {
+    fun show(channel: String) {
         // Not before, when that of another player may still be closed.
         StreamWindow.pause = player::pause
-        if (channel == this.channel && quality == this.quality) return
-        if (channel != this.channel) {
-            qualities = emptyList()
-            // Another one is to be watched, also if this one was paused.
-            if (this.channel != null) player.play()
-        }
-        if (channel != this.channel) description = MediaMetadata.Builder().setTitle(channel).setArtist(channel).build()
+        if (channel == this.channel) return
+        qualities = emptyList()
+        // Another one is to be watched, also if this one was paused.
+        if (this.channel != null) player.play()
+        description = MediaMetadata.Builder().setTitle(channel).setArtist(channel).build()
         this.channel = channel
-        this.quality = quality
+        lowered = null
+        waited.clear()
+        triesAfter = LEAST_STEADY
         load()
+    }
+
+    /** [limit] is for [AUTO_QUALITY]. */
+    fun choose(quality: Int, limit: Int) {
+        isAuto = quality == AUTO_QUALITY
+        this.quality = if (isAuto) limit else quality
+        triesAfter = LEAST_STEADY
+        change(null)
     }
 
     /** For the lock screen. */
@@ -207,7 +276,9 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     fun goLive() {
         delayed = 0
         pausedAt = 0
-        player.seekToDefaultPosition()
+        forgetGains()
+        // The stream may be closer already than where it would begin.
+        if (gain() > 0 || player.playbackState == Player.STATE_IDLE) player.seekToDefaultPosition()
         if (player.playbackState == Player.STATE_IDLE) player.prepare()
         player.play()
     }
@@ -230,15 +301,15 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         delayed = 0
         pausedAt = if (player.playWhenReady) 0 else SystemClock.elapsedRealtime()
         hasPlayed = false
+        forgetGains()
+        playlists = client.streamPlaylists((lowered ?: quality).toUInt(), true)
+        liveFrom = 0.0
         update()
         loading = scope.launch {
             try {
                 // Without a login on the website, which the app does not have.
                 val address = client.streamAddress(channel, TwitchPage.token())
-                // At its own speed, however far it is behind.
-                val live = MediaItem.LiveConfiguration.Builder().setMinPlaybackSpeed(1f).setMaxPlaybackSpeed(1f).build()
-                val item = MediaItem.Builder().setUri(address).setLiveConfiguration(live).setMediaMetadata(description)
-                player.setMediaItem(item.build())
+                player.setMediaItem(MediaItem.Builder().setUri(address).setMediaMetadata(description).build())
                 player.prepare()
             } catch (error: StreamException) {
                 fail(if (error is StreamException.Offline) StreamProblem.OFFLINE else StreamProblem.FAILED)
@@ -246,23 +317,126 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         }
     }
 
+    private fun told(playlist: StreamPlaylist) {
+        if (playlist.qualities.isNotEmpty()) qualities = playlist.qualities.map { it.toInt() }
+        liveFrom = playlist.liveFrom
+    }
+
     private fun fail(problem: StreamProblem) {
         StreamWindow.plays = false
         report(problem)
     }
 
+    /**
+     * Notes a second of waiting. After many of them in a short time, takes the
+     * next lower quality, if there is one.
+     */
+    private fun lowerIfSlow() {
+        if (!isAuto) return
+        val now = SystemClock.elapsedRealtime()
+        waited.addLast(now)
+        while (now - waited.first() > SLOW_WITHIN) waited.removeFirst()
+        val isTried = now - triedAt <= SLOW_WITHIN
+        if (waited.size < if (isTried) SLOW_SECONDS_TRIED else SLOW_SECONDS) return
+        val next = qualities.firstOrNull { it < shownQuality } ?: return
+        if (isTried) triesAfter = minOf(2 * triesAfter, MOST_STEADY)
+        change(next)
+    }
+
+    /**
+     * Tries the next better quality, up to the limit, after a while without
+     * waiting. When that fails, the next try is later.
+     */
+    private fun raiseIfSteady() {
+        val now = SystemClock.elapsedRealtime()
+        if (lowered == null || now - steadySince < triesAfter) return
+        val next = qualities.lastOrNull { it > shownQuality && it <= quality }
+        val isBest = next == qualities.firstOrNull { it <= quality }
+        change(if (isBest) null else next)
+        triedAt = now
+    }
+
+    /**
+     * The stream goes on with the other quality in some seconds, without a stop.
+     * Loaded again, it could begin with an ad.
+     */
+    private fun change(lowered: Int?) {
+        this.lowered = lowered
+        waited.clear()
+        triedAt = NEVER
+        steadySince = SystemClock.elapsedRealtime()
+        playlists?.setHeight((lowered ?: quality).toUInt())
+    }
+
     /** Loads the stream again when it stops for long. */
     private suspend fun watch() {
-        var stopped = 0
+        var loaded = 0L
         while (true) {
             delay(1000)
             val waits = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
-            stopped = if (waits) stopped + 1 else 0
+            val ahead = player.totalBufferedDuration
+            // A quality that the user chose may load slowly, and would begin anew.
+            stopped = if (waits && (isAuto || ahead <= loaded)) stopped + 1 else 0
+            loaded = ahead
+            if (waits) {
+                lowerIfSlow()
+            } else if (player.isPlaying) {
+                restSpeed()
+                noteGain()
+                raiseIfSteady()
+            }
+            if (!player.isPlaying) steadySince = SystemClock.elapsedRealtime()
             if (stopped < 8) continue
             stopped = 0
             // Tells also whether the channel is still live.
             load()
         }
+    }
+
+    /** Plays at the normal speed in an ad, which is to be shown in full, and after the user's pauses. */
+    private fun restSpeed() {
+        speed.rests = isAd() || isBehind
+    }
+
+    private fun isAd(): Boolean {
+        val period = player.currentTimeline.getPeriod(player.currentPeriodIndex, Timeline.Period())
+        return player.currentPosition - period.positionInWindowMs < liveFrom * 1000
+    }
+
+    /**
+     * Goes to the newest video when the stream has stopped for long. At another time
+     * it would be a jump. Only once at each stop: on a slow connection the newest
+     * would never be loaded before there is a newer one.
+     */
+    private fun skipWhileStopped() {
+        val waits = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+        if (!waits || !hasPlayed || hasSkipped || isBehind || gain() < LEAST_GAIN || isAd()) return
+        hasSkipped = true
+        stopped = 0
+        forgetGains()
+        player.seekToDefaultPosition()
+    }
+
+    /** What is the newest changes with it. */
+    override fun onTimelineChanged(timeline: Timeline, reason: Int) = skipWhileStopped()
+
+    /** How much further the newest place to begin at is, in milliseconds. */
+    private fun gain(): Long {
+        val timeline = player.currentTimeline
+        if (timeline.isEmpty) return 0
+        return timeline.getWindow(player.currentMediaItemIndex, Timeline.Window()).defaultPositionMs - player.currentPosition
+    }
+
+    /** That place moves by a whole part at a time, so the least of some seconds counts. */
+    private fun noteGain() {
+        gains.addLast(gain())
+        if (gains.size > GAINS) gains.removeFirst()
+        if (gains.size == GAINS) lags = gains.min() > if (lags) LEAST_GAIN / 2 else LEAST_GAIN
+    }
+
+    private fun forgetGains() {
+        gains.clear()
+        lags = false
     }
 
     private fun update() {
@@ -273,7 +447,10 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
             player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE -> State.PAUSED
             else -> State.LOADING
         }
-        if (player.isPlaying) hasPlayed = true
+        if (player.isPlaying) {
+            hasPlayed = true
+            hasSkipped = false
+        }
         StreamWindow.plays = player.playWhenReady && player.mediaItemCount > 0
     }
 
@@ -281,7 +458,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
 
     override fun onPlaybackStateChanged(state: Int) {
         update()
-        if (state == Player.STATE_ENDED) load()
+        if (state == Player.STATE_ENDED) load() else skipWhileStopped()
     }
 
     /** Also for the buttons of the lock screen, the small window and headphones. */
@@ -326,8 +503,105 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
          */
         const val LONGEST_DELAY = 15_000L
 
+        /** A connection that makes the stream wait this long within that time is too slow. */
+        const val SLOW_SECONDS = 5
+        const val SLOW_WITHIN = 60_000L
+
+        /** While a better quality is tried. */
+        const val SLOW_SECONDS_TRIED = 3
+        const val LEAST_STEADY = 3 * 60_000L
+        const val MOST_STEADY = 30 * 60_000L
+        const val NEVER = -SLOW_WITHIN - 1
+
+        const val GAINS = 5
+        const val LEAST_GAIN = 2000L
+
         /** How many there were. */
         var count = 0
+    }
+}
+
+/**
+ * Plays a little faster until no more is loaded than it takes to go on without a
+ * stop, which is as close to what is live as the connection allows. The times in
+ * the stream would not tell how close that is: some are minutes off.
+ */
+private class CatchUpSpeed : LivePlaybackSpeedControl {
+    /** Whether to leave the stream where it is. */
+    @Volatile
+    var rests = false
+
+    /** What has to be loaded at any time, in microseconds like the rest. More after a stop. */
+    private var needed = LEAST
+    private var changedAt = 0L
+    private var isFaster = false
+
+    /** What was loaded and when, of the last seconds, each less than those after it. */
+    private val lows = ArrayDeque<Pair<Long, Long>>()
+
+    override fun getAdjustedPlaybackSpeed(liveOffsetUs: Long, bufferedDurationUs: Long): Float {
+        val now = SystemClock.elapsedRealtime()
+        while (lows.isNotEmpty() && lows.last().second >= bufferedDurationUs) lows.removeLast()
+        lows.addLast(now to bufferedDurationUs)
+        while (now - lows.first().first > WITHIN) lows.removeFirst()
+        if (needed > LEAST && now - changedAt > EASES_AFTER) {
+            needed -= STEP
+            changedAt = now
+        }
+        val spare = lows.first().second - needed
+        isFaster = !rests && spare > if (isFaster) 0 else TOLERATED
+        return if (isFaster) FASTER else 1f
+    }
+
+    override fun notifyRebuffer() {
+        needed = minOf(needed + STEP, MOST)
+        changedAt = SystemClock.elapsedRealtime()
+        lows.clear()
+    }
+
+    override fun getTargetLiveOffsetUs() = C.TIME_UNSET
+    override fun setLiveConfiguration(liveConfiguration: MediaItem.LiveConfiguration) {}
+    override fun setTargetLiveOffsetOverrideUs(liveOffsetUs: Long) {}
+
+    private companion object {
+        const val FASTER = 1.05f
+        const val LEAST = 1_000_000L
+        const val MOST = 3_000_000L
+        const val STEP = 500_000L
+        const val TOLERATED = 300_000L
+
+        /** Longer than most parts of a stream take to load. In milliseconds, as the next. */
+        const val WITHIN = 5000L
+        const val EASES_AFTER = 120_000L
+    }
+}
+
+/**
+ * Takes a new decoder for another quality. Some do not notice that the size of the
+ * video changed, and draw the new one into a corner of the old.
+ */
+private class Renderers(context: Context) : DefaultRenderersFactory(context) {
+    override fun buildVideoRenderers(
+        context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean, eventHandler: Handler, eventListener: VideoRendererEventListener,
+        allowedVideoJoiningTimeMs: Long, out: ArrayList<Renderer>,
+    ) {
+        val builder = MediaCodecVideoRenderer.Builder(context)
+            .setCodecAdapterFactory(codecAdapterFactory)
+            .setMediaCodecSelector(mediaCodecSelector)
+            .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+            .setEnableDecoderFallback(enableDecoderFallback)
+            .setEventHandler(eventHandler)
+            .setEventListener(eventListener)
+            .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+        out += object : MediaCodecVideoRenderer(builder) {
+            override fun canReuseCodec(info: MediaCodecInfo, old: Format, new: Format, isBypassed: Boolean) =
+                if (old.width == new.width && old.height == new.height) super.canReuseCodec(info, old, new, isBypassed)
+                else DecoderReuseEvaluation(
+                    info.name, old, new, DecoderReuseEvaluation.REUSE_RESULT_NO,
+                    DecoderReuseEvaluation.DISCARD_REASON_VIDEO_RESOLUTION_CHANGED,
+                )
+        }
     }
 }
 
@@ -343,7 +617,7 @@ private class Retries : DefaultLoadErrorHandlingPolicy() {
  * Gives the player the playlists from the core. The video itself is loaded from
  * where they say. Used on the threads of the player.
  */
-private class StreamSource(private val quality: Int, private val found: (List<Int>) -> Unit) : DataSource {
+private class StreamSource(private val playlists: StreamPlaylists?, private val found: (StreamPlaylist) -> Unit) : DataSource {
     private val video = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(false).createDataSource()
     private var current: DataSource = video
 
@@ -356,8 +630,8 @@ private class StreamSource(private val quality: Int, private val found: (List<In
 
     private fun playlist(address: Uri): DataSource {
         try {
-            val playlist = runBlocking { client.streamPlaylist(address.toString(), quality.toUInt()) }
-            if (playlist.qualities.isNotEmpty()) found(playlist.qualities.map { it.toInt() })
+            val playlist = runBlocking { playlists?.load(address.toString()) } ?: throw IOException("nothing is loaded")
+            found(playlist)
             return ByteArrayDataSource(playlist.text.toByteArray())
         } catch (error: StreamException) {
             throw if (error is StreamException.Offline) OfflineException() else IOException(error)

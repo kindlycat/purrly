@@ -271,6 +271,12 @@ object Watching {
     }
 }
 
+/** The quality follows the connection. */
+const val AUTO_QUALITY = 0
+
+/** More than any stream has. */
+const val BEST_QUALITY = 10_000
+
 /** What the screens look like, apart from the settings. */
 object Screen {
     /** Whether there is a player at all. */
@@ -295,8 +301,11 @@ object Screen {
     var keyboardHeight by Kept("keyboardHeight", 0f)
     var emoteTab by Kept("emoteTab", 1)
 
-    /** The height of the video, at most. 720 is enough for the width of an upright phone. */
-    var quality by Kept("quality", 720)
+    /** The height of the video that the user chose, or [AUTO_QUALITY]. */
+    var quality by Kept("quality", AUTO_QUALITY)
+
+    /** How high it is with [AUTO_QUALITY], at most. 720 is enough for the width of an upright phone. */
+    var qualityLimit by Kept("qualityLimit", 720)
 
     /** Whether Twitch's player gets another look. */
     var stylesPlayer by Kept("stylesPlayer", false)

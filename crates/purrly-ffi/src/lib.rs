@@ -42,7 +42,7 @@ pub use panel::{EmoteGroup, EmoteTab, PanelEmote};
 pub use preview::{ClipCard, LinkPreview, PreviewError};
 pub use row::{Highlight, Hold, HoldStatus};
 pub use row::{Part, Reply, Row, RowKind};
-pub use stream::{ClipError, StreamError, StreamInfo, StreamPlaylist};
+pub use stream::{ClipError, StreamError, StreamInfo, StreamPlaylist, StreamPlaylists};
 pub use suggest::{EmoteImage, Suggestion, Suggestions, WrittenEmote, WrittenMention};
 pub use theme::{HighlightColors, Theme, ThemeColors};
 pub use theme::{highlight_colors, mix_colors, readable_color, theme_colors};
@@ -259,7 +259,7 @@ impl Client {
 
     /// The address of a channel's video, for a player. That and the addresses
     /// in it lead to playlists, which the player has to get from
-    /// [`Self::stream_playlist`].
+    /// [`Self::stream_playlists`].
     ///
     /// `web_token` is the user's login on Twitch's website, if there is one: it
     /// spares them the ads that they do not get there either.
@@ -283,12 +283,10 @@ impl Client {
         stream::make_clip(&self.account, &self.http, &login).await
     }
 
-    /// With video that is at most `height` high, if there is any.
-    pub async fn stream_playlist(
-        &self,
-        address: String,
-        height: u32,
-    ) -> Result<StreamPlaylist, StreamError> {
-        stream::playlist(&self.http, &address, height).await
+    /// The playlists for a player, with video that is at most `height` high, if
+    /// there is any. With `tells_start`, they say where to start. The player of
+    /// iOS finds a good place itself, and is slower when it is told one.
+    pub fn stream_playlists(&self, height: u32, tells_start: bool) -> Arc<StreamPlaylists> {
+        Arc::new(StreamPlaylists::new(self.http.clone(), height, tells_start))
     }
 }

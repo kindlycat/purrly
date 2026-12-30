@@ -18,6 +18,8 @@ struct PlayerControls: View {
     @State private var uses = 0
     @State private var wholeTitle = false
     @State private var copied = false
+    /// A choice may get lost when they fade behind the menu.
+    @State private var choosesQuality = false
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     private struct Fading: Equatable {
@@ -43,9 +45,9 @@ struct PlayerControls: View {
             }
         }
         .foregroundStyle(.white)
-        .task(id: Fading(shown: shown, uses: uses, state: stream.state, stays: voiceOver || wholeTitle)) {
+        .task(id: Fading(shown: shown, uses: uses, state: stream.state, stays: voiceOver || wholeTitle || choosesQuality)) {
             if voiceOver { shown = true }
-            guard shown, !voiceOver, !wholeTitle, stream.state == .playing else { return }
+            guard shown, !voiceOver, !wholeTitle, !choosesQuality, stream.state == .playing else { return }
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
             withAnimation(.easeOut(duration: 0.3)) { shown = false }
         }
@@ -68,20 +70,8 @@ struct PlayerControls: View {
                 button(muted ? "speaker.slash.fill" : "speaker.wave.2.fill", muted ? "Unmute" : "Mute") {
                     muted.toggle()
                 }
-                Menu {
-                    let shown = Binding { stream.shownQuality } set: { quality = $0 }
-                    Picker("Quality", selection: shown) {
-                        ForEach(stream.qualities, id: \.self) { Text(verbatim: "\($0)p").tag($0) }
-                    }
-                } label: {
-                    Text(verbatim: "\(stream.shownQuality)p")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minWidth: 52, minHeight: 44)
-                        .contentShape(.rect)
-                }
-                .disabled(stream.qualities.isEmpty)
-                .accessibilityLabel("Quality")
-                .accessibilityValue(Text(verbatim: "\(stream.shownQuality)p"))
+                QualityButton(stream: stream, isOpen: $choosesQuality) { quality = $0 }
+                    .disabled(stream.qualities.isEmpty)
                 if StreamPlayer.hasPictureInPicture {
                     button(
                         stream.inPicture ? "pip.exit" : "pip.enter",
@@ -154,14 +144,14 @@ struct PlayerControls: View {
         .accessibilityValue(Text(count, format: .number))
     }
 
-    /// Jumps to the newest video. The dot is red while nothing was missed.
+    /// Jumps to the newest video. The dot is red while that is shown.
     private var live: some View {
         Button {
             uses += 1
             stream.goLive()
         } label: {
             HStack(spacing: 6) {
-                Circle().fill(stream.behind ? .gray : .red).frame(width: 8, height: 8)
+                Circle().fill(stream.isLive ? .red : .gray).frame(width: 8, height: 8)
                 Text("Live").font(.subheadline.weight(.semibold))
             }
             .padding(.horizontal, 8)
@@ -169,7 +159,7 @@ struct PlayerControls: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(stream.behind ? "Go to live" : "Live")
+        .accessibilityLabel(stream.isLive ? "Live" : "Go to live")
     }
 
     private func button(
@@ -186,5 +176,67 @@ struct PlayerControls: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+}
+
+/// Shows the quality, and a menu to choose another. That of SwiftUI does not tell
+/// when it is closed.
+private struct QualityButton: UIViewRepresentable {
+    @ObservedObject var stream: StreamPlayer
+    @Binding var isOpen: Bool
+    let choose: (Int) -> Void
+
+    final class Button: UIButton {
+        var opened: (Bool) -> Void = { _ in }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction, willDisplayMenuFor configuration: UIContextMenuConfiguration,
+            animator: UIContextMenuInteractionAnimating?
+        ) {
+            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+            opened(true)
+        }
+
+        override func contextMenuInteraction(
+            _ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration,
+            animator: UIContextMenuInteractionAnimating?
+        ) {
+            super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
+            opened(false)
+        }
+    }
+
+    func makeUIView(context: Context) -> Button {
+        let button = Button(type: .system)
+        button.tintColor = .white
+        let size = UIFont.preferredFont(forTextStyle: .subheadline).pointSize
+        button.titleLabel?.font = .systemFont(ofSize: size, weight: .semibold)
+        button.showsMenuAsPrimaryAction = true
+        button.preferredMenuElementOrder = .fixed
+        button.accessibilityLabel = String(localized: "Quality")
+        return button
+    }
+
+    func updateUIView(_ button: Button, context: Context) {
+        button.opened = { isOpen = $0 }
+        button.isEnabled = context.environment.isEnabled
+        if button.title(for: .normal) != stream.qualityName { button.setTitle(stream.qualityName, for: .normal) }
+        button.accessibilityValue = stream.qualityName
+        // Made when it is opened, so that nothing changes in an open one.
+        button.menu = button.menu ?? UIMenu(children: [UIDeferredMenuElement.uncached { [stream, choose] in $0(Self.items(stream, choose)) }])
+    }
+
+    private static func items(_ stream: StreamPlayer, _ choose: @escaping (Int) -> Void) -> [UIAction] {
+        let chosen = stream.isAuto ? NativePlayer.auto : stream.shownQuality
+        let auto = stream.isAuto ? "Auto (\(stream.shownQuality)p)" : "Auto"
+        return ([NativePlayer.auto] + stream.qualities).map { quality in
+            UIAction(title: quality == NativePlayer.auto ? auto : "\(quality)p", state: quality == chosen ? .on : .off) { _ in
+                choose(quality)
+            }
+        }
+    }
+
+    func sizeThatFits(_ size: ProposedViewSize, uiView: Button, context: Context) -> CGSize? {
+        CGSize(width: max(52, uiView.intrinsicContentSize.width), height: 44)
     }
 }

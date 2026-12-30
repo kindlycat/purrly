@@ -26,7 +26,8 @@ struct PlayerView: View {
     @Binding var fullScreen: Bool
     @AppStorage(PlayerKind.key) private var kind = PlayerKind.twitch
     @AppStorage(playerStyleKey) private var styled = false
-    @AppStorage(NativePlayer.qualityKey) private var quality = NativePlayer.defaultQuality
+    @AppStorage(NativePlayer.qualityKey) private var quality = NativePlayer.auto
+    @AppStorage(NativePlayer.limitKey) private var limit = NativePlayer.defaultLimit
     @ObservedObject private var account = PlayerAccount.shared
     @State private var problem: StreamProblem?
     @State private var attempt = 0
@@ -48,10 +49,10 @@ struct PlayerView: View {
                     .id([attempt, account.changes, styled ? 1 : 0])
             case .native:
                 NativePlayer(
-                    channel: channel, fills: fills, quality: $quality, muted: $muted, paused: $paused,
+                    channel: channel, fills: fills, quality: $quality, limit: limit, muted: $muted, paused: $paused,
                     fullScreen: $fullScreen, problem: $problem, page: $page, makesClip: makesClip, makeClip: makeClip
                 )
-                .id([attempt, quality, account.changes])
+                .id([attempt, account.changes])
             }
         }
         .overlay {
@@ -104,7 +105,6 @@ struct PlayerView: View {
         .onChange(of: problem) { if problem != nil { fullScreen = false } }
         .onChange(of: channel) { problem = nil }
         .onChange(of: kind) { (problem, paused) = (nil, false) }
-        .onChange(of: quality) { problem = nil }
         .onChange(of: account.changes) { problem = nil }
         // The other player stays as it is.
         .onChange(of: styled) { if kind == .twitch { problem = nil } }

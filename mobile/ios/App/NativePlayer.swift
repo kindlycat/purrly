@@ -8,8 +8,10 @@ import SwiftUI
 struct NativePlayer: View {
     let channel: String
     let fills: Bool
-    /// The height of the video, at most. A new view is needed for another.
+    /// The height of the video that the user chose, or `auto`.
     @Binding var quality: Int
+    /// How high it is with `auto`, at most.
+    let limit: Int
     @Binding var muted: Bool
     /// Whether the user paused the stream, for the view that comes after this one.
     @Binding var paused: Bool
@@ -23,19 +25,25 @@ struct NativePlayer: View {
 
     /// Where the choice of the quality is kept.
     static let qualityKey = "quality"
+    /// The quality follows the connection.
+    static let auto = 0
+    static let limitKey = "qualityLimit"
     /// Enough for the width of an upright phone.
-    static let defaultQuality = 720
+    static let defaultLimit = 720
+    /// More than any stream has.
+    static let best = 10_000
 
     init(
-        channel: String, fills: Bool, quality: Binding<Int>, muted: Binding<Bool>, paused: Binding<Bool>,
+        channel: String, fills: Bool, quality: Binding<Int>, limit: Int, muted: Binding<Bool>, paused: Binding<Bool>,
         fullScreen: Binding<Bool>, problem: Binding<StreamProblem?>, page: Binding<TwitchPage?>,
         makesClip: Bool, makeClip: @escaping () -> Void
     ) {
-        (self.channel, self.fills) = (channel, fills)
+        (self.channel, self.fills, self.limit) = (channel, fills, limit)
         (self.makesClip, self.makeClip) = (makesClip, makeClip)
         (_quality, _muted, _paused) = (quality, muted, paused)
         (_fullScreen, _problem, _page) = (fullScreen, problem, page)
-        _stream = StateObject(wrappedValue: StreamPlayer(quality: quality.wrappedValue, paused: paused.wrappedValue))
+        _stream = StateObject(wrappedValue: StreamPlayer(
+            quality: quality.wrappedValue, limit: limit, paused: paused.wrappedValue))
     }
 
     var body: some View {
@@ -47,6 +55,7 @@ struct NativePlayer: View {
                     fullScreen: $fullScreen, page: $page, makesClip: makesClip, makeClip: makeClip)
             }
             .onChange(of: muted, initial: true) { stream.player.isMuted = muted }
+            .onChange(of: [quality, limit]) { stream.choose(quality, limit: limit) }
             .onChange(of: stream.staysPaused) { paused = stream.staysPaused }
             .onChange(of: channel, initial: true) {
                 stream.report = { problem = $0 }
@@ -112,11 +121,31 @@ final class StreamPlayer: NSObject, ObservableObject {
     /// How many seconds the user's pauses have put the stream behind.
     @Published private(set) var delay: TimeInterval = 0
     var behind: Bool { delay > 0 }
+    /// Whether the stream could be closer to what is live, such as after a stop.
+    @Published private var lags = false
+    var isLive: Bool { !behind && !lags }
     /// The heights of the video that the channel has, the best first. Empty until
     /// they are known.
     @Published private(set) var qualities: [Int] = []
     /// The height of the video that is shown, chosen the way the core does.
-    var shownQuality: Int { qualities.first { $0 <= quality } ?? qualities.last ?? quality }
+    var shownQuality: Int {
+        let limit = lowered ?? quality
+        return qualities.first { $0 <= limit } ?? qualities.last ?? limit
+    }
+    var qualityName: String { isAuto && qualities.isEmpty ? "Auto" : "\(shownQuality)p" }
+    /// Whether the quality follows the connection. One that the user chose stays.
+    @Published private(set) var isAuto: Bool
+    /// The height of the video, at most.
+    @Published private var quality: Int
+    /// The height that a slow connection has lowered it to, if it has.
+    @Published private var lowered: Int?
+    /// When the stream was waited for, a second at a time.
+    private var waited: [Date] = []
+    /// Since when it was not.
+    private var steadySince = Date()
+    /// How long it has to be steady before a better quality is tried.
+    private var triesAfter = StreamPlayer.leastSteady
+    private var triedAt = Date.distantPast
     let player = AVPlayer()
     /// Whether the video is in a small window over other apps.
     @Published private(set) var inPicture = false
@@ -127,13 +156,34 @@ final class StreamPlayer: NSObject, ObservableObject {
     var avatar: UIImage? { didSet { if avatar !== oldValue { showOnLockScreen() } } }
     private var commands: [(command: MPRemoteCommand, target: Any)] = []
     var report: (StreamProblem?) -> Void = { _ in }
-    private let quality: Int
     private var channel: String?
     private var loading: Task<Void, Never>?
     private var watching: Task<Void, Never>?
     private var playlists: Playlists?
     private var observed: [NSKeyValueObservation] = []
     private var rates: AnyCancellable?
+
+    private enum Place {
+        case kept
+        /// The picture stands still until the newest video is loaded (see `look`).
+        case held
+        case changing
+    }
+    private var place = Place.kept
+    /// Whether it is held because the stream stopped.
+    private var hasStopped = false
+    private var placedAt = Date.distantPast
+    /// Up to where the video was loaded at each look, while the picture is held.
+    private var ends: [Double] = []
+    /// For how many looks the stream has waited by itself.
+    private var waitedLooks = 0
+    private var wasAd = false
+    /// How many seconds were loaded at each of the last looks.
+    private var aheads: [Double] = []
+    /// When the stream stopped lately.
+    private var stops: [Date] = []
+    private var isPaused: Bool { player.timeControlStatus == .paused && place == .kept }
+
     private var pausedAt: Date?
     private var pausedByUser = false
     /// Whether the user wants it paused, also when it is loaded again.
@@ -143,8 +193,10 @@ final class StreamPlayer: NSObject, ObservableObject {
     /// Whether the app was in the background, not only behind something.
     private var wasAway = false
 
-    init(quality: Int, paused: Bool) {
-        (self.quality, staysPaused) = (quality, paused)
+    init(quality: Int, limit: Int, paused: Bool) {
+        isAuto = quality == NativePlayer.auto
+        self.quality = quality == NativePlayer.auto ? limit : quality
+        staysPaused = paused
         super.init()
         // A TV could not load our playlists. It can show the screen of the phone.
         player.allowsExternalPlayback = false
@@ -156,6 +208,8 @@ final class StreamPlayer: NSObject, ObservableObject {
         center.addObserver(self, selector: #selector(left), name: UIApplication.didEnterBackgroundNotification, object: nil)
         center.addObserver(self, selector: #selector(cameBack), name: UIApplication.didBecomeActiveNotification, object: nil)
         center.addObserver(self, selector: #selector(ended), name: AVPlayerItem.didPlayToEndTimeNotification, object: nil)
+        // The player only pauses then.
+        center.addObserver(self, selector: #selector(ended), name: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil)
         // It is told on any thread.
         rates = center.publisher(for: AVPlayer.rateDidChangeNotification, object: player)
             .receive(on: DispatchQueue.main)
@@ -171,7 +225,16 @@ final class StreamPlayer: NSObject, ObservableObject {
         if self.channel != nil { staysPaused = false }
         self.channel = channel
         (qualities, playlists) = ([], nil)
+        (lowered, waited, triesAfter) = (nil, [], Self.leastSteady)
         load(channel)
+    }
+
+    /// `limit` is for `NativePlayer.auto`.
+    func choose(_ quality: Int, limit: Int) {
+        isAuto = quality == NativePlayer.auto
+        self.quality = isAuto ? limit : quality
+        triesAfter = Self.leastSteady
+        change(to: nil)
     }
 
     func allowPictureInPicture(of layer: AVPlayerLayer) {
@@ -198,8 +261,8 @@ final class StreamPlayer: NSObject, ObservableObject {
             commands.append((command, target))
         }
         let center = MPRemoteCommandCenter.shared()
-        take(center.playCommand) { if $0.player.timeControlStatus == .paused { $0.togglePlaying() } }
-        take(center.pauseCommand) { if $0.player.timeControlStatus != .paused { $0.togglePlaying() } }
+        take(center.playCommand) { if $0.isPaused { $0.togglePlaying() } }
+        take(center.pauseCommand) { if !$0.isPaused { $0.togglePlaying() } }
         take(center.togglePlayPauseCommand) { $0.togglePlaying() }
     }
 
@@ -210,7 +273,7 @@ final class StreamPlayer: NSObject, ObservableObject {
             MPMediaItemPropertyArtist: channel,
             MPNowPlayingInfoPropertyIsLiveStream: true,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
-            MPNowPlayingInfoPropertyPlaybackRate: player.timeControlStatus == .paused ? 0.0 : 1.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : 1.0,
         ]
         if let avatar {
             // It is asked for on any thread.
@@ -220,22 +283,35 @@ final class StreamPlayer: NSObject, ObservableObject {
     }
 
     func togglePlaying() {
-        if player.timeControlStatus == .paused {
+        if isPaused {
             staysPaused = false
-            player.play()
+            if player.currentItem?.status == .unknown { hold() } else { player.play() }
         } else {
             (pausedByUser, staysPaused) = (true, true)
             player.pause()
+            if place != .kept {
+                // It was paused already, so the player does not tell.
+                place = .kept
+                statusChanged()
+            }
         }
     }
 
     /// Goes to the newest video.
     func goLive() {
-        guard player.currentItem?.status == .readyToPlay else { return }
+        guard let item = player.currentItem, item.status == .readyToPlay else { return }
+        let isPlaying = player.timeControlStatus == .playing && pausedAt == nil
         (delay, pausedAt, pausedByUser) = (0, nil, false)
         staysPaused = false
-        player.seek(to: .positiveInfinity)
-        player.play()
+        // While it plays, the newest is loaded already.
+        if isPlaying, spare(in: item) > 0.5 { return move(item) }
+        hold()
+        if place == .held { place = .changing }
+        player.seek(to: .positiveInfinity) { [weak self] _ in
+            Task { @MainActor in
+                if let self, self.place == .changing, item === self.player.currentItem { self.place = .held }
+            }
+        }
     }
 
     func close() {
@@ -259,6 +335,8 @@ final class StreamPlayer: NSObject, ObservableObject {
         watching?.cancel()
         player.replaceCurrentItem(with: nil)
         (pausedAt, pausedByUser, delay, state) = (nil, false, 0, .loading)
+        (place, waitedLooks, wasAd) = (.kept, 0, false)
+        (aheads, lags) = ([], false)
         loading = Task {
             do {
                 let address = try await client.streamAddress(
@@ -273,13 +351,15 @@ final class StreamPlayer: NSObject, ObservableObject {
 
     private func play(_ url: URL) {
         let asset = AVURLAsset(url: url)
-        let playlists = Playlists(quality: quality)
+        let playlists = Playlists(quality: lowered ?? quality)
         self.playlists = playlists
         playlists.found = { [weak self, weak playlists] in
             if let self, playlists === self.playlists { self.qualities = $0 }
         }
         asset.resourceLoader.setDelegate(playlists, queue: .main)
         let item = AVPlayerItem(asset: asset)
+        // Otherwise every stop puts it further behind.
+        item.automaticallyPreservesTimeOffsetFromLive = true
         observed.removeSubrange(1...)
         observed.append(item.observe(\.status) { [weak self, weak playlists] item, _ in
             guard item.status != .unknown else { return }
@@ -301,24 +381,162 @@ final class StreamPlayer: NSObject, ObservableObject {
         // Heard also when the phone is set to silent.
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         player.replaceCurrentItem(with: item)
-        if !staysPaused { player.play() }
+        if !staysPaused { hold() }
     }
 
     /// Loads the stream again when it stops for long.
     private func watch(_ item: AVPlayerItem) async {
-        var (last, stopped) = (item.currentTime(), 0)
+        var (last, loaded, stopped) = (item.currentTime(), 0.0, 0)
         while stopped < 8 {
-            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            for _ in 0..<Self.looksPerSecond {
+                do { try await Task.sleep(for: .seconds(1) / Self.looksPerSecond) } catch { return }
+                look(item)
+            }
             let now = item.currentTime()
-            stopped = now == last && player.timeControlStatus != .paused ? stopped + 1 : 0
-            last = now
+            let waits = now == last && !isPaused
+            let end = now.seconds + loadedAhead(of: item)
+            // A quality that the user chose may load slowly, and would begin anew.
+            stopped = waits && (isAuto || end <= loaded) ? stopped + 1 : 0
+            (last, loaded) = (now, end)
+            if waits { lowerIfSlow() } else if player.timeControlStatus == .playing { raiseIfSteady() }
+            if waits || isPaused { steadySince = Date() }
         }
         loadAgain()
+    }
+
+    private static let looksPerSecond = 10
+
+    /// Gets close to what is live only while the picture stands still anyway: before
+    /// the stream begins, after a stop, and where an ad ends. The player itself would
+    /// begin further behind, and stay there. At another time it would be a jump, and
+    /// a higher speed makes the player stop.
+    private func look(_ item: AVPlayerItem) {
+        guard item === player.currentItem, item.status == .readyToPlay else { return }
+        let untilLive = (playlists?.liveFrom ?? 0) - item.currentTime().seconds
+        // An ad is to be shown in full. The stream may take a while to follow it.
+        let isAd = untilLive > 0.5
+        let adEnded = wasAd && untilLive <= 0
+        wasAd = untilLive > 0
+        if place == .held {
+            if isAd || hasNewest(item) { move(item, isAd: isAd) }
+            return
+        }
+        // What the user paused stays behind.
+        guard place == .kept, !behind, -placedAt.timeIntervalSinceNow > 1.5 else {
+            waitedLooks = 0
+            return
+        }
+        if player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            waitedLooks += 1
+            // The system may stop the app in the background when it does not play.
+            guard waitedLooks > 4, !isAd, UIApplication.shared.applicationState != .background else { return }
+            if untilLive <= 0, !adEnded { stops = stops.suffix(9) + [Date()] }
+            hold(stopped: true)
+        } else {
+            waitedLooks = 0
+            guard player.timeControlStatus == .playing, !isAd else { return }
+            if adEnded, spare(in: item) > 0.5 { return move(item) }
+            aheads = aheads.suffix(5 * Self.looksPerSecond - 1) + [loadedAhead(of: item)]
+            guard aheads.count == 5 * Self.looksPerSecond, let least = aheads.min() else { return }
+            let lags = least - needed > (lags ? 0.5 : 0.7)
+            if lags != self.lags { self.lags = lags }
+        }
+    }
+
+    /// Lets the picture stand still until the newest video is loaded.
+    private func hold(stopped: Bool = false) {
+        guard UIApplication.shared.applicationState != .background else { return player.play() }
+        (place, hasStopped, ends, waitedLooks, state) = (.held, stopped, [], 0, .loading)
+        (aheads, lags) = ([], false)
+        player.pause()
+    }
+
+    private func hasNewest(_ item: AVPlayerItem) -> Bool {
+        let ahead = loadedAhead(of: item)
+        ends.append(item.currentTime().seconds + ahead)
+        // Twitch offers no more than two parts, mostly of two seconds, after the
+        // place where the player begins.
+        if !hasStopped, ahead >= 3.5 || ends.count >= 2 * Self.looksPerSecond && ahead >= 1 { return true }
+        // What is new loads only as fast as it is made.
+        let looks = 6
+        return ends.count > looks && ends[ends.count - 1] - ends[ends.count - 1 - looks] < 0.9 && spare(in: item) >= 0
+    }
+
+    private func loadedAhead(of item: AVPlayerItem) -> Double {
+        guard let end = item.loadedTimeRanges.last?.timeRangeValue.end else { return 0 }
+        return (end - item.currentTime()).seconds
+    }
+
+    /// How many seconds should be loaded. More after stops.
+    private var needed: Double {
+        min(2 + 0.5 * Double(stops.count { -$0.timeIntervalSinceNow <= 120 }), 3.5)
+    }
+
+    /// How many more are.
+    private func spare(in item: AVPlayerItem) -> Double { loadedAhead(of: item) - needed }
+
+    /// Goes to the newest video that is loaded, and plays.
+    private func move(_ item: AVPlayerItem, isAd: Bool = false) {
+        (place, placedAt) = (.changing, Date())
+        (aheads, lags) = ([], false)
+        let seconds = isAd ? 0 : spare(in: item)
+        guard seconds > 0.3 else { return goOn(item) }
+        let time = item.currentTime() + CMTime(seconds: seconds, preferredTimescale: 600)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in self?.goOn(item) }
+        }
+    }
+
+    private func goOn(_ item: AVPlayerItem) {
+        // The user may have paused it meanwhile.
+        guard place == .changing, item === player.currentItem else { return }
+        place = .kept
+        // It would wait for more to load otherwise.
+        player.playImmediately(atRate: 1)
     }
 
     /// Tells also whether the channel is still live.
     private func loadAgain() {
         if let channel { load(channel) }
+    }
+
+    /// A connection that makes the stream wait this long within that time is too slow.
+    private static let slowSeconds = 5
+    private static let slowWithin: TimeInterval = 60
+    /// While a better quality is tried.
+    private static let slowSecondsTried = 3
+    private static let leastSteady: TimeInterval = 3 * 60
+    private static let mostSteady: TimeInterval = 30 * 60
+
+    /// Notes a second of waiting. After many of them in a short time, takes the
+    /// next lower quality, if there is one.
+    private func lowerIfSlow() {
+        guard isAuto else { return }
+        let now = Date()
+        waited = waited.filter { now.timeIntervalSince($0) <= Self.slowWithin } + [now]
+        let isTried = now.timeIntervalSince(triedAt) <= Self.slowWithin
+        guard waited.count >= (isTried ? Self.slowSecondsTried : Self.slowSeconds),
+              let next = qualities.first(where: { $0 < shownQuality })
+        else { return }
+        if isTried { triesAfter = min(2 * triesAfter, Self.mostSteady) }
+        change(to: next)
+    }
+
+    /// Tries the next better quality, up to the limit, after a while without
+    /// waiting. When that fails, the next try is later.
+    private func raiseIfSteady() {
+        guard lowered != nil, -steadySince.timeIntervalSinceNow >= triesAfter else { return }
+        let next = qualities.last { $0 > shownQuality && $0 <= quality }
+        let isBest = next == qualities.first { $0 <= quality }
+        change(to: isBest ? nil : next)
+        triedAt = Date()
+    }
+
+    /// The stream goes on with the other quality in some seconds, without a stop.
+    /// Loaded again, it could begin with an ad.
+    private func change(to lowered: Int?) {
+        (self.lowered, waited, triedAt, steadySince) = (lowered, [], .distantPast, Date())
+        playlists?.setQuality(lowered ?? quality)
     }
 
     /// Twitch offers about the last half minute, of which the player is some
@@ -328,11 +546,13 @@ final class StreamPlayer: NSObject, ObservableObject {
     private func statusChanged() {
         showOnLockScreen()
         let ready = player.currentItem?.status == .readyToPlay
-        guard player.timeControlStatus != .paused else {
+        guard !isPaused else {
             // Not while another channel is loaded.
             if ready { (pausedAt, state) = (pausedAt ?? Date(), .paused) }
             return
         }
+        // While it is held.
+        guard player.timeControlStatus != .paused else { return }
         state = player.timeControlStatus == .playing ? .playing : .loading
         guard let since = pausedAt else { return }
         let (pause, byUser) = (Date().timeIntervalSince(since), pausedByUser)
@@ -353,27 +573,35 @@ final class StreamPlayer: NSObject, ObservableObject {
         }
         // Not for a call, or when the stream failed or ended.
         let reason = notification.userInfo?[AVPlayer.rateDidChangeReasonKey] as? AVPlayer.RateDidChangeReason
-        guard inPicture, reason == .setRateCalled, let item = player.currentItem, item.status == .readyToPlay,
+        guard inPicture, place == .kept, reason == .setRateCalled, let item = player.currentItem, item.status == .readyToPlay,
               !item.duration.isNumeric || item.currentTime() < item.duration
         else { return }
         staysPaused = true
     }
 
-    @objc private func leaving() { resumes = player.timeControlStatus != .paused }
+    @objc private func leaving() { resumes = !isPaused }
 
-    @objc private func left() { wasAway = true }
+    @objc private func left() {
+        wasAway = true
+        if place != .kept {
+            place = .kept
+            player.play()
+        }
+    }
 
     /// The system may have paused the stream meanwhile, such as for a call. The
     /// user may have, too, in the small window or on the lock screen.
     @objc private func cameBack() {
-        if resumes, !inPicture, !staysPaused { player.play() }
+        if resumes, !inPicture, !staysPaused, place == .kept { player.play() }
         // The small window is not needed any more.
         if wasAway, inPicture { picture?.stopPictureInPicture() }
         (resumes, wasAway) = (false, false)
     }
 
-    @objc private func ended(_ notification: Notification) {
-        if notification.object as? AVPlayerItem === player.currentItem { loadAgain() }
+    /// It is told on any thread.
+    @objc nonisolated private func ended(_ notification: Notification) {
+        let item = notification.object as? AVPlayerItem
+        Task { @MainActor in if item === player.currentItem { loadAgain() } }
     }
 }
 
@@ -402,9 +630,13 @@ private final class Playlists: NSObject, AVAssetResourceLoaderDelegate, @uncheck
     private(set) var offline = false
     /// Told the qualities of the channel. Used on the main thread.
     var found: ([Int]) -> Void = { _ in }
-    private let quality: Int
+    /// Where the stream goes on after an ad, in seconds. Used on the main thread.
+    private(set) var liveFrom = 0.0
+    private let playlists: StreamPlaylists
 
-    init(quality: Int) { self.quality = quality }
+    init(quality: Int) { playlists = client.streamPlaylists(height: UInt32(quality), tellsStart: false) }
+
+    func setQuality(_ quality: Int) { playlists.setHeight(height: UInt32(quality)) }
 
     func resourceLoader(
         _ loader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest
@@ -412,9 +644,10 @@ private final class Playlists: NSObject, AVAssetResourceLoaderDelegate, @uncheck
         guard let address = request.request.url?.absoluteString else { return false }
         Task { @MainActor in
             do {
-                let playlist = try await client.streamPlaylist(address: address, height: UInt32(quality))
+                let playlist = try await playlists.load(address: address)
                 if request.isCancelled { return }
                 if !playlist.qualities.isEmpty { found(playlist.qualities.map(Int.init)) }
+                liveFrom = playlist.liveFrom
                 request.contentInformationRequest?.contentType = "public.m3u-playlist"
                 request.dataRequest?.respond(with: Data(playlist.text.utf8))
                 request.finishLoading()

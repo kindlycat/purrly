@@ -5,6 +5,7 @@ struct SettingsView: View {
     @AppStorage(playerStyleKey) private var stylesPlayer = false
     @AppStorage(Watching.showKey) private var showsPlayer = true
     @AppStorage(Watching.autoKey) private var opensStreams = true
+    @AppStorage(NativePlayer.limitKey) private var qualityLimit = NativePlayer.defaultLimit
     @ObservedObject private var model = PreferencesModel.shared
     @State private var cacheCleared = false
     @Environment(\.dismiss) private var dismiss
@@ -194,6 +195,15 @@ struct SettingsView: View {
             if player == .twitch {
                 Section("Overlay") {
                     Toggle("Restyle Twitch's overlay", isOn: $stylesPlayer)
+                }
+            } else {
+                Section {
+                    Picker("Max auto quality", selection: $qualityLimit) {
+                        Text("Best").tag(NativePlayer.best)
+                        ForEach([1080, 720, 480, 360], id: \.self) { Text(verbatim: "\($0)p").tag($0) }
+                    }
+                } footer: {
+                    Text("With the quality set to Auto, the player lowers it while the connection is slow.")
                 }
             }
         }

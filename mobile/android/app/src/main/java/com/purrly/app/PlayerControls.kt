@@ -150,17 +150,17 @@ fun PlayerControls(
                     Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // Jumps to the newest video. The dot is red while nothing was missed.
+                    // Jumps to the newest video. The dot is red while that would not gain much.
                     Row(
                         Modifier.height(44.dp).clip(CircleShape).clickable {
                             uses++
                             stream.goLive()
-                        }.semantics { contentDescription = if (stream.isBehind) "Go to live" else "Live" }
+                        }.semantics { contentDescription = if (stream.isLive) "Live" else "Go to live" }
                             .padding(horizontal = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(Modifier.size(8.dp).clip(CircleShape).background(if (stream.isBehind) Color.Gray else Color.Red))
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(if (stream.isLive) Color.Red else Color.Gray))
                         Label("Live")
                     }
                     if (info != null) {
@@ -182,15 +182,21 @@ fun PlayerControls(
                         Box(
                             Modifier.height(44.dp).widthIn(min = 52.dp).clip(CircleShape)
                                 .clickable(enabled = stream.qualities.isNotEmpty()) { choosesQuality = true }
-                                .semantics { contentDescription = "Quality: ${stream.shownQuality}p" },
+                                .semantics { contentDescription = "Quality: ${stream.qualityName}" },
                             contentAlignment = Alignment.Center,
-                        ) { Label("${stream.shownQuality}p") }
+                        ) { Label(stream.qualityName) }
                         DropdownMenu(choosesQuality, { choosesQuality = false }, containerColor = colors.popup) {
-                            for (quality in stream.qualities) {
+                            val chosen = if (stream.isAuto) AUTO_QUALITY else stream.shownQuality
+                            for (quality in listOf(AUTO_QUALITY) + stream.qualities) {
                                 DropdownMenuItem(
-                                    text = { Text("${quality}p") },
+                                    text = {
+                                        Text(
+                                            if (quality != AUTO_QUALITY) "${quality}p"
+                                            else if (stream.isAuto) "Auto (${stream.shownQuality}p)" else "Auto",
+                                        )
+                                    },
                                     trailingIcon = {
-                                        if (quality == stream.shownQuality) Icon(painterResource(R.drawable.check), "Chosen")
+                                        if (quality == chosen) Icon(painterResource(R.drawable.check), "Chosen")
                                     },
                                     onClick = {
                                         choosesQuality = false

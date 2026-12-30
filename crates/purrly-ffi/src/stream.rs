@@ -3,7 +3,9 @@
 //! Twitch documents only its own player. This asks for the playlists the way
 //! that one does, so it may stop working at any time.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Result, anyhow, bail};
 use http_client::{AsyncBody, HttpClient, Method, Request};
@@ -28,11 +30,24 @@ const INFO_QUERY: &str = "query($login: String!) { user(login: $login) \
     { displayName profileImageURL(width: 300) stream { title viewersCount } } }";
 
 /// Takes the place of `https` in the addresses of playlists, so that the player
-/// asks us for them (see [`playlist`]). It loads the video itself.
+/// asks us for them (see [`StreamPlaylists`]). It loads the video itself.
 const SCHEME: &str = "purrly";
 
 /// Begins the line before the address of a quality's playlist.
 const QUALITY: &str = "#EXT-X-STREAM-INF:";
+
+/// Begins the line before the address of a part of the video.
+const PART: &str = "#EXTINF:";
+
+/// Begins the line with the address of a part that Twitch is still writing, or is
+/// about to. Players do not know it.
+const NEXT_PART: &str = "#EXT-X-TWITCH-PREFETCH:";
+
+/// Says that the video before and after it do not belong together.
+const BREAK: &str = "#EXT-X-DISCONTINUITY";
+
+/// Is in a playlist for as long as an ad is.
+const AD: &str = "twitch-stitched-ad";
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum StreamError {
@@ -220,37 +235,133 @@ async fn ask(
     send(http, request.body(AsyncBody::from(body.to_string()))?).await
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct StreamPlaylist {
     /// For the player.
     pub text: String,
     /// The heights of the video that the channel has, the best first. Empty in
     /// the playlist of a single quality.
     pub qualities: Vec<u32>,
+    /// Where the stream goes on after the last ad, in seconds since the start of
+    /// the first playlist. 0 without an ad, and infinite while there is only that.
+    pub live_from: f64,
 }
 
-/// Loads the playlist at an [`address`], or one that such a playlist names, for
-/// a player to stay close to what is live. The video is at most `height` high,
-/// if there is such a quality.
-pub async fn playlist(
-    http: &Arc<dyn HttpClient>,
-    address: &str,
-    height: u32,
-) -> Result<StreamPlaylist, StreamError> {
-    let rest = address
-        .strip_prefix(SCHEME)
-        .ok_or_else(|| anyhow!("not the address of a playlist"))?;
-    let request = Request::builder()
-        .uri(format!("https{rest}"))
-        .body(AsyncBody::empty())
-        .map_err(anyhow::Error::from)?;
-    match send(http, request).await? {
-        (200, text) if text.starts_with("#EXTM3U") => Ok(StreamPlaylist {
-            text: for_player(&text, height),
-            qualities: qualities(&text),
-        }),
-        (404, _) => Err(StreamError::Offline),
-        (status, _) => Err(anyhow!("no playlist: status {status}").into()),
+/// Gives a player the playlists of a stream, the way that keeps it close to what
+/// is live. A stream that is loaded again needs another one.
+#[derive(uniffi::Object)]
+pub struct StreamPlaylists {
+    http: Arc<dyn HttpClient>,
+    height: AtomicU32,
+    tells_start: bool,
+    told: Mutex<Told>,
+}
+
+/// What the player was told.
+#[derive(Default)]
+struct Told {
+    /// The heights of all qualities, and the addresses of their playlists.
+    qualities: Vec<(u32, String)>,
+    /// The address of the one that the video comes from. The player always asks for
+    /// the first one.
+    shown: Option<String>,
+    parts: Parts,
+}
+
+impl StreamPlaylists {
+    pub fn new(http: Arc<dyn HttpClient>, height: u32, tells_start: bool) -> Self {
+        Self {
+            http,
+            height: AtomicU32::new(height),
+            tells_start,
+            told: Mutex::default(),
+        }
+    }
+}
+
+#[uniffi::export]
+impl StreamPlaylists {
+    /// Loads the playlist at the address of a stream, or one that such a playlist
+    /// names.
+    pub async fn load(&self, address: String) -> Result<StreamPlaylist, StreamError> {
+        let (shown, wanted) = self.told().addresses(&address, self.height());
+        if let Some(wanted) = wanted
+            && let Ok(playlist) = self.playlist(&wanted).await
+        {
+            let mut told = self.told();
+            if told.parts.go_on_in(&playlist) {
+                told.shown = Some(wanted);
+                return Ok(told.for_player(&playlist, self.height(), self.tells_start));
+            }
+        }
+        let playlist = self.playlist(&shown).await?;
+        Ok((self.told()).for_player(&playlist, self.height(), self.tells_start))
+    }
+
+    /// Goes on with video that is at most `height` high, without a stop. The player
+    /// knows some seconds of the other already, and shows them before.
+    pub fn set_height(&self, height: u32) {
+        self.height.store(height, Ordering::Relaxed);
+    }
+}
+
+impl StreamPlaylists {
+    fn height(&self) -> u32 {
+        self.height.load(Ordering::Relaxed)
+    }
+
+    fn told(&self) -> MutexGuard<'_, Told> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn playlist(&self, address: &str) -> Result<String, StreamError> {
+        let rest = address
+            .strip_prefix(SCHEME)
+            .ok_or_else(|| anyhow!("not the address of a playlist"))?;
+        let request = Request::builder()
+            .uri(format!("https{rest}"))
+            .body(AsyncBody::empty())
+            .map_err(anyhow::Error::from)?;
+        match send(&self.http, request).await? {
+            (200, text) if text.starts_with("#EXTM3U") => Ok(text),
+            (404, _) => Err(StreamError::Offline),
+            (status, _) => Err(anyhow!("no playlist: status {status}").into()),
+        }
+    }
+}
+
+impl Told {
+    /// Where to load the playlist from that the player asks for, and that of
+    /// another quality, if there should be one.
+    fn addresses(&self, asked: &str, height: u32) -> (String, Option<String>) {
+        if !self.qualities.iter().any(|(_, address)| address == asked) {
+            return (asked.to_string(), None);
+        }
+        let shown = self.shown.as_deref().unwrap_or(asked);
+        let chosen = chosen_height(self.qualities.iter().map(|(h, _)| *h), height);
+        let is_shown = |(h, a): &&(u32, String)| Some(*h) == chosen && a == shown;
+        let wanted = match self.qualities.iter().find(is_shown) {
+            Some(_) => None,
+            None => (self.qualities.iter()).find(|(h, _)| Some(*h) == chosen),
+        };
+        (
+            shown.to_string(),
+            wanted.map(|(_, address)| address.clone()),
+        )
+    }
+
+    fn for_player(&mut self, playlist: &str, height: u32, tells_start: bool) -> StreamPlaylist {
+        let (text, live_from) = if playlist.contains(QUALITY) {
+            self.qualities = addresses(playlist);
+            (with_one_quality(playlist, height), 0.)
+        } else {
+            self.parts.for_player(playlist, tells_start)
+        };
+        StreamPlaylist {
+            text,
+            qualities: qualities(playlist),
+            live_from,
+        }
     }
 }
 
@@ -264,38 +375,194 @@ async fn send(http: &Arc<dyn HttpClient>, request: Request<AsyncBody>) -> Result
     Ok((response.status().as_u16(), text))
 }
 
-fn for_player(playlist: &str, height: u32) -> String {
-    if playlist.contains(QUALITY) {
-        return with_one_quality(playlist, height);
+/// The parts of the video by their numbers, as the player was first told of them.
+/// Twitch changes the addresses and the lengths of parts when it has written
+/// them, which stops the player of iOS for good. The old addresses still work.
+#[derive(Default)]
+struct Parts {
+    known: BTreeMap<u64, Part>,
+    /// The parts that come after a [`BREAK`], also when they are forgotten.
+    breaks: BTreeSet<u64>,
+    /// Whether the next new part is of another quality than the last.
+    changes: bool,
+    /// Those that the last playlist told of its parts.
+    dates: BTreeMap<u64, String>,
+    has_ad: bool,
+}
+
+struct Part {
+    /// In seconds since the start of the first playlist.
+    start: f64,
+    seconds: f64,
+    /// The line with what the player has to load before the part, if anything.
+    map: Option<String>,
+    /// Whether it is the first one of another quality.
+    changes: bool,
+    lines: String,
+}
+
+/// Parts this far from the first one of a playlist are forgotten. An ad and the
+/// stream after it make a long one.
+const KEPT_PARTS: u64 = 100;
+
+impl Parts {
+    /// Takes the next parts from the playlist of another quality, if it has the same
+    /// ones under the same numbers. Not around an ad, which is to be shown in full.
+    fn go_on_in(&mut self, playlist: &str) -> bool {
+        let dates = dates(playlist);
+        let mut both = (dates.iter()).filter_map(|(n, date)| Some((date, self.dates.get(n)?)));
+        let fits = both.next().is_some_and(|(a, b)| a == b) && both.all(|(a, b)| a == b);
+        let goes_on = fits && !self.has_ad && !playlist.contains(AD);
+        self.changes |= goes_on;
+        goes_on
     }
-    let longest = playlist
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("#EXTINF:")?
-                .split(',')
-                .next()?
-                .parse()
-                .ok()
-        })
-        .fold(0f64, f64::max);
-    if longest <= 0. {
-        return playlist.to_string();
-    }
-    // The newest parts, in Twitch's own `#EXT-X-TWITCH-PREFETCH`, stay unknown to
-    // the player: their addresses change later, and iOS then stops for good.
-    let has_ad = playlist.contains("twitch-stitched-ad");
-    lines(playlist.lines().filter_map(|line| {
-        if line.starts_with("#EXT-X-TARGETDURATION:") {
-            // Players stay three times this behind. Twitch gives more than the
-            // parts are long.
-            Some(format!("#EXT-X-TARGETDURATION:{}", longest.ceil()))
-        } else if line.starts_with("#EXT-X-START:") && !has_ad {
-            // Would start with the oldest part. An ad is to be shown in full.
-            None
-        } else {
-            Some(line.to_string())
+
+    /// The playlist, and where the stream goes on in it after an ad.
+    fn for_player(&mut self, playlist: &str, tells_start: bool) -> (String, f64) {
+        let lengths: Vec<_> = playlist.lines().filter_map(length_of).collect();
+        if lengths.is_empty() {
+            return (playlist.to_string(), 0.);
         }
-    }))
+        let longest = lengths.iter().copied().fold(0., f64::max);
+        // Twitch does not say how long the next parts are. Much like the others.
+        let next = format!(
+            "{PART}{:.3},live",
+            lengths.iter().sum::<f64>() / lengths.len() as f64
+        );
+        let has_ad = playlist.contains(AD);
+        let is_ad = |info: &str| has_ad && !info.ends_with(",live");
+        let ends_with_ad =
+            (playlist.lines().rfind(|line| line.starts_with(PART))).is_some_and(is_ad);
+
+        let mut number = first_number(playlist);
+        (self.known).retain(|known, _| known.abs_diff(number) <= KEPT_PARTS);
+        if self.known.is_empty() {
+            self.breaks.clear();
+        }
+        (self.dates, self.has_ad) = (dates(playlist), has_ad);
+        let mut text = String::new();
+        let mut live_from = 0.;
+        let mut info = "";
+        let mut map = None;
+        let mut told_map = None;
+        let mut is_break = false;
+        // Whether the next parts are of the stream. An ad may be next, too.
+        let mut goes_on = false;
+        for line in playlist.lines() {
+            let address = if line.starts_with(PART) {
+                info = line;
+                goes_on = !is_ad(line);
+                continue;
+            } else if let Some(address) = line.strip_prefix(NEXT_PART) {
+                if !goes_on {
+                    continue;
+                }
+                info = &next;
+                address
+            } else if line.starts_with('#') || line.is_empty() {
+                if line.starts_with("#EXT-X-TARGETDURATION:") {
+                    // Players stay three times this behind. Twitch gives more than
+                    // the parts are long.
+                    text += &format!("#EXT-X-TARGETDURATION:{}\n", longest.round().max(1.));
+                } else if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+                    text += &format!("{line}\n");
+                    // Twitch does not tell this, and we add breaks of our own.
+                    let gone = self.breaks.range(..number).count();
+                    if gone > 0 {
+                        text += &format!("{BREAK}-SEQUENCE:{gone}\n");
+                    }
+                } else if line.starts_with("#EXT-X-MAP:") {
+                    map = Some(line);
+                } else if !line.starts_with("#EXT-X-START:") || ends_with_ad {
+                    // This would start with the oldest part. An ad is to be shown in
+                    // full.
+                    text += line;
+                    text.push('\n');
+                }
+                is_break |= line == BREAK;
+                goes_on &= line != BREAK;
+                continue;
+            } else {
+                line
+            };
+            if is_break {
+                self.breaks.insert(number);
+                is_break = false;
+            }
+            let part = self.told(number, info, map, address);
+            if is_ad(info) {
+                live_from = f64::INFINITY;
+            } else if live_from.is_infinite() {
+                live_from = part.start;
+            }
+            if part.changes {
+                text += &format!("{BREAK}\n");
+            }
+            if let Some(map) = &part.map
+                && told_map.as_ref() != Some(map)
+            {
+                text += &format!("{map}\n");
+                told_map = Some(map.clone());
+            }
+            text += &part.lines;
+            number += 1;
+        }
+        if tells_start && !ends_with_ad {
+            // With the part before the newest, which is mostly written. A bit less
+            // than their lengths, or it could be the one before that.
+            let newest = self.known.range(..number).rev().take(2);
+            let seconds: f64 = newest.map(|(_, part)| part.seconds).sum();
+            text += &format!("#EXT-X-START:TIME-OFFSET=-{:.3}\n", seconds - 0.01);
+        }
+        (text, live_from)
+    }
+
+    /// What the player was told of a part, which is this if it is new.
+    fn told(&mut self, number: u64, info: &str, map: Option<&str>, address: &str) -> &Part {
+        let before = self.known.range(..number).next_back();
+        let start = before.map_or(0., |(_, part)| part.start + part.seconds);
+        self.known.entry(number).or_insert_with(|| {
+            let changes = std::mem::take(&mut self.changes);
+            if changes {
+                self.breaks.insert(number);
+            }
+            Part {
+                start,
+                seconds: length_of(info).unwrap_or(0.),
+                map: map.map(str::to_string),
+                changes,
+                lines: format!("{info}\n{address}\n"),
+            }
+        })
+    }
+}
+
+/// The number of the first part of a playlist.
+fn first_number(playlist: &str) -> u64 {
+    (playlist.lines())
+        .find_map(|line| line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:")?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// When the parts of a playlist were recorded, by their numbers.
+fn dates(playlist: &str) -> BTreeMap<u64, String> {
+    let mut dates = BTreeMap::new();
+    let mut number = first_number(playlist);
+    let mut date = None;
+    for line in playlist.lines() {
+        if let Some(told) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
+            date = Some(told);
+        } else if line.starts_with(PART) {
+            dates.extend(date.take().map(|date| (number, date.to_string())));
+            number += 1;
+        }
+    }
+    dates
+}
+
+/// The seconds of the part that a line of a playlist describes.
+fn length_of(line: &str) -> Option<f64> {
+    line.strip_prefix(PART)?.split(',').next()?.parse().ok()
 }
 
 fn qualities(playlist: &str) -> Vec<u32> {
@@ -312,12 +579,32 @@ fn height_of(line: &str) -> Option<u32> {
     size.split_once('x')?.1.trim().parse().ok()
 }
 
+/// The heights of the qualities in a playlist, and the addresses for the player.
+fn addresses(playlist: &str) -> Vec<(u32, String)> {
+    let mut height = None;
+    let mut found = Vec::new();
+    for line in playlist.lines() {
+        if line.starts_with(QUALITY) {
+            height = height_of(line);
+        } else if let Some(rest) = line.strip_prefix("https")
+            && let Some(height) = height.take()
+        {
+            found.push((height, format!("{SCHEME}{rest}")));
+        }
+    }
+    found
+}
+
+/// The best of the heights that is at most `height`, or else the lowest.
+fn chosen_height(heights: impl Iterator<Item = u32> + Clone, height: u32) -> Option<u32> {
+    (heights.clone().filter(|h| *h <= height).max()).or_else(|| heights.min())
+}
+
 /// Leaves only the best quality that is at most `height` high, or else the
 /// lowest. Left to choose, players that stay this close to what is live end up
 /// with a worse one than the connection allows.
 fn with_one_quality(playlist: &str, height: u32) -> String {
-    let heights = || playlist.lines().filter_map(height_of);
-    let chosen = (heights().filter(|h| *h <= height).max()).or_else(|| heights().min());
+    let chosen = chosen_height(playlist.lines().filter_map(height_of), height);
     let mut found = false;
     let mut skips = false;
     lines(playlist.lines().filter_map(|line| {
@@ -341,6 +628,35 @@ fn lines(lines: impl Iterator<Item = String>) -> String {
 mod tests {
     use super::*;
 
+    const HEAD: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:";
+    const AD_RANGE: &str = "#EXT-X-DATERANGE:ID=\"stitched-ad-1\",CLASS=\"twitch-stitched-ad\"\n";
+
+    /// A playlist from the part with the number `first`. Of the `parts`, `p` is one
+    /// that is still being written, `a` one of an ad, and `|` is a break.
+    fn playlist(first: u64, parts: &str) -> String {
+        let mut text = format!("{HEAD}{first}\n");
+        let mut number = first;
+        if parts.contains('a') {
+            text += &format!("#EXT-X-START:TIME-OFFSET=0.000\n{AD_RANGE}");
+        }
+        for part in parts.chars() {
+            text += &match part {
+                'p' => format!("{NEXT_PART}https://a.net/{number}\n"),
+                'a' => format!("{PART}2.000,Amazon|1\nhttps://a.net/ad{number}\n"),
+                '|' => "#EXT-X-DISCONTINUITY\n".to_string(),
+                _ => format!("{PART}2.000,live\nhttps://a.net/{number}\n"),
+            };
+            number += u64::from(part != '|');
+        }
+        text
+    }
+
+    fn numbers(playlist: &str) -> Vec<&str> {
+        (playlist.lines())
+            .filter_map(|line| line.strip_prefix("https://a.net/"))
+            .collect()
+    }
+
     #[test]
     fn the_player_gets_the_playlist_of_one_quality_from_us() {
         let all = "#EXTM3U\n\
@@ -349,7 +665,7 @@ mod tests {
             #EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=1280x720\nhttps://a.net/720p30\n\
             #EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://a.net/audio\n";
         let quality = |height| {
-            let playlist = for_player(all, height);
+            let playlist = with_one_quality(all, height);
             let addresses: Vec<_> = playlist.lines().filter(|l| !l.starts_with('#')).collect();
             assert_eq!(playlist.matches(QUALITY).count(), 1);
             addresses.join(" ")
@@ -360,29 +676,122 @@ mod tests {
         // There is none that low.
         assert_eq!(quality(360), "purrly://a.net/720p60");
         let sound = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://a.net/audio\n";
-        assert!(for_player(sound, 720).ends_with("purrly://a.net/audio\n"));
+        assert!(with_one_quality(sound, 720).ends_with("purrly://a.net/audio\n"));
     }
 
     #[test]
-    fn the_player_stays_close_to_what_is_live() {
-        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-START:TIME-OFFSET=0.000\n\
-            #EXTINF:2.000,live\nhttps://a.net/1.ts\n#EXTINF:1.500,live\nhttps://a.net/2.ts\n\
-            #EXT-X-TWITCH-PREFETCH:https://a.net/3.ts\n";
-        assert_eq!(
-            for_player(playlist, 720),
-            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
-            #EXTINF:2.000,live\nhttps://a.net/1.ts\n#EXTINF:1.500,live\nhttps://a.net/2.ts\n\
-            #EXT-X-TWITCH-PREFETCH:https://a.net/3.ts\n"
-        );
+    fn the_player_gets_the_parts_that_are_being_written() {
+        let playlist = playlist(7, "lpp") + "#EXT-X-START:TIME-OFFSET=0.000\n";
+        let parts = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:7\n\
+            #EXTINF:2.000,live\nhttps://a.net/7\n#EXTINF:2.000,live\nhttps://a.net/8\n\
+            #EXTINF:2.000,live\nhttps://a.net/9\n";
+        let (text, live_from) = Parts::default().for_player(&playlist, false);
+        assert_eq!((text.as_str(), live_from), (parts, 0.));
+        let (text, _) = Parts::default().for_player(&playlist, true);
+        assert_eq!(text, format!("{parts}#EXT-X-START:TIME-OFFSET=-3.990\n"));
+    }
+
+    #[test]
+    fn a_part_stays_as_the_player_got_it() {
+        let mut parts = Parts::default();
+        parts.for_player(&playlist(1, "lpp"), false);
+        let written = playlist(2, "llpp")
+            .replace("a.net/2", "a.net/new")
+            .replacen("2.000", "2.001", 1);
+        let (text, _) = parts.for_player(&written, false);
+        assert_eq!(numbers(&text), ["2", "3", "4", "5"]);
+        assert!(!text.contains("2.001"));
+        // Another stream under the same numbers.
+        parts.for_player(&playlist(900, "l"), false);
+        let (text, _) = parts.for_player(&written, false);
+        assert_eq!(numbers(&text), ["new", "3", "4", "5"]);
     }
 
     #[test]
     fn an_ad_is_shown_from_its_start() {
-        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-START:TIME-OFFSET=0.000\n\
-            #EXT-X-DATERANGE:ID=\"stitched-ad-1\",CLASS=\"twitch-stitched-ad\"\n\
-            #EXTINF:2.000,Amazon|1\nhttps://a.net/1.ts\n";
-        let for_player = for_player(playlist, 720);
-        assert!(for_player.contains("#EXT-X-START:TIME-OFFSET=0.000\n"));
-        assert!(for_player.contains("#EXTINF:2.000,Amazon|1\nhttps://a.net/1.ts\n"));
+        let mut parts = Parts::default();
+        let (text, live_from) = parts.for_player(&playlist(0, "|aapp"), true);
+        assert!(text.contains("#EXT-X-START:TIME-OFFSET=0.000\n"));
+        assert_eq!(numbers(&text), ["ad0", "ad1"]);
+        assert!(live_from.is_infinite());
+        // The stream goes on.
+        let (text, live_from) = parts.for_player(&playlist(0, "|aaa|lpp"), true);
+        assert!(text.ends_with("#EXT-X-START:TIME-OFFSET=-3.990\n"));
+        assert_eq!(text.matches("#EXT-X-START:").count(), 1);
+        assert_eq!(numbers(&text), ["ad0", "ad1", "ad2", "3", "4", "5"]);
+        assert_eq!(live_from, 6.);
+        let (_, live_from) = parts.for_player(&playlist(4, "lpp"), true);
+        assert_eq!(live_from, 0.);
+    }
+
+    #[test]
+    fn what_follows_a_break_may_be_an_ad() {
+        let (text, _) = Parts::default().for_player(&playlist(1, "llp|p"), false);
+        assert_eq!(numbers(&text), ["1", "2", "3"]);
+    }
+
+    /// Five parts of a quality from the number `first`, three of them written.
+    fn dated(quality: &str, first: u64) -> String {
+        let mut text = format!("{HEAD}{first}\n#EXT-X-MAP:URI=\"{quality}\"\n");
+        for number in first..first + 3 {
+            text += &format!("#EXT-X-PROGRAM-DATE-TIME:{number}\n{PART}2.000,live\n");
+            text += &format!("https://a.net/{quality}{number}\n");
+        }
+        for number in first + 3..first + 5 {
+            text += &format!("{NEXT_PART}https://a.net/{quality}{number}\n");
+        }
+        text
+    }
+
+    #[test]
+    fn another_quality_goes_on_after_what_the_player_knows() {
+        let mut parts = Parts::default();
+        parts.for_player(&dated("a", 1), false);
+        assert!(parts.go_on_in(&dated("b", 2)));
+        let (text, _) = parts.for_player(&dated("b", 2), false);
+        assert_eq!(numbers(&text), ["a2", "a3", "a4", "a5", "b6"]);
+        let change = "#EXTINF:2.000,live\nhttps://a.net/a5\n\
+            #EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"b\"\n#EXTINF:2.000,live\nhttps://a.net/b6\n";
+        assert!(text.ends_with(change), "{text}");
+        assert_eq!(text.matches("#EXT-X-MAP:").count(), 2);
+        // It is the same later on.
+        let (text, _) = parts.for_player(&dated("b", 6), false);
+        assert_eq!(numbers(&text), ["b6", "b7", "b8", "b9", "b10"]);
+        assert_eq!(text.matches(BREAK).count(), 1);
+        let (text, _) = parts.for_player(&dated("b", 7), false);
+        assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n"));
+        assert_eq!(text.matches(BREAK).count(), 1);
+    }
+
+    #[test]
+    fn another_quality_has_to_fit() {
+        let mut parts = Parts::default();
+        assert!(!parts.go_on_in(&dated("b", 2)));
+        parts.for_player(&dated("a", 1), false);
+        // Nothing in common, or other parts under the same numbers.
+        assert!(!parts.go_on_in(&dated("b", 20)));
+        assert!(!parts.go_on_in(&dated("b", 2).replace("TIME:3", "TIME:4")));
+        assert!(!parts.go_on_in(&(dated("b", 2) + AD_RANGE)));
+        parts.for_player(&(dated("a", 1) + AD_RANGE), false);
+        assert!(!parts.go_on_in(&dated("b", 2)));
+    }
+
+    #[test]
+    fn the_quality_can_be_changed() {
+        let mut told = Told::default();
+        let quality = |height| format!("{QUALITY}RESOLUTION=1x{height}\nhttps://a.net/{height}\n");
+        let all = format!("#EXTM3U\n{}{}", quality(1080), quality(480));
+        let at = |height: u32| format!("{SCHEME}://a.net/{height}");
+        assert_eq!(
+            told.addresses("purrly://a.net", 720),
+            ("purrly://a.net".into(), None)
+        );
+        told.for_player(&all, 720, false);
+        assert_eq!(told.addresses(&at(480), 720), (at(480), None));
+        assert_eq!(told.addresses(&at(480), 1080), (at(480), Some(at(1080))));
+        // The player still asks for the first one.
+        told.shown = Some(at(1080));
+        assert_eq!(told.addresses(&at(480), 1080), (at(1080), None));
+        assert_eq!(told.addresses(&at(480), 100), (at(1080), Some(at(480))));
     }
 }

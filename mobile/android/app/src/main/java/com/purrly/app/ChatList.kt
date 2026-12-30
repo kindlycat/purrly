@@ -32,7 +32,13 @@ class ChatList(context: Context, private val chat: Chat) : RecyclerView(context)
         override fun onCreateViewHolder(parent: ViewGroup, type: Int): ViewHolder {
             val view = RowView(context)
             view.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-            view.setOnClickListener { tapped(view) }
+            view.setOnClickListener {
+                // Closes the keyboard.
+                if (!view.tap(chat)) {
+                    context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(windowToken, 0)
+                    chat.draft.showsEmotes = false
+                }
+            }
             view.setOnLongClickListener {
                 chat.menu = view.row?.row
                 true
@@ -190,32 +196,6 @@ class ChatList(context: Context, private val chat: Chat) : RecyclerView(context)
     }
 
     private fun rows() = (0 until childCount).map { getChildAt(it) as RowView }
-
-    private fun tapped(view: RowView) {
-        val row = view.row ?: return
-        val (x, y) = view.touched
-        val slack = 4 * density
-        val block = row.blocks.firstOrNull {
-            x >= it.frame.left && x <= it.frame.right && y >= it.frame.top - slack && y <= it.frame.bottom + slack
-        }
-        val kind = block?.kind
-        if (kind is PreviewBlock.Kind.Button) return Previews.ask(kind.links)
-        val url = block?.url ?: row.linkAt(x, y)
-        if (url != null) {
-            when {
-                kind is PreviewBlock.Kind.Image -> ImageViewer.show(url, kind.file)
-                block == null && isImageLink(url) -> ImageViewer.show(url)
-                else -> openLink(context, url)
-            }
-            return
-        }
-        if (AccountModel.signedIn && block == null) {
-            row.nameAt(x, y)?.let { return chat.draft.mention(it) }
-        }
-        // Closes the keyboard.
-        context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(windowToken, 0)
-        chat.draft.showsEmotes = false
-    }
 }
 
 /** The look of rows that are so wide. Follows the text size of the phone, too. */
@@ -313,4 +293,36 @@ open class RowView(context: Context) : View(context) {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) touched = event.x to event.y
         return super.onTouchEvent(event)
     }
+}
+
+/**
+ * What a tap on a message does, in the chat and in a thread. `false` if nothing
+ * was there. `leave` is called before what leads back to the chat.
+ */
+fun RowView.tap(chat: Chat, leave: () -> Unit = {}): Boolean {
+    val row = row ?: return false
+    val (x, y) = touched
+    val slack = 4 * row.look.density
+    val block = row.blocks.firstOrNull {
+        x >= it.frame.left && x <= it.frame.right && y >= it.frame.top - slack && y <= it.frame.bottom + slack
+    }
+    val kind = block?.kind
+    if (kind is PreviewBlock.Kind.Button) {
+        Previews.ask(kind.links)
+        return true
+    }
+    val url = block?.url ?: row.linkAt(x, y)
+    if (url != null) {
+        when {
+            kind is PreviewBlock.Kind.Image -> ImageViewer.show(url, kind.file)
+            block == null && isImageLink(url) -> ImageViewer.show(url)
+            else -> openLink(context, url)
+        }
+        return true
+    }
+    if (!AccountModel.signedIn || block != null) return false
+    val name = row.nameAt(x, y) ?: return false
+    leave()
+    chat.draft.mention(name)
+    return true
 }

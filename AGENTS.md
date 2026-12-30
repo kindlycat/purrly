@@ -68,6 +68,7 @@ A Twitch chat desktop app.
 - `TopCards.swift`: the pinned message, the prediction and the poll over the top of the list
 - `Composer.swift`: the message field, with replies and suggestions
 - `MessageRow.swift`: a message outside of that list
+- `MessageActions.swift`: what taps and long presses on a message do
 - `Thread.swift`: the sheet with the messages of a thread
 - `Mentions.swift`: the sheet with the messages that mention the user
 - `Moderation.swift`: the sheet to moderate a message and its sender

@@ -18,25 +18,41 @@ struct MessageThread: Identifiable, Equatable {
 }
 
 struct ThreadView: View {
+    let chat: Chat
     let thread: MessageThread
+    @State private var moderated: ModeratedMessage?
+    @State private var previews = 0
     @ObservedObject private var preferences = PreferencesModel.shared
     @Environment(\.dynamicTypeSize) private var textSize
 
     private var look: Look {
         // Follows the text size of the phone, too.
         _ = textSize
-        return .sheet(preferences.values)
+        return .scaled(preferences.values)
+    }
+
+    private var actions: ThreadActions {
+        ThreadActions(chat: chat) { run in
+            chat.afterThread = run
+            chat.thread = nil
+        } moderate: {
+            moderated = $0
+        }
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(thread.rows, id: \.key) { MessageRow(row: $0, look: look, background: \.field) }
+                    ForEach(Array(thread.rows.enumerated()), id: \.element.key) { index, row in
+                        MessageRow(
+                            row: row, look: look, background: nil, odd: index % 2 == 1, thread: actions,
+                            previews: previews)
+                    }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 8)
-                .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 10))
+                .padding(.vertical, 6)
+                .background(Color(preferences.values.color(\.background)))
+                .clipShape(.rect(cornerRadius: 10))
                 .padding(10)
             }
             .navigationTitle("Thread")
@@ -45,5 +61,10 @@ struct ThreadView: View {
         .sheetColors()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .sheet(item: $moderated) { ModerationView(message: $0, chat: chat) }
+        // Its rows are laid out here, not by the layouter of the chat.
+        .onReceive(NotificationCenter.default.publisher(for: Previews.changed).receive(on: DispatchQueue.main)) { _ in
+            previews += 1
+        }
     }
 }

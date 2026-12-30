@@ -380,7 +380,8 @@ private fun Channel(modifier: Modifier, sideways: Boolean, screens: Screens) {
     }
     if (chat == null) return
     MessageMenu(chat)
-    chat.thread?.let { ThreadSheet(it) { chat.thread = null } }
+    // Not over an image, which would be behind it.
+    if (ImageViewer.shown == null) chat.thread?.let { ThreadSheet(chat, it) { chat.thread = null } }
     chat.moderated?.let { ModerationSheet(chat, it) { chat.moderated = null } }
 }
 

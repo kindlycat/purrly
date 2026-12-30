@@ -350,116 +350,18 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     @objc private func tapped(_ tap: UITapGestureRecognizer) {
         let point = tap.location(in: list)
         if let index = list.indexPathForItem(at: point), let cell = list.cellForItem(at: index) {
-            let row = chat.rows[index.item], point = tap.location(in: cell)
-            let block = row.blocks.first { $0.frame.insetBy(dx: 0, dy: -4).contains(point) }
-            if case .button(let links) = block?.kind { return Previews.shared.ask(links) }
-            if let url = block?.url ?? row.link(at: point) {
-                if case .image(let file) = block?.kind { return show(ImageViewer(url, file: file)) }
-                if block == nil, isImageLink(url: url.absoluteString) { return show(ImageViewer(url)) }
-                return UIApplication.shared.open(url)
-            }
-            if case .signedIn = AccountModel.shared.state, block == nil, let name = row.name(at: point) {
-                return chat.draft.mention(name)
-            }
+            if chat.tap(chat.rows[index.item], at: tap.location(in: cell), in: window) { return }
         }
         // Closes the keyboard.
         window?.endEditing(true)
         chat.draft.showsEmotes = false
     }
 
-    private func show(_ viewer: ImageViewer) {
-        window?.endEditing(true)
-        window?.rootViewController?.present(viewer, animated: true)
-    }
-
     func collectionView(
         _ view: UICollectionView, contextMenuConfigurationForItemsAt indexes: [IndexPath], point: CGPoint
     ) -> UIContextMenuConfiguration? {
         guard let index = indexes.first else { return nil }
-        let row = chat.rows[index.item].row
-        // A held message is not in the chat: it can only be decided about.
-        if let hold = row.hold {
-            guard case .signedIn = AccountModel.shared.state, hold.status == .pending else { return nil }
-            return UIContextMenuConfiguration(actionProvider: { [weak self] _ in UIMenu(children: self?.review(row) ?? []) })
-        }
-        var actions: [UIAction] = []
-        if case .signedIn = AccountModel.shared.state {
-            if !row.id.isEmpty, !row.deleted {
-                actions.append(UIAction(title: String(localized: "Reply"), image: UIImage(systemName: "arrowshape.turn.up.left")) { [chat] _ in
-                    chat.draft.reply(to: row)
-                })
-            }
-            if let name = row.mentionName {
-                actions.append(UIAction(title: String(localized: "Mention"), image: UIImage(systemName: "at")) { [chat] _ in
-                    chat.draft.mention(name)
-                })
-            }
-        }
-        if let reply = row.reply {
-            actions.append(UIAction(title: String(localized: "View thread"), image: UIImage(systemName: "bubble.left.and.bubble.right")) { [weak self, chat] _ in
-                self?.window?.endEditing(true)
-                chat.showThread(reply.thread)
-            })
-        }
-        if !row.text.isEmpty {
-            actions.append(UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { _ in
-                UIPasteboard.general.string = row.text
-            })
-        }
-        if case .signedIn = AccountModel.shared.state {
-            if !row.text.isEmpty, row.kind != .notice {
-                actions.append(UIAction(title: String(localized: "Copy & send"), image: UIImage(systemName: "paperplane")) { [chat] _ in
-                    UIPasteboard.general.string = row.text
-                    Task {
-                        if await chat.draft.send(copy: row.text) { chat.list?.scrollToEnd() }
-                    }
-                })
-            }
-            if chat.moderates, let message = ModeratedMessage(row) {
-                actions.append(UIAction(title: String(localized: "Moderate"), image: UIImage(systemName: "shield")) { [weak self, chat] _ in
-                    self?.window?.endEditing(true)
-                    chat.moderated = message
-                })
-            }
-        }
-        guard !actions.isEmpty else { return nil }
-        return UIContextMenuConfiguration(actionProvider: { _ in UIMenu(children: actions) })
-    }
-
-    /// What a moderator can do about a message that AutoMod holds.
-    private func review(_ row: Row) -> [UIAction] {
-        func action(
-            _ title: String.LocalizationValue, _ symbol: String, _ attributes: UIMenuElement.Attributes = [],
-            _ moderation: Moderation
-        ) -> UIAction {
-            UIAction(title: String(localized: title), image: UIImage(systemName: symbol), attributes: attributes) { [weak self, chat] _ in
-                Task {
-                    do {
-                        try await chat.moderate(moderation)
-                    } catch {
-                        self?.tell(error as? ModerationError ?? .Failed)
-                    }
-                }
-            }
-        }
-        return [
-            action("Allow", "checkmark", .init(), .allow(message: row.id)),
-            action("Deny", "xmark", .init(), .deny(message: row.id)),
-            action("Ban", "nosign", .destructive, .denyAndBan(message: row.id, login: row.login, userId: row.userId)),
-        ]
-    }
-
-    private func tell(_ error: ModerationError) {
-        let alert = UIAlertController(title: error.explanation, message: nil, preferredStyle: .alert)
-        if error == .SignedOut || error == .NotAllowed {
-            alert.addAction(UIAlertAction(title: String(localized: "Sign in"), style: .default) { _ in
-                SignInModel.shared.start()
-            })
-        }
-        alert.addAction(UIAlertAction(title: String(localized: "OK"), style: .cancel))
-        var shown = window?.rootViewController
-        while let above = shown?.presentedViewController { shown = above }
-        shown?.present(alert, animated: true)
+        return chat.menu(for: chat.rows[index.item].row, in: window)
     }
 
     func collectionView(_ view: UICollectionView, numberOfItemsInSection section: Int) -> Int { chat.rows.count }

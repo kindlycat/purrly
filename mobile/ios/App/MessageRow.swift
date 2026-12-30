@@ -1,12 +1,16 @@
 import SwiftUI
 
 extension Look {
+    /// Like that of the chat, following the text size of the phone.
+    @MainActor static func scaled(_ preferences: Preferences) -> Look {
+        Look(preferences: preferences, fontSize: UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: preferences.fontSize))
+    }
+
     /// Of the messages in a sheet, where links have no previews.
     @MainActor static func sheet(_ preferences: Preferences) -> Look {
         var values = preferences
         (values.previewsImages, values.previewsClips, values.lines) = (false, false, false)
-        return Look(
-            preferences: values, fontSize: UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: values.fontSize))
+        return scaled(values)
     }
 }
 
@@ -14,7 +18,13 @@ extension Look {
 struct MessageRow: UIViewRepresentable {
     let row: Row
     let look: Look
-    let background: KeyPath<ThemeColors, UInt32>
+    /// `nil` for the one that it has in the chat, `odd` or not.
+    let background: KeyPath<ThemeColors, UInt32>?
+    var odd = false
+    /// In a thread, where taps and long presses do what they do in the chat.
+    var thread: ThreadActions?
+    /// Counts the changes of previews, to lay out again after one.
+    var previews = 0
     /// At most so many, or all of them if that is 0.
     var lines = 0
     var isCut = Binding.constant(false)
@@ -24,7 +34,9 @@ struct MessageRow: UIViewRepresentable {
     func updateUIView(_ view: MessageRowView, context: Context) {
         view.told = { if isCut.wrappedValue != $0 { isCut.wrappedValue = $0 } }
         view.background = background
-        view.set(row, look: look, lines: lines)
+        view.odd = odd
+        view.thread = thread
+        view.set(row, look: look, lines: lines, previews: previews)
     }
 
     func sizeThatFits(_ size: ProposedViewSize, uiView: MessageRowView, context: Context) -> CGSize? {
@@ -33,12 +45,18 @@ struct MessageRow: UIViewRepresentable {
     }
 }
 
-final class MessageRowView: UIView {
+final class MessageRowView: UIView, UIContextMenuInteractionDelegate {
     /// Told whether there was no room for all of the text.
     var told: (Bool) -> Void = { _ in }
-    var background: KeyPath<ThemeColors, UInt32> = \.background
+    var background: KeyPath<ThemeColors, UInt32>?
+    var odd = false
+    var thread: ThreadActions? {
+        didSet {
+            if thread != nil, interactions.isEmpty { addInteraction(UIContextMenuInteraction(delegate: self)) }
+        }
+    }
     private let cell = MessageCell()
-    private var content: (row: Row, look: Look, lines: Int)?
+    private var content: (row: Row, look: Look, lines: Int, previews: Int)?
     private var laid: (row: LaidRow, width: CGFloat)?
     private var shown: LaidRow?
     private var link: CADisplayLink?
@@ -52,9 +70,9 @@ final class MessageRowView: UIView {
 
     required init?(coder: NSCoder) { nil }
 
-    func set(_ row: Row, look: Look, lines: Int) {
-        if let content, content == (row, look, lines) { return }
-        content = (row, look, lines)
+    func set(_ row: Row, look: Look, lines: Int, previews: Int) {
+        if let content, content == (row, look, lines, previews) { return }
+        content = (row, look, lines, previews)
         laid = nil
         setNeedsLayout()
     }
@@ -73,9 +91,9 @@ final class MessageRowView: UIView {
         super.layoutSubviews()
         guard let row = lay(bounds.width) else { return }
         cell.frame = CGRect(x: 0, y: 0, width: bounds.width, height: row.height)
-        guard row !== shown else { return }
+        guard row !== shown else { return cell.setOdd(odd) }
         shown = row
-        cell.show(row, odd: false, background: row.preferences.color(background))
+        cell.show(row, odd: odd, background: background.map { row.preferences.color($0) })
         // Not while the views are laid out.
         DispatchQueue.main.async { [weak self] in
             if let self, row === shown { told(row.isCut) }
@@ -96,7 +114,20 @@ final class MessageRowView: UIView {
     @objc private func pictureLoaded() { cell.findPictures() }
 
     @objc private func tapped(_ tap: UITapGestureRecognizer) {
-        if let url = shown?.link(at: tap.location(in: cell)) { UIApplication.shared.open(url) }
+        guard let shown else { return }
+        let point = tap.location(in: cell)
+        if let thread {
+            _ = thread.chat.tap(shown, at: point, in: window, thread: thread)
+        } else if let url = shown.link(at: point) {
+            UIApplication.shared.open(url)
+        }
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard let thread, let row = content?.row else { return nil }
+        return thread.chat.menu(for: row, in: window, thread: thread)
     }
 
     /// The display link would keep the view alive.

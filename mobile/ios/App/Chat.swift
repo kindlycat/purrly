@@ -41,6 +41,9 @@ final class Chat: ObservableObject, Identifiable {
     @Published var moderated: ModeratedMessage?
     /// The thread that is shown in a sheet.
     @Published var thread: MessageThread?
+    /// What to do once that sheet is gone, as the message field would not get
+    /// the keyboard before.
+    var afterThread: (@MainActor () -> Void)?
     /// The page of Twitch that is shown in a sheet. Kept here, as the cards that
     /// open it may be left out while it is shown.
     @Published var page: TwitchPage?
@@ -180,7 +183,12 @@ struct ChatView: View {
             }
             .sheet(item: $chat.page) { TwitchPageView(page: $0) }
             .sheet(item: $chat.moderated) { ModerationView(message: $0, chat: chat) }
-            .sheet(item: $chat.thread) { ThreadView(thread: $0) }
+            .sheet(item: $chat.thread) {
+                chat.afterThread?()
+                chat.afterThread = nil
+            } content: {
+                ThreadView(chat: chat, thread: $0)
+            }
             .alert(
                 "The pinned message was not changed",
                 isPresented: Binding { chat.pinProblem != nil } set: { if !$0 { chat.pinProblem = nil } },

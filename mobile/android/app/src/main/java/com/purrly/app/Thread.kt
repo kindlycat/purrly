@@ -4,7 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -29,12 +29,14 @@ data class MessageThread(val id: String, val rows: List<Row>) {
 }
 
 @Composable
-fun ThreadSheet(thread: MessageThread, dismiss: () -> Unit) = Sheet("Thread", dismiss) {
-    val preferences = PreferencesModel.values.inSheet()
+fun ThreadSheet(chat: Chat, thread: MessageThread, dismiss: () -> Unit) = Sheet("Thread", dismiss) {
+    val preferences = PreferencesModel.values
     LazyColumn(
-        Modifier.padding(10.dp).clip(RoundedCornerShape(10.dp)).background(colors.field)
-            .padding(horizontal = 6.dp, vertical = 8.dp),
+        Modifier.padding(10.dp).clip(RoundedCornerShape(10.dp)).background(colors.background)
+            .padding(vertical = 6.dp),
     ) {
-        items(thread.rows, key = { it.key.toLong() }) { MessageRow(it, preferences, Modifier.fillMaxWidth()) }
+        itemsIndexed(thread.rows, key = { _, it -> it.key.toLong() }) { index, row ->
+            MessageRow(row, preferences, Modifier.fillMaxWidth(), chat = chat, odd = index % 2 == 1)
+        }
     }
 }

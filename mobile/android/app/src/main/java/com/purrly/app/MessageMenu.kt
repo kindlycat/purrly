@@ -56,10 +56,22 @@ fun MessageMenu(chat: Chat) {
             if (signedIn && hold.status == HoldStatus.PENDING) addAll(review(row))
             return@buildList
         }
-        if (signedIn && row.isThere) add(Action("Reply", R.drawable.reply) { chat.draft.reply(row) })
+        // The menu of a message in a thread closes it for what leads back to the chat.
+        val inThread = chat.thread != null
+        if (signedIn && row.isThere) {
+            add(Action("Reply", R.drawable.reply) {
+                chat.thread = null
+                chat.draft.reply(row)
+            })
+        }
         val name = row.mentionName
-        if (signedIn && name != null) add(Action("Mention", R.drawable.mention) { chat.draft.mention(name) })
-        row.reply?.let { reply ->
+        if (signedIn && name != null) {
+            add(Action("Mention", R.drawable.mention) {
+                chat.thread = null
+                chat.draft.mention(name)
+            })
+        }
+        row.reply?.takeIf { !inThread }?.let { reply ->
             add(Action("View thread", R.drawable.thread) {
                 hideKeyboard()
                 chat.showThread(reply.thread)
@@ -68,6 +80,7 @@ fun MessageMenu(chat: Chat) {
         if (row.text.isNotEmpty()) add(Action("Copy", R.drawable.copy) { copy(context, row.text) })
         if (signedIn && row.text.isNotEmpty() && row.kind !is RowKind.Notice) {
             add(Action("Copy & send", R.drawable.send) {
+                chat.thread = null
                 copy(context, row.text)
                 chat.draft.send(row.text) { chat.list?.scrollToEnd() }
             })

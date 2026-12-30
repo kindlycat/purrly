@@ -117,7 +117,7 @@ struct CacheFile {
 
 /// Directory holding the cached emote sets (`*.json`) and images (`img/`).
 pub fn cache_dir() -> PathBuf {
-    crate::paths::app_dir().join("emotes")
+    crate::paths::cache_dir().join("emotes")
 }
 
 /// Makes the next load of every emote set, badge set and image fetch it again.

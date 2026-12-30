@@ -3,19 +3,64 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-static APP_DIR: OnceLock<PathBuf> = OnceLock::new();
+static CHOSEN: OnceLock<Folders> = OnceLock::new();
 
-/// Chooses the folder for the app's files. For phones, which give each app its
-/// own; must be called before anything is read or written.
-pub fn set_app_dir(dir: PathBuf) {
-    let _ = APP_DIR.set(dir);
+struct Folders {
+    app: PathBuf,
+    cache: PathBuf,
 }
 
-/// The folder with the app's files: `Purrly` in [`data_dir`], unless another one
-/// was chosen.
+/// Chooses the folders for the app's files and for its cache. For phones, which
+/// give each app its own; must be called before anything is read or written.
+pub fn set_dirs(app: PathBuf, cache: PathBuf) {
+    let _ = CHOSEN.set(Folders { app, cache });
+}
+
+/// Keeps everything in `dir`, the cache too.
+pub fn set_app_dir(dir: PathBuf) {
+    let cache = dir.join("cache");
+    set_dirs(dir, cache);
+}
+
+/// The folder with the files that can't be had again: `Purrly` in [`data_dir`],
+/// unless another one was chosen.
 pub fn app_dir() -> PathBuf {
-    let chosen = APP_DIR.get().cloned();
-    chosen.unwrap_or_else(|| data_dir().join("Purrly"))
+    match CHOSEN.get() {
+        Some(folders) => folders.app.clone(),
+        None => test_dir().unwrap_or_else(|| data_dir().join("Purrly")),
+    }
+}
+
+/// The folder with the files that are downloaded again when they are missing.
+/// All of it is ours: clearing the cache deletes it.
+pub fn cache_dir() -> PathBuf {
+    match CHOSEN.get() {
+        Some(folders) => folders.cache.clone(),
+        None => test_dir().map_or_else(default_cache_dir, |dir| dir.join("cache")),
+    }
+}
+
+/// Tests never use the folders of the user.
+fn test_dir() -> Option<PathBuf> {
+    cfg!(any(test, feature = "test-dirs"))
+        .then(|| std::env::temp_dir().join(format!("purrly-test-{}", std::process::id())))
+}
+
+/// `~/Library/Caches/Purrly` on macOS, `%LOCALAPPDATA%\Purrly\cache` on Windows,
+/// `Purrly` in `$XDG_CACHE_HOME` (or `~/.cache`) elsewhere.
+fn default_cache_dir() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return home_dir().join("Library/Caches/Purrly");
+    }
+    let chosen = |var| std::env::var_os(var).filter(|v| !v.is_empty());
+    if cfg!(target_os = "windows") {
+        let local =
+            chosen("LOCALAPPDATA").map_or_else(|| home_dir().join("AppData/Local"), PathBuf::from);
+        return local.join("Purrly").join("cache");
+    }
+    chosen("XDG_CACHE_HOME")
+        .map_or_else(|| home_dir().join(".cache"), PathBuf::from)
+        .join("Purrly")
 }
 
 /// Per-user application data directory: `~/Library/Application Support` on

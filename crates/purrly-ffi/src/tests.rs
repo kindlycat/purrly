@@ -163,9 +163,6 @@ fn chat_as(recent: Vec<Vec<String>>, account: Arc<Account>) -> Chat {
 }
 
 fn chat_in(login: &str, recent: Vec<Vec<String>>, account: Arc<Account>) -> Chat {
-    // Not the folder of the desktop app.
-    let dir = std::env::temp_dir().join(format!("purrly-ffi-{}", std::process::id()));
-    purrly_core::paths::set_app_dir(dir);
     let app = Arc::new(App::default());
     let http = Arc::new(FakeHttp {
         recent: Mutex::new(recent),
@@ -399,7 +396,7 @@ fn the_id_of_a_channel_is_remembered() {
     let account = Keeper::default().account(never);
     let chat = chat_in("known", vec![vec![]], account);
     chat.receive("@emote-only=0;room-id=777 :tmi.twitch.tv ROOMSTATE #known");
-    let file = purrly_core::emotes::cache_dir().join("id_known");
+    let file = purrly_core::paths::app_dir().join("channel_ids/known");
     chat.app.wait("the id", |_| {
         std::fs::read_to_string(&file).is_ok_and(|id| id == "777")
     });
@@ -412,7 +409,9 @@ fn a_channel_opened_before_has_its_emotes_without_its_id_from_chat() {
     let _other = chat_as(vec![vec![]], account.clone());
     let cache = purrly_core::emotes::cache_dir();
     std::fs::create_dir_all(&cache).unwrap();
-    std::fs::write(cache.join("id_reopened"), "778").unwrap();
+    let ids = purrly_core::paths::app_dir().join("channel_ids");
+    std::fs::create_dir_all(&ids).unwrap();
+    std::fs::write(ids.join("reopened"), "778").unwrap();
     let emotes =
         r#"{"fetched_at":0,"emotes":[{"id":"1","name":"Remembered","url":"https://e/1"}]}"#;
     std::fs::write(cache.join("7tv_user_778.json"), emotes).unwrap();
@@ -1232,8 +1231,6 @@ fn open_channels_that_are_live_are_known() {
 
 #[test]
 fn links_to_images_and_clips_have_previews() {
-    let dir = std::env::temp_dir().join(format!("purrly-ffi-{}", std::process::id()));
-    purrly_core::paths::set_app_dir(dir);
     let fake = Arc::new(FakeHttp::default());
     // Three by two pixels.
     let bmp = [

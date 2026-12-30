@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::cache::{
-    Downloaded, MAX_CONCURRENT_STILLS, cached_image_path, end_download, image_cache_dir, is_cached,
+    Downloaded, MAX_CONCURRENT_STILLS, cached_image_path, end_download, image_dirs, is_cached,
     is_unavailable, refresh_after_download, start_download, start_panel_download, still_url,
     take_panel_download,
 };
@@ -668,8 +668,11 @@ fn evict_unseen_images(cx: &mut gpui_kit::App) {
     for resource in openings {
         cx.remove_asset::<OpeningLoader>(&resource);
     }
-    let dir = image_cache_dir();
-    let is_emote = |resource: &gpui_kit::Resource| matches!(resource, gpui_kit::Resource::Path(path) if path.parent() == Some(&dir));
+    let dirs = image_dirs();
+    let is_emote = |resource: &gpui_kit::Resource| {
+        matches!(resource, gpui_kit::Resource::Path(path)
+            if dirs.iter().any(|dir| path.parent() == Some(dir)))
+    };
     let expired =
         SEEN.with_borrow_mut(|seen| seen.take_expired(now_ms(), OFF_SCREEN_EMOTE_BYTES, is_emote));
     for resource in expired {

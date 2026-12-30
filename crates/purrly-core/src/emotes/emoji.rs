@@ -105,9 +105,13 @@ const DATA_URL: &str = "https://cdn2.frankerfacez.com/static/emoji/v3.2.json";
 /// refreshed from the network.
 const CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// The cached catalogue file under the app data directory.
+/// The folder with the cached catalogue and images (`img/`).
+pub fn cache_dir() -> std::path::PathBuf {
+    crate::paths::cache_dir().join("emoji")
+}
+
 fn cache_path() -> std::path::PathBuf {
-    crate::emotes::cache_dir().join("emoji.json")
+    cache_dir().join("emoji.json")
 }
 
 struct Catalogue {

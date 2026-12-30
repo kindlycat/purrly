@@ -1,4 +1,4 @@
-//! Persistent app config stored in ~/Library/Application Support/Purrly.
+//! Persistent app config, stored in the folder of [`purrly_core::paths::app_dir`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -914,7 +914,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 }
 
 pub fn config_path() -> PathBuf {
-    data_dir().join("Purrly").join("config.json")
+    purrly_core::paths::app_dir().join("config.json")
 }
 
 /// The account in the config file.

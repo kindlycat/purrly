@@ -12,10 +12,6 @@ use super::fetch::{FetchError, no_response, status_error};
 use super::queue::Queue;
 use crate::bounded::BoundedMap;
 
-/// How long a cached image file is considered fresh before it is refreshed
-/// in the background (still served from disk meanwhile).
-const IMAGE_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
-
 /// Whether a cached file's modification time is older than `ttl_secs`.
 pub fn file_is_stale(path: &std::path::Path, ttl_secs: u64) -> bool {
     modified_secs(path)
@@ -29,8 +25,27 @@ fn modified_secs(path: &std::path::Path) -> Option<u64> {
     Some(since_epoch.as_secs())
 }
 
-pub fn image_cache_dir() -> PathBuf {
+/// Where the images of emotes and badges are kept.
+fn image_cache_dir() -> PathBuf {
     crate::emotes::cache_dir().join("img")
+}
+
+/// Where the images of emoji are kept.
+fn emoji_image_dir() -> PathBuf {
+    crate::emotes::emoji::cache_dir().join("img")
+}
+
+/// The folders with the images of emotes, badges and emoji. No name is in both.
+pub fn image_dirs() -> [PathBuf; 2] {
+    [image_cache_dir(), emoji_image_dir()]
+}
+
+/// The name of an image's file: `name`, with `.img` when it has no extension.
+pub(crate) fn image_file_name(name: String) -> String {
+    match std::path::Path::new(&name).extension() {
+        Some(_) => name,
+        None => format!("{name}.img"),
+    }
 }
 
 /// Images written before this time (unix seconds) are due for a new download.
@@ -54,8 +69,8 @@ pub fn renew_images() {
 /// Whether the image file at `path` is due for a new download.
 fn image_is_stale(path: &std::path::Path) -> bool {
     let renew_before = RENEW_BEFORE.load(std::sync::atomic::Ordering::Relaxed);
-    file_is_stale(path, IMAGE_CACHE_TTL_SECS)
-        || modified_secs(path).is_none_or(|modified| modified < renew_before)
+    // What is at a URL does not change, so only a reload asks for it again.
+    modified_secs(path).is_none_or(|modified| modified < renew_before)
 }
 
 // ── image cache ───────────────────────────────────────────────────────────
@@ -78,7 +93,7 @@ pub fn cached_image_path(url: &str) -> Option<PathBuf> {
         if flat.is_empty() || flat.contains("..") || flat.contains('\\') {
             return None;
         }
-        return Some(image_cache_dir().join(format!("emoji_{flat}")));
+        return Some(emoji_image_dir().join(image_file_name(flat)));
     }
     let (prefix, rest) = if let Some(rest) = url.strip_prefix("https://cdn.7tv.app/emote/") {
         ("", rest)
@@ -90,8 +105,8 @@ pub fn cached_image_path(url: &str) -> Option<PathBuf> {
     };
     let (id, file) = rest.split_once('/')?;
     // FFZ animated URLs have two path segments: `<id>/animated/<scale>`.
-    // Flatten them into one file name (`ffz_<id>_animated_<scale>`); the
-    // image format is guessed from the bytes, so no extension is needed.
+    // Flatten them into one file name (`ffz_<id>_animated_<scale>.img`); the
+    // image format is guessed from the bytes.
     let flat = file.replace('/', "_");
     if id.is_empty()
         || flat.is_empty()
@@ -101,7 +116,7 @@ pub fn cached_image_path(url: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    Some(image_cache_dir().join(format!("{prefix}{id}_{flat}")))
+    Some(image_cache_dir().join(image_file_name(format!("{prefix}{id}_{flat}"))))
 }
 
 /// FNV-1a 64-bit hash, used for cache file names derived from URLs.
@@ -194,9 +209,11 @@ pub fn warm_image_cache() {
         return;
     }
     std::thread::spawn(|| {
-        let dir = image_cache_dir();
         let mut names = std::collections::HashSet::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
+        for dir in image_dirs() {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
                     names.insert(name.to_string());
@@ -210,17 +227,23 @@ pub fn warm_image_cache() {
     });
 }
 
-/// How old an emote image gets before it is deleted. An image in use is
-/// downloaded again every [`IMAGE_CACHE_TTL_SECS`], so one this old has not
-/// been shown for weeks.
+/// How long an emote image is kept after its download. One that is still used
+/// is then downloaded again.
 const IMAGE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
 
-/// Deletes the emote images not shown for weeks. Does nothing until the
+/// Deletes the images older than [`IMAGE_MAX_AGE`]. Does nothing until the
 /// directory was scanned by [`warm_image_cache`].
 pub fn prune_images() {
     prune_partial(&crate::emotes::cache_dir());
-    prune_partial(&image_cache_dir());
-    for path in expired_files(&image_cache_dir(), IMAGE_MAX_AGE) {
+    prune_partial(&crate::emotes::emoji::cache_dir());
+    let dirs = image_dirs();
+    for dir in &dirs {
+        prune_partial(dir);
+    }
+    let expired = dirs
+        .iter()
+        .flat_map(|dir| expired_files(dir, IMAGE_MAX_AGE));
+    for path in expired {
         // Locked until the file is gone, so that nobody is told it is there.
         let Ok(mut names) = cached_image_names().lock() else {
             return;
@@ -250,26 +273,10 @@ fn delete_unless_shown(
     }
 }
 
-/// Deletes the files in `dir` and in its folders, which stay.
-pub fn delete_files(dir: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        // Links are not followed.
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            delete_files(&entry.path());
-        } else {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// Deletes the emote and badge images and sets, and the avatars. What is shown
-/// stays in memory; the rest is downloaded again when it is needed. Slow.
+/// Deletes the whole cache folder. What is shown stays in memory; the rest is
+/// downloaded again when it is needed. Slow.
 pub fn clear_cache() {
-    delete_files(&crate::emotes::cache_dir());
-    delete_files(&super::avatar::dir());
+    let _ = std::fs::remove_dir_all(crate::paths::cache_dir());
     if let Ok(mut names) = cached_image_names().lock()
         && let Some(names) = names.as_mut()
     {
@@ -955,11 +962,11 @@ mod tests {
             .expect("animated FFZ emote must be cacheable");
         assert_eq!(
             path.file_name().and_then(|n| n.to_str()),
-            Some("ffz_769460_animated_2")
+            Some("ffz_769460_animated_2.img")
         );
         assert!(
             cached_image_path("https://cdn.frankerfacez.com/emote/769022/2")
-                .is_some_and(|p| p.file_name().and_then(|n| n.to_str()) == Some("ffz_769022_2"))
+                .is_some_and(|p| p.file_name().and_then(|n| n.to_str()) == Some("ffz_769022_2.img"))
         );
         assert!(cached_image_path("https://cdn.frankerfacez.com/emote/../2").is_none());
     }

@@ -9,7 +9,7 @@ use super::fetch::{FetchError, download_image};
 
 /// Where downloaded previews are kept, apart from the emote images.
 fn preview_cache_dir() -> PathBuf {
-    crate::config::data_dir().join("Purrly").join("cache")
+    purrly_core::paths::cache_dir().join("previews")
 }
 
 /// How long a preview file is kept; after that it is deleted, and the image is

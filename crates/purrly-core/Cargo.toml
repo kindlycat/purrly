@@ -8,6 +8,8 @@ publish = false
 [features]
 # Sample data for the tests of other crates.
 test-support = []
+# Keeps the files of the tests of other crates in a temporary folder.
+test-dirs = []
 
 [dependencies]
 anyhow = "1"

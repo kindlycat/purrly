@@ -7,6 +7,7 @@ pub mod command;
 pub mod emotes;
 pub mod images;
 pub mod net;
+pub mod old_cache;
 pub mod options;
 pub mod paths;
 pub mod tabs;

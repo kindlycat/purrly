@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use http_client::HttpClient;
 use purrly_core::images::fetch::{FetchError, download_image, image_dimensions};
-use purrly_core::images::files::{delete_files, expired_files, file_is_stale, fnv1a, write_whole};
+use purrly_core::images::files::{expired_files, file_is_stale, fnv1a, write_whole};
 use purrly_core::images::preview::{
     clip_slug, fetch_clip, format_date, preview_image_url, probe_image,
 };
@@ -59,12 +59,7 @@ const TTL_SECS: u64 = 24 * 60 * 60;
 const MAX_PIXELS: u64 = 50_000_000;
 
 fn folder() -> PathBuf {
-    paths::app_dir().join("previews")
-}
-
-/// Deletes all images.
-pub fn clear() {
-    delete_files(&folder());
+    paths::cache_dir().join("previews")
 }
 
 /// Deletes the images that are too old.
@@ -117,7 +112,7 @@ async fn image(
     url: &str,
     max_bytes: usize,
 ) -> Result<Option<LinkPreview>, PreviewError> {
-    let path = folder().join(format!("{:016x}", fnv1a(url)));
+    let path = folder().join(format!("{:016x}.img", fnv1a(url)));
     let saved = path.clone();
     let saved = smol::unblock(move || {
         let fresh = !file_is_stale(&saved, TTL_SECS);

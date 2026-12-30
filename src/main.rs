@@ -25,6 +25,7 @@ use ui::theme;
 
 fn main() {
     config::migrate_legacy_data();
+    purrly_core::old_cache::move_to_cache();
     twitch::oauth::set_token_store(config::SavedTokens);
     // Scan the emote image cache in the background so the first chat frame
     // does not stat the filesystem per emote (and decode them synchronously).

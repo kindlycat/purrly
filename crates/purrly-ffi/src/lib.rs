@@ -72,6 +72,7 @@ impl Client {
         paths::set_app_dir(PathBuf::from(folder));
         // Before anything is loaded: it may have to go through the proxy.
         options.apply();
+        purrly_core::old_cache::move_to_cache();
         smol::unblock(preview::prune).detach();
         files::warm_image_cache();
         let http: Arc<dyn HttpClient> = net::http::new();
@@ -131,11 +132,7 @@ impl Client {
     /// Deletes the saved emotes, images and previews. The open channels load
     /// their emotes again.
     pub async fn clear_cache(&self) {
-        smol::unblock(|| {
-            files::clear_cache();
-            preview::clear();
-        })
-        .await;
+        smol::unblock(files::clear_cache).await;
         self.account.tell_reload();
     }
 

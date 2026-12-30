@@ -107,8 +107,9 @@ impl SettingsWindow {
                 cx.notify();
                 cx.spawn(async move |_, cx| {
                     smol::unblock(|| {
-                        crate::images::cache::clear_cache();
+                        // First, while the files are there to be forgotten.
                         crate::images::preview_files::clear_previews();
+                        crate::images::cache::clear_cache();
                     })
                     .await;
                     // Loads what the open tabs show again.

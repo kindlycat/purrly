@@ -34,7 +34,7 @@ raw-window-handle = "0.6"
 getrandom = "0.4"
 
 [dev-dependencies]
-purrly-core = { path = "crates/purrly-core", features = ["test-support"] }
+purrly-core = { path = "crates/purrly-core", features = ["test-support", "test-dirs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

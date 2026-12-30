@@ -662,9 +662,11 @@ async fn find(http: &Arc<dyn HttpClient>, helix: Option<Helix>, id: Option<Strin
     }
 }
 
-/// Where the id of the channel `login` is kept, next to its emotes.
+/// Where the id of the channel `login` is kept.
 fn id_file(login: &str) -> PathBuf {
-    purrly_core::emotes::cache_dir().join(format!("id_{login}"))
+    purrly_core::paths::app_dir()
+        .join("channel_ids")
+        .join(login)
 }
 
 fn remember_id(login: &str, id: &str) {

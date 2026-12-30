@@ -1,6 +1,9 @@
 //! What is shown over the top of the chat: the pinned message, the prediction
 //! and the poll.
 
+use std::sync::Arc;
+
+use purrly_core::chat::line::Line;
 use purrly_core::chat::names::NameStyle;
 use purrly_core::chat::state::ChatState;
 use purrly_core::twitch::polls::Poll;
@@ -55,17 +58,32 @@ pub struct RoundOption {
     pub won: bool,
 }
 
+/// The row made for a pinned message, with the line it was made of. Holding the
+/// line makes a change to it a copy, so the two can be told apart.
+pub type PinnedRow = (Arc<Line>, Row);
+
 impl Cards {
-    /// What there is to see in the channel at the time `now`.
-    pub fn of(state: &ChatState, now: u64) -> Self {
+    /// What there is to see in the channel at the time `now`. The row of the
+    /// pinned message is taken from `made` unless that message changed.
+    pub fn of(state: &ChatState, now: u64, made: &mut Option<PinnedRow>) -> Self {
         let prediction = state.prediction.as_ref();
         let poll = state.poll.as_ref();
+        if let Some(pin) = &state.pin
+            && !matches!(made, Some((line, _)) if Arc::ptr_eq(line, &pin.line))
+        {
+            let new = row(0, &pin.line, &state.user_colors);
+            *made = Some((pin.line.clone(), new));
+        }
         Self {
-            pin: state.pin.as_ref().map(|pin| Pin {
-                row: row(0, &pin.line, &state.user_colors),
-                by: NameStyle::current().full(&pin.by_name, &pin.by_login),
-                ends_at: pin.ends_at,
-            }),
+            pin: state
+                .pin
+                .as_ref()
+                .zip(made.as_ref())
+                .map(|(pin, (_, row))| Pin {
+                    row: row.clone(),
+                    by: NameStyle::current().full(&pin.by_name, &pin.by_login),
+                    ends_at: pin.ends_at,
+                }),
             prediction: prediction.filter(|p| p.is_current(now)).map(Round::from),
             poll: poll.filter(|p| p.is_current(now)).map(Round::from),
         }

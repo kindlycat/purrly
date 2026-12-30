@@ -33,7 +33,7 @@ use purrly_core::twitch::predictions::{self, Prediction};
 
 use crate::account::Account;
 use crate::automod::Reviews;
-use crate::cards::Cards;
+use crate::cards::{Cards, PinnedRow};
 use crate::channel::{Changed, ChannelListener, Connection, History, SendError, Update};
 use crate::options;
 use crate::panel::PanelFor;
@@ -134,6 +134,8 @@ pub struct Session {
     history: History,
     shown_history: Option<History>,
     shown_cards: Cards,
+    /// The row of the pinned message, kept as making it takes a while.
+    pinned: Option<PinnedRow>,
     /// Whether the app was told that the user moderates the channel.
     shown_moderates: bool,
     scrolled_up: bool,
@@ -193,6 +195,7 @@ impl Session {
             history: History::Loading,
             shown_history: None,
             shown_cards: Cards::default(),
+            pinned: None,
             shown_moderates: false,
             scrolled_up: false,
             renew_rows: false,
@@ -371,6 +374,7 @@ impl Session {
             }
             Input::Options => {
                 self.renew_rows = true;
+                self.pinned = None;
                 return;
             }
         };
@@ -587,7 +591,7 @@ impl Session {
             self.shown_history = Some(self.history);
             update.history = Some(self.history);
         }
-        let cards = Cards::of(&self.state, now_ms());
+        let cards = Cards::of(&self.state, now_ms(), &mut self.pinned);
         if self.shown_cards != cards {
             self.shown_cards = cards.clone();
             update.cards = Some(cards);

@@ -474,7 +474,7 @@ fn a_poll_is_shown_while_it_runs_and_then_what_won() {
     let mut state = ChatState::new("chan".into());
     let mut at = |poll, now| {
         state.poll = Some(poll);
-        Cards::of(&state, now).poll
+        Cards::of(&state, now, &mut None).poll
     };
     let running = at(poll(polls::Status::Active, [2, 1, 0]), 0).unwrap();
     assert_eq!(running.closes_at, Some(90_000));
@@ -512,7 +512,7 @@ fn a_prediction_is_not_shown_while_it_waits_for_the_result() {
             outcomes: outcomes.into(),
             winner: winner.map(String::from),
         });
-        Cards::of(&state, 0).prediction
+        Cards::of(&state, 0, &mut None).prediction
     };
     let running = at(predictions::Status::Active, None).unwrap();
     assert_eq!(running.shown_until, Some(90_000));

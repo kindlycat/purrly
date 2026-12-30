@@ -169,6 +169,12 @@ final class Draft: ObservableObject {
         }
     }
 
+    func closeEmotes() {
+        closing?.cancel()
+        showsEmotes = false
+        searchesEmotes = false
+    }
+
     /// The message field got the keyboard, which slides in over the panel. That
     /// stays until then, so that the message field does not move.
     fileprivate func coverEmotes() {

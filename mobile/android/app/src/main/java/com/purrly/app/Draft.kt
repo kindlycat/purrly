@@ -93,6 +93,11 @@ class Draft(private val channel: Channel) {
         }
     }
 
+    fun closeEmotes() {
+        showsEmotes = false
+        searchesEmotes = false
+    }
+
     suspend fun emotes() = channel.emotes()
 
     /** Writes `@name` where the cursor is. Does not open the keyboard. */

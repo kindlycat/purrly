@@ -92,6 +92,7 @@ object Tabs {
     fun select(id: String?) {
         // What came in the one that was left has been seen too.
         for (chat in chats) if (chat.id == selected || chat.id == id) chat.mentioned = false
+        if (id != selected) current?.draft?.closeEmotes()
         selected = id
         saved.edit().putString("selected", id).apply()
     }

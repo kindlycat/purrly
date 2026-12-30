@@ -10,6 +10,7 @@ final class Tabs: ObservableObject {
     @Published var selected: String? {
         didSet {
             UserDefaults.standard.set(selected, forKey: "selected")
+            if oldValue != selected { chats.first { $0.id == oldValue }?.draft.closeEmotes() }
             // What came in the one that was left has been seen too.
             for chat in chats where chat.mentioned && [oldValue, selected].contains(chat.id) { chat.mentioned = false }
         }

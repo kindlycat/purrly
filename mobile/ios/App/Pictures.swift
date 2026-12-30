@@ -26,89 +26,31 @@ final class Picture: @unchecked Sendable {
         (frames, ends) = ([still], [0])
     }
 
-    /// Slow: not for the main thread. `height` is in pixels. Stops after `length`
-    /// seconds of an animation.
-    init?(file: String, height: CGFloat, length: Double = .infinity) {
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(URL(filePath: file) as CFURL, options),
-              let size = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let wide = size[kCGImagePropertyPixelWidth] as? CGFloat,
-              let tall = size[kCGImagePropertyPixelHeight] as? CGFloat, wide > 0, tall > 0
+    /// Slow: not for the main thread. `height` is in pixels. Only the first
+    /// `length` milliseconds of an animation, or all of it with 0. `effects` as
+    /// the core gives them.
+    init?(file: String, height: CGFloat, effects: UInt32 = 0, length: UInt32 = 0) {
+        guard let image = decodeImage(path: file, height: UInt32(height), effects: effects, length: length)
         else { return nil }
-        let count = CGImageSourceGetCount(source)
-        let small = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: min(height, tall) * max(1, min(wide / tall, 6)),
-            kCGImageSourceShouldCacheImmediately: true,
-        ] as CFDictionary
-        // Of very long animations only some frames are kept.
-        let step = max(1, (count + Self.maxFrames - 1) / Self.maxFrames)
-        var frames: [CGImage] = [], ends: [Double] = [], time = 0.0
-        for index in 0..<count {
-            time += Self.duration(source, index)
-            if index % step == 0 {
-                guard let frame = CGImageSourceCreateThumbnailAtIndex(source, index, small) else { continue }
-                frames.append(frame)
-                ends.append(time)
-            } else if !ends.isEmpty {
-                ends[ends.count - 1] = time
-            }
-            if time >= length, !frames.isEmpty, index + 1 < count {
-                isWhole = false
-                break
-            }
-        }
-        guard !frames.isEmpty else { return nil }
-        (self.frames, self.ends) = (frames, ends)
-    }
-
-    /// With effects drawn into it. Slow, too.
-    private init?(_ picture: Picture, effects: UInt32) {
-        guard let first = picture.frames.first else { return nil }
-        let (width, height) = (first.width, first.height)
-        let format = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let (width, high) = (Int(image.width), Int(image.height))
+        let format = CGImageAlphaInfo.premultipliedLast.rawValue
         let colors = CGColorSpace(name: CGColorSpace.sRGB)!
-        var frames: [Frame] = [], before = 0.0
-        for (image, end) in zip(picture.frames, picture.ends) {
-            var pixels = Data(count: width * height * 4)
-            let drawn = pixels.withUnsafeMutableBytes { bytes in
-                guard let context = CGContext(
-                    data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8,
-                    bytesPerRow: width * 4, space: colors, bitmapInfo: format)
-                else { return false }
-                context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-                return true
-            }
-            guard drawn else { return nil }
-            frames.append(Frame(pixels: pixels, seconds: end - before))
-            before = end
-        }
-        let result = drawEffects(
-            image: Frames(width: UInt32(width), height: UInt32(height), frames: frames), effects: effects)
-        let (wide, high) = (Int(result.width), Int(result.height))
-        var images: [CGImage] = [], ends: [Double] = [], time = 0.0
-        for frame in result.frames {
+        var frames: [CGImage] = [], ends: [Double] = [], time = 0.0
+        for frame in image.frames {
             guard let data = CGDataProvider(data: frame.pixels as CFData),
-                  let image = CGImage(
-                      width: wide, height: high, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: wide * 4,
+                  let picture = CGImage(
+                      width: width, height: high, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
                       space: colors, bitmapInfo: CGBitmapInfo(rawValue: format), provider: data, decode: nil,
                       shouldInterpolate: true, intent: .defaultIntent)
             else { return nil }
-            time += frame.seconds
-            images.append(image)
+            time += Double(frame.millis) / 1000
+            frames.append(picture)
             ends.append(time)
         }
-        guard !images.isEmpty else { return nil }
-        (self.frames, self.ends) = (images, ends)
+        guard !frames.isEmpty else { return nil }
+        (self.frames, self.ends) = (frames, ends)
+        isWhole = !image.cut
     }
-
-    /// `effects` as the core gives them.
-    static func load(file: String, height: CGFloat, effects: UInt32) -> Picture? {
-        let picture = Picture(file: file, height: height)
-        return effects == 0 ? picture : picture.flatMap { Picture($0, effects: effects) }
-    }
-
-    private static let maxFrames = 150
 
     static func duration(_ source: CGImageSource, _ index: Int) -> Double {
         let all = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] ?? [:]
@@ -152,12 +94,14 @@ final class Pictures {
     private var panelOnly: Set<String> = []
     /// The emotes that the panel shows.
     private var panelShown: Set<String> = []
-    /// What is still to be decoded, two at a time. The latest comes first: it is
+    /// What is still to be decoded, a few at a time. The latest comes first: it is
     /// in view, while others may have been scrolled past.
     private var waiting: [CheckedContinuation<Void, Never>] = []
     /// The starts of animations, which take little time and go before all else.
     private var waitingStarts: [CheckedContinuation<Void, Never>] = []
     private var decoding = 0
+    /// How many at once: some cores are left for the rest of the app.
+    private let decoders = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount - 2))
 
     private init() {
         // What is on screen is kept by the cells in any case.
@@ -184,11 +128,13 @@ final class Pictures {
         return nil
     }
 
-    /// Like `picture`, but for the emote panel: while all of an animation is not
-    /// there yet, its start is, which takes much less time to decode.
-    func startOrPicture(_ url: String, loads: Bool) -> Picture? {
-        if loads { panelShown.insert(url) }
-        if let picture = picture(url, effects: 0, loads: loads, inPanel: true) { return picture }
+    /// Like `picture`, but while all of an animation is not there yet, its start
+    /// is, which takes much less time to decode.
+    func startOrPicture(_ url: String, effects: UInt32 = 0, loads: Bool = true, inPanel: Bool = false) -> Picture? {
+        // Effects are only drawn into all of it.
+        guard effects == 0 else { return picture(url, effects: effects, loads: loads) }
+        if loads, inPanel { panelShown.insert(url) }
+        if let picture = picture(url, effects: 0, loads: loads, inPanel: inPanel) { return picture }
         // The loading does not begin before this returns.
         if loads { startsFirst.insert(url) }
         return openings.object(forKey: url as NSString)
@@ -215,7 +161,7 @@ final class Pictures {
     }
 
     private func decodeNext() {
-        while decoding < 2, let next = waitingStarts.popLast() ?? waiting.popLast() {
+        while decoding < decoders, let next = waitingStarts.popLast() ?? waiting.popLast() {
             decoding += 1
             next.resume()
         }
@@ -283,7 +229,7 @@ final class Pictures {
         Stills.shared.arrived(url, file)
         let left = { self.panelOnly.contains(key) && !self.panelShown.contains(url) }
         if startsFirst.contains(key), openings.object(forKey: key as NSString) == nil {
-            let start = await decode(starts: true, unless: left) { Picture(file: file, height: height, length: 0.7) }
+            let start = await decode(starts: true, unless: left) { Picture(file: file, height: height, length: 700) }
             switch start {
             case .picture(let start):
                 if start.isWhole { return .picture(start) }
@@ -293,7 +239,7 @@ final class Pictures {
             case .missing: break
             }
         }
-        return await decode(unless: left) { Picture.load(file: file, height: height, effects: effects) }
+        return await decode(unless: left) { Picture(file: file, height: height, effects: effects) }
     }
 }
 

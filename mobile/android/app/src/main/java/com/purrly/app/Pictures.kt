@@ -29,7 +29,12 @@ import kotlin.math.max
 import kotlin.math.min
 
 /** The decoded frames of an emote or badge. */
-class Picture(private val frames: List<Bitmap>, private val ends: LongArray) {
+class Picture(
+    private val frames: List<Bitmap>,
+    private val ends: LongArray,
+    /** Whether these are all frames, and not only the start of the animation. */
+    val isWhole: Boolean = true,
+) {
     val isAnimated get() = frames.size > 1
     val width get() = frames[0].width
     val height get() = frames[0].height
@@ -104,16 +109,30 @@ object Pictures {
     private val shown = HashMap<String, WeakReference<Picture>>()
     private val loading = mutableSetOf<String>()
 
+    /** The starts of animations, shown until all of them is there. */
+    private val openings = object : LruCache<String, Picture>(32 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Picture) = value.bytes
+    }
+
+    /** Those whose start is to be decoded first. */
+    private val startsFirst = mutableSetOf<String>()
+
     /** Not asked for again: there is none, or it can't be read. */
     private val missing = mutableSetOf<String>()
     private val scope = MainScope()
 
     /**
-     * What is still to be decoded, two at a time. The latest comes first: it is in
-     * view, while others may have been scrolled past.
+     * What is still to be decoded, a few at a time. The latest comes first: it is
+     * in view, while others may have been scrolled past.
      */
     private val waiting = ArrayDeque<suspend () -> Unit>()
+
+    /** The starts of animations, which take little time and go before all else. */
+    private val waitingStarts = ArrayDeque<suspend () -> Unit>()
     private var decoding = 0
+
+    /** How many at once: some cores are left for the rest of the app. */
+    private val decoders = min(4, max(2, Runtime.getRuntime().availableProcessors() - 2))
 
     /**
      * The time that decides which frame is shown. It stands still when nothing
@@ -132,6 +151,19 @@ object Pictures {
         (cache.get(key) ?: shown[key]?.get())?.let { return it }
         if (loads && key !in missing && loading.add(key)) load(url, effects)
         return null
+    }
+
+    /**
+     * Like `picture`, but while all of an animation is not there yet, its start
+     * is, which takes much less time to decode.
+     */
+    fun startOrPicture(url: String, effects: UInt = 0u): Picture? {
+        picture(url, effects)?.let { return it }
+        // Effects are only drawn into all of it.
+        if (effects != 0u) return null
+        // The loading does not begin before this returns.
+        startsFirst.add(url)
+        return openings.get(url)
     }
 
     fun isMissing(url: String, effects: UInt = 0u) = key(url, effects) in missing
@@ -153,11 +185,18 @@ object Pictures {
             var picture: Picture? = null
             if (file != null) {
                 Stills.arrived(url, file)
-                val done = CompletableDeferred<Picture?>()
-                waiting.addLast { done.complete(withContext(Dispatchers.Default) { decode(file, effects) }) }
-                decodeNext()
-                picture = done.await()
+                if (key in startsFirst && openings.get(key) == null) {
+                    val start = inTurn(waitingStarts) { decode(file, effects, START_MILLIS) }
+                    if (start?.isWhole == true) {
+                        picture = start
+                    } else if (start != null) {
+                        openings.put(key, start)
+                        tell()
+                    }
+                }
+                if (picture == null) picture = inTurn(waiting) { decode(file, effects) }
             }
+            startsFirst.remove(key)
             loading.remove(key)
             if (picture == null) missing.add(key) else keep(key, picture)
             tell()
@@ -170,19 +209,29 @@ object Pictures {
         shown[key] = WeakReference(picture)
     }
 
+    /** Runs `work` in the background once it is its turn. */
+    private suspend fun inTurn(queue: ArrayDeque<suspend () -> Unit>, work: () -> Picture?): Picture? {
+        val done = CompletableDeferred<Picture?>()
+        queue.addLast { done.complete(withContext(Dispatchers.Default) { work() }) }
+        decodeNext()
+        return done.await()
+    }
+
     private fun decodeNext() {
-        if (decoding >= 2) return
-        val next = waiting.removeLastOrNull() ?: return
-        decoding++
-        scope.launch {
-            next()
-            decoding--
-            decodeNext()
+        while (decoding < decoders) {
+            val next = waitingStarts.removeLastOrNull() ?: waiting.removeLastOrNull() ?: return
+            decoding++
+            scope.launch {
+                next()
+                decoding--
+                decodeNext()
+            }
         }
     }
 
-    private fun decode(file: String, effects: UInt): Picture? {
-        val image = decodeImage(file, height.toUInt(), effects) ?: return null
+    /** Only the first `length` milliseconds of an animation, or all of it with 0. */
+    private fun decode(file: String, effects: UInt, length: UInt = 0u): Picture? {
+        val image = decodeImage(file, height.toUInt(), effects, length) ?: return null
         var time = 0L
         val ends = LongArray(image.frames.size)
         val frames = image.frames.mapIndexed { index, frame ->
@@ -191,9 +240,12 @@ object Pictures {
             Bitmap.createBitmap(image.width.toInt(), image.height.toInt(), Bitmap.Config.ARGB_8888)
                 .apply { copyPixelsFromBuffer(ByteBuffer.wrap(frame.pixels)) }
         }
-        return Picture(frames, ends)
+        return Picture(frames, ends, isWhole = !image.cut)
     }
 }
+
+/** How much of an animation is shown before all of it is there. */
+private const val START_MILLIS = 700u
 
 /** How many first frames are downloaded at once. As many as the core lets through. */
 private const val FETCHES = 12

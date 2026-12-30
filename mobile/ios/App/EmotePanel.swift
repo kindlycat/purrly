@@ -366,7 +366,7 @@ private final class EmoteCell: UICollectionViewCell {
     /// which is loaded if `loads`.
     func find(loads: Bool = true) {
         guard shown?.isWhole != true, let emote, let url = emote.image else { return }
-        let found = Pictures.shared.startOrPicture(url, loads: loads)
+        let found = Pictures.shared.startOrPicture(url, loads: loads, inPanel: true)
         // A start that is gone from its cache again stays on the screen.
         if shown != nil, found == nil || found === shown { return }
         let now = Pictures.now

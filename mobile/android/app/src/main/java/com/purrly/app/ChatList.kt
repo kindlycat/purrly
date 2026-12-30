@@ -278,10 +278,14 @@ open class RowView(context: Context) : View(context) {
         }
     }
 
-    private fun find(placed: LaidRow.Placed) = Pictures.picture(placed.url, placed.effects)
+    private fun find(placed: LaidRow.Placed) = Pictures.startOrPicture(placed.url, placed.effects)
 
-    private fun picture(row: LaidRow, index: Int): Picture? =
-        pictures[index] ?: find(row.pictures[index])?.also { pictures[index] = it }
+    private fun picture(row: LaidRow, index: Int): Picture? {
+        val shown = pictures[index]
+        if (shown?.isWhole == true) return shown
+        // A start that is gone from its cache again stays on the screen.
+        return find(row.pictures[index])?.also { pictures[index] = it } ?: shown
+    }
 
     override fun onMeasure(width: Int, height: Int) {
         setMeasuredDimension(MeasureSpec.getSize(width), row?.height ?: 0)

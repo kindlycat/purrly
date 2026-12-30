@@ -558,9 +558,12 @@ final class MessageCell: UICollectionViewCell {
 
     /// Shows the pictures that are there by now, and asks for the others.
     func findPictures() {
-        for index in shown.indices where shown[index].picture == nil {
-            guard let picture = Pictures.shared.picture(shown[index].url, effects: shown[index].effects) else { continue }
+        for index in shown.indices where shown[index].picture?.isWhole != true {
+            let found = Pictures.shared.startOrPicture(shown[index].url, effects: shown[index].effects)
+            guard let picture = found, picture !== shown[index].picture else { continue }
             shown[index].picture = picture
+            // The same number may be another frame now.
+            shown[index].frame = -1
             show(index, frame: picture.frame(at: Pictures.now))
         }
     }

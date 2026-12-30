@@ -16,6 +16,8 @@ final class Follows: ObservableObject {
     private var loaded: Date?
     private var allLoaded: Date?
     private var loading: Task<Void, Never>?
+    /// Whether `loading` is for all of them.
+    private var loadingAll = false
 
     /// Loads those of the account `login`, unless that was done just now.
     func show(for login: String) async {
@@ -29,24 +31,28 @@ final class Follows: ObservableObject {
     }
 
     func load(all loadsAll: Bool = true) async {
-        if let loading { return await loading.value }
+        if let loading {
+            if loadingAll || !loadsAll { return await loading.value }
+            // It would leave out who was followed since. The new one has all it has.
+            loading.cancel()
+        }
         let login = login
         let task = Task {
             async let some = try? client.liveFollows()
             async let every = loadsAll ? try? client.allFollows() : nil
             let live = await some
-            // Another account is used by now.
-            guard login == self.login else { return }
+            // Another account is used by now, or another load has taken over.
+            guard login == self.login, !Task.isCancelled else { return }
             // Shown at once: the others may take longer.
             if let live { self.live = live }
             let all = await every
-            guard login == self.login else { return }
+            guard login == self.login, !Task.isCancelled else { return }
             if let all { (self.all, allLoaded) = (all, .now) }
             failed = live == nil || (loadsAll && all == nil)
             loaded = failed ? nil : .now
             loading = nil
         }
-        loading = task
+        (loading, loadingAll) = (task, loadsAll)
         await task.value
     }
 }

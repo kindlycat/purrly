@@ -104,6 +104,9 @@ private object Follows {
     private var allLoaded = 0L
     private var loading: Job? = null
 
+    /** Whether `loading` is for all of them. */
+    private var loadingAll = false
+
     /** Goes on when the screen that asked is closed. */
     private val scope = MainScope()
 
@@ -126,7 +129,13 @@ private object Follows {
     }
 
     suspend fun load(everyone: Boolean = true) {
-        val running = loading?.takeIf { it.isActive } ?: scope.launch {
+        var running = loading?.takeIf { it.isActive }
+        if (running != null && everyone && !loadingAll) {
+            // It would leave out who was followed since. The new one has all it has.
+            running.cancel()
+            running = null
+        }
+        val job = running ?: scope.launch {
             val every = async { if (everyone) orNull { client.allFollows() } else null }
             val some = orNull { client.liveFollows() }
             // Shown at once: the others may take longer.
@@ -139,8 +148,11 @@ private object Follows {
             }
             failed = some == null || everyone && found == null
             loaded = if (failed) 0 else now
-        }.also { loading = it }
-        running.join()
+        }.also {
+            loading = it
+            loadingAll = everyone
+        }
+        job.join()
     }
 }
 

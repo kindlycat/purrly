@@ -2,6 +2,7 @@ package com.purrly.app
 
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.text.LineBreaker
@@ -154,6 +155,41 @@ private class Room(var width: Float, var height: Float, private val capHeight: F
     ) {}
 }
 
+/** Draws `↪` itself: phones show the character as an emoji, whatever follows it. */
+private class ReplyArrow(private val color: Int) : ReplacementSpan() {
+    override fun getSize(paint: Paint, text: CharSequence?, start: Int, end: Int, metrics: Paint.FontMetricsInt?): Int {
+        if (metrics != null) paint.getFontMetricsInt(metrics)
+        return ceil(paint.textSize).toInt()
+    }
+
+    override fun draw(
+        canvas: Canvas, text: CharSequence?, start: Int, end: Int, x: Float,
+        top: Int, y: Int, bottom: Int, paint: Paint,
+    ) {
+        val size = paint.textSize
+        val brush = Paint(Paint.ANTI_ALIAS_FLAG).also {
+            it.color = color
+            it.style = Paint.Style.STROKE
+            it.strokeWidth = size * 0.085f
+        }
+        // The hook on top, and the shaft below it.
+        val hook = Path().apply {
+            moveTo(x + size * 0.34f, y - size * 0.73f)
+            arcTo(x + size * 0.08f, y - size * 0.73f, x + size * 0.49f, y - size * 0.34f, 270f, -180f, false)
+            lineTo(x + size * 0.68f, y - size * 0.34f)
+        }
+        canvas.drawPath(hook, brush)
+        val head = Path().apply {
+            moveTo(x + size * 0.65f, y - size * 0.56f)
+            lineTo(x + size * 0.88f, y - size * 0.34f)
+            lineTo(x + size * 0.65f, y - size * 0.12f)
+            close()
+        }
+        brush.style = Paint.Style.FILL
+        canvas.drawPath(head, brush)
+    }
+}
+
 /** The text of a row, with room for its pictures. */
 private class RowText(row: Row, private val look: Look) {
     class Picture(val at: Int, val url: String, val effects: UInt, val size: EmoteSize, val room: Room)
@@ -197,10 +233,12 @@ private class RowText(row: Row, private val look: Look) {
         row.reply?.let { reply ->
             // On a single line, as much as there is room for.
             val small = TextPaint(paint).apply { textSize = look.fontSize * SMALL }
-            val line = "↪\uFE0E ${reply.name}: ${reply.text}".replace('\n', ' ')
+            val line = "↪ ${reply.name}: ${reply.text}".replace('\n', ' ')
             // A little less than the width, as it is measured without its style.
             val room = look.width - 14 * look.density
+            val start = string.length
             add(TextUtils.ellipsize(line, small, room, TextUtils.TruncateAt.END).toString() + "\n", muted, small = true)
+            span(ReplyArrow(muted), start, start + 1)
         }
         look.preferences.time.text(row.time)?.let { add("$it ", muted, small = true) }
         var color = palette.textColor

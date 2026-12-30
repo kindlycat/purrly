@@ -126,6 +126,7 @@ struct SettingsView: View {
 
     private var sending: some View {
         Section {
+            Toggle("Keep the screen on", isOn: $model.values.keepsScreenOn)
             Toggle("Play a sound when mentioned", isOn: $model.values.mentionSound)
             Toggle("Allow duplicate messages", isOn: $model.values.allowsDuplicates)
         } header: {

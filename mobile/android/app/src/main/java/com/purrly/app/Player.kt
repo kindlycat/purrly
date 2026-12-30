@@ -14,7 +14,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -28,7 +27,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -91,12 +89,6 @@ fun Player(channel: String, fullScreen: Boolean, setFullScreen: (Boolean) -> Uni
 
     // The message covers the button to leave it.
     LaunchedEffect(problem) { if (problem != null) setFullScreen(false) }
-    val view = LocalView.current
-    val plays = StreamWindow.plays
-    DisposableEffect(view, plays) {
-        view.keepScreenOn = plays
-        onDispose { view.keepScreenOn = false }
-    }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         when (kind) {
             PlayerKind.TWITCH -> key(attempt, version) {

@@ -33,6 +33,7 @@ data class Preferences(
     /** `null` for the green of the theme. */
     val ownColor: Int? = null,
     val liveFirst: Boolean = false,
+    val keepsScreenOn: Boolean = true,
     val lines: Boolean = false,
     val alternates: Boolean = false,
     val compact: Boolean = false,
@@ -71,6 +72,7 @@ data class Preferences(
         putBoolean("highlightsOwn", highlightsOwn)
         ownColor?.let { putInt("ownColor", it) }
         putBoolean("liveFirst", liveFirst)
+        putBoolean("keepsScreenOn", keepsScreenOn)
         putBoolean("lines", lines)
         putBoolean("alternates", alternates)
         putBoolean("compact", compact)
@@ -108,6 +110,7 @@ data class Preferences(
                 highlightsOwn = flag("highlightsOwn", new.highlightsOwn),
                 ownColor = color("ownColor"),
                 liveFirst = flag("liveFirst", new.liveFirst),
+                keepsScreenOn = flag("keepsScreenOn", new.keepsScreenOn),
                 lines = flag("lines", new.lines),
                 alternates = flag("alternates", new.alternates),
                 compact = flag("compact", new.compact),

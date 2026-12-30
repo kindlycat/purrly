@@ -82,6 +82,7 @@ fun SettingsScreen(close: () -> Unit) {
                 "The sound is for channels that are open but not on the screen. " +
                     "Duplicates get past Twitch's check for repeated messages.",
             ) {
+                Toggle("Keep the screen on", values.keepsScreenOn) { copy(keepsScreenOn = it) }
                 Toggle("Play a sound when mentioned", values.mentionSound) { copy(mentionSound = it) }
                 Toggle("Allow duplicate messages", values.allowsDuplicates) { copy(allowsDuplicates = it) }
             }

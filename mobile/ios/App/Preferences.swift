@@ -19,6 +19,7 @@ struct Preferences: Codable, Equatable {
     var ownColor: RGB?
 
     var liveFirst = false
+    var keepsScreenOn = true
 
     var lines = false
     var alternates = false

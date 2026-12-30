@@ -60,6 +60,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -116,6 +117,14 @@ fun App() = Themed {
     val stream = Screen.watched.takeIf { name -> Tabs.chats.any { it.id == name } }
     val small = StreamWindow.isSmall && stream != null
     val sideways = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } < 480.dp
+    // The chat is read without touching it. A stream that plays keeps the screen
+    // on in any case.
+    val view = LocalView.current
+    val awake = Tabs.current != null && PreferencesModel.values.keepsScreenOn || stream != null && StreamWindow.plays
+    DisposableEffect(view, awake) {
+        view.keepScreenOn = awake
+        onDispose { view.keepScreenOn = false }
+    }
     if (stream == null && fullScreen) fullScreen = false
 
     val image = ImageViewer.shown

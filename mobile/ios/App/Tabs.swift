@@ -152,6 +152,10 @@ struct TabsView: View {
             names: Set(tabs.chats.map(\.id)))
     }
 
+    /// The chat is read without touching it. A stream that plays keeps the screen
+    /// on in any case.
+    private var keepsAwake: Bool { model.values.keepsScreenOn && tabs.current != nil }
+
     /// The channel to play, if it is still open.
     private var stream: String? { tabs.chats.contains { $0.id == watched } ? watched : nil }
 
@@ -279,6 +283,7 @@ struct TabsView: View {
             if liveCheck.signedIn, liveCheck.active { await tabs.followLive(sorts: liveCheck.sorts) }
         }
         .onChange(of: stream != nil, initial: true) { StatusBar.setWhite(stream != nil) }
+        .onChange(of: keepsAwake, initial: true) { UIApplication.shared.isIdleTimerDisabled = keepsAwake }
         .statusBarHidden(fullScreen)
         .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
         // Closed: it is not to start when the channel is opened again.

@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use http_client::HttpClient;
 use purrly_core::images::fetch::{FetchError, download_image, image_dimensions};
-use purrly_core::images::files::{expired_files, file_is_stale, fnv1a, write_whole};
+use purrly_core::images::files::{
+    expired_files, file_is_stale, fnv1a, prune_partial, prune_to_size, write_whole,
+};
 use purrly_core::images::preview::{
     clip_slug, fetch_clip, format_date, preview_image_url, probe_image,
 };
@@ -62,11 +64,16 @@ fn folder() -> PathBuf {
     paths::cache_dir().join("previews")
 }
 
-/// Deletes the images that are too old.
+/// How much room the images may take.
+const MAX_DISK_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Deletes the images that are too old, and the oldest ones over the limit.
 pub fn prune() {
+    prune_partial(&folder());
     for file in expired_files(&folder(), Duration::from_secs(TTL_SECS)) {
         let _ = std::fs::remove_file(file);
     }
+    prune_to_size(&folder(), MAX_DISK_BYTES, |_| true);
 }
 
 pub async fn preview(
@@ -132,6 +139,7 @@ async fn image(
         let found = described(&path, &bytes, max_bytes);
         if found.is_some() {
             write_whole(&path, &bytes).map_err(|_| PreviewError::TryLater)?;
+            prune_to_size(&folder(), MAX_DISK_BYTES, |_| true);
         }
         Ok(found)
     })

@@ -24,6 +24,7 @@ mod theme;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http_client::HttpClient;
 use purrly_core::{emotes, images::files, net, paths, twitch};
@@ -57,6 +58,8 @@ pub struct Client {
     reviews: Arc<automod::Reviews>,
 }
 
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum OpenError {
     #[error("this is not the name of a Twitch channel")]
@@ -86,8 +89,19 @@ impl Client {
         // Before anything is loaded: it may have to go through the proxy.
         options.apply();
         purrly_core::old_cache::move_to_cache();
-        smol::unblock(preview::prune).detach();
         files::warm_image_cache();
+        // Files expire while the app runs too.
+        smol::spawn(async {
+            loop {
+                smol::unblock(|| {
+                    preview::prune();
+                    files::prune_images();
+                })
+                .await;
+                smol::Timer::after(PRUNE_INTERVAL).await;
+            }
+        })
+        .detach();
         let http: Arc<dyn HttpClient> = net::http::new();
         // Tells the open channels itself (see `emoji::on_catalogue_loaded`).
         smol::spawn(emotes::emoji::load(http.clone(), || {})).detach();

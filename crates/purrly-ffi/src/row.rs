@@ -33,6 +33,11 @@ pub struct Row {
     pub badges: Vec<String>,
     /// The sender is the broadcaster or a moderator.
     pub moderates: bool,
+    /// What a moderator of the channel can do: pin the message, delete it, and
+    /// time out or ban its sender.
+    pub can_pin: bool,
+    pub can_delete: bool,
+    pub can_ban: bool,
     pub parts: Vec<Part>,
     /// The message as plain text.
     pub text: String,
@@ -177,7 +182,21 @@ pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
         RowKind::Message
     };
     let name = names.full(&line.display_name, &line.login);
+    // Not from the images, which may not be loaded yet.
+    let moderates = line
+        .source
+        .badges
+        .iter()
+        .any(|(set, _)| matches!(set.as_str(), "moderator" | "lead_moderator" | "broadcaster"));
+    let known = !line.login.is_empty();
+    let can_pin = known && !line.id.is_empty() && !line.deleted;
+    // The messages of other moderators and the broadcaster can only be pinned.
+    let spared = moderates && !line.own;
     Row {
+        moderates,
+        can_pin,
+        can_delete: can_pin && !spared,
+        can_ban: known && !line.own && !moderates,
         mention_name: mention_name(&name, &line.login),
         key,
         highlight: highlight(line),
@@ -189,12 +208,6 @@ pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
         user_id: line.user_id.clone(),
         color: line.color.as_deref().and_then(parse_color),
         badges: line.badges.clone(),
-        // Not from the images, which may not be loaded yet.
-        moderates: line
-            .source
-            .badges
-            .iter()
-            .any(|(set, _)| matches!(set.as_str(), "moderator" | "lead_moderator" | "broadcaster")),
         parts: parts(&line.fragments, colors),
         text: line.text.clone(),
         reply: line.reply.as_ref().map(|reply| Reply {

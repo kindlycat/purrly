@@ -48,15 +48,11 @@ import uniffi.purrly_ffi.ModerationException
 import uniffi.purrly_ffi.timeoutSecs
 import uniffi.purrly_ffi.Row as Message
 
-/** Whether it can be pinned. */
+/** Whether it is a message that can be replied to. */
 val Message.isThere get() = id.isNotEmpty() && !deleted
 
-/** The messages of other moderators and the broadcaster can only be pinned. */
-private val Message.canDelete get() = isThere && (own || !moderates)
-private val Message.canBan get() = !own && !moderates
-
 /** Whether there is something that a moderator can do about it. */
-val Message.canModerate get() = login.isNotEmpty() && (canBan || isThere)
+val Message.canModerate get() = canPin || canBan
 
 val ModerationException.explanation
     get() = when (this) {
@@ -123,7 +119,7 @@ fun ModerationSheet(chat: Chat, row: Message, dismiss: () -> Unit) {
                 }
             }
             val card = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.field)
-            if (row.isThere) {
+            if (row.canPin) {
                 Column(card) {
                     SheetAction("Pin message", R.drawable.pin) { run(Moderation.Pin(row.id)) }
                     if (row.canDelete) {

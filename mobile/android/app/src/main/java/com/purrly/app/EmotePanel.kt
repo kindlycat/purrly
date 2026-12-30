@@ -23,9 +23,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -47,14 +45,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.MeasurePolicy
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -62,6 +64,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -86,6 +89,24 @@ private val tabs = listOf(
     EmoteTab.RECENT to "Recent", EmoteTab.CHANNEL to "Channel", EmoteTab.MINE to "My", EmoteTab.GLOBAL to "Global", EmoteTab.EFFECTS to "Fx",
     EmoteTab.EMOJI to "Emoji",
 )
+
+/** Each tab as wide as what is in it, plus an even share of the room left. */
+private val byContent = MeasurePolicy { parts, constraints ->
+    val wanted = parts.map { it.maxIntrinsicWidth(Constraints.Infinity) }
+    val extra = (constraints.maxWidth - wanted.sum()) / parts.size
+    val widths = wanted.map { (it + extra).coerceAtLeast(0) }.toMutableList()
+    // The pixels lost in the division go to the last one.
+    widths[widths.lastIndex] = (constraints.maxWidth - widths.dropLast(1).sum()).coerceAtLeast(0)
+    val height = parts.indices.maxOf { parts[it].maxIntrinsicHeight(widths[it]) }
+    val placed = parts.mapIndexed { index, part -> part.measure(Constraints.fixed(widths[index], height)) }
+    layout(constraints.maxWidth, height) {
+        var x = 0
+        for (part in placed) {
+            part.placeRelative(x, 0)
+            x += part.width
+        }
+    }
+}
 
 /** The emotes to choose from, in place of the keyboard. */
 @Composable
@@ -113,34 +134,43 @@ fun EmotePanel(draft: Draft, modifier: Modifier = Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         SearchField(search, { search = it }, { draft.searchesEmotes = it })
         if (search.isEmpty() && !draft.searchesEmotes) {
-            Row(
-                Modifier.padding(horizontal = 12.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.field)
-                    .padding(2.dp).height(IntrinsicSize.Min),
-            ) {
-                for ((index, name) in tabs.withIndex()) {
-                    val chosen = index == tab
-                    val look = Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
-                        .background(if (chosen) colors.border else colors.field)
-                        .clickable(role = Role.Tab) { Screen.emoteTab = index }
-                        .semantics { selected = chosen }
-                        .padding(vertical = 6.dp)
-                    if (name.first == EmoteTab.RECENT) {
-                        // As high as the tabs with text.
-                        Box(look.fillMaxHeight(), contentAlignment = Alignment.Center) {
-                            Icon(painterResource(R.drawable.clock), name.second, Modifier.size(17.dp), tint = colors.text)
+            Layout(
+                modifier = Modifier.padding(horizontal = 12.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                    .background(colors.field).padding(2.dp),
+                measurePolicy = byContent,
+                content = {
+                    for ((index, name) in tabs.withIndex()) {
+                        val chosen = index == tab
+                        Box(
+                            Modifier.clip(RoundedCornerShape(8.dp))
+                                .background(if (chosen) colors.border else colors.field)
+                                .clickable(role = Role.Tab) { Screen.emoteTab = index }
+                                .semantics { selected = chosen }
+                                .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (name.first == EmoteTab.RECENT) {
+                                Icon(painterResource(R.drawable.clock), name.second, Modifier.size(17.dp), tint = colors.text)
+                            } else {
+                                // Takes the room of the bold name, so that no tab moves when it is chosen.
+                                Text(
+                                    name.second,
+                                    Modifier.alpha(0f).clearAndSetSemantics {},
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    name.second,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            }
                         }
-                    } else {
-                        Text(
-                            name.second,
-                            look,
-                            fontSize = 13.sp,
-                            textAlign = TextAlign.Center,
-                            maxLines = 1,
-                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
-                        )
                     }
-                }
-            }
+                },
+            )
         }
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             val palette = colors

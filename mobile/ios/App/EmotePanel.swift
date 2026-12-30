@@ -16,7 +16,7 @@ struct EmotePanel: View {
     @Environment(\.verticalSizeClass) private var room
     @ObservedObject private var preferences = PreferencesModel.shared
 
-    private static let tabs: [(tab: EmoteTab, name: LocalizedStringKey)] = [
+    fileprivate static let tabs: [(tab: EmoteTab, name: LocalizedStringResource)] = [
         (.recent, "Recent"), (.channel, "Channel"), (.mine, "My"), (.global, "Global"), (.effects, "Fx"), (.emoji, "Emoji"),
     ]
 
@@ -84,17 +84,8 @@ struct EmotePanel: View {
             .background(Color(preferences.values.color(\.field)), in: .rect(cornerRadius: 10))
             .padding(.horizontal, 12)
             if search.isEmpty, !expanded {
-                Picker("Emotes", selection: $tab) {
-                    ForEach(Self.tabs.indices, id: \.self) { index in
-                        if Self.tabs[index].tab == .recent {
-                            Image(systemName: "clock").accessibilityLabel(Text(Self.tabs[index].name)).tag(index)
-                        } else {
-                            Text(Self.tabs[index].name).tag(index)
-                        }
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 12)
+                TabPicker(tab: $tab)
+                    .padding(.horizontal, 12)
             }
             EmoteGrid(groups: shown, preferences: preferences.values, pick: draft.insert, swipe: swipe)
                 .overlay {
@@ -112,6 +103,40 @@ struct EmotePanel: View {
         .task(id: draft.sentCount) { groups = await draft.emotes() }
         .onChange(of: searching) { draft.searchesEmotes = searching }
         .onDisappear { draft.searchesEmotes = false }
+    }
+}
+
+/// A segmented control with each tab as wide as its name needs, which SwiftUI's
+/// picker cannot do: its long names would have less room around them.
+private struct TabPicker: UIViewRepresentable {
+    @Binding var tab: Int
+
+    func makeUIView(context: Context) -> UISegmentedControl {
+        let control = UISegmentedControl()
+        control.apportionsSegmentWidthsByContent = true
+        control.accessibilityLabel = String(localized: "Emotes")
+        for (index, item) in EmotePanel.tabs.enumerated() {
+            let name = String(localized: item.name)
+            let action: UIAction
+            if item.tab == .recent {
+                let clock = UIImage(systemName: "clock")
+                clock?.accessibilityLabel = name
+                action = UIAction(image: clock) { [$tab] _ in $tab.wrappedValue = index }
+            } else {
+                action = UIAction(title: name) { [$tab] _ in $tab.wrappedValue = index }
+            }
+            control.insertSegment(action: action, at: index, animated: false)
+        }
+        return control
+    }
+
+    func updateUIView(_ control: UISegmentedControl, context: Context) {
+        control.selectedSegmentIndex = min(max(tab, 0), EmotePanel.tabs.count - 1)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISegmentedControl, context: Context) -> CGSize? {
+        let own = uiView.intrinsicContentSize
+        return CGSize(width: proposal.width ?? own.width, height: own.height)
     }
 }
 

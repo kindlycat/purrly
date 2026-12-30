@@ -17,7 +17,7 @@
 		A0000000000000000000000D /* Purrly.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Purrly.xcconfig; sourceTree = "<group>"; };
 		A0000000000000000000000E /* PurrlyCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PurrlyCore.swift; path = ../../target/ios/PurrlyCore.swift; sourceTree = "<group>"; };
 		A0000000000000000000000F /* PurrlyCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = PurrlyCore.xcframework; path = ../../target/ios/PurrlyCore.xcframework; sourceTree = "<group>"; };
-		A00000000000000000000014 /* pop.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; name = "pop.wav"; path = "../../assets/sounds/pop.wav"; sourceTree = "<group>"; };
+		A00000000000000000000014 /* pop.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; name = pop.wav; path = ../../assets/sounds/pop.wav; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */

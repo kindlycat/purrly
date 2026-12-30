@@ -211,7 +211,7 @@ fun TabBar() {
         val scope = rememberCoroutineScope()
         val feedback = LocalHapticFeedback.current
         LazyRow(
-            Modifier.weight(1f).padding(horizontal = 4.dp).pointerInput(scroller) {
+            Modifier.weight(1f).padding(end = 4.dp).pointerInput(scroller) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val id = scroller.tabAt(down.position.x)?.key as? String ?: return@awaitEachGesture

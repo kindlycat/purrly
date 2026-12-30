@@ -336,7 +336,7 @@ struct TabsView: View {
                 let watching = stream == chat.id
                 Button { watched = watching ? nil : chat.id } label: {
                     Image(systemName: watching ? "play.rectangle.fill" : "play.rectangle")
-                        .padding(.leading, 4).padding(.trailing, 6).frame(height: TabsView.barHeight)
+                        .padding(.leading, 10).padding(.trailing, 6).frame(height: TabsView.barHeight)
                         .contentShape(.rect)
                 }
                 .accessibilityLabel(watching ? "Show only the chat" : "Watch the stream")

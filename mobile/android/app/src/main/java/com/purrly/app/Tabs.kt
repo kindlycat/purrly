@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import uniffi.purrly_ffi.channelLogin
 import uniffi.purrly_ffi.liveOrder
 import uniffi.purrly_ffi.FollowsException
 import uniffi.purrly_ffi.OpenException
@@ -112,11 +113,10 @@ object Tabs {
      */
     @Throws(OpenException::class)
     fun open(name: String): String {
-        val chat = Chat(name)
-        if (chats.any { it.id == chat.id }) {
-            chat.close()
-        } else {
-            chats.add(chat)
+        val login = channelLogin(name)
+        // A second chat would connect only to be closed at once.
+        val chat = chats.firstOrNull { it.id == login } ?: Chat(name).also {
+            chats.add(it)
             save()
         }
         select(chat.id)

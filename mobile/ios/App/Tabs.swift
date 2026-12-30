@@ -32,13 +32,14 @@ final class Tabs: ObservableObject {
 
     /// Opens a channel by its name or a link to it, or shows it if it is open.
     func open(_ name: String) throws {
-        let chat = try Chat(name: name)
-        if chats.contains(where: { $0.id == chat.id }) {
-            chat.close()
-        } else {
-            chats.append(chat)
-            save()
+        // A second chat would connect only to be closed at once.
+        if let login = channelLogin(name: name), chats.contains(where: { $0.id == login }) {
+            selected = login
+            return
         }
+        let chat = try Chat(name: name)
+        chats.append(chat)
+        save()
         selected = chat.id
     }
 

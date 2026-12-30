@@ -63,6 +63,13 @@ pub enum OpenError {
     InvalidName,
 }
 
+/// The name in lowercase of the channel given by its name or a link to it, as
+/// `Channel.login` tells it. `None` if it is no such name.
+#[uniffi::export]
+pub fn channel_login(name: String) -> Option<String> {
+    twitch::channel_login(&name)
+}
+
 #[uniffi::export]
 impl Client {
     /// `folder` is where the app may keep its files, and `cache` where it keeps

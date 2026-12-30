@@ -721,6 +721,42 @@ pub fn prune_partial(dir: &std::path::Path) {
     }
 }
 
+/// Deletes the oldest of the files in `dir` that `counts` accepts, until the rest
+/// of them take no more than `max_bytes`. Returns the deleted paths.
+pub fn prune_to_size(
+    dir: &std::path::Path,
+    max_bytes: u64,
+    counts: impl Fn(&std::path::Path) -> bool,
+) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter(|entry| counts(&entry.path()))
+        .filter_map(|entry| {
+            let file = entry.metadata().ok().filter(|m| m.is_file())?;
+            Some((file.modified().ok()?, file.len(), entry.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
+    if total <= max_bytes {
+        return Vec::new();
+    }
+    files.sort();
+    let mut removed = Vec::new();
+    for (_, size, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= size;
+            removed.push(path);
+        }
+    }
+    removed
+}
+
 /// Pixel size of an emote image, keyed by its URL; `None` when the image is
 /// damaged. Filled when an image is downloaded and, for images already on disk,
 /// after the first lookup.

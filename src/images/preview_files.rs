@@ -108,33 +108,7 @@ fn is_preview_file(path: &std::path::Path) -> bool {
 /// Deletes the oldest preview files in `dir` until the rest take no more than
 /// `max_bytes`. Returns the deleted paths.
 fn prune_to_size(dir: &std::path::Path, max_bytes: u64) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<_> = entries
-        .flatten()
-        .filter(|entry| is_preview_file(&entry.path()))
-        .filter_map(|entry| {
-            let file = entry.metadata().ok().filter(|m| m.is_file())?;
-            Some((file.modified().ok()?, file.len(), entry.path()))
-        })
-        .collect();
-    let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
-    if total <= max_bytes {
-        return Vec::new();
-    }
-    files.sort();
-    let mut removed = Vec::new();
-    for (_, size, path) in files {
-        if total <= max_bytes {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            total -= size;
-            removed.push(path);
-        }
-    }
-    removed
+    super::cache::prune_to_size(dir, max_bytes, is_preview_file)
 }
 
 /// Deletes the preview files in `dir` older than `max_age`. Returns the

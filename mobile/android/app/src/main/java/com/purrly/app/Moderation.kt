@@ -42,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import uniffi.purrly_ffi.timeoutChoices
 import uniffi.purrly_ffi.Moderation
 import uniffi.purrly_ffi.ModerationException
 import uniffi.purrly_ffi.timeoutSecs
@@ -69,10 +70,7 @@ val ModerationException.explanation
 val ModerationException.needsSignIn
     get() = this is ModerationException.SignedOut || this is ModerationException.NotAllowed
 
-private val timeouts = listOf(
-    "1s" to 1uL, "10s" to 10uL, "1m" to 60uL, "10m" to 600uL,
-    "30m" to 1800uL, "1h" to 3600uL, "2h" to 7200uL, "3h" to 10800uL,
-)
+private val timeouts by lazy { timeoutChoices() }
 
 /** What a moderator can do about a message and its sender. */
 @Composable

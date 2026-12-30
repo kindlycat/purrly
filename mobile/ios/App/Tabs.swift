@@ -76,20 +76,14 @@ final class Tabs: ObservableObject {
             let names = chats.map(\.id)
             // What is known stays when it cannot be loaded.
             if !names.isEmpty, let found = try? await client.liveAmong(logins: names), !Task.isCancelled {
-                let now = Set(found), changed = now.symmetricDifference(live)
+                let now = Set(found), before = live
                 if live != now { live = now }
-                let place = { (chat: Chat) in
-                    switch (now.contains(chat.id), changed.contains(chat.id)) {
-                    case (true, false): 0
-                    case (true, true): 1
-                    case (false, true): 2
-                    case (false, false): 3
+                if sorts {
+                    let order = liveOrder(names: chats.map(\.id), before: Array(before), now: found)
+                    if order != chats.map(\.id) {
+                        chats = order.compactMap { name in chats.first { $0.id == name } }
+                        save()
                     }
-                }
-                let sorted = (0...3).flatMap { group in chats.filter { place($0) == group } }
-                if sorts, sorted.map(\.id) != chats.map(\.id) {
-                    chats = sorted
-                    save()
                 }
             }
             try? await Task.sleep(for: .seconds(30))

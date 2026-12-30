@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import uniffi.purrly_ffi.liveOrder
 import uniffi.purrly_ffi.FollowsException
 import uniffi.purrly_ffi.OpenException
 
@@ -160,10 +161,8 @@ object Tabs {
                 val before = live
                 live = now
                 if (sorts) {
-                    arrange(chats.sortedBy { chat ->
-                        val changed = (chat.id in now) != (chat.id in before)
-                        if (chat.id in now) (if (changed) 1 else 0) else if (changed) 2 else 3
-                    })
+                    val order = liveOrder(chats.map { it.id }, before.toList(), now.toList())
+                    arrange(order.mapNotNull { name -> chats.firstOrNull { it.id == name } })
                 }
             }
             delay(30_000)

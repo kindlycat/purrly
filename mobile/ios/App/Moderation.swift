@@ -41,9 +41,7 @@ struct ModerationView: View {
     @State private var height: CGFloat = 400
     @Environment(\.dismiss) private var dismiss
 
-    private static let timeouts: [(label: String, secs: UInt64)] = [
-        ("1s", 1), ("10s", 10), ("1m", 60), ("10m", 600), ("30m", 1800), ("1h", 3600), ("2h", 7200), ("3h", 10800),
-    ]
+    private static let timeouts = timeoutChoices()
 
     @ObservedObject private var preferences = PreferencesModel.shared
 

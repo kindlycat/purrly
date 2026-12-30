@@ -60,8 +60,6 @@ impl Member for Reviews {
     }
 
     fn use_emotes(&self, _: Option<Arc<AccountEmotes>>) {}
-
-    fn use_options(&self) {}
 }
 
 /// The connection for one account.

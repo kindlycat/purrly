@@ -169,12 +169,21 @@ impl Account {
         members.push(member);
     }
 
-    fn tell_members(&self) {
+    /// Tells each member. The list stays locked meanwhile, so that they hear of
+    /// changes in their order, and `what` is read under that lock.
+    fn tell_each<T>(&self, what: impl FnOnce() -> T, tell: impl Fn(&dyn Member, &T)) {
         let members = lock(&self.members);
-        let account = self.current();
+        let what = what();
         for member in members.iter().filter_map(Weak::upgrade) {
-            member.use_account(account.clone());
+            tell(member.as_ref(), &what);
         }
+    }
+
+    fn tell_members(&self) {
+        self.tell_each(
+            || self.current(),
+            |member, account| member.use_account(account.clone()),
+        );
     }
 
     /// The Twitch emotes of the current account.
@@ -186,27 +195,18 @@ impl Account {
     }
 
     pub fn tell_reload(&self) {
-        let members = lock(&self.members);
-        members
-            .iter()
-            .filter_map(Weak::upgrade)
-            .for_each(|member| member.reload());
+        self.tell_each(|| (), |member, _| member.reload());
     }
 
     pub fn tell_options(&self) {
-        let members = lock(&self.members);
-        members
-            .iter()
-            .filter_map(Weak::upgrade)
-            .for_each(|member| member.use_options());
+        self.tell_each(|| (), |member, _| member.use_options());
     }
 
     fn tell_emotes(&self) {
-        let members = lock(&self.members);
-        let emotes = self.emotes();
-        for member in members.iter().filter_map(Weak::upgrade) {
-            member.use_emotes(emotes.clone());
-        }
+        self.tell_each(
+            || self.emotes(),
+            |member, emotes| member.use_emotes(emotes.clone()),
+        );
     }
 
     /// Loads the Twitch emotes that the account can write.

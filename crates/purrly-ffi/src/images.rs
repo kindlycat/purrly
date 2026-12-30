@@ -61,14 +61,7 @@ impl Images {
     }
 
     pub async fn file(&self, url: String) -> Option<PathBuf> {
-        loop {
-            match self.fetch(&url, Use::Chat).await {
-                Fetched::File(path) => return Some(path),
-                Fetched::Failed => return None,
-                // By the panel, just before this asked for it.
-                Fetched::Dropped => {}
-            }
-        }
+        self.fetch_kept(&url, Use::Chat).await
     }
 
     pub async fn panel_file(&self, url: &str) -> PanelImage {
@@ -98,10 +91,16 @@ impl Images {
         // One that does not move has no other image. It must not wait for others
         // that do.
         take_panel_download(url);
+        self.fetch_kept(url, Use::Still).await
+    }
+
+    /// Fetches what is not to be given up, unlike for [`Use::Panel`].
+    async fn fetch_kept(&self, url: &str, usage: Use) -> Option<PathBuf> {
         loop {
-            match self.fetch(url, Use::Still).await {
+            match self.fetch(url, usage).await {
                 Fetched::File(path) => return Some(path),
                 Fetched::Failed => return None,
+                // By the panel, just before this asked for it.
                 Fetched::Dropped => {}
             }
         }

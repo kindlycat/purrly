@@ -7,6 +7,7 @@ use std::sync::Arc;
 use http_client::{HttpClient, http::StatusCode};
 use purrly_core::chat::names::NameStyle;
 use purrly_core::net::retry::StatusError;
+use purrly_core::tabs::regrouped;
 use purrly_core::twitch::FollowedStream;
 use purrly_core::twitch::FoundChannel;
 
@@ -57,6 +58,24 @@ pub async fn live_among(
         .into_iter()
         .map(|s| s.user_login.to_lowercase())
         .collect())
+}
+
+/// The order of the tabs `names` with the live ones first, after those that are
+/// live went from `before` to `now`: the ones that just changed go to the end of
+/// the live ones, and the others keep their order.
+#[uniffi::export]
+pub fn live_order(names: Vec<String>, before: Vec<String>, now: Vec<String>) -> Vec<String> {
+    let states: Vec<_> = names
+        .iter()
+        .map(|name| {
+            (
+                now.contains(name),
+                now.contains(name) != before.contains(name),
+            )
+        })
+        .collect();
+    let order = regrouped(&states).into_iter();
+    order.map(|at| names[at].clone()).collect()
 }
 
 /// The sign-in may have ended if `error` says so, which the user should hear.

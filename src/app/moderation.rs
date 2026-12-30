@@ -234,29 +234,22 @@ fn render_mod_popup(
             .on_click(move |_: &ClickEvent, window, cx| on_action(action, window, cx))
             .into_any_element()
     };
-    let timeouts = h_flex().gap_1().children(
-        [
-            ("1s", 1u64),
-            ("10s", 10),
-            ("1m", 60),
-            ("10m", 600),
-            ("30m", 1800),
-            ("1h", 3600),
-            ("2h", 7200),
-        ]
-        .into_iter()
-        .map(|(label, secs)| {
-            let on_action = on_action.clone();
-            Button::new(ElementId::Name(format!("mod-timeout-{label}").into()))
-                .ghost()
-                .xsmall()
-                .rounded(PILL)
-                .label(label)
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    on_action(ModAction::Timeout(secs), window, cx)
-                })
-                .into_any_element()
-        }),
+    // As wide as the rows around it, with what is left between the buttons.
+    let timeouts = h_flex().w_full().justify_between().children(
+        purrly_core::command::TIMEOUTS
+            .into_iter()
+            .map(|(label, secs)| {
+                let on_action = on_action.clone();
+                Button::new(ElementId::Name(format!("mod-timeout-{label}").into()))
+                    .ghost()
+                    .xsmall()
+                    .rounded(PILL)
+                    .label(label)
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        on_action(ModAction::Timeout(secs), window, cx)
+                    })
+                    .into_any_element()
+            }),
     );
     let on_close_esc = on_close.clone();
     let mut card = style::popup_card(colors)
@@ -318,7 +311,7 @@ fn render_mod_popup(
                 cx.stop_propagation();
             }
         })
-        .w(px(252.0))
+        .w(px(280.0))
         .child(style::popup_heading(
             format!("Moderate {}", popup.display_name),
             None,

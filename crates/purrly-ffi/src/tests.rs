@@ -21,6 +21,7 @@ use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn
 use crate::automod::Reviews;
 use crate::cards::{Cards, Round};
 use crate::channel::{ChannelListener, Connection, History, SendError, Update};
+use crate::follows::live_order;
 use crate::follows::{self, FollowsError};
 use crate::moderation::{Moderation, ModerationError, moderate, timeout_secs};
 use crate::options::{MAX_ROWS, Names, Options};
@@ -267,6 +268,13 @@ fn history_and_live_messages_become_rows_in_order() {
     assert!(row.parts.contains(&mention), "{:?}", row.parts);
     let is_link = |part: &Part| matches!(part, Part::Link { url, .. } if url.contains("example"));
     assert!(row.parts.iter().any(is_link), "{:?}", row.parts);
+}
+
+#[test]
+fn live_tabs_come_first_with_the_new_ones_after_them() {
+    let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let order = live_order(names(&["a", "b", "c"]), names(&["c"]), names(&["a", "c"]));
+    assert_eq!(order, names(&["c", "a", "b"]));
 }
 
 #[test]

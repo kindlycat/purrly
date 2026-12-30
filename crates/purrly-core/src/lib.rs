@@ -9,5 +9,6 @@ pub mod images;
 pub mod net;
 pub mod options;
 pub mod paths;
+pub mod tabs;
 pub mod time;
 pub mod twitch;

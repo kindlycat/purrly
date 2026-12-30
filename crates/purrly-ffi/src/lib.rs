@@ -65,11 +65,17 @@ pub enum OpenError {
 
 #[uniffi::export]
 impl Client {
-    /// `folder` is where the app may keep its files. Asks `keeper` for the
-    /// account at once.
+    /// `folder` is where the app may keep its files, and `cache` where it keeps
+    /// what can be downloaded again: a folder of its own, as all in it may be
+    /// deleted. Asks `keeper` for the account at once.
     #[uniffi::constructor]
-    pub fn new(folder: String, keeper: Arc<dyn AccountKeeper>, options: Options) -> Arc<Self> {
-        paths::set_app_dir(PathBuf::from(folder));
+    pub fn new(
+        folder: String,
+        cache: String,
+        keeper: Arc<dyn AccountKeeper>,
+        options: Options,
+    ) -> Arc<Self> {
+        paths::set_dirs(PathBuf::from(folder), PathBuf::from(cache));
         // Before anything is loaded: it may have to go through the proxy.
         options.apply();
         purrly_core::old_cache::move_to_cache();

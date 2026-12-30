@@ -3,8 +3,10 @@ import SwiftUI
 /// The core, which the whole app shares.
 let client: Client = {
     let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
     return Client(
-        folder: folder.appending(path: "Purrly").path, keeper: Keychain(),
+        folder: folder.appending(path: "Purrly").path,
+        cache: cache.appending(path: "Purrly").path, keeper: Keychain(),
         options: Preferences.saved().options)
 }()
 

@@ -26,7 +26,9 @@ class PurrlyApp : Application() {
         // Higher than emotes are shown, for large text.
         Pictures.height = (32 * resources.displayMetrics.density).toInt()
         val options = Preferences.saved().options
-        client = Client(File(filesDir, "purrly").path, Keystore(this), options)
+        val folder = File(filesDir, "purrly").path
+        val cache = File(cacheDir, "purrly").path
+        client = Client(folder, cache, Keystore(this), options)
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             private var wasAway = false
 

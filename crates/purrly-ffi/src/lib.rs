@@ -32,7 +32,7 @@ pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
 pub use cards::{Cards, Pin, Round, RoundOption};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
 pub use decode::{Decoded, DecodedFrame, decode_image};
-pub use effects::{EmoteSize, Frame, Frames, draw_effects, emote_size};
+pub use effects::{EmoteSize, emote_size};
 pub use follows::{ChannelSuggestion, FollowedChannel, FollowsError, FoundChannels, LiveChannel};
 pub use images::PanelImage;
 pub use moderation::{Moderation, ModerationError, timeout_secs};

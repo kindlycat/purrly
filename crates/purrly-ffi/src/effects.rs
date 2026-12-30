@@ -32,14 +32,14 @@ pub fn emote_size(effects: u32, width: f32, height: f32) -> EmoteSize {
 }
 
 /// Frames of the same size.
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Frames {
     pub width: u32,
     pub height: u32,
     pub frames: Vec<Frame>,
 }
 
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     /// BGRA, multiplied by the alpha.
     pub pixels: Vec<u8>,
@@ -49,7 +49,6 @@ pub struct Frame {
 
 /// The image with `effects`, with room for the margins of [`EmoteSize`]. Slow:
 /// not for the main thread.
-#[uniffi::export]
 pub fn draw_effects(image: Frames, effects: u32) -> Frames {
     let (width, height) = (image.width, image.height);
     let source = |mut frame: Frame| {

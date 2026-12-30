@@ -136,7 +136,7 @@ pub enum Part {
         height: u32,
         /// To be drawn over the emote before it.
         overlay: bool,
-        /// For `emote_size` and `draw_effects`; 0 for none.
+        /// For `emote_size` and `decode_image`; 0 for none.
         effects: u32,
         /// Where it comes from, such as `7TV`.
         origin: String,

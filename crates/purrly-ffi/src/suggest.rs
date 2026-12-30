@@ -55,7 +55,7 @@ pub struct EmoteImage {
     /// The size of the image in pixels; 0 when not known yet.
     pub width: u32,
     pub height: u32,
-    /// For `emote_size` and `draw_effects`; 0 for none.
+    /// For `emote_size` and `decode_image`; 0 for none.
     pub effects: u32,
 }
 

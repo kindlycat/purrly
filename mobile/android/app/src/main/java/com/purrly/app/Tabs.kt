@@ -129,7 +129,7 @@ object Tabs {
         if (selected == chat.id) select((chats.getOrNull(index + 1) ?: chats.getOrNull(index - 1))?.id)
         chats.removeAt(index)
         // It is not to start when the channel is opened again.
-        if (Screen.watched == chat.id) Screen.watched = ""
+        if (Watching.channel == chat.id) Watching.close()
         chat.close()
         save()
     }
@@ -167,8 +167,9 @@ object Tabs {
                     val order = liveOrder(chats.map { it.id }, before.toList(), now.toList())
                     arrange(order.mapNotNull { name -> chats.firstOrNull { it.id == name } })
                 }
+                Watching.checked(now, chats.map { it.id }.filter { it in now && it !in before }, selected)
             }
-            delay(30_000)
+            delay(15_000)
         }
     }
 
@@ -197,10 +198,10 @@ fun TabBar() {
     val scroller = rememberLazyListState()
     LaunchedEffect(Tabs.marked, Tabs.chats.size) { scroller.reveal(Tabs.chats.indexOfFirst { it.id == Tabs.marked }) }
     Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
-        Tabs.current?.let { chat ->
+        Tabs.current?.takeIf { Screen.showsPlayer }?.let { chat ->
             // While another channel plays, this changes to the one shown.
-            val watching = Screen.watched == chat.id
-            IconButton(onClick = { Screen.watched = if (watching) "" else chat.id }) {
+            val watching = Watching.channel == chat.id
+            IconButton(onClick = { if (watching) Watching.hide() else Watching.show(chat.id) }) {
                 Icon(
                     painterResource(if (watching) R.drawable.watching else R.drawable.watch),
                     if (watching) "Show only the chat" else "Watch the stream",

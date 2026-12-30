@@ -79,6 +79,9 @@ final class Tabs: ObservableObject {
             if !names.isEmpty, let found = try? await client.liveAmong(logins: names), !Task.isCancelled {
                 let now = Set(found), before = live
                 if live != now { live = now }
+                Watching.shared.checked(
+                    live: now, new: chats.map(\.id).filter { now.contains($0) && !before.contains($0) },
+                    selected: selected)
                 if sorts {
                     let order = liveOrder(names: chats.map(\.id), before: Array(before), now: found)
                     if order != chats.map(\.id) {
@@ -87,7 +90,7 @@ final class Tabs: ObservableObject {
                     }
                 }
             }
-            try? await Task.sleep(for: .seconds(30))
+            try? await Task.sleep(for: .seconds(15))
         }
     }
 
@@ -111,8 +114,9 @@ struct TabsView: View {
     @State private var dragged: String?
     /// The user wants to sign in once the sheet has closed.
     @State private var signsIn = false
-    /// The channel whose stream is shown. It stays when another tab is selected.
-    @AppStorage("watched") private var watched: String?
+    @ObservedObject private var watching = Watching.shared
+    @AppStorage(Watching.showKey) private var showsPlayer = true
+    @AppStorage(Watching.autoKey) private var opensStreams = true
     /// Whether the chat is shown without the tabs above it.
     @AppStorage("hidesTabs") private var hidesTabs = false
     /// Whether only the stream is shown.
@@ -152,7 +156,7 @@ struct TabsView: View {
     private var keepsAwake: Bool { model.values.keepsScreenOn && tabs.current != nil }
 
     /// The channel to play, if it is still open.
-    private var stream: String? { tabs.chats.contains { $0.id == watched } ? watched : nil }
+    private var stream: String? { tabs.chats.contains { $0.id == watching.channel } ? watching.channel : nil }
 
     /// The phone is held sideways.
     private var sideways: Bool { height == .compact }
@@ -287,11 +291,11 @@ struct TabsView: View {
         .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
         // Closed: it is not to start when the channel is opened again.
         .onChange(of: tabs.chats.map(\.id)) {
-            if stream == nil {
-                watched = nil
-                fullScreen = false
-            }
+            if stream == nil { watching.close() }
         }
+        .onChange(of: stream == nil) { if stream == nil { fullScreen = false } }
+        .onChange(of: showsPlayer) { if showsPlayer { openLive() } else { watching.close() } }
+        .onChange(of: opensStreams) { if opensStreams { openLive() } }
         .onChange(of: fullScreen) { turnScreen() }
         .onChange(of: sideways) { if !sideways { fullScreen = false } }
         .sheet(isPresented: $adding) {
@@ -311,6 +315,11 @@ struct TabsView: View {
                 showsMentions = false
             }
         }
+    }
+
+    /// Opens the player for what is live, after a setting of it was turned on.
+    private func openLive() {
+        watching.turnedOn(live: tabs.chats.map(\.id).filter(tabs.live.contains), selected: tabs.selected)
     }
 
     /// Turns the screen sideways for the full screen, and back after it unless the
@@ -335,15 +344,15 @@ struct TabsView: View {
 
     private var bar: some View {
         HStack(spacing: 0) {
-            if let chat = tabs.current {
+            if showsPlayer, let chat = tabs.current {
                 // While another channel plays, this changes to the one shown.
-                let watching = stream == chat.id
-                Button { watched = watching ? nil : chat.id } label: {
-                    Image(systemName: watching ? "play.rectangle.fill" : "play.rectangle")
+                let shown = stream == chat.id
+                Button { if shown { watching.hide() } else { watching.show(chat.id) } } label: {
+                    Image(systemName: shown ? "play.rectangle.fill" : "play.rectangle")
                         .padding(.leading, 10).padding(.trailing, 6).frame(height: TabsView.barHeight)
                         .contentShape(.rect)
                 }
-                .accessibilityLabel(watching ? "Show only the chat" : "Watch the stream")
+                .accessibilityLabel(shown ? "Show only the chat" : "Watch the stream")
             }
             ScrollViewReader { scroller in
                 ScrollView(.horizontal, showsIndicators: false) {

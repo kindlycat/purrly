@@ -87,7 +87,19 @@ fun SettingsScreen(close: () -> Unit) {
                 Toggle("Allow duplicate messages", values.allowsDuplicates) { copy(allowsDuplicates = it) }
             }
             Emotes(values)
-            Section("Player") {
+            Section(
+                "Player",
+                "Opens the player when the channel of the current tab goes live. Needs an account.".takeIf { Screen.showsPlayer },
+            ) {
+                ToggleLine("Show player", Screen.showsPlayer) { on ->
+                    Screen.showsPlayer = on
+                    if (on) openLive() else Watching.close()
+                }
+                if (!Screen.showsPlayer) return@Section
+                ToggleLine("Auto-open stream", Screen.opensStreams) { on ->
+                    Screen.opensStreams = on
+                    if (on) openLive()
+                }
                 Choice("Player", Screen.player, listOf(PlayerKind.TWITCH to "Twitch", PlayerKind.NATIVE to "Native")) {
                     Screen.player = it
                 }
@@ -99,6 +111,10 @@ fun SettingsScreen(close: () -> Unit) {
         }
     }
 }
+
+/** Opens the player for what is live, after a setting of it was turned on. */
+private fun openLive() =
+    Watching.turnedOn(Tabs.chats.map { it.id }.filter { it in Tabs.live }, Tabs.selected)
 
 @Composable
 private fun Look(values: Preferences) {

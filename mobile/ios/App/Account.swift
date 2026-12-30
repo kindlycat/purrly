@@ -103,8 +103,8 @@ struct MainMenu: View {
     let channel: String?
     let openChannel: () -> Void
     let showMentions: () -> Void
-    /// The same as in `TabsView`.
-    @AppStorage("watched") private var watched: String?
+    @ObservedObject private var watching = Watching.shared
+    @AppStorage(Watching.showKey) private var showsPlayer = true
     @AppStorage("hidesTabs") private var hidesTabs = false
     @ObservedObject private var account = AccountModel.shared
     @ObservedObject private var signIn = SignInModel.shared
@@ -124,15 +124,17 @@ struct MainMenu: View {
                         Button(hidesTabs ? "Show tabs" : "Hide tabs", systemImage: hidesTabs ? "eye" : "eye.slash") {
                             hidesTabs.toggle()
                         }
-                        // What the button next to the tabs does, which may be hidden.
-                        if watched != channel {
-                            Button(
-                                watched == nil ? "Show player" : "Switch player to this channel",
-                                systemImage: watched == nil ? "play.rectangle" : "arrow.triangle.2.circlepath"
-                            ) { watched = channel }
-                        }
-                        if watched != nil {
-                            Button("Hide player", systemImage: "rectangle.slash") { watched = nil }
+                        if showsPlayer {
+                            // What the button next to the tabs does, which may be hidden.
+                            if watching.channel != channel {
+                                Button(
+                                    watching.channel == nil ? "Show player" : "Switch player to this channel",
+                                    systemImage: watching.channel == nil ? "play.rectangle" : "arrow.triangle.2.circlepath"
+                                ) { watching.show(channel) }
+                            }
+                            if watching.channel != nil {
+                                Button("Hide player", systemImage: "rectangle.slash") { watching.hide() }
+                            }
                         }
                     }
                     if case .signedIn = account.state {

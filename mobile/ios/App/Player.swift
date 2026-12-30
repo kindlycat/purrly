@@ -577,3 +577,74 @@ final class PlayerAccount: NSObject, ObservableObject, WKHTTPCookieStoreObserver
         }
     }
 }
+
+/// Which channel's stream is shown. It is not kept for the next start.
+@MainActor
+final class Watching: ObservableObject {
+    static let shared = Watching()
+    /// The setting: whether there is a player at all.
+    static let showKey = "showsPlayer"
+    /// The setting: whether it opens by itself for a channel that goes live.
+    static let autoKey = "opensStreams"
+
+    /// It stays when another tab is selected.
+    @Published private(set) var channel: String?
+    /// The user hid the player, so it does not open by itself any more.
+    private var hidden = false
+    /// Whether the channel was live while it was shown.
+    private var wasLive = false
+    private var offlineSince: Date?
+
+    private var opensByItself: Bool {
+        [Self.showKey, Self.autoKey].allSatisfy { UserDefaults.standard.object(forKey: $0) as? Bool ?? true }
+    }
+
+    func show(_ channel: String) {
+        hidden = false
+        set(channel)
+    }
+
+    func hide() {
+        hidden = true
+        set(nil)
+    }
+
+    /// Its tab was closed, or the player was turned off.
+    func close() { set(nil) }
+
+    /// A setting of the player was turned on, which takes back that the player was hidden.
+    func turnedOn(live: [String], selected: String?) {
+        hidden = false
+        open(live, selected: selected)
+    }
+
+    /// Called after each check of who is live. `new` are those that were not at
+    /// the check before. Only the channel of the current tab opens the player.
+    func checked(live: Set<String>, new: [String], selected: String?) {
+        if let channel {
+            if live.contains(channel) {
+                wasLive = true
+                offlineSince = nil
+            } else if wasLive {
+                // A stream that drops for a moment comes back.
+                let since = offlineSince ?? .now
+                offlineSince = since
+                if since.timeIntervalSinceNow < -50 { set(nil) }
+            }
+        }
+        open(new, selected: selected)
+    }
+
+    private func open(_ candidates: [String], selected: String?) {
+        guard channel == nil, !hidden, opensByItself else { return }
+        guard let selected, candidates.contains(selected) else { return }
+        set(selected)
+        wasLive = true
+    }
+
+    private func set(_ new: String?) {
+        channel = new
+        wasLive = false
+        offlineSince = nil
+    }
+}

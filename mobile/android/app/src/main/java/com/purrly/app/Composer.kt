@@ -316,14 +316,16 @@ private fun MainMenu(channel: String?, screens: Screens) {
                 Item(if (hidden) "Show tabs" else "Hide tabs", if (hidden) R.drawable.show else R.drawable.hide) {
                     Screen.hidesTabs = !hidden
                 }
-                // What the button next to the tabs does, which may be hidden.
-                val watched = Screen.watched
-                if (watched.isEmpty()) {
-                    Item("Show player", R.drawable.watch) { Screen.watched = channel }
-                } else if (watched != channel) {
-                    Item("Switch player to this channel", R.drawable.switch_player) { Screen.watched = channel }
+                if (Screen.showsPlayer) {
+                    // What the button next to the tabs does, which may be hidden.
+                    val watched = Watching.channel
+                    if (watched.isEmpty()) {
+                        Item("Show player", R.drawable.watch) { Watching.show(channel) }
+                    } else if (watched != channel) {
+                        Item("Switch player to this channel", R.drawable.switch_player) { Watching.show(channel) }
+                    }
+                    if (watched.isNotEmpty()) Item("Hide player", R.drawable.close) { Watching.hide() }
                 }
-                if (watched.isNotEmpty()) Item("Hide player", R.drawable.close) { Screen.watched = "" }
             }
             if (AccountModel.signedIn) Item("Mentions", R.drawable.mention, run = screens.showMentions)
             Item("Settings", R.drawable.settings, run = screens.showSettings)

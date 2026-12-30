@@ -1,18 +1,19 @@
 package com.purrly.app
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
-import uniffi.purrly_ffi.Names
-import uniffi.purrly_ffi.Options
-import uniffi.purrly_ffi.Theme
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.reflect.KProperty
+import uniffi.purrly_ffi.Names
+import uniffi.purrly_ffi.Options
+import uniffi.purrly_ffi.Theme
 
 enum class Scheme { AUTO, LIGHT, DARK }
 
@@ -206,10 +207,77 @@ enum class PlayerKind {
     NATIVE,
 }
 
+/** Which channel's stream is shown. It is not kept for the next start. */
+object Watching {
+    /** Empty without a player. It stays when another tab is selected. */
+    var channel by mutableStateOf("")
+        private set
+
+    /** The user hid the player, so it does not open by itself any more. */
+    private var hidden = false
+
+    /** Whether the channel was live while it was shown. */
+    private var wasLive = false
+    private var offlineSince: Long? = null
+
+    fun show(channel: String) {
+        hidden = false
+        set(channel)
+    }
+
+    fun hide() {
+        hidden = true
+        set("")
+    }
+
+    /** Its tab was closed, or the player was turned off. */
+    fun close() = set("")
+
+    /** A setting of the player was turned on, which takes back that the player was hidden. */
+    fun turnedOn(live: List<String>, selected: String?) {
+        hidden = false
+        open(live, selected)
+    }
+
+    /**
+     * Called after each check of who is live. [new] are those that were not at
+     * the check before. Only the channel of the current tab opens the player.
+     */
+    fun checked(live: Set<String>, new: List<String>, selected: String?) {
+        if (channel in live) {
+            wasLive = true
+            offlineSince = null
+        } else if (wasLive) {
+            // A stream that drops for a moment comes back.
+            val now = SystemClock.elapsedRealtime()
+            val since = offlineSince ?: now.also { offlineSince = it }
+            // The small window has nothing but the stream.
+            if (now - since > 50_000 && !StreamWindow.isSmall) set("")
+        }
+        open(new, selected)
+    }
+
+    private fun open(candidates: List<String>, selected: String?) {
+        if (channel.isNotEmpty() || hidden || !Screen.showsPlayer || !Screen.opensStreams) return
+        if (selected == null || selected !in candidates) return
+        set(selected)
+        wasLive = true
+    }
+
+    private fun set(new: String) {
+        channel = new
+        wasLive = false
+        offlineSince = null
+    }
+}
+
 /** What the screens look like, apart from the settings. */
 object Screen {
-    /** The channel whose stream is shown, or nothing. It stays when another tab is selected. */
-    var watched by Kept("watched", "")
+    /** Whether there is a player at all. */
+    var showsPlayer by Kept("showsPlayer", true)
+
+    /** Whether it opens by itself for a channel that goes live. */
+    var opensStreams by Kept("opensStreams", true)
 
     /** Whether the chat is shown without the tabs above it. */
     var hidesTabs by Kept("hidesTabs", false)

@@ -123,7 +123,7 @@ fun App() = Themed {
     // Whether only the stream is shown.
     var fullScreen by rememberSaveable { mutableStateOf(false) }
     // The channel to play, if it is still open.
-    val stream = Screen.watched.takeIf { name -> Tabs.chats.any { it.id == name } }
+    val stream = Watching.channel.takeIf { name -> Tabs.chats.any { it.id == name } }
     val small = StreamWindow.isSmall && stream != null
     val sideways = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } < 480.dp
     // The chat is read without touching it. A stream that plays keeps the screen

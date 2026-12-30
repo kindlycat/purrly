@@ -3,6 +3,8 @@ import SwiftUI
 struct SettingsView: View {
     @AppStorage(PlayerKind.key) private var player = PlayerKind.twitch
     @AppStorage(playerStyleKey) private var stylesPlayer = false
+    @AppStorage(Watching.showKey) private var showsPlayer = true
+    @AppStorage(Watching.autoKey) private var opensStreams = true
     @ObservedObject private var model = PreferencesModel.shared
     @State private var cacheCleared = false
     @Environment(\.dismiss) private var dismiss
@@ -172,17 +174,27 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var playerSection: some View {
-        Section("Player") {
-            Picker("Player", selection: $player) {
-                Text("Twitch").tag(PlayerKind.twitch)
-                Text("Native").tag(PlayerKind.native)
-            }
-            .pickerStyle(.inline)
-            .labelsHidden()
+        Section {
+            Toggle("Show player", isOn: $showsPlayer)
+            if showsPlayer { Toggle("Auto-open stream", isOn: $opensStreams) }
+        } header: {
+            Text("Player")
+        } footer: {
+            if showsPlayer { Text("Opens the player when the channel of the current tab goes live. Needs an account.") }
         }
-        if player == .twitch {
-            Section("Overlay") {
-                Toggle("Restyle Twitch's overlay", isOn: $stylesPlayer)
+        if showsPlayer {
+            Section {
+                Picker("Player", selection: $player) {
+                    Text("Twitch").tag(PlayerKind.twitch)
+                    Text("Native").tag(PlayerKind.native)
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            }
+            if player == .twitch {
+                Section("Overlay") {
+                    Toggle("Restyle Twitch's overlay", isOn: $stylesPlayer)
+                }
             }
         }
     }

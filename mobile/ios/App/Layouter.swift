@@ -95,17 +95,6 @@ final class LaidRow: @unchecked Sendable {
     }
 }
 
-/// A user's name as it is shown, unless that is no name to mention.
-private func mentionName(_ shown: some StringProtocol, login: String) -> String? {
-    if login.isEmpty { return nil }
-    return shown.lowercased() == login.lowercased() ? String(shown) : login
-}
-
-extension Row {
-    /// The sender, as they are to be mentioned.
-    var mentionName: String? { Purrly.mentionName(name, login: login) }
-}
-
 /// The text of a row, with room for its pictures.
 private struct RowText {
     static let link = NSAttributedString.Key("purrly.link")
@@ -218,10 +207,10 @@ private struct RowText {
             case .link(let text, let url, _):
                 add(text, font, preferences.color(\.link), url: URL(string: url))
                 last = nil
-            case .mention(let text, let login, let mentioned):
+            case .mention(let text, let mentionName, let mentioned):
                 let start = string.length
                 add(text, bold, mentioned == nil || !preferences.colorsMentions ? color : nameColor(mentioned))
-                if let name = mentionName(text.trimmingPrefix("@"), login: login) { mark(name, from: start) }
+                if let mentionName { mark(mentionName, from: start) }
                 last = nil
             case .emote(_, _, let url, let width, let height, let overlay, let effects, _):
                 let ratio = height > 0 ? CGFloat(width) / CGFloat(height) : 1

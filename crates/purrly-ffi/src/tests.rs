@@ -260,9 +260,10 @@ fn history_and_live_messages_become_rows_in_order() {
     let row = app.rows.lock().unwrap()[3].clone();
     assert_eq!((row.name.as_str(), row.color), ("Ann", Some(0xff0000)));
     assert_eq!(row.kind, RowKind::Message);
+    assert_eq!(row.mention_name.as_deref(), Some("Ann"));
     let mention = Part::Mention {
         text: "@Ann".into(),
-        login: "ann".into(),
+        name: Some("Ann".into()),
         color: Some(0xff0000),
     };
     assert!(row.parts.contains(&mention), "{:?}", row.parts);

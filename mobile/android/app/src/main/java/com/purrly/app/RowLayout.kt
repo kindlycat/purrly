@@ -49,16 +49,6 @@ private class Link(val url: String)
 /** A user's name in a row, as they are to be mentioned. */
 private class Name(val name: String)
 
-/** A user's name as it is shown, unless that is no name to mention. */
-private fun mentionName(shown: String, login: String): String? = when {
-    login.isEmpty() -> null
-    shown.equals(login, ignoreCase = true) -> shown
-    else -> login
-}
-
-/** The sender, as they are to be mentioned. */
-val Row.mentionName: String? get() = mentionName(name, login)
-
 /**
  * A row of the chat with its text laid out, so that showing it is quick. Not
  * changed after it was made, so it can be handed to the main thread. Shows at
@@ -262,7 +252,7 @@ private class RowText(row: Row, private val look: Look) {
                 is Part.Mention -> {
                     val start = string.length
                     add(part.text, part.color?.takeIf { look.preferences.colorsMentions }?.let { nameColor(it) } ?: color, bold = true)
-                    mentionName(part.text.removePrefix("@"), part.login)?.let { mark(Name(it), start) }
+                    part.name?.let { mark(Name(it), start) }
                     last = null
                 }
                 is Part.Emote -> {

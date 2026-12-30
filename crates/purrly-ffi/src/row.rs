@@ -23,6 +23,8 @@ pub struct Row {
     /// The sender's name as it is to be shown.
     pub name: String,
     pub login: String,
+    /// What to write after an `@` to mention the sender; `None` if they cannot be.
+    pub mention_name: Option<String>,
     /// The sender's id; empty when unknown.
     pub user_id: String,
     /// The sender's colour as `0xrrggbb`, if they chose one.
@@ -122,7 +124,8 @@ pub enum Part {
     /// `color` is the mentioned user's, as `0xrrggbb`, if they were seen here.
     Mention {
         text: String,
-        login: String,
+        /// See `Row::mention_name`.
+        name: Option<String>,
         color: Option<u32>,
     },
     Emote {
@@ -149,6 +152,13 @@ pub fn image_size(url: &str, width: u32, height: u32) -> (u32, u32) {
     known.or_else(|| image_dims(url)).unwrap_or((0, 0))
 }
 
+/// The name `shown` for the user `login` if it is their login in another case, and
+/// otherwise the login: only that can be mentioned.
+fn mention_name(shown: &str, login: &str) -> Option<String> {
+    let same = shown.to_lowercase() == login.to_lowercase();
+    (!login.is_empty()).then(|| if same { shown } else { login }.to_string())
+}
+
 /// `colors` are those of the users seen in the channel, by lowercase name.
 pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
     let names = NameStyle::current();
@@ -166,13 +176,15 @@ pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
     } else {
         RowKind::Message
     };
+    let name = names.full(&line.display_name, &line.login);
     Row {
+        mention_name: mention_name(&name, &line.login),
         key,
         highlight: highlight(line),
         kind,
         id: line.id.clone(),
         time: line.ts,
-        name: names.full(&line.display_name, &line.login),
+        name,
         login: line.login.clone(),
         user_id: line.user_id.clone(),
         color: line.color.as_deref().and_then(parse_color),
@@ -252,7 +264,7 @@ fn parts(fragments: &[Fragment], colors: &HashMap<String, String>) -> Vec<Part> 
             },
             Fragment::Mention { text, login } => Part::Mention {
                 text: text.clone(),
-                login: login.clone(),
+                name: mention_name(text.strip_prefix('@').unwrap_or(text), login),
                 color: colors.get(login).and_then(|color| parse_color(color)),
             },
             Fragment::Emote {

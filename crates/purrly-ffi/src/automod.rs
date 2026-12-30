@@ -25,6 +25,11 @@ enum Ask {
         id: String,
         inputs: Sender<Input>,
     },
+    /// The channel was closed.
+    Leave {
+        login: String,
+        inputs: Sender<Input>,
+    },
 }
 
 pub struct Reviews {
@@ -52,6 +57,11 @@ impl Reviews {
             inputs,
         });
     }
+
+    /// Stops sending the held messages of the channel `login` to `inputs`.
+    pub fn leave(&self, login: String, inputs: Sender<Input>) {
+        let _ = self.asks.try_send(Ask::Leave { login, inputs });
+    }
 }
 
 impl Member for Reviews {
@@ -71,6 +81,9 @@ struct Listening {
     subscriptions: HashMap<(String, Topic), smol::Task<()>>,
     /// The id of each channel and where its messages go, by its name.
     channels: HashMap<String, (String, Sender<Input>)>,
+    /// The subscriptions being deleted, which have to be gone before new ones
+    /// are made.
+    leaving: HashMap<(String, Topic), smol::Task<()>>,
 }
 
 async fn run(http: Arc<dyn HttpClient>, account: Arc<Account>, asks: Receiver<Ask>) {
@@ -112,6 +125,17 @@ async fn run(http: Arc<dyn HttpClient>, account: Arc<Account>, asks: Receiver<As
                 }
                 subscribe(&mut listening, &http, &account, &of, id);
             }
+            Next::Ask(Some(Ask::Leave { login, inputs })) => {
+                // It may have been opened anew meanwhile.
+                if listening
+                    .channels
+                    .get(&login)
+                    .is_some_and(|(_, to)| to.same_channel(&inputs))
+                    && let Some((id, _)) = listening.channels.remove(&login)
+                {
+                    unsubscribe(&mut listening, &http, &account, id);
+                }
+            }
             Next::Event(None) => listening.events = None,
             Next::Event(Some(event)) => {
                 let Some(user) = &user else { continue };
@@ -132,6 +156,7 @@ fn take(
         Event::Session(session) => {
             listening.session = Some(session);
             listening.subscriptions.clear();
+            listening.leaving.clear();
             delete_stale(http, account);
         }
         Event::Moved(session) => {
@@ -178,11 +203,15 @@ fn subscribe(
         return;
     };
     for &topic in MODERATOR_TOPICS {
+        let leaving = listening.leaving.remove(&(id.clone(), topic));
         let subscription = listening.subscriptions.entry((id.clone(), topic));
         subscription.or_insert_with(|| {
             let (http, account, session) = (http.clone(), account.clone(), session.clone());
             let condition = eventsub::condition(topic, &id, user);
             smol::spawn(async move {
+                if let Some(leaving) = leaving {
+                    leaving.await;
+                }
                 let (name, version) = topic;
                 let create = || async {
                     // Each time anew: its token may have been replaced.
@@ -196,6 +225,39 @@ fn subscribe(
                 retry(create, || true).await;
             })
         });
+    }
+}
+
+/// Deletes the subscriptions for the channel with the id `id`.
+fn unsubscribe(
+    listening: &mut Listening,
+    http: &Arc<dyn HttpClient>,
+    account: &Arc<Account>,
+    id: String,
+) {
+    for &topic in MODERATOR_TOPICS {
+        let key = (id.clone(), topic);
+        // Cancelled, if Twitch has not answered yet.
+        listening.subscriptions.remove(&key);
+        let (Some(session), Some(helix)) = (listening.session.clone(), account.helix(http)) else {
+            continue;
+        };
+        let id = id.clone();
+        let task = smol::spawn(async move {
+            let Ok(subscriptions) = helix.eventsub_subscriptions().await else {
+                return;
+            };
+            for subscription in subscriptions {
+                if subscription["type"] == topic.0
+                    && subscription["condition"]["broadcaster_user_id"] == id.as_str()
+                    && subscription["transport"]["session_id"] == session.as_str()
+                    && let Some(id) = subscription["id"].as_str()
+                {
+                    let _ = helix.delete_eventsub_subscription(id).await;
+                }
+            }
+        });
+        listening.leaving.insert(key, task);
     }
 }
 

@@ -643,6 +643,13 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        let login = self.state.login.clone();
+        self.reviews.leave(login, self.tx.clone());
+    }
+}
+
 /// Loads the global emotes and badges, and those of the channel `id` if it is
 /// known.
 async fn find(http: &Arc<dyn HttpClient>, helix: Option<Helix>, id: Option<String>) -> Found {

@@ -355,7 +355,10 @@ const FIRST_FRAMES_BYTES: usize = 48 * 1024 * 1024;
 /// it does with a mouse wheel.
 #[derive(Default)]
 struct FirstFrames {
+    /// Changed only with [`Self::insert`], [`Self::remove`] and [`Self::is_full`].
     frames: std::collections::HashMap<PathBuf, Arc<gpui_kit::RenderImage>>,
+    /// How much they take.
+    bytes: usize,
     /// The files of all that the panel lists, also of those not downloaded yet.
     listed: std::collections::HashSet<PathBuf>,
     /// The emotes in view.
@@ -374,14 +377,30 @@ impl FirstFrames {
     /// Whether there is no room for more. Makes some first, if necessary, by
     /// dropping those that are not listed any more.
     fn is_full(&mut self, limit: usize) -> bool {
-        let bytes = |frames: &std::collections::HashMap<_, Arc<gpui_kit::RenderImage>>| {
-            frames.values().map(|i| decoded_bytes(i)).sum::<usize>()
-        };
-        if bytes(&self.frames) < limit {
+        if self.bytes < limit {
             return false;
         }
-        self.frames.retain(|path, _| self.listed.contains(path));
-        bytes(&self.frames) >= limit
+        self.frames.retain(|path, image| {
+            let listed = self.listed.contains(path);
+            if !listed {
+                self.bytes -= decoded_bytes(image);
+            }
+            listed
+        });
+        self.bytes >= limit
+    }
+
+    fn insert(&mut self, path: PathBuf, image: Arc<gpui_kit::RenderImage>) {
+        self.bytes += decoded_bytes(&image);
+        if let Some(old) = self.frames.insert(path, image) {
+            self.bytes -= decoded_bytes(&old);
+        }
+    }
+
+    fn remove(&mut self, path: &std::path::Path) {
+        if let Some(old) = self.frames.remove(path) {
+            self.bytes -= decoded_bytes(&old);
+        }
     }
 
     /// The emote whose first frame is to be downloaded next, those in view first.
@@ -467,10 +486,9 @@ pub fn load_first_frames<'a>(
             for batch in batches {
                 let batch = batch.await;
                 FIRST_FRAMES.with_borrow_mut(|first| {
-                    let frames = batch
-                        .into_iter()
-                        .map(|(image, path)| (path, Arc::new(image)));
-                    first.frames.extend(frames);
+                    for (image, path) in batch {
+                        first.insert(path, Arc::new(image));
+                    }
                     full = first.is_full(FIRST_FRAMES_BYTES);
                 });
             }
@@ -506,7 +524,7 @@ pub(super) fn load_first_frame(url: &str, cx: &mut gpui_kit::App) {
         let Some(image) = decoded.await else {
             return;
         };
-        FIRST_FRAMES.with_borrow_mut(|first| first.frames.insert(path, Arc::new(image)));
+        FIRST_FRAMES.with_borrow_mut(|first| first.insert(path, Arc::new(image)));
         cx.update(crate::app::emote_picker::notify_grid_view);
     })
     .detach();
@@ -545,8 +563,8 @@ fn fetch_first_frames(cx: &mut gpui_kit::App) {
                         // That of the whole image may have been faster.
                         if first.is_full(FIRST_FRAMES_BYTES) {
                             first.missing.clear();
-                        } else {
-                            first.frames.entry(path).or_insert(Arc::new(image));
+                        } else if !first.frames.contains_key(&path) {
+                            first.insert(path, Arc::new(image));
                         }
                     }
                     (FirstFetched::TryAgain, Some(path)) => {
@@ -687,7 +705,7 @@ pub(super) fn drop_changed(resource: gpui_kit::Resource, cx: &mut gpui_kit::App)
         drop_decoded(changed, cx);
     }
     if let gpui_kit::Resource::Path(path) = &resource {
-        FIRST_FRAMES.with_borrow_mut(|first| first.frames.remove(path.as_ref()));
+        FIRST_FRAMES.with_borrow_mut(|first| first.remove(path.as_ref()));
     }
     drop_decoded(resource, cx);
 }
@@ -1488,7 +1506,7 @@ mod tests {
         for path in ["/before", "/listed"] {
             let frame = Frame::new(RgbaImage::new(5, 5));
             let image = gpui_kit::RenderImage::new(smallvec::smallvec![frame]);
-            first.frames.insert(path.into(), image.into());
+            first.insert(path.into(), image.into());
         }
         first.listed.insert("/listed".into());
         assert!(!first.is_full(201));

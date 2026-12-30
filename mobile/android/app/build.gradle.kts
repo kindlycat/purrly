@@ -13,7 +13,7 @@ android {
     ndkVersion = "29.0.14206865"
 
     defaultConfig {
-        applicationId = "com.purrly.app"
+        applicationId = "io.github.kindlycat.purrly"
         minSdk = 29
         targetSdk = 36
         versionCode = 1

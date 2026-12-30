@@ -1,6 +1,7 @@
 package com.purrly.app
 
 import android.content.Context
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -35,6 +36,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUp
@@ -54,6 +56,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.purrly_ffi.liveOrder
@@ -204,9 +207,9 @@ fun TabBar() {
                 )
             }
         }
-        // The tab whose menu is open, and the one that is moved.
+        // The tab whose menu is open, and the one under a long press, to be moved.
         var menu by remember { mutableStateOf<String?>(null) }
-        var dragged by remember { mutableStateOf<String?>(null) }
+        var held by remember { mutableStateOf<String?>(null) }
         val scope = rememberCoroutineScope()
         val feedback = LocalHapticFeedback.current
         LazyRow(
@@ -228,30 +231,29 @@ fun TabBar() {
                     if (lifted == true) Tabs.select(id)
                     if (lifted != null) return@awaitEachGesture
                     feedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                    held = id
+                    menu = id
                     var moved = false
                     while (true) {
                         // Before the list gets it, which would scroll.
                         val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id } ?: break
                         change.consume()
-                        if (change.changedToUpIgnoreConsumed()) {
-                            if (!moved) menu = id
-                            break
-                        }
+                        if (change.changedToUpIgnoreConsumed()) break
                         if ((change.position - down.position).getDistance() > viewConfiguration.touchSlop) moved = true
                         if (!moved) continue
-                        dragged = id
+                        menu = null
                         val next = scroller.moveTo(id, change.position.x) ?: continue
                         // Brings the next one into view, to be able to drag further.
                         scope.launch { scroller.reveal(next) }
                     }
-                    dragged = null
+                    held = null
                 }
             },
             state = scroller,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             items(Tabs.chats, key = { it.id }) { chat ->
-                Tab(chat, chat.id == dragged, chat.id == menu, Modifier.animateItem()) { menu = null }
+                Tab(chat, chat.id == held, chat.id == menu, Modifier.animateItem()) { menu = null }
             }
         }
     }
@@ -293,13 +295,20 @@ private fun LazyListState.moveTo(id: String, x: Float): Int? {
 }
 
 @Composable
-private fun Tab(chat: Chat, dragged: Boolean, menu: Boolean, modifier: Modifier, closeMenu: () -> Unit) {
+private fun Tab(chat: Chat, held: Boolean, menu: Boolean, modifier: Modifier, closeMenu: () -> Unit) {
     val marked = chat.id == Tabs.marked
     val mentioned = chat.mentioned && !marked
+    // It grows while it can be moved.
+    val scale by animateFloatAsState(if (held) 1.1f else 1f)
     Box(modifier.height(44.dp), contentAlignment = Alignment.Center) {
         Row(
-            Modifier.height(34.dp).clip(CircleShape)
-                .background(if (dragged) colors.secondary else if (marked) colors.border else colors.background)
+            Modifier.height(34.dp)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .clip(CircleShape)
+                .background(if (held) colors.secondary else if (marked) colors.border else colors.background)
                 .semantics(mergeDescendants = true) {
                     role = Role.Tab
                     selected = marked
@@ -328,7 +337,13 @@ private fun Tab(chat: Chat, dragged: Boolean, menu: Boolean, modifier: Modifier,
                 Box(Modifier.size(6.dp).clip(CircleShape).background(colors.red).semantics { contentDescription = "Live" })
             }
         }
-        DropdownMenu(expanded = menu, onDismissRequest = closeMenu, containerColor = colors.popup) {
+        DropdownMenu(
+            expanded = menu,
+            onDismissRequest = closeMenu,
+            containerColor = colors.popup,
+            // The finger that is still down is to stay with the tab.
+            properties = PopupProperties(focusable = !held),
+        ) {
             DropdownMenuItem(
                 text = { Text("Close") },
                 leadingIcon = { Icon(painterResource(R.drawable.close), null, Modifier.size(20.dp)) },

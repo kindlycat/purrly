@@ -252,6 +252,8 @@ struct TabsView: View {
                     }
                 }
                 .frame(width: sideways && stream != nil ? sideWidth : nil)
+                // Not on the chat, which is replaced after a swipe.
+                .overlay(alignment: .top) { if hidesTabs, tabs.current != nil { SwipedName(tabs: tabs) } }
                 .overlay(alignment: sideways ? .leading : .top) { if stream != nil { divider } }
                 // Without a second color, which symbols and steppers would be filled with.
                 .foregroundStyle(Color(model.values.color(\.text)))
@@ -387,6 +389,42 @@ extension EnvironmentValues {
     /// The room that the system keeps free at the bottom of the screen, without
     /// the keyboard.
     @Entry var bottomRoom: CGFloat = 0
+}
+
+/// The channel that a swipe led to, over the top of the chat for a moment.
+private struct SwipedName: View {
+    @ObservedObject var tabs: Tabs
+    @ObservedObject private var model = PreferencesModel.shared
+    /// Each swipe is counted, to start the time anew.
+    @State private var swiped: (name: String?, count: Int) = (nil, 0)
+
+    var body: some View {
+        let colors = model.values
+        ZStack {
+            // Not once another one was chosen some other way.
+            if let name = swiped.name, name == tabs.marked {
+                Text(name)
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 16)
+                    .frame(height: 32)
+                    .background(Color(colors.color(\.field)), in: .capsule)
+                    .overlay { Capsule().strokeBorder(Color(colors.color(\.border))) }
+                    .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
+                    .transition(.opacity)
+            }
+        }
+        // Below the handle to resize the stream.
+        .padding(.top, 14)
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.2), value: swiped.name)
+        .onChange(of: tabs.coming) {
+            if let name = tabs.coming { swiped = (name, swiped.count + 1) }
+        }
+        .task(id: swiped.count) {
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled { swiped.name = nil }
+        }
+    }
 }
 
 /// Lies on the line between the stream and the chat, to be dragged.

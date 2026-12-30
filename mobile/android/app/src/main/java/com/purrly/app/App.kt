@@ -6,7 +6,11 @@ import android.provider.Settings
 import android.view.OrientationEventListener
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -23,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -50,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -64,11 +70,13 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.coerceAtLeast
 import androidx.compose.ui.unit.coerceAtMost
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.max
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -76,6 +84,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 
 @Composable
@@ -349,6 +358,8 @@ private fun Divider(sideways: Boolean, place: Place, drag: (Way) -> Unit, reset:
 @Composable
 private fun Channel(modifier: Modifier, sideways: Boolean, screens: Screens) {
     val chat = Tabs.current
+    // The last swipe to another channel.
+    var swiped by remember { mutableStateOf<Swipe?>(null) }
     Column(modifier) {
         if (!Screen.hidesTabs || chat == null) {
             TabBar()
@@ -360,7 +371,8 @@ private fun Channel(modifier: Modifier, sideways: Boolean, screens: Screens) {
                     Button(onClick = screens.openChannel) { Text("Open a channel") }
                 }
             } else {
-                Pages(chat)
+                Pages(chat) { swiped = Swipe(it) }
+                if (Screen.hidesTabs) SwipedName(swiped, Modifier.align(Alignment.TopCenter))
                 StatusRows(chat, Modifier.align(Alignment.BottomCenter))
             }
         }
@@ -372,10 +384,42 @@ private fun Channel(modifier: Modifier, sideways: Boolean, screens: Screens) {
     chat.moderated?.let { ModerationSheet(chat, it) { chat.moderated = null } }
 }
 
+/** Each one is new, to start the time anew. */
+private class Swipe(val name: String)
+
+/** The channel that a swipe led to, over the top of the chat for a moment. */
+@Composable
+private fun SwipedName(swiped: Swipe?, modifier: Modifier) {
+    // Not again when it comes back into view.
+    var over by remember { mutableStateOf(swiped) }
+    LaunchedEffect(swiped) {
+        delay(3_000)
+        over = swiped
+    }
+    AnimatedVisibility(
+        // Not once another one was chosen some other way.
+        swiped !== over && swiped?.name == Tabs.marked,
+        // Below the handle to resize the stream.
+        modifier.padding(top = 6.dp),
+        enter = fadeIn(),
+        exit = fadeOut(),
+    ) {
+        Text(
+            swiped?.name.orEmpty(),
+            // Room for the shadow, which is cut off while it fades.
+            Modifier.padding(8.dp).shadow(6.dp, CircleShape).clip(CircleShape).background(colors.field)
+                .border(1.dp, colors.border, CircleShape)
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
 /** The chats side by side, to swipe between them. */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun Pages(shown: Chat) {
+private fun Pages(shown: Chat, swiped: (String) -> Unit) {
     val order = Tabs.chats.map { it.id }
     val pager = rememberPagerState(order.indexOf(Tabs.selected).coerceAtLeast(0)) { Tabs.chats.size }
     LaunchedEffect(Tabs.selected, order) {
@@ -385,7 +429,10 @@ private fun Pages(shown: Chat) {
     LaunchedEffect(pager) {
         // Where a swipe led to.
         snapshotFlow { pager.settledPage }.drop(1).collect { page ->
-            Tabs.chats.getOrNull(page)?.let { if (it.id != Tabs.selected) Tabs.select(it.id) }
+            val chat = Tabs.chats.getOrNull(page) ?: return@collect
+            if (chat.id == Tabs.selected) return@collect
+            Tabs.select(chat.id)
+            swiped(chat.id)
         }
     }
     LaunchedEffect(pager) {

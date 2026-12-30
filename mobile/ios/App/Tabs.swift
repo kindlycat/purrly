@@ -185,6 +185,8 @@ struct TabsView: View {
     private var divider: some View {
         ResizeHandle(
             sideways: sideways,
+            // The tabs are below the line.
+            onlyAbove: !sideways && (!hidesTabs || tabs.current == nil),
             // Of the stream above, or of the chat to the right.
             size: sideways ? sideWidth : smallHeight ?? wholeHeight,
             resize: { size in
@@ -431,6 +433,8 @@ private struct SwipedName: View {
 private struct ResizeHandle: View {
     /// Whether the chat is to the right of the stream, and not below it.
     let sideways: Bool
+    /// Whether it cannot be touched below the line, to leave that to the tabs.
+    let onlyAbove: Bool
     /// What is changed by it.
     let size: CGFloat
     let resize: (CGFloat) -> Void
@@ -441,12 +445,19 @@ private struct ResizeHandle: View {
     /// How far it can be touched on both sides of the line. Not more, as there
     /// are buttons on both.
     private static let reach: CGFloat = 11
+    /// The same above the line alone, which needs more to be hit.
+    private static let reachAbove: CGFloat = 16
 
     var body: some View {
         Capsule()
             .fill(.gray)
             .frame(width: sideways ? 4 : 36, height: sideways ? 36 : 4)
-            .frame(width: sideways ? Self.reach * 2 : 64, height: sideways ? 100 : Self.reach * 2)
+            // Stays on the line, which is then the lower edge.
+            .offset(y: onlyAbove ? 2 : 0)
+            .frame(
+                width: sideways ? Self.reach * 2 : 64,
+                height: sideways ? 100 : onlyAbove ? Self.reachAbove : Self.reach * 2,
+                alignment: onlyAbove ? .bottom : .center)
             .contentShape(.rect)
             .onTapGesture(count: 2, perform: reset)
             // Not in its own space, which moves along.
@@ -456,7 +467,7 @@ private struct ResizeHandle: View {
                 guard let start else { return }
                 resize(start.size + (sideways ? -drag.translation.width : drag.translation.height))
             })
-            .offset(x: sideways ? -Self.reach : 0, y: sideways ? 0 : -Self.reach)
+            .offset(x: sideways ? -Self.reach : 0, y: sideways ? 0 : onlyAbove ? -Self.reachAbove : -Self.reach)
             .accessibilityElement()
             .accessibilityLabel(sideways ? "Width of the chat" : "Height of the stream")
             .accessibilityValue(Text(verbatim: "\(Int(size))"))

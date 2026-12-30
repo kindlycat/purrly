@@ -158,6 +158,10 @@ fn chat(recent: Vec<Vec<String>>) -> Chat {
 }
 
 fn chat_as(recent: Vec<Vec<String>>, account: Arc<Account>) -> Chat {
+    chat_in("chan", recent, account)
+}
+
+fn chat_in(login: &str, recent: Vec<Vec<String>>, account: Arc<Account>) -> Chat {
     // Not the folder of the desktop app.
     let dir = std::env::temp_dir().join(format!("purrly-ffi-{}", std::process::id()));
     purrly_core::paths::set_app_dir(dir);
@@ -167,8 +171,7 @@ fn chat_as(recent: Vec<Vec<String>>, account: Arc<Account>) -> Chat {
         ..FakeHttp::default()
     });
     let reviews = Reviews::new(http.clone(), account.clone());
-    let (session, inputs) =
-        Session::new("chan".into(), http.clone(), account, reviews, app.clone());
+    let (session, inputs) = Session::new(login.into(), http.clone(), account, reviews, app.clone());
     let (irc, events) = async_channel::unbounded();
     Chat {
         app,
@@ -379,6 +382,35 @@ fn the_channel_id_from_chat_loads_its_emotes() {
             of_service.any(|url| url.contains("4242"))
         })
     });
+}
+
+#[test]
+fn the_id_of_a_channel_is_remembered() {
+    // A login of its own: what is remembered for "chan" changes with other tests.
+    let account = Keeper::default().account(never);
+    let chat = chat_in("known", vec![vec![]], account);
+    chat.receive("@emote-only=0;room-id=777 :tmi.twitch.tv ROOMSTATE #known");
+    let file = purrly_core::emotes::cache_dir().join("id_known");
+    chat.app.wait("the id", |_| {
+        std::fs::read_to_string(&file).is_ok_and(|id| id == "777")
+    });
+}
+
+#[test]
+fn a_channel_opened_before_has_its_emotes_without_its_id_from_chat() {
+    let account = Keeper::default().account(never);
+    // Sets the folder, before anything is written there.
+    let _other = chat_as(vec![vec![]], account.clone());
+    let cache = purrly_core::emotes::cache_dir();
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("id_reopened"), "778").unwrap();
+    let emotes =
+        r#"{"fetched_at":0,"emotes":[{"id":"1","name":"Remembered","url":"https://e/1"}]}"#;
+    std::fs::write(cache.join("7tv_user_778.json"), emotes).unwrap();
+
+    let chat = chat_in("reopened", vec![vec![]], account);
+    chat.app
+        .wait("the emote", |_| !chat.emotes_in("Remembered").is_empty());
 }
 
 #[test]

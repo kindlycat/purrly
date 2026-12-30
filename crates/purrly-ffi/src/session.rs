@@ -2,6 +2,7 @@
 //! happens and tells the app what changed.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -321,7 +322,7 @@ impl Session {
                 return;
             }
             Input::Refreshed(file) => {
-                if shown_in_channel(&file, self.state.broadcaster_id.as_deref()) {
+                if shown_in_channel(&file, self.known_id().as_deref()) {
                     self.read_sets();
                 }
                 return;
@@ -384,6 +385,7 @@ impl Session {
                 ChatEvent::ChannelId(id) => {
                     if self.state.broadcaster_id.as_ref() != Some(&id) {
                         self.state.broadcaster_id = Some(id.clone());
+                        remember_id(&self.state.login, &id);
                         self.follow_cards(id);
                         self.read_sets();
                         self.load_emotes();
@@ -451,10 +453,17 @@ impl Session {
         }));
     }
 
+    /// The channel's id: as the chat told it, or remembered from the last time,
+    /// so that the messages of the history have its emotes at once.
+    fn known_id(&self) -> Option<String> {
+        let told = self.state.broadcaster_id.clone();
+        told.or_else(|| std::fs::read_to_string(id_file(&self.state.login)).ok())
+    }
+
     /// Reads the third-party emotes saved on disk: the channel's own ones too
     /// once its id is known.
     fn read_sets(&mut self) {
-        let (id, tx) = (self.state.broadcaster_id.clone(), self.tx.clone());
+        let (id, tx) = (self.known_id(), self.tx.clone());
         self.sets_task = Some(smol::spawn(async move {
             // Large files.
             let sets = smol::unblock(move || cached_sets(id.as_deref())).await;
@@ -651,6 +660,18 @@ async fn find(http: &Arc<dyn HttpClient>, helix: Option<Helix>, id: Option<Strin
         seven_topics: found.seven_topics,
         missing: found.missing,
     }
+}
+
+/// Where the id of the channel `login` is kept, next to its emotes.
+fn id_file(login: &str) -> PathBuf {
+    purrly_core::emotes::cache_dir().join(format!("id_{login}"))
+}
+
+fn remember_id(login: &str, id: &str) {
+    let path = id_file(login);
+    // Without it, the emotes of the channel only come a bit later the next time.
+    let _ = path.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(path, id);
 }
 
 /// Whether both are the same message, at different times.

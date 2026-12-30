@@ -1,15 +1,19 @@
-//! The frames of emote and badge images, for an app whose system does not give
-//! them out one by one, as Android's.
+//! The frames of emote and badge images. Android does not give them out one by
+//! one, and iOS does so more slowly.
 
 use std::io::Cursor;
 
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::{AnimationDecoder as _, ImageDecoder as _, ImageFormat, RgbaImage, imageops};
 
-use crate::effects::{Frame, Frames, draw_effects};
+use crate::effects::{self, draw_effects};
 
-/// Of longer animations only the start is kept.
+/// Of longer animations only every other frame is kept, or every fourth, and so
+/// on.
 const MAX_FRAMES: usize = 150;
+
+/// Nothing after so many frames of an animation is read.
+const MAX_READ: usize = 3000;
 
 /// The most bytes that the frames of an image take, well below what the app
 /// keeps of all of them.
@@ -28,6 +32,8 @@ pub struct Decoded {
     pub height: u32,
     /// One for an image that does not move.
     pub frames: Vec<DecodedFrame>,
+    /// Whether the animation goes on after these, as asked for.
+    pub cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -39,11 +45,12 @@ pub struct DecodedFrame {
 }
 
 /// The frames of the image in the file at `path`, at most `height` pixels high.
-/// With `effects` drawn into them, which are 0 for none. `None` if it cannot be
+/// With `effects` drawn into them, which are 0 for none. Of an animation only
+/// the first `length` milliseconds, or all if it is 0. `None` if it cannot be
 /// read. Slow: not for the main thread.
-#[uniffi::export]
-pub fn decode_image(path: String, height: u32, effects: u32) -> Option<Decoded> {
-    let decoded = decode(&std::fs::read(path).ok()?, height)?;
+#[uniffi::export(default(length = 0))]
+pub fn decode_image(path: String, height: u32, effects: u32, length: u32) -> Option<Decoded> {
+    let decoded = decode(&std::fs::read(path).ok()?, height, length)?;
     if effects == 0 {
         return Some(decoded);
     }
@@ -51,19 +58,20 @@ pub fn decode_image(path: String, height: u32, effects: u32) -> Option<Decoded> 
 }
 
 fn with_effects(image: Decoded, effects: u32) -> Option<Decoded> {
-    let frame = |frame: DecodedFrame| Frame {
+    let frame = |frame: DecodedFrame| effects::Frame {
         pixels: swap_red_and_blue(frame.pixels),
         seconds: f64::from(frame.millis) / 1000.,
     };
+    let cut = image.cut;
     let drawn = draw_effects(
-        Frames {
+        effects::Frames {
             width: image.width,
             height: image.height,
             frames: image.frames.into_iter().map(frame).collect(),
         },
         effects,
     );
-    let frame = |frame: Frame| DecodedFrame {
+    let frame = |frame: effects::Frame| DecodedFrame {
         pixels: swap_red_and_blue(frame.pixels),
         millis: (frame.seconds * 1000.).round() as u32,
     };
@@ -71,6 +79,7 @@ fn with_effects(image: Decoded, effects: u32) -> Option<Decoded> {
         width: drawn.width,
         height: drawn.height,
         frames: drawn.frames.into_iter().map(frame).collect(),
+        cut,
     })
 }
 
@@ -82,39 +91,25 @@ fn swap_red_and_blue(mut pixels: Vec<u8>) -> Vec<u8> {
     pixels
 }
 
-fn decode(bytes: &[u8], height: u32) -> Option<Decoded> {
-    let mut frames = Vec::new();
-    let mut size = (0, 0);
-    let mut bytes_left = MAX_BYTES;
-    // Returns whether there is room for another one.
-    let mut add = |mut image: RgbaImage, millis: u32| {
-        // Before it is made smaller, or what is clear would colour the edges.
-        purrly_core::images::effects::premultiply(&mut image);
-        let (width, tall) = image.dimensions();
-        if tall > height && height > 0 {
-            let width = (width * height).div_ceil(tall).min(height * MAX_RATIO);
-            image = imageops::resize(&image, width.max(1), height, imageops::Triangle);
-        }
-        size = image.dimensions();
-        frames.push(DecodedFrame {
-            pixels: image.into_raw(),
-            millis,
-        });
-        let bytes = frames.last().map_or(0, |frame| frame.pixels.len());
-        bytes_left = bytes_left.saturating_sub(bytes);
-        bytes_left >= bytes
-    };
+fn decode(bytes: &[u8], height: u32, length: u32) -> Option<Decoded> {
+    let mut frames = Frames::default();
+    let mut cut = false;
     match animation(bytes) {
         Some(animation) => {
+            let mut time = 0;
             // What comes before a broken frame is kept.
-            for frame in animation.map_while(Result::ok).take(MAX_FRAMES) {
+            for frame in animation.map_while(Result::ok).take(MAX_READ) {
+                // One more was read to know that there is one.
+                if length > 0 && time >= length {
+                    cut = true;
+                    break;
+                }
                 let (millis, per) = frame.delay().numer_denom_ms();
                 let millis = millis / per.max(1);
                 // As browsers do.
                 let millis = if millis > 11 { millis } else { 100 };
-                if !add(frame.into_buffer(), millis) {
-                    break;
-                }
+                time += millis;
+                frames.add(millis, height, || frame.into_buffer());
             }
         }
         None => {
@@ -125,15 +120,83 @@ fn decode(bytes: &[u8], height: u32) -> Option<Decoded> {
             limits.max_image_width = Some(MAX_SIDE);
             limits.max_image_height = Some(MAX_SIDE);
             reader.limits(limits);
-            add(reader.decode().ok()?.into_rgba8(), 0);
+            let image = reader.decode().ok()?.into_rgba8();
+            frames.add(0, height, || image);
         }
     }
-    let (width, height) = size;
-    (!frames.is_empty()).then_some(Decoded {
+    let (width, height) = frames.size;
+    (!frames.kept.is_empty()).then_some(Decoded {
         width,
         height,
-        frames,
+        frames: frames.kept,
+        cut,
     })
+}
+
+/// The frames that are kept of an image, spread over all of it.
+struct Frames {
+    kept: Vec<DecodedFrame>,
+    size: (u32, u32),
+    /// Every how many frames one is kept.
+    step: usize,
+    /// How many came.
+    seen: usize,
+}
+
+impl Default for Frames {
+    fn default() -> Self {
+        Self {
+            kept: Vec::new(),
+            size: (0, 0),
+            step: 1,
+            seen: 0,
+        }
+    }
+}
+
+impl Frames {
+    /// Takes the next frame, which `image` makes if it is kept. Otherwise the one
+    /// before it is shown for longer.
+    fn add(&mut self, millis: u32, height: u32, image: impl FnOnce() -> RgbaImage) {
+        let at = self.seen;
+        self.seen += 1;
+        let bytes = self.kept.first().map_or(0, |frame| frame.pixels.len());
+        let room = MAX_BYTES
+            .checked_div(bytes)
+            .map_or(MAX_FRAMES, |fit| fit.clamp(1, MAX_FRAMES));
+        if at.is_multiple_of(self.step) && self.kept.len() >= room && room > 1 {
+            self.thin();
+        }
+        if !at.is_multiple_of(self.step) || self.kept.len() >= room {
+            if let Some(last) = self.kept.last_mut() {
+                last.millis += millis;
+            }
+            return;
+        }
+        let mut image = image();
+        // Before it is made smaller, or what is clear would colour the edges.
+        purrly_core::images::effects::premultiply(&mut image);
+        let (width, tall) = image.dimensions();
+        if tall > height && height > 0 {
+            let width = (width * height).div_ceil(tall).min(height * MAX_RATIO);
+            image = imageops::resize(&image, width.max(1), height, imageops::Triangle);
+        }
+        self.size = image.dimensions();
+        self.kept.push(DecodedFrame {
+            pixels: image.into_raw(),
+            millis,
+        });
+    }
+
+    /// Keeps every other one, each for the time of two.
+    fn thin(&mut self) {
+        self.step *= 2;
+        let mut all = std::mem::take(&mut self.kept).into_iter();
+        while let Some(mut frame) = all.next() {
+            frame.millis += all.next().map_or(0, |next| next.millis);
+            self.kept.push(frame);
+        }
+    }
 }
 
 /// The frames of an animated GIF or WebP. `None` for any other image.
@@ -175,7 +238,7 @@ mod tests {
         let mut bytes = Vec::new();
         let frames = [frame([255, 0, 0, 255], 200), frame([0, 0, 255, 255], 0)];
         GifEncoder::new(&mut bytes).encode_frames(frames).unwrap();
-        let decoded = decode(&bytes, 14).unwrap();
+        let decoded = decode(&bytes, 14, 0).unwrap();
         assert_eq!((decoded.width, decoded.height), (28, 14));
         let millis: Vec<_> = decoded.frames.iter().map(|f| f.millis).collect();
         assert_eq!(millis, [200, 100]);
@@ -183,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn a_large_animation_is_cut_short() {
+    fn a_large_animation_loses_frames_but_no_time() {
         let side = 1024;
         let image = |shade: u8| RgbaImage::from_pixel(side, side, Rgba([shade, 0, 0, 255]));
         let delay = Delay::from_numer_denom_ms(100, 1);
@@ -192,7 +255,20 @@ mod tests {
         GifEncoder::new_with_speed(&mut bytes, 30)
             .encode_frames(frames)
             .unwrap();
-        assert_eq!(decode(&bytes, side).unwrap().frames.len(), 4);
+        let decoded = decode(&bytes, side, 0).unwrap();
+        let millis: Vec<_> = decoded.frames.iter().map(|f| f.millis).collect();
+        assert_eq!(millis, [200, 200, 200]);
+    }
+
+    #[test]
+    fn the_start_of_an_animation_tells_that_more_follows() {
+        let mut bytes = Vec::new();
+        let frames = [frame([255, 0, 0, 255], 200), frame([0, 0, 255, 255], 200)];
+        GifEncoder::new(&mut bytes).encode_frames(frames).unwrap();
+        let start = decode(&bytes, 14, 200).unwrap();
+        assert_eq!((start.frames.len(), start.cut), (1, true));
+        let all = decode(&bytes, 14, 400).unwrap();
+        assert_eq!((all.frames.len(), all.cut), (2, false));
     }
 
     #[test]
@@ -204,6 +280,7 @@ mod tests {
                 pixels: [200, 100, 0, 255].repeat(28 * 28),
                 millis: 0,
             }],
+            cut: false,
         };
         let turned = with_effects(image, Effects::FLIP_X.bits()).unwrap();
         assert_eq!((turned.width, turned.frames.len()), (28, 1));
@@ -216,9 +293,9 @@ mod tests {
         RgbaImage::from_pixel(4, 4, Rgba([200, 100, 0, 128]))
             .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
             .unwrap();
-        let decoded = decode(&bytes, 28).unwrap();
+        let decoded = decode(&bytes, 28, 0).unwrap();
         assert_eq!((decoded.width, decoded.frames.len()), (4, 1));
         assert_eq!(decoded.frames[0].pixels[..4], [100, 50, 0, 128]);
-        assert_eq!(decode(b"not an image", 28), None);
+        assert_eq!(decode(b"not an image", 28, 0), None);
     }
 }

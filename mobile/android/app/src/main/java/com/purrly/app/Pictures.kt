@@ -275,6 +275,9 @@ object Stills {
     /** How many of these are being downloaded. */
     private var fetching = 0
 
+    /** Those that the last load was for: only so many are decoded. */
+    private var covered = emptySet<String>()
+
     /** What the open panel lists, and what to call when some of it is there. */
     private var listed = emptySet<String>()
     private var ready: () -> Unit = {}
@@ -287,12 +290,15 @@ object Stills {
      * before. Calls `ready` each time some are there.
      */
     fun load(urls: List<String>, ready: () -> Unit) {
+        this.ready = ready
+        // Such as what a search finds, one letter after the other.
+        if (covered.containsAll(urls)) return
+        covered = urls.take(1500).toSet()
         loading?.cancel()
         listed = urls.toSet()
-        this.ready = ready
         fetched.clear()
         missing.clear()
-        val absent = urls.take(1500).filter { still(it) == null }
+        val absent = covered.filter { still(it) == null }
         if (absent.isEmpty()) return
         loading = scope.launch {
             val files = withContext(Dispatchers.IO) { client.savedImages(absent) }
@@ -359,6 +365,7 @@ object Stills {
     /** When the panel closes. What is decoded is kept for the next time. */
     fun stop() {
         loading?.cancel()
+        covered = emptySet()
         listed = emptySet()
         shown = emptyList()
         missing.clear()

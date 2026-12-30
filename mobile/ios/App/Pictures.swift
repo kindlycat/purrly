@@ -250,6 +250,8 @@ final class Stills {
     static let shared = Stills()
     private let cache = NSCache<NSString, CGImage>()
     private var loading: Task<Void, Never>?
+    /// Those that the last load was for: only so many are decoded.
+    private var covered: Set<String> = []
     /// What the open panel lists, and what to call when some of it is there.
     private var listed: Set<String> = []
     private var ready: @MainActor () -> Void = {}
@@ -273,9 +275,13 @@ final class Stills {
     /// of the others, a few at a time, and stops with others that it was asked for
     /// before. Calls `ready` each time some are there.
     func load(_ urls: [String], ready: @escaping @MainActor () -> Void) {
+        self.ready = ready
+        // Such as what a search finds, one letter after the other.
+        guard !urls.allSatisfy(covered.contains) else { return }
+        let first = urls.prefix(1500)
         loading?.cancel()
-        (listed, self.ready, fetched, missing) = (Set(urls), ready, [], [])
-        let absent = urls.prefix(1500).filter { still($0) == nil }
+        (covered, listed, fetched, missing) = (Set(first), Set(urls), [], [])
+        let absent = first.filter { still($0) == nil }
         guard !absent.isEmpty else { return }
         loading = Task {
             let files = await Task.detached { client.savedImages(urls: absent) }.value
@@ -350,7 +356,7 @@ final class Stills {
     /// When the panel closes. What is decoded is kept for the next time.
     func stop() {
         loading?.cancel()
-        (listed, shown, missing, ready) = ([], [], [], {})
+        (covered, listed, shown, missing, ready) = ([], [], [], [], {})
     }
 
     private nonisolated static func decode(_ file: String) -> CGImage? {

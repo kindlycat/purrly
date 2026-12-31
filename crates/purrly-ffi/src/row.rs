@@ -182,21 +182,11 @@ pub fn row(key: u64, line: &Line, colors: &HashMap<String, String>) -> Row {
         RowKind::Message
     };
     let name = names.full(&line.display_name, &line.login);
-    // Not from the images, which may not be loaded yet.
-    let moderates = line
-        .source
-        .badges
-        .iter()
-        .any(|(set, _)| matches!(set.as_str(), "moderator" | "lead_moderator" | "broadcaster"));
-    let known = !line.login.is_empty();
-    let can_pin = known && !line.id.is_empty() && !line.deleted;
-    // The messages of other moderators and the broadcaster can only be pinned.
-    let spared = moderates && !line.own;
     Row {
-        moderates,
-        can_pin,
-        can_delete: can_pin && !spared,
-        can_ban: known && !line.own && !moderates,
+        moderates: line.sender_moderates(),
+        can_pin: line.can_pin(),
+        can_delete: line.can_delete(),
+        can_ban: line.can_ban(),
         mention_name: mention_name(&name, &line.login),
         key,
         highlight: highlight(line),

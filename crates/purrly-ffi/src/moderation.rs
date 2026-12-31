@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use http_client::HttpClient;
 use purrly_core::chat::line::AutoModStatus;
-use purrly_core::command::{TIMEOUTS, parse_duration};
+use purrly_core::command::{TIMEOUTS, parse_timeout};
 use purrly_core::net::retry::StatusError;
 use purrly_core::twitch::Helix;
 use purrly_core::twitch::oauth::{AUTOMOD_SCOPES, MODERATION_SCOPES};
@@ -74,9 +74,6 @@ pub enum ModerationError {
     Failed,
 }
 
-/// The longest that Twitch takes: two weeks.
-const MAX_TIMEOUT_SECS: u64 = 14 * 24 * 60 * 60;
-
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct TimeoutChoice {
     pub label: String,
@@ -97,7 +94,7 @@ pub fn timeout_choices() -> Vec<TimeoutChoice> {
 /// `None` if it is no duration that Twitch takes.
 #[uniffi::export]
 pub fn timeout_secs(typed: String) -> Option<u64> {
-    parse_duration(&typed).filter(|secs| (1..=MAX_TIMEOUT_SECS).contains(secs))
+    parse_timeout(&typed)
 }
 
 /// Does it in the channel with the id `channel`.

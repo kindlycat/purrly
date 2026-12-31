@@ -129,6 +129,9 @@ pub enum ChatEvent {
     Disconnected,
     /// See [`ChatState::role_known`]; or we became a moderator.
     RoleKnown,
+    /// We turned out to moderate the channel, after messages of blocked users may
+    /// have been left out: the recent messages are to be fetched again.
+    Unhidden,
     /// Chat can't be joined with this access token.
     AuthFailed(String),
     /// Chat told the channel's Twitch id. It does so more than once.
@@ -258,10 +261,22 @@ impl ChatState {
         }
     }
 
+    /// Whether the messages of blocked users are left out here. Those who
+    /// moderate the channel see them, as they have to judge them.
+    pub fn hides_blocked(&self) -> bool {
+        !self.can_moderate() && self.me.as_deref() != Some(self.login.as_str())
+    }
+
     /// Applies one event of the IRC connection. Messages of the users with an id
-    /// in `blocked` are left out.
+    /// in `blocked` are left out, if [`Self::hides_blocked`].
     pub fn apply(&mut self, event: IrcEvent, blocked: &HashSet<String>) -> Changes {
         let mut changes = Changes::default();
+        let nobody = HashSet::new();
+        let blocked = if self.hides_blocked() {
+            blocked
+        } else {
+            &nobody
+        };
         self.apply_event(event, blocked, &mut changes);
         changes
     }
@@ -308,6 +323,11 @@ impl ChatState {
                 if let Some(badges) = badges {
                     let could_moderate = self.can_moderate();
                     self.my_badges = badges;
+                    // `blocked` is empty if they were not hidden so far.
+                    if !could_moderate && self.can_moderate() && !blocked.is_empty() {
+                        self.recent_newest = None;
+                        changes.events.push(ChatEvent::Unhidden);
+                    }
                     if !self.role_known || (!could_moderate && self.can_moderate()) {
                         self.role_known = true;
                         changes.events.push(ChatEvent::RoleKnown);
@@ -684,6 +704,12 @@ impl ChatState {
     /// IRC, so `CLEARCHAT`/`CLEARMSG` in the recent history dim messages
     /// and add the same notices.
     pub fn merge_recent(&mut self, recent: RecentMessages, blocked: &HashSet<String>) -> Changes {
+        let nobody = HashSet::new();
+        let blocked = if self.hides_blocked() {
+            blocked
+        } else {
+            &nobody
+        };
         self.recent_newest = recent.newest.max(self.recent_newest);
         let current = recent.is_current(&self.registry);
         let existing: HashSet<String> = self
@@ -783,9 +809,13 @@ impl ChatState {
         removed
     }
 
-    /// Removes the messages of blocked users. Those held by AutoMod stay, for
-    /// moderators to decide on. Returns where the removed ones were, in order.
+    /// Removes the messages of blocked users, if [`Self::hides_blocked`]. Those
+    /// held by AutoMod stay, to be decided on. Returns where the removed ones
+    /// were, in order.
     pub fn hide_blocked_users(&mut self, blocked: &HashSet<String>) -> Vec<usize> {
+        if !self.hides_blocked() {
+            return Vec::new();
+        }
         let hidden: Vec<usize> = (0..self.lines.len())
             .filter(|&ix| {
                 let line = &self.lines[ix];
@@ -1125,6 +1155,48 @@ mod tests {
         // The same message again, as after a reconnect.
         assert_eq!(apply(message, &nobody).appended, 0);
         assert_eq!(state.lines.len(), 1);
+    }
+
+    #[test]
+    fn moderators_see_blocked_users() {
+        let blocked = HashSet::from(["7".to_string()]);
+        let mut state = ChatState::new("chan".into());
+        state.set_me(Some("ann"));
+        let apply = |state: &mut ChatState, raw: &str| {
+            state.apply(crate::twitch::irc::handle_line(raw).unwrap(), &blocked)
+        };
+        let message = "@id=a;user-id=7;display-name=Bob :bob!bob@bob PRIVMSG #chan :hi";
+        assert_eq!(apply(&mut state, message).appended, 0);
+        let role = "@badges=moderator/1 :tmi.twitch.tv USERSTATE #chan";
+        let events = apply(&mut state, role).events;
+        assert!(events.iter().any(|e| matches!(e, ChatEvent::Unhidden)));
+        assert_eq!(apply(&mut state, message).appended, 1);
+        assert!(state.hide_blocked_users(&blocked).is_empty());
+
+        // In their own channel before the role is known.
+        let mut own = ChatState::new("chan".into());
+        own.set_me(Some("chan"));
+        assert_eq!(apply(&mut own, message).appended, 1);
+    }
+
+    #[test]
+    fn recent_messages_of_blocked_users_are_left_out() {
+        let blocked = HashSet::from(["7".to_string()]);
+        let lines = ["@id=a;user-id=7;display-name=Bob :bob!bob@bob PRIVMSG #chan :hi".to_string()];
+        let mut state = ChatState::new("chan".into());
+        state.set_me(Some("ann"));
+        state.recent_newest = Some(1);
+        let recent = |state: &ChatState| RecentMessages::prepare(&lines, state.registry.clone());
+        let messages = recent(&state);
+        assert!(state.merge_recent(messages, &blocked).inserted.is_empty());
+
+        // Becoming known as a moderator fetches all of them again.
+        let role = "@badges=moderator/1 :tmi.twitch.tv USERSTATE #chan";
+        let role = crate::twitch::irc::handle_line(role).unwrap();
+        let _ = state.apply(role, &blocked);
+        assert_eq!(state.recent_newest, None);
+        let messages = recent(&state);
+        assert_eq!(state.merge_recent(messages, &blocked).inserted, [0]);
     }
 
     #[test]

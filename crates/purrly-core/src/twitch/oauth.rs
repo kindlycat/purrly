@@ -25,9 +25,12 @@ pub const SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows u
 pub const EVENT_SCOPES: &str = "user:read:follows channel:moderate moderator:manage:automod";
 
 /// What the mobile apps ask for: those of [`SCOPES`] that reading and writing
-/// in chat takes, [`MODERATION_SCOPES`], [`AUTOMOD_SCOPES`]
-/// and [`CLIP_SCOPES`].
-pub const MOBILE_SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows user:read:emotes moderator:manage:banned_users moderator:manage:chat_messages moderator:manage:automod clips:edit";
+/// in chat takes, [`MODERATION_SCOPES`], [`AUTOMOD_SCOPES`],
+/// [`CLIP_SCOPES`] and [`BLOCK_SCOPES`].
+pub const MOBILE_SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows user:read:emotes moderator:manage:banned_users moderator:manage:chat_messages moderator:manage:automod clips:edit user:manage:blocked_users";
+
+/// Those of [`SCOPES`] that the block list takes.
+pub const BLOCK_SCOPES: &str = "user:manage:blocked_users";
 
 /// Those of [`SCOPES`] that pinning and deleting messages, timeouts and bans take.
 pub const MODERATION_SCOPES: &str = "moderator:manage:banned_users moderator:manage:chat_messages";

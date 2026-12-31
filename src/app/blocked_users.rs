@@ -1,14 +1,13 @@
-//! The users the signed-in account blocked. Twitch still sends their messages
-//! to apps, which have to hide them.
-
-use std::collections::HashSet;
+//! The users the signed-in account blocked, whose messages are hidden.
 
 use gpui_kit::*;
+use purrly_core::chat::blocked::with_changes;
 
 use super::App;
 use super::account::account_id;
 use crate::chat::BlockedUsers;
 use crate::net::retry::retry;
+use crate::twitch::oauth::BLOCK_SCOPES;
 
 /// The block list being loaded.
 pub(super) struct BlockedLoad {
@@ -16,22 +15,6 @@ pub(super) struct BlockedLoad {
     /// not know about.
     changes: Vec<(String, bool)>,
     _task: Task<()>,
-}
-
-/// The block list `loaded`, with the `changes` made since.
-fn with_changes(
-    loaded: impl Iterator<Item = String>,
-    changes: Vec<(String, bool)>,
-) -> HashSet<String> {
-    let mut users: HashSet<String> = loaded.collect();
-    for (id, blocked) in changes {
-        if blocked {
-            users.insert(id);
-        } else {
-            users.remove(&id);
-        }
-    }
-    users
 }
 
 impl App {
@@ -45,7 +28,7 @@ impl App {
         let Some(tokens) = &self.config.tokens else {
             return;
         };
-        if !tokens.allow("user:manage:blocked_users") {
+        if !tokens.allow(BLOCK_SCOPES) {
             return;
         }
         let sign_in = tokens.sign_in;
@@ -107,19 +90,5 @@ impl App {
             tab.update(cx, |tab, cx| tab.hide_blocked_users(cx));
         }
         self.changed(cx);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::with_changes;
-
-    #[test]
-    fn changes_made_while_loading_are_kept() {
-        let loaded = ["bob", "cat"].map(String::from).into_iter();
-        let changes = vec![("bob".into(), false), ("dan".into(), true)];
-        let mut users: Vec<String> = with_changes(loaded, changes).into_iter().collect();
-        users.sort();
-        assert_eq!(users, ["cat", "dan"]);
     }
 }

@@ -400,6 +400,7 @@ impl Session {
                     smol::unblock(move || account.refused(&token)).detach();
                 }
                 ChatEvent::Mention => self.mentioned = true,
+                ChatEvent::Unhidden => self.load_history(),
                 ChatEvent::RoleKnown | ChatEvent::Whisper(_) | ChatEvent::Disconnected => {}
             }
         }

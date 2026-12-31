@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -5,6 +7,11 @@ plugins {
 
 // What `crates/purrly-ffi/build-android.sh` makes.
 val core = rootProject.layout.projectDirectory.dir("../../target/android")
+
+// The key for Google Play. Not in the repository: without it, release builds are not signed.
+val signing = rootProject.file("signing.properties").takeIf { it.exists() }?.let { file ->
+    Properties().apply { file.inputStream().use { load(it) } }
+}
 
 android {
     namespace = "com.purrly.app"
@@ -21,10 +28,27 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
 
+    signingConfigs {
+        signing?.let {
+            create("release") {
+                storeFile = rootProject.file(it.getProperty("storeFile"))
+                storePassword = it.getProperty("storePassword")
+                keyAlias = it.getProperty("keyAlias")
+                keyPassword = it.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
-        release {
-            // Signed like debug builds: it is only installed by those who build it.
+        debug { applicationIdSuffix = ".dev" }
+        release { signingConfig = signingConfigs.findByName("release") }
+        // As quick as a release build, for those who build it themselves. It can be
+        // installed next to the one from Google Play.
+        create("dev") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".dev"
             signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
         }
     }
 

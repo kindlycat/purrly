@@ -1,4 +1,5 @@
-.PHONY: all ios android macos devapp run-android-emulator install-android-emulator install-android-phone
+.PHONY: all ios android macos devapp run-android-emulator install-android-emulator install-android-phone \
+	release-ios release-android
 
 all: ios android macos
 
@@ -35,4 +36,23 @@ install-android-phone: adb_device = -d
 install-android-emulator install-android-phone: android
 	@serial="$(serial)"; \
 	[ -n "$$serial" ] || serial=$$("$$ANDROID_HOME/platform-tools/adb" $(adb_device) get-serialno) || exit 1; \
-	cd mobile/android && ANDROID_SERIAL="$$serial" ./gradlew installRelease
+	cd mobile/android && ANDROID_SERIAL="$$serial" ./gradlew installDev
+
+# Archive the iOS app for the App Store: `make release-ios team=<id>`, with the id
+# of the paid team. The archive is then in Xcode's Organizer, to be uploaded.
+release-ios:
+	@[ -n "$(team)" ] || { echo "Give the id of the paid team: make release-ios team=<id>" >&2; exit 1; }
+	crates/purrly-ffi/build-ios.sh
+	xcodebuild archive -project mobile/ios/Purrly.xcodeproj -scheme Purrly \
+		-configuration Release -destination 'generic/platform=iOS' -allowProvisioningUpdates \
+		PRODUCT_BUNDLE_IDENTIFIER=io.github.kindlycat.purrly DEVELOPMENT_TEAM="$(team)"
+
+# Bundle the Android app for Google Play, signed with the key that
+# `mobile/android/signing.properties` names: storeFile, storePassword, keyAlias
+# and keyPassword.
+release-android:
+	@[ -f mobile/android/signing.properties ] || \
+		{ echo "No key to sign with: create mobile/android/signing.properties." >&2; exit 1; }
+	crates/purrly-ffi/build-android.sh
+	cd mobile/android && ./gradlew bundleRelease
+	@echo "Bundled into mobile/android/app/build/outputs/bundle/release/app-release.aab"

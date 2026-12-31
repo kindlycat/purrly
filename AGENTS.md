@@ -11,7 +11,9 @@ A Twitch chat desktop app.
 - Build the core for the iOS app: `crates/purrly-ffi/build-ios.sh`, into `target/ios/`. Needed before the app is built, and after changes to the core. `--fast` rebuilds quicker, for everyday use.
 - Build the iOS app: open `mobile/ios/Purrly.xcodeproj`. For a phone, put `DEVELOPMENT_TEAM = <id>` into `mobile/ios/Local.xcconfig`.
 - Build the core for the Android app: `crates/purrly-ffi/build-android.sh`, into `target/android/`. Needed like the one for iOS, and takes `--fast` too.
-- Build the Android app: `./gradlew assembleRelease lintDebug` in `mobile/android/`, with JDK 21 in `JAVA_HOME` and the SDK in `ANDROID_HOME`; `installRelease` puts it on a phone or emulator.
+- Build the Android app: `./gradlew assembleDev lintDebug` in `mobile/android/`, with JDK 21 in `JAVA_HOME` and the SDK in `ANDROID_HOME`; `installDev` puts it on a phone or emulator.
+- IDs of the mobile apps: `io.github.kindlycat.purrly`, with `.dev` at the end for builds that are not for the stores.
+- Build for the stores: `make release-ios team=<id>` archives the iOS app into Xcode's Organizer. `make release-android` makes a bundle, signed with the key from `mobile/android/signing.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`).
 
 ## Structure
 

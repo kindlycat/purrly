@@ -27,10 +27,17 @@ cd mobile/ios && xcodebuild -project Purrly.xcodeproj -scheme Purrly -configurat
   -allowProvisioningUpdates build
 
 # Android
-cd mobile/android && ./gradlew assembleRelease lintDebug
+cd mobile/android && ./gradlew assembleDev lintDebug
 ```
 
 Gradle needs JDK 21 in `JAVA_HOME` and the SDK in `ANDROID_HOME`, also when make runs it.
+
+## For the stores
+
+Only when the user asks for it. Both build the core without `fast` first, and use the ID without `.dev`:
+
+- `make release-ios team=<id>` archives the iOS app into Xcode's Organizer.
+- `make release-android` makes `mobile/android/app/build/outputs/bundle/release/app-release.aab`. It needs the key from `mobile/android/signing.properties`.
 
 ## Installing and running
 

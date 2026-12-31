@@ -24,5 +24,8 @@ Packager.ci.toml
 /mobile/android/build/
 /mobile/android/app/build/
 /mobile/android/local.properties
+/mobile/android/signing.properties
+*.jks
+*.keystore
 /mobile/android/.idea/
 /mobile/android/.kotlin/

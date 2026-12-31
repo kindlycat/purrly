@@ -1,4 +1,6 @@
-//! In-app updater: checks GitHub Releases for a newer Purrly and installs it.
+//! In-app updater: looks for a newer Purrly and installs it. The releases are
+//! GitHub's, listed in a file of the project's page (`.github/workflows/pages.yml`), so
+//! that checking does not count against the limits of GitHub's API.
 //!
 //! Supported:
 //! - macOS: downloads the `.dmg` (asset `Purrly-v<ver>-macos-arm64.dmg`),
@@ -20,7 +22,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::net::http::{client, runtime};
 
-const RELEASES_URL: &str = "https://api.github.com/repos/kindlycat/purrly/releases";
+const RELEASES_URL: &str = "https://kindlycat.github.io/purrly/releases.json";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Result of an update check / install, shown in the About panel.
@@ -51,13 +53,17 @@ pub struct Release {
     pub html_url: String,
 }
 
+/// What `releases.json` holds.
+#[derive(Deserialize)]
+struct Releases {
+    stable: Option<GhRelease>,
+    /// The newest one with prereleases counted, so it may be a stable one.
+    beta: Option<GhRelease>,
+}
+
 #[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    draft: bool,
     html_url: String,
     #[serde(default)]
     assets: Vec<GhAsset>,
@@ -198,65 +204,54 @@ pub fn check_excluding(
     include_beta: bool,
     ignored: Option<&str>,
 ) -> Result<Option<Release>, String> {
-    let label = platform_label();
-    let ext = asset_ext();
     runtime().block_on(async {
-        // `releases` includes prereleases, unlike `/releases/latest`.
         let resp = get(RELEASES_URL)
-            .header("Accept", "application/vnd.github+json")
             .send()
             .await
             .map_err(|e| format!("check failed: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("GitHub returned HTTP {}", resp.status()));
+            return Err(format!("the list of releases: HTTP {}", resp.status()));
         }
         let text = resp
             .text()
             .await
             .map_err(|e| format!("read releases: {e}"))?;
-        let releases: Vec<GhRelease> =
+        let releases: Releases =
             serde_json::from_str(&text).map_err(|e| format!("bad release list: {e}"))?;
-        let mut newer: Vec<GhRelease> = releases
-            .into_iter()
-            .filter(|r| !r.draft)
-            .filter(|r| include_beta || !r.prerelease)
-            .filter(|r| is_newer(&r.tag_name, CURRENT_VERSION))
-            .collect();
-        newer.sort_by_cached_key(|r| std::cmp::Reverse(version_key(&r.tag_name)));
-        let Some(release) = newer.into_iter().next() else {
-            return Ok(None);
-        };
-        let version = release.tag_name.trim_start_matches('v').to_string();
-        // Only the version the user asked to ignore is skipped; a newer
-        // release is still reported.
-        let is_ignored =
-            ignored.is_some_and(|ig| version.eq_ignore_ascii_case(normalize_version(ig)));
-        if is_ignored {
-            return Ok(None);
-        }
-        let prefix = format!("Purrly-v{version}-{label}.{ext}");
-        let Some(asset) = release
+        Ok(pick(releases, include_beta, ignored))
+    })
+}
+
+/// The release to offer, if any.
+fn pick(releases: Releases, include_beta: bool, ignored: Option<&str>) -> Option<Release> {
+    let release = if include_beta {
+        releases.beta
+    } else {
+        releases.stable
+    };
+    let release = release.filter(|r| is_newer(&r.tag_name, CURRENT_VERSION))?;
+    let version = release.tag_name.trim_start_matches('v').to_string();
+    // Only the version the user asked to ignore is skipped; a newer release is
+    // still reported.
+    if ignored.is_some_and(|ig| version.eq_ignore_ascii_case(normalize_version(ig))) {
+        return None;
+    }
+    let label = platform_label();
+    let ext = asset_ext();
+    let name = format!("Purrly-v{version}-{label}.{ext}");
+    // Some releases (e.g. manual dispatch) have no matching platform asset;
+    // treat as no update available.
+    let asset = release.assets.iter().find(|a| a.name == name).or_else(|| {
+        release
             .assets
             .iter()
-            .find(|a| a.name == prefix)
-            .or_else(|| {
-                release
-                    .assets
-                    .iter()
-                    .find(|a| a.name.starts_with(&format!("Purrly-v{version}-{label}.")))
-            })
-        else {
-            // Some releases (e.g. manual dispatch) have no matching
-            // platform asset; treat as no update available.
-            return Ok(None);
-        };
-        let checksum_url = format!("{}.sha256", asset.browser_download_url);
-        Ok(Some(Release {
-            version,
-            asset_url: asset.browser_download_url.clone(),
-            checksum_url,
-            html_url: release.html_url,
-        }))
+            .find(|a| a.name.starts_with(&format!("Purrly-v{version}-{label}.")))
+    })?;
+    Some(Release {
+        version,
+        asset_url: asset.browser_download_url.clone(),
+        checksum_url: format!("{}.sha256", asset.browser_download_url),
+        html_url: release.html_url,
     })
 }
 
@@ -794,6 +789,32 @@ mod tests {
         assert!(!check_due(now, Some(now - 3599)));
         assert!(check_due(now, Some(now - 3600)));
         assert!(check_due(now, Some(now + 100)));
+    }
+
+    #[test]
+    fn the_offered_release_depends_on_the_settings() {
+        let release = |version: &str| {
+            let name = format!("Purrly-v{version}-{}.{}", platform_label(), asset_ext());
+            serde_json::json!({
+                "tag_name": format!("v{version}"),
+                "html_url": "page",
+                "assets": [{ "name": name, "browser_download_url": "file" }],
+            })
+        };
+        let offered = |include_beta, ignored| {
+            let releases = serde_json::from_value(serde_json::json!({
+                "stable": release("999.0.0"),
+                "beta": release("999.1.0-beta.1"),
+            }))
+            .unwrap();
+            pick(releases, include_beta, ignored).map(|r| r.version)
+        };
+        assert_eq!(offered(false, None).as_deref(), Some("999.0.0"));
+        assert_eq!(offered(true, None).as_deref(), Some("999.1.0-beta.1"));
+        assert_eq!(offered(false, Some("v999.0.0")), None);
+
+        let none = serde_json::from_str(r#"{"stable": null, "beta": null}"#).unwrap();
+        assert!(pick(none, true, None).is_none());
     }
 
     #[test]

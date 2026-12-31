@@ -248,8 +248,6 @@ pub(super) struct ChatHandlers {
     pub(super) on_thread: OnThreadFn,
     /// `None` when signed out: there is nobody to send as.
     pub(super) on_copy_send: Option<OnThreadFn>,
-    /// Gets the id of the message to pin. `None` for those who may not.
-    pub(super) on_pin: Option<OnThreadFn>,
     pub(super) on_row_hover: OnRowHoverFn,
     pub(super) on_mod_click: ModClickFn,
     pub(super) on_menu: OnMenuFn,
@@ -288,12 +286,6 @@ impl ChatHandlers {
                 let app = app.clone();
                 Rc::new(move |text, _window, cx| {
                     update(&app, cx, |this, cx| this.copy_and_send(text, cx));
-                })
-            }),
-            on_pin: (signed_in && tab.read(cx).can_moderate()).then(|| -> OnThreadFn {
-                let app = app.clone();
-                Rc::new(move |id, _window, cx| {
-                    update(&app, cx, |this, cx| this.pin_message(&tab, id, cx));
                 })
             }),
             on_row_hover: Rc::new({

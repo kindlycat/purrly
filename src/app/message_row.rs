@@ -988,12 +988,7 @@ fn hover_buttons(
         .on_copy_send
         .as_ref()
         .filter(|_| settings.copy_send_button);
-    let on_pin = ctx
-        .handlers
-        .on_pin
-        .as_ref()
-        .filter(|_| !row.deleted && !row.id.is_empty());
-    if !show_reply && !settings.copy_button && on_copy_send.is_none() && on_pin.is_none() {
+    if !show_reply && !settings.copy_button && on_copy_send.is_none() {
         return None;
     }
     let target = ReplyTarget {
@@ -1067,14 +1062,6 @@ fn hover_buttons(
                     )
                     .absolute()
                     .inset_0(),
-                )
-            })
-            .when_some(on_pin.cloned(), |el, on_pin| {
-                let id = row.id.clone();
-                el.child(
-                    button(("pin-btn", ix), gpui_kit::assets::IconName::Pin)
-                        .tooltip("Pin for everyone")
-                        .on_click(move |_: &ClickEvent, window, cx| on_pin(id.clone(), window, cx)),
                 )
             })
             .when(show_reply, |el| {

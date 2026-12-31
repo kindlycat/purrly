@@ -44,6 +44,7 @@ pub(super) struct ModTarget {
     pub(super) display_name: String,
     pub(super) id: String,
     pub(super) user_id: String,
+    text: String,
     /// The message was sent by the signed-in user.
     own: bool,
     can_pin: bool,
@@ -60,6 +61,7 @@ impl ModTarget {
             display_name: chat::NameStyle::current().full(&line.display_name, &line.login),
             id: line.id.clone(),
             user_id: line.user_id.clone(),
+            text: line.text.clone(),
             own: line.own,
             can_pin: there && line.can_pin(),
             can_delete: there && line.can_delete(),
@@ -77,6 +79,8 @@ pub(super) struct ModPopup {
     msg_id: String,
     /// Sender's Twitch user id (for the bans API).
     user_id: String,
+    /// The message, to show what is being moderated.
+    text: String,
     /// Position within the chat area.
     position: Point<Pixels>,
     can_pin: bool,
@@ -130,6 +134,7 @@ impl App {
             display_name: target.display_name,
             msg_id: target.id,
             user_id: target.user_id,
+            text: target.text,
             position,
             can_pin,
             can_delete,
@@ -408,10 +413,18 @@ fn render_mod_popup(
             }
         })
         .w(px(280.0))
-        .child(style::popup_heading(
-            format!("Moderate {}", popup.display_name),
-            None,
-        ))
+        // Who wrote what, as in the mobile apps.
+        .child(style::popup_heading(popup.display_name, None))
+        .children((!popup.text.is_empty()).then(|| {
+            div()
+                .px(px(14.0))
+                .pb(px(10.0))
+                .text_sm()
+                .text_color(colors.muted_foreground)
+                .line_clamp(5)
+                .text_ellipsis()
+                .child(popup.text)
+        }))
         .children((!message.is_empty()).then(|| card(message)))
         .children(timeout)
         .children(ban)

@@ -76,6 +76,8 @@ final class Chat: ObservableObject, Identifiable {
     func dismissHistory() { history = .loaded }
     func moderate(_ action: Moderation) async throws { try await channel.moderate(action: action) }
 
+    func setLive(_ live: Bool) { channel.setLive(live: live) }
+
     func setBlocked(_ row: Row, _ blocked: Bool) async throws {
         try await channel.setBlocked(userId: row.userId, login: row.login, name: row.name, blocked: blocked)
     }

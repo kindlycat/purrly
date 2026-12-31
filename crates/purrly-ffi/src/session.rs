@@ -50,6 +50,8 @@ pub enum Input {
     AccountEmotes(Option<Arc<AccountEmotes>>),
     /// The users that the account blocked.
     Blocked(Arc<HashSet<String>>),
+    /// Whether the channel is live, as last checked.
+    Live(bool),
     /// Something to tell in the chat.
     Notice(String),
     /// Asks for what is to be sent for a typed message.
@@ -250,6 +252,10 @@ impl Session {
             Input::Account(me) => {
                 self.state.connection = ConnectionState::Connecting;
                 self.reviewing = false;
+                // It can no longer be checked.
+                if me.is_none() {
+                    self.state.clear_live();
+                }
                 if self.state.set_me(me.as_deref()) {
                     self.load_emotes();
                 }
@@ -271,6 +277,7 @@ impl Session {
                 }
                 return;
             }
+            Input::Live(live) => self.state.set_live(live),
             Input::Notice(text) => self.state.add_notice(text),
             Input::Send {
                 text,

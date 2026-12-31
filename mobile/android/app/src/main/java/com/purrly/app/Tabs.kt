@@ -163,6 +163,7 @@ object Tabs {
             if (now != null) {
                 val before = live
                 live = now
+                for (chat in chats) if (chat.id in names) chat.setLive(chat.id in now)
                 if (sorts) {
                     val order = liveOrder(chats.map { it.id }, before.toList(), now.toList())
                     arrange(order.mapNotNull { name -> chats.firstOrNull { it.id == name } })

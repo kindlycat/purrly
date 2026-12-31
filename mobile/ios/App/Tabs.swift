@@ -79,6 +79,7 @@ final class Tabs: ObservableObject {
             if !names.isEmpty, let found = try? await client.liveAmong(logins: names), !Task.isCancelled {
                 let now = Set(found), before = live
                 if live != now { live = now }
+                for chat in chats where names.contains(chat.id) { chat.setLive(now.contains(chat.id)) }
                 Watching.shared.checked(
                     live: now, new: chats.map(\.id).filter { now.contains($0) && !before.contains($0) },
                     selected: selected)

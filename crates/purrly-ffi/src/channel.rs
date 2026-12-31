@@ -285,6 +285,12 @@ impl Channel {
         Ok(())
     }
 
+    /// Tells whether the channel is live, as checked with `Client.live_among`.
+    /// The chat says when that changes.
+    pub fn set_live(&self, live: bool) {
+        let _ = self.inputs.try_send(Input::Live(live));
+    }
+
     /// What the word may become that is being typed at the end of `text`, which
     /// is what is before the cursor.
     pub async fn suggestions(&self, text: String) -> Suggestions {

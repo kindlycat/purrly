@@ -351,6 +351,17 @@ fn blocked_users_are_hidden_except_from_moderators() {
 }
 
 #[test]
+fn the_chat_says_when_the_channel_goes_live_or_offline() {
+    let chat = chat(vec![vec![]]);
+    // The first check tells nothing.
+    for live in [false, false, true, true, false] {
+        chat.inputs.try_send(Input::Live(live)).unwrap();
+    }
+    let told = ["chan is now live.", "chan is now offline."];
+    chat.app.wait("notices", |app| app.texts() == told);
+}
+
+#[test]
 fn messages_missed_during_a_drop_are_loaded() {
     let first = vec![message("a", 100_000, "before")];
     let missed = vec![

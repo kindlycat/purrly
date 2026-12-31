@@ -96,6 +96,8 @@ class Chat(name: String) {
     suspend fun mentions() = layouter.mentions()
     suspend fun moderate(action: Moderation) = channel.moderate(action)
 
+    fun setLive(live: Boolean) = channel.setLive(live)
+
     suspend fun setBlocked(row: Row, blocked: Boolean) = channel.setBlocked(row.userId, row.login, row.name, blocked)
 
     /** Unpins the pinned message, or changes for how long it is pinned. */

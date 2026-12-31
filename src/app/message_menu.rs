@@ -1,6 +1,9 @@
 //! The menu of a message, opened with a right click.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 
@@ -29,6 +32,9 @@ enum Entry {
     ViewThread,
     Copy,
     CopyAndSend,
+    Block,
+    Unblock,
+    Report,
     Moderate,
 }
 
@@ -44,6 +50,9 @@ impl Entry {
             Self::Copy => "Copy",
             Self::CopyAndSend => "Copy & send",
             Self::Moderate => "Moderate",
+            Self::Block => "Block",
+            Self::Unblock => "Unblock",
+            Self::Report => "Report",
         }
     }
 
@@ -58,13 +67,22 @@ impl Entry {
             Self::Copy => IconName::Copy,
             Self::CopyAndSend => IconName::Send,
             Self::Moderate => IconName::Shield,
+            Self::Block => IconName::UserX,
+            Self::Unblock => IconName::UserCheck,
+            Self::Report => IconName::Flag,
         }
     }
 }
 
 /// The entries of the menu of `line`. `moderates` is whether the signed-in user
-/// moderates the channel.
-fn entries(line: &chat::Line, signed_in: bool, moderates: bool, in_thread: bool) -> Vec<Entry> {
+/// moderates the channel, `blocked` whether they blocked the sender.
+fn entries(
+    line: &chat::Line,
+    signed_in: bool,
+    moderates: bool,
+    blocked: bool,
+    in_thread: bool,
+) -> Vec<Entry> {
     // A held message is not in the chat: it can only be decided about.
     if let Some(hold) = &line.automod {
         return if signed_in && hold.status == chat::AutoModStatus::Pending {
@@ -76,12 +94,16 @@ fn entries(line: &chat::Line, signed_in: bool, moderates: bool, in_thread: bool)
     let there = !line.id.is_empty() && !line.deleted;
     let known = !line.login.is_empty();
     let text = !line.text.is_empty();
+    let another = signed_in && known && !line.own;
     [
         (Entry::Reply, signed_in && there),
         (Entry::Mention, signed_in && known),
         (Entry::ViewThread, !in_thread && line.reply.is_some()),
         (Entry::Copy, text),
         (Entry::CopyAndSend, signed_in && text && !line.system),
+        (Entry::Block, another && !blocked),
+        (Entry::Unblock, another && blocked),
+        (Entry::Report, another),
         (
             Entry::Moderate,
             signed_in && moderates && (line.can_pin() || line.can_ban()),
@@ -108,7 +130,8 @@ impl App {
             .get(self.active)
             .is_some_and(|tab| tab.read(cx).can_moderate());
         let signed_in = self.config.tokens.is_some();
-        let entries = entries(&row, signed_in, moderates, in_thread);
+        let blocked = chat::is_blocked(&row.user_id, cx);
+        let entries = entries(&row, signed_in, moderates, blocked, in_thread);
         if entries.is_empty() {
             return;
         }
@@ -133,7 +156,7 @@ impl App {
                             });
                         }
                     });
-                if entry == Entry::Ban {
+                if matches!(entry, Entry::Ban | Entry::Block) {
                     item = item.danger();
                 }
                 menu = menu.item(item);
@@ -198,6 +221,21 @@ impl App {
                 cx.write_to_clipboard(ClipboardItem::new_string(row.text.clone()));
             }
             Entry::CopyAndSend => self.copy_and_send(row.text.clone(), cx),
+            Entry::Block => {
+                // The dialog gives the focus back to what had it, and the menu
+                // that has it now is gone by then.
+                self.focus_message_input(window, cx);
+                self.ask_to_block(row.login.clone(), name.to_string(), window, cx);
+            }
+            Entry::Unblock => {
+                self.focus_message_input(window, cx);
+                if let Some(tab) = self.tabs.get(self.active).cloned() {
+                    self.change_blocked(row.login.clone(), false, &tab, cx);
+                }
+            }
+            Entry::Report => {
+                cx.open_url(&format!("https://www.twitch.tv/{}/report", row.login));
+            }
             Entry::Moderate => {
                 let target = ModTarget::new(row);
                 self.open_mod_popup(target, position, window, cx);
@@ -207,6 +245,48 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Blocks the user `login`, shown as `name`, after a question.
+    fn ask_to_block(
+        &mut self,
+        login: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(self.active).cloned() else {
+            return;
+        };
+        let app = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (app, tab, login) = (app.clone(), tab.clone(), login.clone());
+            dialog
+                .width(px(320.))
+                .centered()
+                .title(format!("Block {name}?"))
+                .description("Their messages are hidden, except in channels you moderate.")
+                .footer(
+                    DialogFooter::new()
+                        .flex_col()
+                        .child(
+                            DialogAction::new()
+                                .child(Button::new("block-user").danger().w_full().label("Block")),
+                        )
+                        .child(
+                            DialogClose::new()
+                                .trigger(|button| button.secondary().w_full().label("Cancel")),
+                        ),
+                )
+                .on_ok(move |_, _, cx| {
+                    if let Some(app) = app.upgrade() {
+                        app.update(cx, |this, cx| {
+                            this.change_blocked(login.clone(), true, &tab, cx);
+                        });
+                    }
+                    true
+                })
+        });
     }
 
     pub(super) fn close_message_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -237,19 +317,23 @@ mod tests {
     fn offers_what_can_be_done_with_the_message() {
         use Entry::*;
         let mut line = plain_line("1", "User", "text");
-        assert_eq!(entries(&line, false, false, false), [Copy]);
+        assert_eq!(entries(&line, false, false, false, false), [Copy]);
         assert_eq!(
-            entries(&line, true, false, false),
-            [Reply, Mention, Copy, CopyAndSend]
+            entries(&line, true, false, false, false),
+            [Reply, Mention, Copy, CopyAndSend, Block, Report]
         );
         assert_eq!(
-            entries(&line, true, true, false),
-            [Reply, Mention, Copy, CopyAndSend, Moderate]
+            entries(&line, true, false, true, false),
+            [Reply, Mention, Copy, CopyAndSend, Unblock, Report]
+        );
+        assert_eq!(
+            entries(&line, true, true, false, false),
+            [Reply, Mention, Copy, CopyAndSend, Block, Report, Moderate]
         );
         line.deleted = true;
         assert_eq!(
-            entries(&line, true, false, false),
-            [Mention, Copy, CopyAndSend]
+            entries(&line, true, false, false, false),
+            [Mention, Copy, CopyAndSend, Block, Report]
         );
     }
 
@@ -264,11 +348,11 @@ mod tests {
         };
         line.automod = Some(hold.clone());
         assert_eq!(
-            entries(&line, true, true, false),
+            entries(&line, true, true, false, false),
             [Entry::Allow, Entry::Deny, Entry::Ban]
         );
         hold.status = AutoModStatus::Denied;
         line.automod = Some(hold);
-        assert!(entries(&line, true, true, false).is_empty());
+        assert!(entries(&line, true, true, false, false).is_empty());
     }
 }

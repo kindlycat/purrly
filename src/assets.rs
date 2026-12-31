@@ -33,7 +33,10 @@ gpui_kit::assets::icon_assets!(
         AtSign,
         Shield,
         Ban,
-        Check
+        Check,
+        UserX,
+        UserCheck,
+        Flag
     ]
 );
 

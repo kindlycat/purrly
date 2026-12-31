@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Purrly: a cozy desktop app for Twitch chat</title>
+<meta name="description" content="A desktop app for Twitch chat on macOS, Windows and Linux, with 7TV, BetterTTV and FrankerFaceZ emotes and six themes.">
+<meta property="og:title" content="Purrly">
+<meta property="og:description" content="A cozy desktop app for Twitch chat.">
+<meta property="og:image" content="https://kindlycat.github.io/purrly/screenshots/promo.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f7f3fc; --panel: #ffffff; --fg: #4c4f69; --muted: #5c5f77;
+    --border: #bcc0cc; --accent: #1e66f5; --on-accent: #eff1f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: #0e0c15; --panel: #171422; --fg: #cdd6f4; --muted: #a6adc8;
+      --border: #45475a; --accent: #89b4fa; --on-accent: #1e1e2e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  a { color: var(--accent); }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 20px; }
+  header { text-align: center; padding: 56px 0 32px; }
+  header img { width: 112px; height: 112px; }
+  h1 { font-size: 3rem; line-height: 1.1; margin: 8px 0; }
+  h2 { font-size: 1.6rem; margin: 64px 0 20px; text-align: center; }
+  .lead { font-size: 1.2rem; color: var(--muted); margin: 0 auto 28px; max-width: 34em; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
+  .button {
+    padding: 10px 22px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--fg); text-decoration: none; font-weight: 600;
+  }
+  .button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  .small { font-size: .9rem; color: var(--muted); }
+  figure { margin: 0; }
+  figure img {
+    display: block; width: 100%; height: auto; aspect-ratio: 2000 / 1440;
+    object-fit: contain;
+  }
+  figcaption { text-align: center; color: var(--muted); margin-top: 8px; }
+  .themes { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-bottom: 16px; }
+  .themes button {
+    font: inherit; cursor: pointer; padding: 4px 14px; border-radius: 999px;
+    border: 1px solid var(--border); background: transparent; color: var(--fg);
+  }
+  .themes button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; }
+  .card h3 { margin: 0 0 6px; font-size: 1.05rem; }
+  .card p { margin: 0; color: var(--muted); }
+  code { background: var(--panel); border: 1px solid var(--border); border-radius: 5px; padding: 1px 5px; font-size: .9em; }
+  footer { text-align: center; padding: 56px 0 40px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img src="icon.svg" alt="">
+    <h1>Purrly</h1>
+    <p class="lead">A cozy desktop app for Twitch chat. Read chats without signing in, with all your emotes, in the theme you like.</p>
+    <div class="buttons">
+      <a class="button primary" id="download" href="https://github.com/kindlycat/purrly/releases/latest">Download</a>
+      <a class="button" href="https://github.com/kindlycat/purrly">Source on GitHub</a>
+    </div>
+    <p class="small">Free and open source. macOS (Apple silicon), Windows and Linux (x64).</p>
+  </header>
+
+  <main>
+    <figure>
+      <div class="themes" role="group" aria-label="Screenshot theme">
+        <button type="button" data-shot="latte-emotes" data-caption="Latte, tabs on the left, emote panel" aria-pressed="false">Latte</button>
+        <button type="button" data-shot="rose-pine-dawn-follows" data-caption="Rosé Pine Dawn, live channels you follow" aria-pressed="false">Rosé Pine Dawn</button>
+        <button type="button" data-shot="github-light-compact" data-caption="GitHub Light, compact messages with separators" aria-pressed="false">GitHub Light</button>
+        <button type="button" data-shot="frappe-thread" data-caption="Frappé, reply thread" aria-pressed="true">Frappé</button>
+        <button type="button" data-shot="macchiato-side-tabs" data-caption="Macchiato, tabs on the right, image preview" aria-pressed="false">Macchiato</button>
+        <button type="button" data-shot="mocha-mentions" data-caption="Mocha, mentions from all channels" aria-pressed="false">Mocha</button>
+      </div>
+      <img id="shot" src="screenshots/frappe-thread.png" alt="Frappé, reply thread">
+      <figcaption id="caption">Frappé, reply thread</figcaption>
+    </figure>
+
+    <h2>Features</h2>
+    <div class="grid">
+      <div class="card"><h3>Channels in tabs</h3><p>At the top, left or right of the window, with recent messages loaded when you open a channel.</p></div>
+      <div class="card"><h3>Emotes</h3><p>Twitch, 7TV, BetterTTV, FrankerFaceZ and emoji, with effects, a searchable panel, autocomplete and larger previews.</p></div>
+      <div class="card"><h3>Replies and mentions</h3><p>Reply threads, highlighted mentions with an optional sound, and one list of mentions from all open channels.</p></div>
+      <div class="card"><h3>Previews</h3><p>Images and Twitch clips right in the chat, and an image viewer with zoom and rotation.</p></div>
+      <div class="card"><h3>Live channels</h3><p>The live channels you follow, and notifications when a channel in your tabs goes online or offline.</p></div>
+      <div class="card"><h3>Whispers</h3><p>Notifications that stay until you close them, with emotes and a field to reply.</p></div>
+      <div class="card"><h3>Commands and moderation</h3><p>Twitch's chat commands explained as you type <code>/</code>. Delete, time out, ban and review AutoMod messages.</p></div>
+      <div class="card"><h3>Your look</h3><p>Six themes with your own colors, light or dark with the system, compact layouts, presets and shortcuts.</p></div>
+      <div class="card"><h3>Stays where you want it</h3><p>Pin the window above the others on macOS and Windows. The app offers updates when they are out.</p></div>
+    </div>
+
+    <h2>First start</h2>
+    <p>The builds are not signed by a registered developer, so your system may warn you the first time.</p>
+    <ul>
+      <li><strong>macOS:</strong> after the first attempt to open Purrly, go to System Settings → Privacy &amp; Security and choose <em>Open Anyway</em>.</li>
+      <li><strong>Windows:</strong> if SmartScreen appears, choose <em>More info</em>, then <em>Run anyway</em>.</li>
+    </ul>
+  </main>
+
+  <footer class="small">
+    <a href="https://github.com/kindlycat/purrly/releases">Releases</a> ·
+    <a href="https://github.com/kindlycat/purrly/issues">Issues</a> ·
+    <a href="https://github.com/kindlycat/purrly/blob/main/LICENSE">MIT License</a>
+    <p>Not affiliated with Twitch.</p>
+  </footer>
+</div>
+<script>
+  const shot = document.getElementById('shot');
+  const caption = document.getElementById('caption');
+  const buttons = document.querySelectorAll('.themes button');
+  for (const button of buttons) {
+    button.addEventListener('click', () => {
+      for (const other of buttons) other.setAttribute('aria-pressed', String(other === button));
+      shot.src = `screenshots/${button.dataset.shot}.png`;
+      shot.alt = caption.textContent = button.dataset.caption;
+    });
+  }
+
+  // Point the button at this system's file in the latest release. Without
+  // releases.json it keeps leading to the release page.
+  const system = /Windows/.test(navigator.userAgent) ? ['Windows', '-windows-x64.exe']
+    : /Android|iPhone|iPad/.test(navigator.userAgent) || navigator.maxTouchPoints > 1 ? null
+    : /Mac/.test(navigator.userAgent) ? ['macOS', '-macos-arm64.dmg']
+    : /Linux/.test(navigator.userAgent) ? ['Linux', '-linux-x64.AppImage']
+    : null;
+  if (system) {
+    fetch('releases.json')
+      .then((response) => response.ok ? response.json() : Promise.reject())
+      .then(({ stable }) => {
+        const asset = stable?.assets.find((a) => a.name.endsWith(system[1]));
+        if (!asset) return;
+        const link = document.getElementById('download');
+        link.href = asset.browser_download_url;
+        link.textContent = `Download ${stable.tag_name} for ${system[0]}`;
+      })
+      .catch(() => {});
+  }
+</script>
+</body>
+</html>

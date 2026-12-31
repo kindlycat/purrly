@@ -1,0 +1,70 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "assets/icon.svg"
+      - "assets/screenshots/**"
+      - ".github/workflows/pages.yml"
+  # releases.json lists the new release once its files are uploaded. A release
+  # changed by hand needs a run by hand.
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The icon and screenshots stay in assets/, where the README uses them.
+      - name: Put the site together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          mkdir _site
+          cp site/index.html _site/
+          # releases.json, for the page and the updater of the app: the newest
+          # release, and the newest with prereleases counted. Versions are
+          # ordered as in src/updater.rs.
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq '
+            def number_or_word: tonumber? // .;
+            def version_key:
+              .tag_name | ltrimstr("v") | index("-") as $dash
+              | (if $dash then .[:$dash] else . end | split(".") | map(tonumber? // 0)) as $numbers
+              | [$numbers, (if $dash then 0 else 1 end),
+                 (if $dash then .[$dash + 1:] | split(".") | map(number_or_word) else [] end)];
+            def newest:
+              max_by(version_key)
+              | if . then {tag_name, html_url, assets: [.assets[] | {name, browser_download_url}]} else null end;
+
+            map(select((.draft | not) and (.assets | length > 0)))
+            | {stable: map(select(.prerelease | not)) | newest, beta: newest}
+          ' > _site/releases.json
+          cp assets/icon.svg _site/
+          cp -R assets/screenshots _site/
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4

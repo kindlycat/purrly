@@ -353,6 +353,15 @@ pub const TIMEOUTS: [(&str, u64); 8] = [
     ("3h", 10800),
 ];
 
+/// The longest timeout that Twitch takes: two weeks.
+const MAX_TIMEOUT_SECS: u64 = 14 * 24 * 60 * 60;
+
+/// The seconds of a typed timeout, as for [`parse_duration`]. `None` if it is no
+/// duration that Twitch takes.
+pub fn parse_timeout(typed: &str) -> Option<u64> {
+    parse_duration(typed).filter(|secs| (1..=MAX_TIMEOUT_SECS).contains(secs))
+}
+
 /// Parses a timeout duration: a bare number of seconds, or numbers with a unit
 /// (`s`, `m`, `h`, `d`, `w`) that add up (`1h30m`), like Twitch's durations.
 pub fn parse_duration(s: &str) -> Option<u64> {

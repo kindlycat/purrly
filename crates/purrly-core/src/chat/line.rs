@@ -79,6 +79,32 @@ pub struct Line {
     pub source: ChatMessage,
 }
 
+/// What a moderator can do about a message and its sender.
+impl Line {
+    /// Whether the sender moderates the channel.
+    pub fn sender_moderates(&self) -> bool {
+        // Not from the images of the badges, which may not be loaded yet.
+        self.source
+            .badges
+            .iter()
+            .any(|(set, _)| matches!(set.as_str(), "moderator" | "lead_moderator" | "broadcaster"))
+    }
+
+    pub fn can_pin(&self) -> bool {
+        !self.login.is_empty() && !self.id.is_empty() && !self.deleted
+    }
+
+    /// The messages of other moderators and the broadcaster can only be pinned.
+    pub fn can_delete(&self) -> bool {
+        self.can_pin() && (self.own || !self.sender_moderates())
+    }
+
+    /// Whether the sender can be timed out, banned or unbanned.
+    pub fn can_ban(&self) -> bool {
+        !self.login.is_empty() && !self.own && !self.sender_moderates()
+    }
+}
+
 /// The review state of a message held by AutoMod.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoModStatus {

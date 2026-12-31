@@ -16,6 +16,7 @@ mod follows;
 mod input_tokens;
 mod live_events;
 mod live_notice;
+mod message_menu;
 mod message_row;
 mod moderation;
 mod pasta_popup;
@@ -61,6 +62,7 @@ use emote_picker::{EmotePicker, render_emote_panel_overlay};
 use follows::FollowsState;
 use live_events::LiveEvents;
 use live_notice::LiveNotice;
+use message_menu::{MessageMenu, render_message_menu};
 use moderation::{ModPopup, render_mod_overlay};
 use pasta_popup::{PastaPopup, PastaView, render_pasta_overlay};
 use pinned_message::PinTimerPopup;
@@ -185,6 +187,8 @@ struct Popups {
     archive: Option<ArchivePopup>,
     /// The copypasta search popup (`/pasta <query>`), when open.
     pasta: Option<PastaPopup>,
+    /// The menu of a message (right click), when open.
+    message_menu: Option<MessageMenu>,
     /// The moderation popup (Cmd+click on a message), when open.
     moderation: Option<ModPopup>,
     /// Focus handle of the moderation popup (focused while it is open, so
@@ -310,6 +314,7 @@ impl App {
                 thread: None,
                 archive: None,
                 pasta: None,
+                message_menu: None,
                 moderation: None,
                 moderation_focus: cx.focus_handle(),
                 timeout_input: None,
@@ -439,6 +444,7 @@ impl App {
     /// Whether Esc has something to close: an overlay, or an active reply.
     fn overlay_open(&self, cx: &gpui_kit::App) -> bool {
         self.emote_picker.open
+            || self.popups.message_menu.is_some()
             || self.popups.moderation.is_some()
             || self.popups.pin_timer.is_some()
             || self.side_panel_open()
@@ -652,6 +658,9 @@ impl App {
         if let Some(popup) = self.render_pin_timer(&tab_entity, cx) {
             popups.push(popup);
         }
+        if let Some(menu) = &self.popups.message_menu {
+            popups.push(render_message_menu(menu));
+        }
         let has_overlays = self.popups.thread.is_some()
             || self.popups.archive.is_some()
             || self.popups.pasta.is_some()
@@ -776,6 +785,8 @@ impl App {
     fn close_topmost_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.emote_picker.open {
             self.close_emote_panel(window, cx);
+        } else if self.popups.message_menu.is_some() {
+            self.close_message_menu(window, cx);
         } else if self.popups.moderation.is_some() {
             self.close_mod_popup(window, cx);
         } else if self.popups.pin_timer.is_some() {

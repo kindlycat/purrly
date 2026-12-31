@@ -29,7 +29,11 @@ gpui_kit::assets::icon_assets!(
         Clock,
         Trophy,
         Vote,
-        Trash
+        Trash,
+        AtSign,
+        Shield,
+        Ban,
+        Check
     ]
 );
 

@@ -482,6 +482,8 @@ pub(super) struct LineCtx<'a> {
     pub(super) styles: ChatRowStyles,
     /// Whether animated emotes are painted by the layer above the chat.
     pub(super) external_emotes: bool,
+    /// Whether the list is a reply thread.
+    pub(super) in_thread: bool,
     /// How the list scrolls, which decides how much of its emotes is loaded.
     pub(super) scrolling: Scrolling,
 }
@@ -1128,17 +1130,14 @@ pub(super) fn render_line(
     let on_row_hover = handlers.on_row_hover.clone();
 
     let buttons = hover_buttons(row, hovered, ctx, cx);
-    let mod_target = ModTarget {
-        login: row.login.clone(),
-        display_name: chat::NameStyle::current().full(&row.display_name, &row.login),
-        id: row.id.clone(),
-        user_id: row.user_id.clone(),
-        own: row.own,
-    };
+    let on_menu = handlers.on_menu.clone();
+    let menu_row = row.clone();
+    let in_thread = ctx.in_thread;
+    let mod_target = ModTarget::new(row);
     // Ctrl+Option (Control+Alt) + click anywhere on a message opens the
     // moderation popup for its sender. On macOS GPUI reports a Ctrl+click as
-    // a right-button click with `control` cleared, so there the gesture is a
-    // right click with Option held.
+    // a right-button click with `control` cleared, so there the system is
+    // asked whether Control was held.
     let mod_click = {
         let on_mod_click = handlers.on_mod_click.clone();
         move |position: Point<Pixels>, window: &mut Window, cx: &mut gpui_kit::App| {
@@ -1239,7 +1238,10 @@ pub(super) fn render_line(
         .on_mouse_up(
             MouseButton::Right,
             move |event: &MouseUpEvent, window, cx| {
-                if cfg!(target_os = "macos") && event.modifiers.alt {
+                if cfg!(target_os = "macos")
+                    && event.modifiers.alt
+                    && crate::platform::click::was_control_click()
+                {
                     // Don't open the popup when a right click ends a text
                     // selection drag.
                     if gpui_kit::base::TextSelection::has_selection(window, cx) {
@@ -1247,6 +1249,9 @@ pub(super) fn render_line(
                     }
                     cx.stop_propagation();
                     mod_click(event.position, window, cx);
+                } else {
+                    cx.stop_propagation();
+                    on_menu(menu_row.clone(), in_thread, event.position, window, cx);
                 }
             },
         )

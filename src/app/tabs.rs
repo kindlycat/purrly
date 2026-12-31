@@ -108,6 +108,7 @@ impl App {
         self.titlebar.tab_scroll.scroll_to_item(idx);
         self.titlebar.side_tab_scroll.scroll_to_item(idx);
         self.active = idx;
+        self.popups.message_menu = None;
         self.popups.moderation = None;
         self.popups.pin_timer = None;
         self.close_sent_list(cx);
@@ -145,6 +146,7 @@ impl App {
         self.close_live_notice(&login, cx);
         if self.tabs.is_empty() {
             self.active = 0;
+            self.popups.message_menu = None;
             self.popups.thread = None;
             self.config.last_channel = None;
             config::remember_last_channel(None);
@@ -160,6 +162,7 @@ impl App {
             self.config.last_channel = Some(login.clone());
             config::remember_last_channel(Some(login));
         }
+        self.popups.message_menu = None;
         self.popups.moderation = None;
         self.popups.pin_timer = None;
         self.close_hidden_thread(cx);

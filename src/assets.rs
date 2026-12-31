@@ -44,10 +44,16 @@ pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AppAssets;
 
+/// The arrow of a reply, drawn like the one of the Android app.
+const REPLY_ARROW_SVG: &[u8] = include_bytes!("../assets/reply-arrow.svg");
+
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         if path == "icon.png" {
             return Ok(Some(std::borrow::Cow::Borrowed(APP_ICON_PNG)));
+        }
+        if path == "reply-arrow.svg" {
+            return Ok(Some(std::borrow::Cow::Borrowed(REPLY_ARROW_SVG)));
         }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
@@ -59,6 +65,7 @@ impl AssetSource for AppAssets {
         let mut paths = gpui_kit::assets::Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
         paths.push("icon.png".into());
+        paths.push("reply-arrow.svg".into());
         paths.sort();
         paths.dedup();
         Ok(paths)

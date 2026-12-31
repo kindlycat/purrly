@@ -568,8 +568,8 @@ fn row_style(
     }
 }
 
-/// Header for a reply: clicking the sender name opens the thread; the message
-/// text is not a link.
+/// Header for a reply, as in the mobile apps: who and what it replies to, on one
+/// line. Clicking it opens the thread.
 fn reply_header(
     ix: usize,
     reply: &chat::ReplyRef,
@@ -579,39 +579,36 @@ fn reply_header(
 ) -> AnyElement {
     let thread_id = reply.thread_id.clone();
     let on_thread = on_thread.clone();
-    div()
+    let size = px((config::settings().font_size * 0.85).round());
+    let name = chat::NameStyle::current().short(&reply.display_name, &reply.login);
+    let line = format!("{name}: {}", reply.body).replace('\n', " ");
+    // Only as wide as its text, so that a click beside it opens nothing.
+    h_flex()
         .w_full()
         .min_w_0()
-        .truncate()
         .pb(px(2.0))
-        .text_xs()
-        .text_color(muted_color)
-        .flex()
-        .gap_1()
-        .items_center()
         .child(
-            div()
-                .flex_none()
-                .child(gpui_kit::component::Icon::new(
-                    gpui_kit::assets::IconName::MessageCircleReply,
-                ))
-                .text_color(muted_color),
-        )
-        .child(
-            div()
-                .id(("reply-header-name", ix))
-                .flex_none()
+            h_flex()
+                .id(("reply-header", ix))
+                .min_w_0()
+                .gap_1()
+                .items_center()
+                .text_size(size)
+                .text_color(muted_color)
                 .cursor_pointer()
                 .hover(|s| s.text_color(link_color))
-                .child(format!(
-                    "Replying to {}:",
-                    chat::NameStyle::current().short(&reply.display_name, &reply.login)
-                ))
+                .child(
+                    svg()
+                        .path("reply-arrow.svg")
+                        .flex_none()
+                        .size(size)
+                        .text_color(muted_color),
+                )
+                .child(div().min_w_0().truncate().child(line))
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_thread(thread_id.clone(), window, cx)
                 }),
         )
-        .child(div().min_w_0().truncate().child(reply.body.clone()))
         .into_any_element()
 }
 

@@ -16,7 +16,7 @@ extension ModerationError {
     var explanation: String {
         switch self {
         case .SignedOut: String(localized: "You are not signed in.")
-        case .NotAllowed: String(localized: "Sign in again to allow the app to moderate.")
+        case .NotAllowed: String(localized: "Sign in again to allow the app to do that.")
         case .Refused(let reason): String(localized: "Twitch refused it: \(reason)")
         case .Failed: String(localized: "That did not work. Try again in a moment.")
         }

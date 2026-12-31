@@ -1,15 +1,19 @@
 //! The signed-in account: signing in, keeping its tokens, and replacing them
 //! when they no longer work.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use http_client::HttpClient;
+use purrly_core::chat::blocked::with_changes;
 use purrly_core::chat::emote_sets::AccountEmotes;
 use purrly_core::net::{online, retry::retry};
 use purrly_core::time::now_secs;
 use purrly_core::twitch::Helix;
-use purrly_core::twitch::oauth::{self, CLIENT_ID, MOBILE_SCOPES, PendingAuth, TokenError, Tokens};
+use purrly_core::twitch::oauth::{
+    self, BLOCK_SCOPES, CLIENT_ID, MOBILE_SCOPES, PendingAuth, TokenError, Tokens,
+};
 use serde::{Deserialize, Serialize};
 
 /// What the app does for the account. Only `load` may be called on the main
@@ -66,6 +70,9 @@ pub trait Member: Send + Sync {
     /// known (yet).
     fn use_emotes(&self, emotes: Option<Arc<AccountEmotes>>);
 
+    /// The users with these ids are blocked by the account.
+    fn use_blocked(&self, _: Arc<HashSet<String>>) {}
+
     /// The options changed in a way that rows may look different.
     fn use_options(&self) {}
 
@@ -86,7 +93,28 @@ pub struct Account {
     members: Mutex<Vec<Weak<dyn Member>>>,
     /// With the id of the account that they belong to.
     emotes: Mutex<Option<(String, Arc<AccountEmotes>)>>,
+    blocked: Mutex<Option<Blocked>>,
     replace: Replace,
+}
+
+/// The users an account blocked.
+struct Blocked {
+    /// The id of that account.
+    of: String,
+    users: Arc<HashSet<String>>,
+    /// While the list is being loaded: the users blocked (`true`) and unblocked
+    /// meanwhile, which it may not know about.
+    changes: Option<Vec<(String, bool)>>,
+}
+
+impl Blocked {
+    fn new(of: String) -> Self {
+        Self {
+            of,
+            users: Arc::default(),
+            changes: None,
+        }
+    }
 }
 
 /// Lets the core refresh the tokens.
@@ -133,6 +161,7 @@ impl Account {
             saved: Mutex::new(saved),
             members: Mutex::default(),
             emotes: Mutex::default(),
+            blocked: Mutex::default(),
             replace,
         })
     }
@@ -164,6 +193,7 @@ impl Account {
         members.retain(|member| member.strong_count() > 0);
         if let Some(member) = member.upgrade() {
             member.use_account(self.current());
+            member.use_blocked(self.blocked());
             member.use_emotes(self.emotes());
         }
         members.push(member);
@@ -207,6 +237,83 @@ impl Account {
             || self.emotes(),
             |member, emotes| member.use_emotes(emotes.clone()),
         );
+    }
+
+    /// The ids of the users that the current account blocked, as far as they are
+    /// known.
+    pub fn blocked(&self) -> Arc<HashSet<String>> {
+        let id = self.current().map(|account| account.id);
+        let blocked = lock(&self.blocked);
+        let ours = blocked.as_ref().filter(|b| Some(&b.of) == id.as_ref());
+        ours.map(|b| b.users.clone()).unwrap_or_default()
+    }
+
+    fn tell_blocked(&self) {
+        self.tell_each(
+            || self.blocked(),
+            |member, blocked| member.use_blocked(blocked.clone()),
+        );
+    }
+
+    /// Loads the users that the account blocked, unless that is under way or the
+    /// sign-in does not allow it.
+    pub async fn load_blocked(self: Arc<Self>, http: Arc<dyn HttpClient>) {
+        let Some(account) = self.current() else {
+            return;
+        };
+        if !account.tokens.allow(BLOCK_SCOPES) {
+            return;
+        }
+        let id = account.id;
+        {
+            let mut blocked = lock(&self.blocked);
+            if blocked.as_ref().is_none_or(|b| b.of != id) {
+                *blocked = Some(Blocked::new(id.clone()));
+            }
+            let Some(blocked) = blocked.as_mut() else {
+                return;
+            };
+            if blocked.changes.is_some() {
+                return;
+            }
+            blocked.changes = Some(Vec::new());
+        }
+        let same = || self.current().is_some_and(|account| account.id == id);
+        let load = || async {
+            // Each time anew: its token may have been replaced.
+            let helix = self.helix(&http);
+            let helix = helix.ok_or_else(|| anyhow::anyhow!("signed out"))?;
+            helix.blocked_users(&id).await
+        };
+        let users = retry(load, same).await;
+        if let Some(blocked) = lock(&self.blocked).as_mut().filter(|b| b.of == id) {
+            let changes = blocked.changes.take();
+            let Some(users) = users else { return };
+            let users = users.into_iter().map(|user| user.user_id);
+            blocked.users = Arc::new(with_changes(users, changes.unwrap_or_default()));
+        }
+        self.tell_blocked();
+    }
+
+    /// The account `of` blocked the user with this id, or no longer does.
+    pub fn note_blocked(&self, of: &str, user_id: String, blocked: bool) {
+        {
+            let mut all = lock(&self.blocked);
+            if all.as_ref().is_none_or(|b| b.of != of) {
+                *all = Some(Blocked::new(of.to_string()));
+            }
+            let Some(all) = all.as_mut() else { return };
+            if let Some(changes) = &mut all.changes {
+                changes.push((user_id.clone(), blocked));
+            }
+            let users = Arc::make_mut(&mut all.users);
+            if blocked {
+                users.insert(user_id);
+            } else {
+                users.remove(&user_id);
+            }
+        }
+        self.tell_blocked();
     }
 
     /// Loads the Twitch emotes that the account can write.
@@ -254,6 +361,7 @@ impl Account {
         self.keeper.changed(self.state());
         self.tell_members();
         // Those of the previous account no longer count.
+        self.tell_blocked();
         self.tell_emotes();
     }
 
@@ -279,6 +387,7 @@ impl Account {
                 }
                 self.keeper.changed(AccountState::Expired);
                 self.tell_members();
+                self.tell_blocked();
                 self.tell_emotes();
             }
         }
@@ -376,6 +485,7 @@ impl SignIn {
         let account = self.account.clone();
         smol::unblock(move || account.set(Some(saved))).await;
         smol::spawn(self.account.clone().load_emotes(self.http.clone())).detach();
+        smol::spawn(self.account.clone().load_blocked(self.http.clone())).detach();
         Ok(())
     }
 }

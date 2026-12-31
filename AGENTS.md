@@ -35,6 +35,7 @@ A Twitch chat desktop app.
 - `panel.rs`: what the emote panel lists
 - `recent.rs`: the emotes last sent, and the file they are kept in
 - `moderation.rs`: pinning, unpinning and deleting messages, timeouts and bans, and lifting them
+- `blocking.rs`: the block list
 - `effects.rs`: emotes with the effects of BetterTTV and FrankerFaceZ
 - `decode.rs`: the frames of emotes
 - `stream.rs`: the video of a live channel, for a player of our own

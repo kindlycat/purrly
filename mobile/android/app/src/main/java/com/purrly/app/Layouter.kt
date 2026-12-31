@@ -26,7 +26,13 @@ sealed interface Step {
     /** Somebody mentioned the user. */
     data object Mentioned : Step
     class All(val rows: List<LaidRow>) : Step
-    class Rows(val added: List<Pair<Int, LaidRow>>, val changed: List<Pair<Int, LaidRow>>, val dropped: Int) : Step
+    /** First the rows at `removed` go, then the others are applied. */
+    class Rows(
+        val removed: List<Int>,
+        val added: List<Pair<Int, LaidRow>>,
+        val changed: List<Pair<Int, LaidRow>>,
+        val dropped: Int,
+    ) : Step
 }
 
 /**
@@ -78,7 +84,7 @@ class Layouter : ChannelListener {
         val look = look ?: return
         val changed = rows.withIndex().filter { (_, row) -> row.parts.any { it is Part.Link && it.url == url } }
         if (changed.isEmpty()) return
-        send(Step.Rows(emptyList(), changed.map { (index, row) -> index to LaidRow(row, look) }, 0))
+        send(Step.Rows(emptyList(), emptyList(), changed.map { (index, row) -> index to LaidRow(row, look) }, 0))
     }
 
     /** The messages that mention the user, also while none are laid out. */
@@ -88,14 +94,17 @@ class Layouter : ChannelListener {
 
     // Never on the main thread.
     override fun changed(update: Update): Unit = synchronized(lock) {
+        val removed = update.removed.map { it.toInt() }
+        for (index in removed.asReversed()) rows.removeAt(index)
         for (added in update.added) rows.add(added.index.toInt(), added.row)
         for (changed in update.changed) rows[changed.index.toInt()] = changed.row
         val dropped = update.dropped.toInt()
         rows.subList(0, dropped).clear()
         val look = look
-        if (look != null && (update.added.isNotEmpty() || update.changed.isNotEmpty() || dropped > 0)) {
+        val any = removed.isNotEmpty() || update.added.isNotEmpty() || update.changed.isNotEmpty() || dropped > 0
+        if (look != null && any) {
             val lay = { changed: Changed -> changed.index.toInt() to LaidRow(changed.row, look) }
-            send(Step.Rows(update.added.map(lay), update.changed.map(lay), dropped))
+            send(Step.Rows(removed, update.added.map(lay), update.changed.map(lay), dropped))
         }
         if (update.mentioned) send(Step.Mentioned)
         update.connection?.let { send(Step.Connected(it)) }

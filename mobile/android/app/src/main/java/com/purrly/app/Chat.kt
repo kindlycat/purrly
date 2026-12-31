@@ -96,6 +96,8 @@ class Chat(name: String) {
     suspend fun mentions() = layouter.mentions()
     suspend fun moderate(action: Moderation) = channel.moderate(action)
 
+    suspend fun setBlocked(row: Row, blocked: Boolean) = channel.setBlocked(row.userId, row.login, row.name, blocked)
+
     /** Unpins the pinned message, or changes for how long it is pinned. */
     fun changePin(action: Moderation) {
         scope.launch {
@@ -138,6 +140,8 @@ class Chat(name: String) {
                 list?.reload()
             }
             is Step.Rows -> {
+                val gone = step.removed.map { rows[it].row.key }.toSet()
+                thread = thread?.without(gone)
                 update(step)
                 thread = thread?.updated(rows)
             }
@@ -155,6 +159,10 @@ class Chat(name: String) {
 
     private fun update(step: Step.Rows) {
         val list = list
+        for (index in step.removed.asReversed()) {
+            rows.removeAt(index)
+            list?.removed(index, 1)
+        }
         // Each run of rows that follow one another at once.
         var start = 0
         while (start < step.added.size) {

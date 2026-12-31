@@ -15,6 +15,11 @@ struct MessageThread: Identifiable, Equatable {
         let new = rows.filter { !keys.contains($0.key) } + found
         if rows != new { rows = new }
     }
+
+    /// Those of blocked users go.
+    mutating func remove(_ keys: Set<UInt64>) {
+        if rows.contains(where: { keys.contains($0.key) }) { rows.removeAll { keys.contains($0.key) } }
+    }
 }
 
 struct ThreadView: View {

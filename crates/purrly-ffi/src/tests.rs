@@ -107,6 +107,9 @@ struct App {
 impl ChannelListener for App {
     fn changed(&self, update: Update) {
         let mut rows = self.rows.lock().unwrap();
+        for &index in update.removed.iter().rev() {
+            rows.remove(index as usize);
+        }
         for added in &update.added {
             rows.insert(added.index as usize, added.row.clone());
         }
@@ -331,6 +334,20 @@ fn rows_stay_while_the_user_reads_older_ones() {
     chat.app.wait("all", |app| app.texts().len() == sent);
     chat.inputs.try_send(Input::ScrolledUp(false)).unwrap();
     chat.app.wait("fewer", |app| app.texts().len() == MAX_ROWS);
+}
+
+#[test]
+fn blocked_users_are_hidden_except_from_moderators() {
+    let bob = message("b", 2000, "two").replace("user-id=7", "user-id=8");
+    let history = vec![message("a", 1000, "one"), bob, message("c", 3000, "three")];
+    let chat = chat(vec![history.clone(), history]);
+    let app = &chat.app;
+    app.wait("history", |app| app.texts().len() == 3);
+    let blocked = Arc::new(HashSet::from(["8".to_string()]));
+    chat.inputs.try_send(Input::Blocked(blocked)).unwrap();
+    app.wait("hidden", |app| app.texts() == ["one", "three"]);
+    chat.receive("@badges=moderator/1 :tmi.twitch.tv USERSTATE #chan");
+    app.wait("shown again", |app| app.texts() == ["one", "two", "three"]);
 }
 
 #[test]

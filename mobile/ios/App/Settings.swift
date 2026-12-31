@@ -21,6 +21,7 @@ struct SettingsView: View {
                     sending
                     emotes
                     playerSection
+                    blocked
                     cache
                 }
                 .listRowBackground(Color(model.values.color(\.field)))
@@ -150,6 +151,14 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder private var blocked: some View {
+        if case .signedIn = AccountModel.shared.state {
+            Section {
+                NavigationLink("Blocked users") { BlockedUsersView() }
+            }
+        }
+    }
+
     private var cache: some View {
         Section {
             Button(cacheCleared ? "Cache cleared" : "Clear cache") {
@@ -215,5 +224,65 @@ private extension TimeStyle {
     var example: String? {
         let date = Calendar.current.date(bySettingHour: 9, minute: 5, second: 7, of: .now) ?? .now
         return text(UInt64(date.timeIntervalSince1970 * 1000))
+    }
+}
+
+/// The users the account blocked, to unblock them. Their messages are not there
+/// to do it from.
+private struct BlockedUsersView: View {
+    /// `nil` until they are loaded.
+    @State private var users: [Blocked]?
+    @State private var problem: ModerationError?
+    @ObservedObject private var model = PreferencesModel.shared
+
+    var body: some View {
+        List {
+            ForEach(users ?? [], id: \.userId) { user in
+                HStack {
+                    Text(verbatim: user.name.isEmpty ? user.login : user.name)
+                    Spacer()
+                    Button("Unblock") { unblock(user) }
+                        .buttonStyle(.borderless)
+                }
+                .listRowBackground(Color(model.values.color(\.field)))
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .overlay {
+            if let problem {
+                VStack(spacing: 12) {
+                    Text(problem.explanation).multilineTextAlignment(.center)
+                    if problem == .SignedOut || problem == .NotAllowed {
+                        Button("Sign in") { SignInModel.shared.start() }
+                    }
+                }
+                .padding()
+            } else if users == nil {
+                ProgressView()
+            } else if users?.isEmpty == true {
+                Text("You have blocked nobody.").foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Blocked users")
+        .task { await load() }
+    }
+
+    private func load() async {
+        do {
+            users = try await client.blockedUsers()
+        } catch {
+            problem = error as? ModerationError ?? .Failed
+        }
+    }
+
+    private func unblock(_ user: Blocked) {
+        Task {
+            do {
+                try await client.setBlocked(userId: user.userId, login: user.login, blocked: false)
+                users?.removeAll { $0.userId == user.userId }
+            } catch {
+                problem = error as? ModerationError ?? .Failed
+            }
+        }
     }
 }

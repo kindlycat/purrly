@@ -280,7 +280,8 @@ final class Layouter: ChannelListener, @unchecked Sendable {
         /// Somebody mentioned the user.
         case mentioned
         case all([LaidRow])
-        case update(added: [(Int, LaidRow)], changed: [(Int, LaidRow)], dropped: Int)
+        /// First the rows at `removed` go, then the others are applied.
+        case update(removed: [Int], added: [(Int, LaidRow)], changed: [(Int, LaidRow)], dropped: Int)
     }
 
     /// Called on the main thread. To be set before the main thread is free.
@@ -326,7 +327,7 @@ final class Layouter: ChannelListener, @unchecked Sendable {
             }
             guard !changed.isEmpty else { return }
             let laid = changed.map { ($0.offset, LaidRow($0.element, width: size.width, look: size.look)) }
-            send(.update(added: [], changed: laid, dropped: 0))
+            send(.update(removed: [], added: [], changed: laid, dropped: 0))
         }
     }
 
@@ -344,14 +345,18 @@ final class Layouter: ChannelListener, @unchecked Sendable {
     }
 
     private func take(_ update: Update) {
+        for index in update.removed.reversed() { rows.remove(at: Int(index)) }
         for added in update.added { rows.insert(added.row, at: Int(added.index)) }
         for changed in update.changed { rows[Int(changed.index)] = changed.row }
         rows.removeFirst(Int(update.dropped))
-        if let size, !update.added.isEmpty || !update.changed.isEmpty || update.dropped > 0 {
+        let any = !update.removed.isEmpty || !update.added.isEmpty || !update.changed.isEmpty || update.dropped > 0
+        if let size, any {
             let lay = { (changed: Changed) in
                 (Int(changed.index), LaidRow(changed.row, width: size.width, look: size.look))
             }
-            send(.update(added: update.added.map(lay), changed: update.changed.map(lay), dropped: Int(update.dropped)))
+            send(.update(
+                removed: update.removed.map { Int($0) }, added: update.added.map(lay),
+                changed: update.changed.map(lay), dropped: Int(update.dropped)))
         }
         if update.mentioned { send(.mentioned) }
         if let connection = update.connection { send(.connection(connection)) }

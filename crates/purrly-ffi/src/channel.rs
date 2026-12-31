@@ -1,5 +1,6 @@
 //! An open channel, as the app sees it.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use http_client::HttpClient;
@@ -10,6 +11,7 @@ use purrly_core::twitch::irc::IrcClient;
 
 use crate::account::{Account, Member, Saved};
 use crate::automod::Reviews;
+use crate::blocking::set_blocked;
 use crate::cards::Cards;
 use crate::moderation::{Moderation, ModerationError, moderate};
 use crate::panel::{EmoteGroup, emote_groups};
@@ -28,7 +30,9 @@ pub trait ChannelListener: Send + Sync {
 /// update starts from no rows.
 #[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
 pub struct Update {
-    /// First: rows that were added, in ascending order. Each `index` is where
+    /// First: where the rows were that are gone, in ascending order.
+    pub removed: Vec<u32>,
+    /// Then: rows that were added, in ascending order. Each `index` is where
     /// the row is once all of them are in.
     pub added: Vec<Changed>,
     /// Then: rows that look different now, by where they are after that.
@@ -178,6 +182,10 @@ impl Member for Channel {
         let _ = self.inputs.try_send(Input::AccountEmotes(emotes));
     }
 
+    fn use_blocked(&self, blocked: Arc<HashSet<String>>) {
+        let _ = self.inputs.try_send(Input::Blocked(blocked));
+    }
+
     fn use_options(&self) {
         let _ = self.inputs.try_send(Input::Options);
     }
@@ -258,6 +266,22 @@ impl Channel {
         if let Some(input) = reviewed.or(pinned) {
             let _ = self.inputs.try_send(input);
         }
+        Ok(())
+    }
+
+    /// Like [`crate::Client::set_blocked`], and tells so in this chat. `name` is
+    /// the user's name as shown.
+    pub async fn set_blocked(
+        &self,
+        user_id: String,
+        login: String,
+        name: String,
+        blocked: bool,
+    ) -> Result<(), ModerationError> {
+        set_blocked(&self.account, &self.http, user_id, login, blocked).await?;
+        let state = if blocked { "now" } else { "no longer" };
+        let notice = format!("{name} is {state} blocked.");
+        let _ = self.inputs.try_send(Input::Notice(notice));
         Ok(())
     }
 

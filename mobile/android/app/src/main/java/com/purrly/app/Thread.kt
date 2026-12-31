@@ -26,6 +26,10 @@ data class MessageThread(val id: String, val rows: List<Row>) {
         val keys = found.map { it.key }.toSet()
         return copy(rows = rows.filter { it.key !in keys } + found)
     }
+
+    /** Those of blocked users go. */
+    fun without(keys: Set<ULong>) =
+        if (rows.none { it.key in keys }) this else copy(rows = rows.filter { it.key !in keys })
 }
 
 @Composable

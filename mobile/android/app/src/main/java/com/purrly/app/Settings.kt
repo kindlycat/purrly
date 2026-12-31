@@ -31,9 +31,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +51,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.purrly_ffi.Blocked
+import uniffi.purrly_ffi.ModerationException
 import uniffi.purrly_ffi.Names
 import java.io.File
 import java.text.NumberFormat
@@ -58,6 +62,10 @@ import java.time.ZoneId
 
 @Composable
 fun SettingsScreen(close: () -> Unit) {
+    var showsBlocked by remember { mutableStateOf(false) }
+    // Where the settings are stays while the other page is shown.
+    val scroll = rememberScrollState()
+    if (showsBlocked) return BlockedUsers { showsBlocked = false }
     BackHandler(onBack = close)
     val values = PreferencesModel.values
     Column(Modifier.fillMaxSize()) {
@@ -66,7 +74,7 @@ fun SettingsScreen(close: () -> Unit) {
             IconButton(onClick = close) { Icon(painterResource(R.drawable.close), "Close") }
         }
         Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+            Modifier.weight(1f).verticalScroll(scroll).padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
         ) {
             Look(values)
             Section(
@@ -108,6 +116,11 @@ fun SettingsScreen(close: () -> Unit) {
                 } else {
                     val limits = listOf(BEST_QUALITY to "Best") + listOf(1080, 720, 480, 360).map { it to "${it}p" }
                     Choice("Max auto quality", Screen.qualityLimit, limits) { Screen.qualityLimit = it }
+                }
+            }
+            if (AccountModel.signedIn) {
+                Section("Privacy") {
+                    Line("Blocked users", Modifier.clickable(role = Role.Button) { showsBlocked = true }) {}
                 }
             }
             Cache()
@@ -193,6 +206,63 @@ private fun Previews(values: Preferences) = Section(
 private fun Emotes(values: Preferences) = Section("Emotes", "The proxy is for 7TV, BetterTTV and FrankerFaceZ.") {
     Toggle("Animate emotes", values.animatesEmotes) { copy(animatesEmotes = it) }
     Toggle("Enable proxy", values.usesProxy) { copy(usesProxy = it) }
+}
+
+/**
+ * The page with the users the account blocked, to unblock them. Their messages
+ * are not there to do it from.
+ */
+@Composable
+private fun BlockedUsers(back: () -> Unit) {
+    BackHandler(onBack = back)
+    // `null` until they are loaded.
+    var users by remember { mutableStateOf<List<Blocked>?>(null) }
+    var error by remember { mutableStateOf<ModerationException?>(null) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) {
+        try {
+            users = client.blockedUsers()
+        } catch (failed: ModerationException) {
+            error = failed
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = back) { Icon(painterResource(R.drawable.back), "Back") }
+            Text("Blocked users", fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+        ) {
+            error?.let { failed ->
+                Text(failed.explanation, Modifier.padding(16.dp), color = colors.red)
+                if (failed.needsSignIn) TextButton(onClick = SignInModel::start) { Text("Sign in") }
+            }
+            val shown = users
+            if (shown == null) {
+                if (error == null) Text("Loading…", Modifier.padding(16.dp), color = colors.muted)
+            } else if (shown.isEmpty()) {
+                Text("You have blocked nobody.", Modifier.padding(16.dp), color = colors.muted)
+            } else {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.field)) {
+                    for (user in shown) {
+                        Line(user.name.ifEmpty { user.login }) {
+                            TextButton(onClick = {
+                                scope.launch {
+                                    try {
+                                        client.setBlocked(user.userId, user.login, false)
+                                        users = users?.filter { it.userId != user.userId }
+                                    } catch (failed: ModerationException) {
+                                        error = failed
+                                    }
+                                }
+                            }) { Text("Unblock") }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

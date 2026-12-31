@@ -112,10 +112,15 @@ pub async fn moderate(
     }
     let helix = account.helix(http).ok_or(ModerationError::SignedOut)?;
     let done = run(&helix, channel, &current.id, action).await;
-    done.map_err(|error| match refusal(&error) {
+    done.map_err(error)
+}
+
+/// What to tell the app about a failed request.
+pub fn error(error: anyhow::Error) -> ModerationError {
+    match refusal(&error) {
         Some(reason) => ModerationError::Refused { reason },
         None => ModerationError::Failed,
-    })
+    }
 }
 
 async fn run(helix: &Helix, channel: &str, me: &str, action: Moderation) -> anyhow::Result<()> {

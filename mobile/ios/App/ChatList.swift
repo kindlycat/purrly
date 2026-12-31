@@ -5,7 +5,7 @@ import UIKit
 /// The list of messages. Follows the newest one unless the user scrolls up.
 /// Swiping it sideways changes to the next tab.
 final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelegate {
-    enum Part { case added, changed, dropped }
+    enum Part { case removed, added, changed, dropped }
 
     private let chat: Chat
     private let tabs: Tabs
@@ -126,7 +126,7 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
     }
 
     /// Applies an update; `apply` makes the change to the rows that is named.
-    func update(added: [Int], changed: [Int], dropped: Int, apply: @escaping (Part) -> Void) {
+    func update(removed: [Int], added: [Int], changed: [Int], dropped: Int, apply: @escaping (Part) -> Void) {
         defer {
             // Rows between others make those below them odd or even.
             for index in list.indexPathsForVisibleItems where index.item < chat.rows.count {
@@ -135,11 +135,18 @@ final class ChatList: UIView, UICollectionViewDataSource, UICollectionViewDelega
         }
         keepPlace {
             // One by one is slower for many rows, such as the history.
-            if added.count + dropped > 100 {
+            if removed.count + added.count + dropped > 100 {
+                apply(.removed)
                 apply(.added)
                 apply(.changed)
                 apply(.dropped)
                 return list.reloadData()
+            }
+            if !removed.isEmpty {
+                list.performBatchUpdates {
+                    apply(.removed)
+                    list.deleteItems(at: removed.map { IndexPath(item: $0, section: 0) })
+                }
             }
             if !added.isEmpty {
                 list.performBatchUpdates {

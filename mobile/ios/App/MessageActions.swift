@@ -82,12 +82,24 @@ extension Chat {
                     }
                 })
             }
-            if moderates, let message = ModeratedMessage(row) {
-                actions.append(action("Moderate", "shield") { [weak window] in
-                    window?.endEditing(true)
-                    if let thread { thread.moderate(message) } else { self.moderated = message }
+        }
+        if case .signedIn = AccountModel.shared.state, !row.own, !row.login.isEmpty {
+            if client.isBlocked(userId: row.userId) {
+                actions.append(action("Unblock", "person.badge.plus") { [weak window] in
+                    self.changeBlocked(row, false, in: window)
+                })
+            } else {
+                actions.append(action("Block", "person.slash") { [weak window] in
+                    self.askToBlock(row, in: window)
                 })
             }
+            actions.append(leaving("Report", "flag") { self.page = .report(row.login) })
+        }
+        if case .signedIn = AccountModel.shared.state, moderates, let message = ModeratedMessage(row) {
+            actions.append(action("Moderate", "shield") { [weak window] in
+                window?.endEditing(true)
+                if let thread { thread.moderate(message) } else { self.moderated = message }
+            })
         }
         guard !actions.isEmpty else { return nil }
         return UIContextMenuConfiguration(actionProvider: { _ in UIMenu(children: actions) })
@@ -114,6 +126,29 @@ extension Chat {
             action("Deny", "xmark", .init(), .deny(message: row.id)),
             action("Ban", "nosign", .destructive, .denyAndBan(message: row.id, login: row.login, userId: row.userId)),
         ]
+    }
+
+    private func askToBlock(_ row: Row, in window: UIWindow?) {
+        window?.endEditing(true)
+        let alert = UIAlertController(
+            title: String(localized: "Block \(row.name)?"),
+            message: String(localized: "Their messages are hidden, except in channels you moderate."),
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: String(localized: "Block"), style: .destructive) { [weak window] _ in
+            self.changeBlocked(row, true, in: window)
+        })
+        alert.addAction(UIAlertAction(title: String(localized: "Cancel"), style: .cancel))
+        top(of: window)?.present(alert, animated: true)
+    }
+
+    private func changeBlocked(_ row: Row, _ blocked: Bool, in window: UIWindow?) {
+        Task {
+            do {
+                try await self.setBlocked(row, blocked)
+            } catch {
+                self.tell(error as? ModerationError ?? .Failed, in: window)
+            }
+        }
     }
 
     private func tell(_ error: ModerationError, in window: UIWindow?) {

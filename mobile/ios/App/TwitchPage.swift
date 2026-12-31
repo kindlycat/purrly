@@ -24,6 +24,9 @@ struct TwitchPage: Identifiable {
     /// from the page of the channel that has it.
     static func chat(_ login: String) -> Self { Self("https://www.twitch.tv/popout/\(login)/chat") }
 
+    /// To report a user.
+    static func report(_ login: String) -> Self { Self("https://www.twitch.tv/\(login)/report") }
+
     static func clip(_ address: String) -> Self { Self(address) }
 }
 

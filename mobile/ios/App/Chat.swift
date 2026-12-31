@@ -76,6 +76,10 @@ final class Chat: ObservableObject, Identifiable {
     func dismissHistory() { history = .loaded }
     func moderate(_ action: Moderation) async throws { try await channel.moderate(action: action) }
 
+    func setBlocked(_ row: Row, _ blocked: Bool) async throws {
+        try await channel.setBlocked(userId: row.userId, login: row.login, name: row.name, blocked: blocked)
+    }
+
     /// Unpins the pinned message, or changes for how long it is pinned.
     func changePin(_ action: Moderation) {
         Task {
@@ -121,16 +125,19 @@ final class Chat: ObservableObject, Identifiable {
         case .all(let all):
             rows = all
             list?.reload()
-        case .update(let added, let changed, let dropped):
+        case .update(let removed, let added, let changed, let dropped):
+            thread?.remove(Set(removed.map { rows[$0].row.key }))
             defer { updateThread() }
             guard let list else {
+                remove(removed)
                 insert(added)
                 replace(changed)
                 drop(dropped)
                 return
             }
-            list.update(added: added.map(\.0), changed: changed.map(\.0), dropped: dropped) { part in
+            list.update(removed: removed, added: added.map(\.0), changed: changed.map(\.0), dropped: dropped) { part in
                 switch part {
+                case .removed: self.remove(removed)
                 case .added: self.insert(added)
                 case .changed: self.replace(changed)
                 case .dropped: self.drop(dropped)
@@ -146,6 +153,10 @@ final class Chat: ObservableObject, Identifiable {
     private func drop(_ count: Int) {
         rows.removeFirst(count)
         dropped += count
+    }
+
+    private func remove(_ removed: [Int]) {
+        for index in removed.reversed() { rows.remove(at: index) }
     }
 
     private func insert(_ added: [(Int, LaidRow)]) {

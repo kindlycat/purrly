@@ -26,11 +26,22 @@ fun MessageMenu(chat: Chat) {
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf<ModerationException?>(null) }
+    var blocking by remember { mutableStateOf<Row?>(null) }
 
     fun moderate(moderation: Moderation) {
         scope.launch {
             try {
                 chat.moderate(moderation)
+            } catch (failed: ModerationException) {
+                error = failed
+            }
+        }
+    }
+
+    fun setBlocked(row: Row, blocked: Boolean) {
+        scope.launch {
+            try {
+                chat.setBlocked(row, blocked)
             } catch (failed: ModerationException) {
                 error = failed
             }
@@ -85,6 +96,17 @@ fun MessageMenu(chat: Chat) {
                 chat.draft.send(row.text) { chat.list?.scrollToEnd() }
             })
         }
+        if (signedIn && !row.own && row.login.isNotEmpty()) {
+            if (client.isBlocked(row.userId)) {
+                add(Action("Unblock", R.drawable.person) { setBlocked(row, false) })
+            } else {
+                add(Action("Block", R.drawable.block_user) {
+                    hideKeyboard()
+                    blocking = row
+                })
+            }
+            add(Action("Report", R.drawable.flag) { TwitchPage.show(context, TwitchPage.report(row.login)) })
+        }
         if (signedIn && chat.moderates && row.canModerate) {
             add(Action("Moderate", R.drawable.moderate) {
                 hideKeyboard()
@@ -107,6 +129,14 @@ fun MessageMenu(chat: Chat) {
                 }
             }
         }
+    }
+    blocking?.let { row ->
+        Question(
+            "Block ${row.name}?",
+            confirm = "Block",
+            dismiss = { blocking = null },
+            text = "Their messages are hidden, except in channels you moderate.",
+        ) { setBlocked(row, true) }
     }
     error?.let { failed ->
         if (failed.needsSignIn) {

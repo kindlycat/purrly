@@ -49,6 +49,9 @@ object TwitchPage {
      */
     fun chat(login: String) = "https://www.twitch.tv/popout/$login/chat"
 
+    /** To report a user. */
+    fun report(login: String) = "https://www.twitch.tv/$login/report"
+
     fun show(context: Context, address: String, signsIn: Boolean = false) {
         val intent = Intent(context, TwitchPageActivity::class.java)
             .putExtra(TwitchPageActivity.ADDRESS, address)

@@ -3,6 +3,7 @@
 
 mod account;
 mod automod;
+mod blocking;
 mod cards;
 mod channel;
 mod decode;
@@ -109,6 +110,7 @@ impl Client {
         let account = account::Account::restore(keeper);
         smol::spawn(account.clone().keep_checking(http.clone())).detach();
         smol::spawn(account.clone().load_emotes(http.clone())).detach();
+        smol::spawn(account.clone().load_blocked(http.clone())).detach();
         Arc::new(Self {
             reviews: automod::Reviews::new(http.clone(), account.clone()),
             images: images::Images::new(http.clone()),
@@ -179,6 +181,9 @@ impl Client {
     /// suspended for long. Channels then load what they missed.
     pub fn came_to_foreground(&self) {
         net::online::came_back();
+        // It may have changed elsewhere, such as on twitch.tv.
+        let account = self.account.clone();
+        smol::spawn(account.load_blocked(self.http.clone())).detach();
     }
 }
 

@@ -57,7 +57,7 @@ val Message.canModerate get() = canPin || canBan
 val ModerationException.explanation
     get() = when (this) {
         is ModerationException.SignedOut -> "You are not signed in."
-        is ModerationException.NotAllowed -> "Sign in again to allow the app to moderate."
+        is ModerationException.NotAllowed -> "Sign in again to allow the app to do that."
         is ModerationException.Refused -> "Twitch refused it: $reason"
         is ModerationException.Failed -> "That did not work. Try again in a moment."
     }

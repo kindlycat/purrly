@@ -48,6 +48,10 @@ pub enum Input {
     /// A new connection is made with this account, or none.
     Account(Option<String>),
     AccountEmotes(Option<Arc<AccountEmotes>>),
+    /// The users that the account blocked.
+    Blocked(Arc<HashSet<String>>),
+    /// Something to tell in the chat.
+    Notice(String),
     /// Asks for what is to be sent for a typed message.
     Send {
         text: String,
@@ -113,6 +117,8 @@ struct Shown {
     /// Holding it makes a change to the line a copy, so the two can be told
     /// apart.
     line: Arc<Line>,
+    /// Its line was removed.
+    gone: bool,
 }
 
 pub struct Session {
@@ -120,6 +126,7 @@ pub struct Session {
     http: Arc<dyn HttpClient>,
     account: Arc<Account>,
     account_emotes: Option<Arc<AccountEmotes>>,
+    blocked: Arc<HashSet<String>>,
     reviews: Arc<Reviews>,
     /// Whether they send what is held here.
     reviewing: bool,
@@ -184,6 +191,7 @@ impl Session {
             http,
             account,
             account_emotes: None,
+            blocked: Arc::default(),
             reviews,
             reviewing: false,
             listener,
@@ -238,7 +246,7 @@ impl Session {
     fn take(&mut self, input: Input) {
         // The rows are compared as a whole, so where they changed is not needed.
         let changes = match input {
-            Input::Irc(event) => self.state.apply(*event, &HashSet::new()),
+            Input::Irc(event) => self.state.apply(*event, &self.blocked),
             Input::Account(me) => {
                 self.state.connection = ConnectionState::Connecting;
                 self.reviewing = false;
@@ -252,6 +260,18 @@ impl Session {
                 self.state
                     .apply_account_emotes(self.account_emotes.as_deref())
             }
+            Input::Blocked(blocked) => {
+                self.blocked = blocked;
+                if !self.state.hide_blocked_users(&self.blocked).is_empty() {
+                    for shown in &mut self.shown {
+                        let line = &shown.line;
+                        shown.gone |=
+                            line.automod.is_none() && self.blocked.contains(&line.user_id);
+                    }
+                }
+                return;
+            }
+            Input::Notice(text) => self.state.add_notice(text),
             Input::Send {
                 text,
                 reply_to,
@@ -309,7 +329,7 @@ impl Session {
                 }
                 let Some(lines) = lines else { return };
                 let recent = RecentMessages::prepare(&lines, self.state.registry.clone());
-                self.state.merge_recent(recent, &HashSet::new())
+                self.state.merge_recent(recent, &self.blocked)
             }
             Input::Sets(sets) => {
                 self.sets_task = None;
@@ -592,7 +612,13 @@ impl Session {
             self.shown_history = Some(self.history);
             update.history = Some(self.history);
         }
-        let cards = Cards::of(&self.state, now_ms(), &mut self.pinned);
+        let mut cards = Cards::of(&self.state, now_ms(), &mut self.pinned);
+        let pin = self.state.pin.as_ref();
+        if self.state.hides_blocked()
+            && pin.is_some_and(|pin| self.blocked.contains(&pin.line.user_id))
+        {
+            cards.pin = None;
+        }
         if self.shown_cards != cards {
             self.shown_cards = cards.clone();
             update.cards = Some(cards);
@@ -607,12 +633,20 @@ impl Session {
         }
     }
 
-    /// Finds the lines that were added or changed. Lines are never reordered,
-    /// and only [`Self::tell`] drops any.
+    /// Finds the lines that were removed, added or changed. Lines are never
+    /// reordered; [`Self::tell`] drops the oldest, and only blocking removes
+    /// others.
     fn compare_rows(&mut self, update: &mut Update) {
         let colors = &self.state.user_colors;
         let renew = std::mem::take(&mut self.renew_rows);
-        let mut before = std::mem::take(&mut self.shown).into_iter().peekable();
+        let mut before = std::mem::take(&mut self.shown);
+        for (index, shown) in before.iter().enumerate() {
+            if shown.gone {
+                update.removed.push(index as u32);
+            }
+        }
+        before.retain(|shown| !shown.gone);
+        let mut before = before.into_iter().peekable();
         self.shown.reserve(self.state.lines.len());
         // As many lines as are not among those shown were added.
         let mut added = self.state.lines.len() - before.len();
@@ -643,6 +677,7 @@ impl Session {
             self.shown.push(Shown {
                 key,
                 line: line.clone(),
+                gone: false,
             });
         }
     }

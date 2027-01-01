@@ -67,7 +67,8 @@ struct PlayerControls: View {
             HStack(spacing: 0) {
                 live
                 if let info { viewers(Int(info.viewers)) }
-                Spacer()
+                Spacer(minLength: 0)
+                if showsDelay { delay.layoutPriority(1) }
                 button(muted ? "speaker.slash.fill" : "speaker.wave.2.fill", muted ? "Unmute" : "Mute") {
                     muted.toggle()
                 }
@@ -145,31 +146,41 @@ struct PlayerControls: View {
         .accessibilityValue(Text(count, format: .number))
     }
 
-    /// Jumps to the newest video. The dot is red while that is shown. Below is how
-    /// many seconds the stream is behind what happens.
-    private var live: some View {
-        TimelineView(.animation(minimumInterval: 1, paused: !shown || !showsDelay)) { _ in
-            live(delay: showsDelay ? stream.secondsBehind : nil)
+    /// How many seconds the stream is behind what happens.
+    private var delay: some View {
+        TimelineView(.animation(minimumInterval: 1, paused: !shown)) { _ in
+            if let seconds = stream.secondsBehind {
+                ViewThatFits(in: .horizontal) {
+                    delay(seconds, digits: seconds < 10 ? 1 : 0)
+                    // Small phones have no room for more.
+                    delay(seconds, digits: 0)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Delay")
+                .accessibilityValue("\(Int(seconds.rounded())) seconds")
+            }
         }
     }
 
-    private func live(delay: Double?) -> some View {
+    private func delay(_ seconds: Double, digits: Int) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "gauge.with.needle").font(.footnote.weight(.semibold))
+            Text(verbatim: "\(seconds.formatted(.number.precision(.fractionLength(digits))))s").monospacedDigit()
+        }
+        .font(.subheadline.weight(.semibold))
+        .fixedSize()
+        .padding(.horizontal, 4)
+    }
+
+    /// Jumps to the newest video. The dot is red while that is shown.
+    private var live: some View {
         Button {
             uses += 1
             stream.goLive()
         } label: {
             HStack(spacing: 6) {
                 Circle().fill(stream.isLive ? .red : .gray).frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Live").font(.subheadline.weight(.semibold))
-                    if let delay {
-                        Text(verbatim: "\(delay.formatted(.number.precision(.fractionLength(delay < 10 ? 1 : 0)))) s")
-                            .font(.caption2.weight(.medium))
-                            .monospacedDigit()
-                            .opacity(0.85)
-                    }
-                }
-                .fixedSize()
+                Text("Live").font(.subheadline.weight(.semibold)).fixedSize()
             }
             .padding(.horizontal, 8)
             .frame(minHeight: 44)
@@ -177,7 +188,6 @@ struct PlayerControls: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(stream.isLive ? "Live" : "Go to live")
-        .accessibilityValue(delay.map { Text("\(Int($0.rounded())) seconds delay") } ?? Text(verbatim: ""))
     }
 
     private func button(

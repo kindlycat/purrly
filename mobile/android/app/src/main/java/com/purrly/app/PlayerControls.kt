@@ -6,9 +6,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -97,7 +98,7 @@ fun PlayerControls(
         ) { Icon(painterResource(icon), label, Modifier.size(size), tint = Color.White) }
     }
 
-    Box(
+    BoxWithConstraints(
         Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f * opacity)).pointerInput(Unit) {
             detectTapGestures {
                 wholeTitle = false
@@ -161,44 +162,48 @@ fun PlayerControls(
                     Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // Jumps to the newest video. The dot is red while that would not gain much.
-                    // Below is how many seconds the stream is behind what happens.
-                    Row(
-                        Modifier.height(44.dp).clip(CircleShape).clickable {
-                            uses++
-                            stream.goLive()
-                        }.semantics {
-                            val delay = behind?.let { ", ${it.roundToInt()} seconds delay" }.orEmpty()
-                            contentDescription = (if (stream.isLive) "Live" else "Go to live") + delay
-                        }
-                            .padding(horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.size(8.dp).clip(CircleShape).background(if (stream.isLive) Color.Red else Color.Gray))
-                        Column {
+                    // These give way to the buttons.
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        // Jumps to the newest video. The dot is red while that would not gain much.
+                        Row(
+                            Modifier.height(44.dp).clip(CircleShape).clickable {
+                                uses++
+                                stream.goLive()
+                            }.semantics { contentDescription = if (stream.isLive) "Live" else "Go to live" }
+                                .padding(horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(if (stream.isLive) Color.Red else Color.Gray))
                             Label("Live")
-                            behind?.let {
-                                Text(
-                                    String.format(Locale.getDefault(), if (it < 10) "%.1f s" else "%.0f s", it),
-                                    color = Color.White.copy(alpha = 0.85f), fontSize = 11.sp, lineHeight = 13.sp,
-                                    fontWeight = FontWeight.Medium, maxLines = 1,
-                                )
+                        }
+                        if (info != null) {
+                            val viewers = info.viewers.toLong()
+                            Row(
+                                Modifier.padding(horizontal = 8.dp).semantics { contentDescription = "$viewers viewers" },
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(painterResource(R.drawable.person), null, Modifier.size(14.dp), tint = Color.White)
+                                Label(remember(viewers) { compact(viewers) })
                             }
                         }
                     }
-                    if (info != null) {
-                        val viewers = info.viewers.toLong()
+                    // How many seconds the stream is behind what happens.
+                    behind?.let {
+                        // Small phones have no room for more.
+                        val digits = if (it < 10 && this@BoxWithConstraints.maxWidth >= 380.dp) 1 else 0
                         Row(
-                            Modifier.padding(horizontal = 8.dp).semantics { contentDescription = "$viewers viewers" },
+                            Modifier.padding(horizontal = 4.dp).clearAndSetSemantics {
+                                contentDescription = "Delay: ${it.roundToInt()} seconds"
+                            },
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(painterResource(R.drawable.person), null, Modifier.size(14.dp), tint = Color.White)
-                            Label(remember(viewers) { compact(viewers) })
+                            Icon(painterResource(R.drawable.gauge), null, Modifier.size(16.dp), tint = Color.White)
+                            Label(String.format(Locale.getDefault(), "%.${digits}fs", it))
                         }
                     }
-                    Spacer(Modifier.weight(1f))
                     Control(if (stream.isMuted) R.drawable.muted else R.drawable.sound, if (stream.isMuted) "Unmute" else "Mute") {
                         stream.toggleSound()
                     }

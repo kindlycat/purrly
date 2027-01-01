@@ -43,8 +43,6 @@ let playerStyle = """
     .tw-channel-status-text-indicator {
         padding: 2px 7px !important; border-radius: 99px !important; background: #eb0400 !important;
     }
-    /* How far the stream is behind, if that is shown. */
-    .tw-channel-status-text-indicator::after { content: var(--delay, none); margin-left: 4px; font-variant-numeric: tabular-nums; white-space: pre; }
 
     .player-controls {
         padding: 24px 4px 2px !important;
@@ -63,6 +61,13 @@ let playerStyle = """
     }
     .player-controls button:has([data-a-target="tw-core-button-label-text"]) * { margin: 0 !important; padding: 0 !important; }
     .player-controls button:has([data-a-target="tw-core-button-label-text"]) > * { width: 100%; justify-content: center !important; }
+    /* How far the stream is behind, before the other icons, if that is shown. */
+    .player-controls__right-control-group { align-items: center !important; }
+    .player-controls__right-control-group::before {
+        content: var(--delay, none); padding: 0 6px 0 20px; white-space: pre;
+        color: white; font-size: 13px; line-height: 16px; font-weight: 600; font-variant-numeric: tabular-nums;
+        background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='white'%3E%3Cpath d='M20.38 8.57l-1.23 1.85a8 8 0 0 1-.22 7.58H5.07A8 8 0 0 1 15.58 6.85l1.85-1.23A10 10 0 0 0 3.35 19a2 2 0 0 0 1.72 1h13.85a2 2 0 0 0 1.74-1 10 10 0 0 0-.27-10.44zM10.59 15.41a2 2 0 0 0 2.83 0l5.66-8.49-8.49 5.66a2 2 0 0 0 0 2.83z'/%3E%3C/svg%3E") left center / 16px no-repeat;
+    }
     .player-controls [aria-label="Watch on Twitch"] { opacity: .7; transform: scale(.8); }
 
     /* In the middle, where the thumb finds it. */
@@ -105,7 +110,7 @@ let playerDelay = """
         const hidden = !video || video.paused || document.querySelector('[data-a-target^="video-ad"]')
         const delay = hidden ? 0 : player?.getLiveLatency?.()
         const style = document.documentElement.style
-        if (delay > 0) style.setProperty("--delay", '"' + delay.toFixed(delay < 10 ? 1 : 0) + ' s"')
+        if (delay > 0) style.setProperty("--delay", '"' + delay.toFixed(delay < 10 ? 1 : 0) + 's"')
         else style.removeProperty("--delay")
     }, 1000)
     """

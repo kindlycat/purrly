@@ -38,8 +38,8 @@ install-android-emulator install-android-phone: android
 	[ -n "$$serial" ] || serial=$$("$$ANDROID_HOME/platform-tools/adb" $(adb_device) get-serialno) || exit 1; \
 	cd mobile/android && ANDROID_SERIAL="$$serial" ./gradlew installDev
 
-# The stores want a higher number with each upload: the number of commits.
-build_number = $(shell git rev-list --count HEAD)
+# The stores want a higher number with each upload. It is raised by hand.
+build_number = $(shell cat mobile/build-number)
 
 # Archive the iOS app for the App Store: `make release-ios team=<id>`, with the id
 # of the paid team. The archive is then in Xcode's Organizer, to be uploaded.

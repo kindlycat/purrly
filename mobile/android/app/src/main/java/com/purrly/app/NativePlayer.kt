@@ -19,7 +19,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -44,9 +43,11 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.LivePlaybackSpeedControl
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
@@ -121,13 +122,9 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     var state by mutableStateOf(State.LOADING)
         private set
 
-    /** How long the user's pauses have put the stream behind, in milliseconds. */
-    private var delayed by mutableLongStateOf(0)
-    val isBehind get() = delayed > 0
-
     /** Whether [goLive] would get much closer to what is live, such as after a stop. */
     private var lags by mutableStateOf(false)
-    val isLive get() = !isBehind && !lags
+    val isLive get() = !lags
 
     /** By how much it would, at each of the last seconds. */
     private val gains = ArrayDeque<Long>()
@@ -181,6 +178,19 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     /** Since when it is paused. 0 while it is not. */
     private var pausedAt = 0L
 
+    /** Whether an ad was shown at the last look. */
+    private var wasAd = false
+
+    /** For how many looks the stream has waited by itself. */
+    private var waitedLooks = 0
+    private var skippedAt = NEVER
+
+    /** Since when the stream waits, if it does. */
+    private var waitsSince = NEVER
+
+    /** When it was last told what is the newest. */
+    private var refreshedAt = NEVER
+
     /** Whether some of the stream was shown since it was loaded. */
     private var hasPlayed = false
 
@@ -198,6 +208,10 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     private var liveFrom = 0.0
 
     private val speed = CatchUpSpeed()
+    private val start = HeldStart()
+
+    /** Waits for the newest video while the picture stands still (see [hold]). */
+    private var holding: Job? = null
 
     init {
         val sources = DataSource.Factory { StreamSource(playlists) { found -> scope.launch { told(found) } } }
@@ -205,6 +219,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         player = ExoPlayer.Builder(context, Renderers(context))
             .setMediaSourceFactory(HlsMediaSource.Factory(sources).setLoadErrorHandlingPolicy(Retries()))
             .setLivePlaybackSpeedControl(speed)
+            .setLoadControl(start)
             // Pauses for calls and other apps, and when headphones are pulled out.
             .setAudioAttributes(sound, true)
             .setHandleAudioBecomingNoisy(true)
@@ -283,13 +298,76 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
 
     /** Goes to the newest video. */
     fun goLive() {
-        delayed = 0
         pausedAt = 0
+        wasAd = false
         forgetGains()
-        // The stream may be closer already than where it would begin.
-        if (gain() > 0 || player.playbackState == Player.STATE_IDLE) player.seekToDefaultPosition()
-        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        val isIdle = player.playbackState == Player.STATE_IDLE
+        // It goes on loading in a pause, but not in a long one.
+        if (isIdle || player.totalBufferedDuration < gain()) {
+            hold()
+            hasSkipped = true
+            player.seekToDefaultPosition()
+        } else if (holding == null) {
+            if (player.playbackState == Player.STATE_BUFFERING) hold() else skipLoaded()
+        }
+        if (isIdle) player.prepare()
         player.play()
+    }
+
+    /** Goes to the newest video that is loaded, without a stop. */
+    private fun skipLoaded() {
+        val spare = spare()
+        if (spare <= LEAST_SKIP) return
+        skippedAt = SystemClock.elapsedRealtime()
+        player.seekTo(player.currentPosition + spare)
+    }
+
+    /** How much more is loaded than it takes to go on without a stop, in milliseconds. */
+    private fun spare() = player.totalBufferedDuration - speed.reserve
+
+    /**
+     * Lets the picture stand still until the newest video is loaded, and goes there.
+     * The player itself would begin further behind. [hasStopped] is for when the
+     * stream stopped by itself: then it may take longer to load enough.
+     */
+    private fun hold(hasStopped: Boolean = false) {
+        endHold()
+        start.isHeld = true
+        holding = scope.launch {
+            // How much was loaded at each look.
+            val loaded = ArrayList<Long>()
+            do {
+                delay(LOOK)
+                loaded += player.totalBufferedDuration
+            } while (!isAd() && !hasNewest(loaded, hasStopped))
+            holding = null
+            start.isHeld = false
+            // An ad is to be shown in full.
+            if (!isAd()) skipLoaded()
+        }
+    }
+
+    private fun endHold() {
+        holding?.cancel()
+        holding = null
+        start.isHeld = false
+    }
+
+    private fun hasNewest(loaded: List<Long>, hasStopped: Boolean): Boolean {
+        val ahead = loaded.last()
+        // Twitch offers no more than two parts, mostly of two seconds, after the
+        // place where the player begins.
+        if (!hasStopped && (ahead >= 3500 || loaded.size >= 2000 / LOOK && ahead >= 1000)) return true
+        if (hasStopped) {
+            // A slow connection may never load all that was missed.
+            if (loaded.count { it >= speed.reserve } > LONGEST_CATCH_UP / LOOK) return true
+            // The video may come before it is known that there is newer one.
+            if (refreshedAt < waitsSince || SystemClock.elapsedRealtime() - refreshedAt > FRESH) return false
+            if (missing() > MOST_MISSING) return false
+        }
+        // What is new loads only as fast as it is made.
+        val looks = 6
+        return loaded.size > looks && ahead - loaded[loaded.size - 1 - looks] < 900 && spare() >= 0
     }
 
     fun close() {
@@ -305,9 +383,10 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     private fun load() {
         val channel = channel ?: return
         loading?.cancel()
+        endHold()
         player.stop()
         player.clearMediaItems()
-        delayed = 0
+        wasAd = false
         pausedAt = if (player.playWhenReady) 0 else SystemClock.elapsedRealtime()
         hasPlayed = false
         forgetGains()
@@ -319,6 +398,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
                 // Without a login on the website, which the app does not have.
                 val address = client.streamAddress(channel, TwitchPage.token())
                 player.setMediaItem(MediaItem.Builder().setUri(address).setMediaMetadata(description).build())
+                if (player.playWhenReady) hold()
                 player.prepare()
             } catch (error: StreamException) {
                 fail(if (error is StreamException.Offline) StreamProblem.OFFLINE else StreamProblem.FAILED)
@@ -381,7 +461,10 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     private suspend fun watch() {
         var loaded = 0L
         while (true) {
-            delay(1000)
+            repeat((1000 / LOOK).toInt()) {
+                delay(LOOK)
+                look()
+            }
             val waits = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
             val ahead = player.totalBufferedDuration
             // A quality that the user chose may load slowly, and would begin anew.
@@ -390,7 +473,6 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
             if (waits) {
                 lowerIfSlow()
             } else if (player.isPlaying) {
-                restSpeed()
                 noteGain()
                 raiseIfSteady()
             }
@@ -402,38 +484,71 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         }
     }
 
-    /** Plays at the normal speed in an ad, which is to be shown in full, and after the user's pauses. */
-    private fun restSpeed() {
-        speed.rests = isAd() || isBehind
+    /**
+     * Gets close to what is live while the picture stands still anyway: after a stop,
+     * and where an ad ends. At another time it would be a jump.
+     */
+    private fun look() {
+        val isAd = isAd()
+        if (player.isPlaying) {
+            waitedLooks = 0
+            if (wasAd && !isAd) goLive()
+            wasAd = isAd
+            // An ad is to be shown in full.
+            speed.rests = isAd
+            return
+        }
+        val waits = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+        // A jump makes it wait for a moment, too.
+        val jumped = SystemClock.elapsedRealtime() - skippedAt < 1500
+        if (!waits || !hasPlayed || holding != null || isAd || jumped) {
+            waitedLooks = 0
+        } else if (++waitedLooks > 4) {
+            waitedLooks = 0
+            hold(hasStopped = true)
+        }
     }
 
     private fun isAd(): Boolean {
+        if (player.currentTimeline.isEmpty) return false
         val period = player.currentTimeline.getPeriod(player.currentPeriodIndex, Timeline.Period())
         return player.currentPosition - period.positionInWindowMs < liveFrom * 1000
     }
 
     /**
-     * Goes to the newest video when the stream has stopped for long. At another time
-     * it would be a jump. Only once at each stop: on a slow connection the newest
-     * would never be loaded before there is a newer one.
+     * Leaves out what was missed when the stream has stopped for long. Only once at
+     * each stop: on a slow connection the newest would never be loaded before there
+     * is a newer one.
      */
     private fun skipWhileStopped() {
         val waits = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
-        if (!waits || !hasPlayed || hasSkipped || isBehind || gain() < LEAST_GAIN || isAd()) return
+        if (!waits || !hasPlayed || hasSkipped || gain() < LEAST_GAIN || isAd()) return
         hasSkipped = true
         stopped = 0
         forgetGains()
+        hold(hasStopped = true)
         player.seekToDefaultPosition()
     }
 
     /** What is the newest changes with it. */
-    override fun onTimelineChanged(timeline: Timeline, reason: Int) = skipWhileStopped()
+    override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+        if (reason == Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE) refreshedAt = SystemClock.elapsedRealtime()
+        skipWhileStopped()
+    }
 
     /** How much further the newest place to begin at is, in milliseconds. */
     private fun gain(): Long {
         val timeline = player.currentTimeline
         if (timeline.isEmpty) return 0
         return timeline.getWindow(player.currentMediaItemIndex, Timeline.Window()).defaultPositionMs - player.currentPosition
+    }
+
+    /** How much of the video that Twitch offers is not loaded yet, in milliseconds. */
+    private fun missing(): Long {
+        val timeline = player.currentTimeline
+        if (timeline.isEmpty) return 0
+        val end = timeline.getWindow(player.currentMediaItemIndex, Timeline.Window()).durationMs
+        return if (end == C.TIME_UNSET) 0 else end - player.currentPosition - player.totalBufferedDuration
     }
 
     /** That place moves by a whole part at a time, so the least of some seconds counts. */
@@ -466,6 +581,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     override fun onIsPlayingChanged(isPlaying: Boolean) = update()
 
     override fun onPlaybackStateChanged(state: Int) {
+        if (state == Player.STATE_BUFFERING) waitsSince = SystemClock.elapsedRealtime()
         update()
         if (state == Player.STATE_ENDED) load() else skipWhileStopped()
     }
@@ -474,17 +590,20 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     override fun onPlayWhenReadyChanged(plays: Boolean, reason: Int) {
         update()
         if (!plays) {
+            endHold()
             pausedAt = SystemClock.elapsedRealtime()
             playback.isPaused = reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
             return
         }
-        val pausedByUser = playback.isPaused
         playback.isPaused = false
         if (pausedAt == 0L) return
         val pause = SystemClock.elapsedRealtime() - pausedAt
         pausedAt = 0
         if (player.mediaItemCount == 0) return
-        if (pausedByUser && delayed + pause < LONGEST_DELAY) delayed += pause else if (pausedByUser || pause > 2000) goLive()
+        // An ad is to be shown in full. Where it ends, `look` goes to the newest video.
+        if (isAd() && pause < LONGEST_PAUSE) return
+        // To load something newer would take longer than such a pause.
+        if (pause <= SHORT_PAUSE) skipLoaded() else goLive()
     }
 
     override fun onVideoSizeChanged(size: VideoSize) {
@@ -495,7 +614,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         when {
             // It was paused, or stopped, for longer than Twitch offers the video.
             error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> {
-                delayed = 0
+                if (player.playWhenReady) hold()
                 player.seekToDefaultPosition()
                 player.prepare()
             }
@@ -508,9 +627,10 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     private companion object {
         /**
          * Twitch offers about the last half minute, of which the player is some
-         * seconds behind already.
+         * seconds behind already. What was paused for longer may be gone.
          */
-        const val LONGEST_DELAY = 15_000L
+        const val LONGEST_PAUSE = 15_000L
+        const val SHORT_PAUSE = 2000L
 
         /** A connection that makes the stream wait this long within that time is too slow. */
         const val SLOW_SECONDS = 5
@@ -525,9 +645,28 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         const val GAINS = 5
         const val LEAST_GAIN = 2000L
 
+        /** In milliseconds, as the next. Less is not worth a jump. */
+        const val LEAST_SKIP = 500L
+        const val FRESH = 4000L
+
+        /** A little more than the part that is still being made. */
+        const val MOST_MISSING = 2500L
+        const val LONGEST_CATCH_UP = 3000L
+        const val LOOK = 100L
+
         /** How many there were. */
         var count = 0
     }
+}
+
+/** Starts to play once enough is loaded, but not while it is held. */
+private class HeldStart : DefaultLoadControl() {
+    /** Read on the thread of the player. */
+    @Volatile
+    var isHeld = false
+
+    override fun shouldStartPlayback(parameters: LoadControl.Parameters) =
+        !isHeld && super.shouldStartPlayback(parameters)
 }
 
 /**
@@ -541,7 +680,11 @@ private class CatchUpSpeed : LivePlaybackSpeedControl {
     var rests = false
 
     /** What has to be loaded at any time, in microseconds like the rest. More after a stop. */
+    @Volatile
     private var needed = LEAST
+
+    /** What to leave loaded after a jump, in milliseconds: the next part may just have begun. */
+    val reserve get() = minOf(needed / 1000 + 1000, 3500L)
     private var changedAt = 0L
     private var isFaster = false
 

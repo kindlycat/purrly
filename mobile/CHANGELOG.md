@@ -10,6 +10,7 @@ The first version of Purrly for iOS and Android.
 - 7TV, BetterTTV and FrankerFaceZ emotes with their effects, an emote panel, and suggestions while you type.
 - Watch the stream above the chat, in Twitch's player or a native one, also as picture in picture.
 - See how many seconds the stream is behind, in the native player and in Twitch's with the restyled overlay. Can be turned off in the settings.
+- After a pause, or when the connection was gone for a moment, the native player goes on with what is live now.
 - Make a clip of the stream from the native player.
 - Names in the colors their users chose, or in one of Twitch's, always the same, for those who never chose one.
 - Replies and threads, and one list of the mentions from all open channels.

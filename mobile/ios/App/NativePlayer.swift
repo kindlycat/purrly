@@ -117,12 +117,9 @@ final class StreamPlayer: NSObject, ObservableObject {
     }
 
     @Published private(set) var state = State.loading
-    /// How many seconds the user's pauses have put the stream behind.
-    @Published private(set) var delay: TimeInterval = 0
-    var behind: Bool { delay > 0 }
     /// Whether the stream could be closer to what is live, such as after a stop.
     @Published private var lags = false
-    var isLive: Bool { !behind && !lags }
+    var isLive: Bool { !lags }
     /// The heights of the video that the channel has, the best first. Empty until
     /// they are known.
     @Published private(set) var qualities: [Int] = []
@@ -174,6 +171,11 @@ final class StreamPlayer: NSObject, ObservableObject {
     private var placedAt = Date.distantPast
     /// Up to where the video was loaded at each look, while the picture is held.
     private var ends: [Double] = []
+    /// For how many of these looks enough was loaded to go on.
+    private var readyLooks = 0
+    /// The least that was missing while the stream played (see `missing`): the part
+    /// that is still being made, and what it takes to get here.
+    private var leastMissing = Double.infinity
     /// For how many looks the stream has waited by itself.
     private var waitedLooks = 0
     private var wasAd = false
@@ -184,7 +186,6 @@ final class StreamPlayer: NSObject, ObservableObject {
     private var isPaused: Bool { player.timeControlStatus == .paused && place == .kept }
 
     private var pausedAt: Date?
-    private var pausedByUser = false
     /// Whether the user wants it paused, also when it is loaded again.
     @Published private(set) var staysPaused: Bool
     /// Whether to go on playing when the app is back.
@@ -284,9 +285,9 @@ final class StreamPlayer: NSObject, ObservableObject {
     func togglePlaying() {
         if isPaused {
             staysPaused = false
-            if player.currentItem?.status == .unknown { hold() } else { player.play() }
+            if player.currentItem?.status == .unknown { hold() } else { resume() }
         } else {
-            (pausedByUser, staysPaused) = (true, true)
+            staysPaused = true
             player.pause()
             if place != .kept {
                 // It was paused already, so the player does not tell.
@@ -308,8 +309,7 @@ final class StreamPlayer: NSObject, ObservableObject {
     func goLive() {
         guard let item = player.currentItem, item.status == .readyToPlay else { return }
         let isPlaying = player.timeControlStatus == .playing && pausedAt == nil
-        (delay, pausedAt, pausedByUser) = (0, nil, false)
-        staysPaused = false
+        (pausedAt, staysPaused) = (nil, false)
         // While it plays, the newest is loaded already.
         if isPlaying, spare(in: item) > 0.5 { return move(item) }
         hold()
@@ -319,6 +319,21 @@ final class StreamPlayer: NSObject, ObservableObject {
                 if let self, self.place == .changing, item === self.player.currentItem { self.place = .held }
             }
         }
+    }
+
+    /// Goes on after a pause, close to what is live.
+    private func resume() {
+        guard let item = player.currentItem, item.status == .readyToPlay, let since = pausedAt else {
+            pausedAt = nil
+            return player.play()
+        }
+        let pause = -since.timeIntervalSinceNow
+        // An ad is to be shown in full. Where it ends, `look` goes to the newest video.
+        let isAd = adLeft(in: item) > 0.5
+        guard pause <= (isAd ? Self.longestPause : 2) else { return goLive() }
+        pausedAt = nil
+        // After a short pause, the newest is loaded already.
+        if !isAd, spare(in: item) > 0.5 { move(item) } else { player.play() }
     }
 
     func close() {
@@ -341,9 +356,9 @@ final class StreamPlayer: NSObject, ObservableObject {
         loading?.cancel()
         watching?.cancel()
         player.replaceCurrentItem(with: nil)
-        (pausedAt, pausedByUser, delay, state) = (nil, false, 0, .loading)
+        (pausedAt, state) = (nil, .loading)
         (place, waitedLooks, wasAd) = (.kept, 0, false)
-        (aheads, lags) = ([], false)
+        (aheads, lags, leastMissing) = ([], false, .infinity)
         loading = Task {
             do {
                 let address = try await client.streamAddress(
@@ -412,14 +427,16 @@ final class StreamPlayer: NSObject, ObservableObject {
     }
 
     private static let looksPerSecond = 10
+    /// In seconds.
+    private static let longestCatchUp = 6
 
     /// Gets close to what is live only while the picture stands still anyway: before
-    /// the stream begins, after a stop, and where an ad ends. The player itself would
-    /// begin further behind, and stay there. At another time it would be a jump, and
-    /// a higher speed makes the player stop.
+    /// the stream begins, after a stop, and where an ad ends. After a pause, `resume`
+    /// does it. The player itself would begin further behind, and stay there. At
+    /// another time it would be a jump, and a higher speed makes the player stop.
     private func look(_ item: AVPlayerItem) {
         guard item === player.currentItem, item.status == .readyToPlay else { return }
-        let untilLive = (playlists?.liveFrom ?? 0) - item.currentTime().seconds
+        let untilLive = adLeft(in: item)
         // An ad is to be shown in full. The stream may take a while to follow it.
         let isAd = untilLive > 0.5
         let adEnded = wasAd && untilLive <= 0
@@ -428,8 +445,7 @@ final class StreamPlayer: NSObject, ObservableObject {
             if isAd || hasNewest(item) { move(item, isAd: isAd) }
             return
         }
-        // What the user paused stays behind.
-        guard place == .kept, !behind, -placedAt.timeIntervalSinceNow > 1.5 else {
+        guard place == .kept, -placedAt.timeIntervalSinceNow > 1.5 else {
             waitedLooks = 0
             return
         }
@@ -443,6 +459,7 @@ final class StreamPlayer: NSObject, ObservableObject {
             waitedLooks = 0
             guard player.timeControlStatus == .playing, !isAd else { return }
             if adEnded, spare(in: item) > 0.5 { return move(item) }
+            if untilLive <= 0 { leastMissing = min(leastMissing, missing(in: item)) }
             aheads = aheads.suffix(5 * Self.looksPerSecond - 1) + [loadedAhead(of: item)]
             guard aheads.count == 5 * Self.looksPerSecond, let least = aheads.min() else { return }
             let lags = least - needed > (lags ? 0.5 : 0.7)
@@ -450,11 +467,15 @@ final class StreamPlayer: NSObject, ObservableObject {
         }
     }
 
+    /// How many seconds of an ad are left. None without one.
+    private func adLeft(in item: AVPlayerItem) -> Double { (playlists?.liveFrom ?? 0) - item.currentTime().seconds }
+
     /// Lets the picture stand still until the newest video is loaded.
     private func hold(stopped: Bool = false) {
         guard UIApplication.shared.applicationState != .background else { return player.play() }
-        (place, hasStopped, ends, waitedLooks, state) = (.held, stopped, [], 0, .loading)
+        (place, hasStopped, ends, readyLooks, waitedLooks, state) = (.held, stopped, [], 0, 0, .loading)
         (aheads, lags) = ([], false)
+        player.currentItem?.automaticallyPreservesTimeOffsetFromLive = true
         player.pause()
     }
 
@@ -464,9 +485,21 @@ final class StreamPlayer: NSObject, ObservableObject {
         // Twitch offers no more than two parts, mostly of two seconds, after the
         // place where the player begins.
         if !hasStopped, ahead >= 3.5 || ends.count >= 2 * Self.looksPerSecond && ahead >= 1 { return true }
+        if hasStopped {
+            if spare(in: item) >= 0 { readyLooks += 1 }
+            // A slow connection may never load all that was missed.
+            if readyLooks > Self.longestCatchUp * Self.looksPerSecond { return true }
+            if missing(in: item) > leastMissing + 2 { return false }
+        }
         // What is new loads only as fast as it is made.
         let looks = 6
         return ends.count > looks && ends[ends.count - 1] - ends[ends.count - 1 - looks] < 0.9 && spare(in: item) >= 0
+    }
+
+    /// How many seconds of the newest video are not loaded yet.
+    private func missing(in item: AVPlayerItem) -> Double {
+        guard let shown = item.currentDate(), let behind = playlists?.delay(shown) else { return .infinity }
+        return behind - loadedAhead(of: item)
     }
 
     private func loadedAhead(of item: AVPlayerItem) -> Double {
@@ -486,6 +519,8 @@ final class StreamPlayer: NSObject, ObservableObject {
     private func move(_ item: AVPlayerItem, isAd: Bool = false) {
         (place, placedAt) = (.changing, Date())
         (aheads, lags) = ([], false)
+        // It would go back to where it was behind before.
+        item.automaticallyPreservesTimeOffsetFromLive = false
         let seconds = isAd ? 0 : spare(in: item)
         guard seconds > 0.3 else { return goOn(item) }
         let time = item.currentTime() + CMTime(seconds: seconds, preferredTimescale: 600)
@@ -547,8 +582,8 @@ final class StreamPlayer: NSObject, ObservableObject {
     }
 
     /// Twitch offers about the last half minute, of which the player is some
-    /// seconds behind already.
-    private static let longestDelay: TimeInterval = 15
+    /// seconds behind already. What was paused for longer may be gone.
+    private static let longestPause: TimeInterval = 15
 
     private func statusChanged() {
         showOnLockScreen()
@@ -561,15 +596,8 @@ final class StreamPlayer: NSObject, ObservableObject {
         // While it is held.
         guard player.timeControlStatus != .paused else { return }
         state = player.timeControlStatus == .playing ? .playing : .loading
-        guard let since = pausedAt else { return }
-        let (pause, byUser) = (Date().timeIntervalSince(since), pausedByUser)
-        (pausedAt, pausedByUser) = (nil, false)
-        guard ready else { return }
-        if byUser, delay + pause < Self.longestDelay {
-            delay += pause
-        } else if byUser || pause > 2 {
-            goLive()
-        }
+        // Not by our button, such as in the small window.
+        if pausedAt != nil { resume() }
     }
 
     /// Notices the pauses in the small window, which the system makes itself.

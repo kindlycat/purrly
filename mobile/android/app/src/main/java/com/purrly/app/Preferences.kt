@@ -307,6 +307,9 @@ object Screen {
     /** How high it is with [AUTO_QUALITY], at most. */
     var qualityLimit by Kept("qualityLimit", BEST_QUALITY)
 
+    /** The same in the cellular network. */
+    var cellularQualityLimit by Kept("cellularQualityLimit", BEST_QUALITY)
+
     /** Whether Twitch's player gets another look. */
     var stylesPlayer by Kept("stylesPlayer", false)
 

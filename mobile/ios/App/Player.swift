@@ -29,6 +29,8 @@ struct PlayerView: View {
     @AppStorage(showsDelayKey) private var showsDelay = true
     @AppStorage(NativePlayer.qualityKey) private var quality = NativePlayer.auto
     @AppStorage(NativePlayer.limitKey) private var limit = NativePlayer.defaultLimit
+    @AppStorage(NativePlayer.cellularLimitKey) private var cellularLimit = NativePlayer.defaultLimit
+    @ObservedObject private var cellular = Cellular.shared
     @ObservedObject private var account = PlayerAccount.shared
     @State private var problem: StreamProblem?
     @State private var attempt = 0
@@ -52,8 +54,8 @@ struct PlayerView: View {
                 .id([attempt, account.changes, styled ? 1 : 0, styled && showsDelay ? 1 : 0])
             case .native:
                 NativePlayer(
-                    channel: channel, fills: fills, quality: $quality, limit: limit, muted: $muted, paused: $paused,
-                    fullScreen: $fullScreen, problem: $problem, page: $page, makesClip: makesClip, makeClip: makeClip
+                    channel: channel, fills: fills, quality: $quality, limit: cellular.isUsed ? cellularLimit : limit,
+                    muted: $muted, paused: $paused, fullScreen: $fullScreen, problem: $problem, page: $page, makesClip: makesClip, makeClip: makeClip
                 )
                 .id([attempt, account.changes])
             }

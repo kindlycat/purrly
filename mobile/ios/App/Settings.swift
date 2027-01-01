@@ -211,6 +211,7 @@ private struct PlayerPage: View {
     @AppStorage(Watching.showKey) private var showsPlayer = true
     @AppStorage(Watching.autoKey) private var opensStreams = true
     @AppStorage(NativePlayer.limitKey) private var qualityLimit = NativePlayer.defaultLimit
+    @AppStorage(NativePlayer.cellularLimitKey) private var cellularQualityLimit = NativePlayer.defaultLimit
 
     var body: some View {
         SettingsForm(title: "Player") {
@@ -237,15 +238,22 @@ private struct PlayerPage: View {
                 } else {
                     Section("Overlay") { Toggle("Show delay", isOn: $showsDelay) }
                     Section {
-                        Picker("Max auto quality", selection: $qualityLimit) {
-                            Text("Best").tag(NativePlayer.best)
-                            ForEach([1080, 720, 480, 360], id: \.self) { Text(verbatim: "\($0)p").tag($0) }
-                        }
+                        limit("Wi-Fi", $qualityLimit)
+                        limit("Cellular", $cellularQualityLimit)
+                    } header: {
+                        Text("Max auto quality")
                     } footer: {
                         Text("With the quality set to Auto, the player lowers it while the connection is slow.")
                     }
                 }
             }
+        }
+    }
+
+    private func limit(_ title: LocalizedStringKey, _ chosen: Binding<Int>) -> some View {
+        Picker(title, selection: chosen) {
+            Text("Best").tag(NativePlayer.best)
+            ForEach([1080, 720, 480, 360], id: \.self) { Text(verbatim: "\($0)p").tag($0) }
         }
     }
 }

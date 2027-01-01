@@ -158,9 +158,12 @@ private fun PlayerSettings() {
         Choice("Player", Screen.player, listOf(PlayerKind.TWITCH to "Twitch", PlayerKind.NATIVE to "Native")) {
             Screen.player = it
         }
-        if (native) {
+    }
+    if (native) {
+        Section("Max auto quality") {
             val limits = listOf(BEST_QUALITY to "Best") + listOf(1080, 720, 480, 360).map { it to "${it}p" }
-            Choice("Max auto quality", Screen.qualityLimit, limits) { Screen.qualityLimit = it }
+            Choice("Wi-Fi", Screen.qualityLimit, limits) { Screen.qualityLimit = it }
+            Choice("Cellular", Screen.cellularQualityLimit, limits) { Screen.cellularQualityLimit = it }
         }
     }
     Section("Overlay") {

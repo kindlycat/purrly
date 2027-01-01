@@ -92,7 +92,8 @@ fun NativePlayer(
         stream.report = { told(it) }
         onDispose { stream.close() }
     }
-    LaunchedEffect(Screen.quality, Screen.qualityLimit) { stream.choose(Screen.quality, Screen.qualityLimit) }
+    val limit = if (Cellular.isUsed) Screen.cellularQualityLimit else Screen.qualityLimit
+    LaunchedEffect(Screen.quality, limit) { stream.choose(Screen.quality, limit) }
     LaunchedEffect(channel) { stream.show(channel) }
     LaunchedEffect(channel) {
         while (true) {

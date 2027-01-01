@@ -27,7 +27,9 @@ struct NativePlayer: View {
     static let qualityKey = "quality"
     /// The quality follows the connection.
     static let auto = 0
+    /// Where its limits are kept, that for the cellular network apart.
     static let limitKey = "qualityLimit"
+    static let cellularLimitKey = "cellularQualityLimit"
     /// More than any stream has.
     static let best = 10_000
     static let defaultLimit = best

@@ -61,6 +61,7 @@ A Twitch chat desktop app.
 - `Player.swift`: the stream, in Twitch's player
 - `PlayerStyle.swift`: another look for that player
 - `NativePlayer.swift`, `PlayerControls.swift`: the stream in the player of the system, and our buttons over it
+- `Cellular.swift`: whether the phone is online through its cellular network
 - `TwitchPage.swift`: pages of Twitch's website, to follow and subscribe
 - `Settings.swift`: the settings
 - `Preferences.swift`: what they are saved as, and the colors of the theme
@@ -90,6 +91,7 @@ A Twitch chat desktop app.
 - `Player.kt`: the stream, in one of the two players
 - `WebPlayer.kt`, `PlayerStyle.kt`: Twitch's player, and another look for it
 - `NativePlayer.kt`, `PlayerControls.kt`: the stream in the player of the system, and our buttons over it
+- `Cellular.kt`: whether the phone is online through its cellular network
 - `TwitchPage.kt`: pages of Twitch's website, to follow and subscribe
 - `Settings.kt`: the settings
 - `Preferences.kt`: what they are saved as

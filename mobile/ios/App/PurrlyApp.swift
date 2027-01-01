@@ -17,6 +17,8 @@ struct PurrlyApp: App {
     /// The system may end connections while the app is in the background.
     @State private var wasAway = false
     @State private var extraTime = ExtraTime()
+    /// Made here, so that it is known before a stream is opened.
+    private let cellular = Cellular.shared
 
     var body: some Scene {
         WindowGroup {

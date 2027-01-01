@@ -27,7 +27,7 @@ use crate::follows::{self, FollowsError};
 use crate::moderation::{Moderation, ModerationError, moderate, timeout_secs};
 use crate::options::{MAX_ROWS, Names, Options};
 use crate::panel::{EmoteTab, emote_groups};
-use crate::preview::{LinkPreview, PreviewError, is_image_link, preview};
+use crate::preview::{LinkPreview, PreviewError, Room, is_image_link, preview};
 use crate::row::{HoldStatus, Part, Row, RowKind};
 use crate::session::{Input, Session, forward};
 use crate::stream::{ClipError, make_clip};
@@ -1369,4 +1369,37 @@ fn the_chats_use_the_block_list_that_the_settings_show() {
     account.note_blocked("7", "5".into(), true);
     account.note_all_blocked("7", &before, HashSet::new());
     assert!(account.blocked().contains("5"));
+}
+
+#[test]
+fn the_oldest_previews_go_when_there_is_no_room() {
+    let dir = std::env::temp_dir().join(format!("purrly-room-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let room = Room::new(100);
+    let add = |name: &str, age: u64| {
+        let file = std::fs::File::create(dir.join(name)).unwrap();
+        file.set_len(30).unwrap();
+        let written = std::time::SystemTime::now() - Duration::from_secs(age);
+        file.set_modified(written).unwrap();
+        room.add(&dir, 30);
+    };
+    let left = || {
+        let files = std::fs::read_dir(&dir).unwrap();
+        let mut names: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    for (name, age) in [("a", 50), ("b", 40), ("c", 30)] {
+        add(name, age);
+    }
+    assert_eq!(left(), ["a", "b", "c"]);
+    add("d", 20);
+    assert_eq!(left(), ["b", "c", "d"]);
+    // Emptied by the system: what was added up is too much, and counted anew.
+    for name in left() {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    add("e", 10);
+    assert_eq!(left(), ["e"]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

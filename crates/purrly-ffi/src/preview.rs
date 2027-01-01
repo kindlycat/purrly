@@ -1,7 +1,7 @@
 //! Previews of the links in messages.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http_client::HttpClient;
@@ -67,13 +67,68 @@ fn folder() -> PathBuf {
 /// How much room the images may take.
 const MAX_DISK_BYTES: u64 = 200 * 1024 * 1024;
 
+static ROOM: Room = Room::new(MAX_DISK_BYTES);
+
+/// The room in a folder. What is in it is added up as files come in, so that the
+/// folder is not read for each of them.
+pub(crate) struct Room {
+    max_bytes: u64,
+    /// At least as much as the files take. `None` until they were counted.
+    used: Mutex<Option<u64>>,
+}
+
+impl Room {
+    pub(crate) const fn new(max_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            used: Mutex::new(None),
+        }
+    }
+
+    /// A file with `bytes` was written into `folder`. Deletes the oldest ones if
+    /// there is no room left, and a few more, so that the next ones have some.
+    pub(crate) fn add(&self, folder: &Path, bytes: u64) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let now = used.map(|used| used + bytes);
+        *used = Some(match now {
+            Some(now) if now <= self.max_bytes => now,
+            _ => self.make(folder),
+        });
+    }
+
+    /// Counts the files anew.
+    fn count(&self, folder: &Path) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = Some(self.make(folder));
+    }
+
+    /// Returns how much the files take then.
+    fn make(&self, folder: &Path) -> u64 {
+        let used = size(folder);
+        if used <= self.max_bytes {
+            return used;
+        }
+        prune_to_size(folder, self.max_bytes / 10 * 9, |_| true);
+        size(folder)
+    }
+}
+
+/// How much the files in `folder` take.
+fn size(folder: &Path) -> u64 {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    files
+        .filter_map(|file| file.metadata().ok().filter(|m| m.is_file()))
+        .map(|file| file.len())
+        .sum()
+}
+
 /// Deletes the images that are too old, and the oldest ones over the limit.
 pub fn prune() {
     prune_partial(&folder());
     for file in expired_files(&folder(), Duration::from_secs(TTL_SECS)) {
         let _ = std::fs::remove_file(file);
     }
-    prune_to_size(&folder(), MAX_DISK_BYTES, |_| true);
+    ROOM.count(&folder());
 }
 
 pub async fn preview(
@@ -139,7 +194,7 @@ async fn image(
         let found = described(&path, &bytes, max_bytes);
         if found.is_some() {
             write_whole(&path, &bytes).map_err(|_| PreviewError::TryLater)?;
-            prune_to_size(&folder(), MAX_DISK_BYTES, |_| true);
+            ROOM.add(&folder(), bytes.len() as u64);
         }
         Ok(found)
     })

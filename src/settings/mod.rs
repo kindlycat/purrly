@@ -11,6 +11,7 @@ mod notifications;
 mod presets;
 mod search;
 mod shortcuts;
+mod storage;
 mod theme;
 
 pub use shortcuts::{APP_KEY_CONTEXT, VIEWER_KEY_CONTEXT, init_shortcuts};
@@ -44,6 +45,7 @@ enum Section {
     Emotes,
     Shortcuts,
     Presets,
+    Storage,
     About,
 }
 
@@ -58,7 +60,7 @@ impl Section {
             Section::Shortcuts,
         ],
         &[Section::Presets],
-        &[Section::About],
+        &[Section::Storage, Section::About],
     ];
 
     fn label(self) -> &'static str {
@@ -70,6 +72,7 @@ impl Section {
             Section::Emotes => "Emotes",
             Section::Shortcuts => "Shortcuts",
             Section::Presets => "Presets",
+            Section::Storage => "Storage",
             Section::About => "About",
         }
     }
@@ -85,6 +88,7 @@ impl Section {
             // Peach and Teal in the theme file.
             Section::Shortcuts => (IconName::Keyboard, colors.yellow_light),
             Section::Presets => (IconName::Copy, colors.green_light),
+            Section::Storage => (IconName::HardDrive, colors.cyan),
             Section::About => (IconName::Info, colors.muted_foreground),
         }
     }
@@ -114,7 +118,9 @@ pub struct SettingsWindow {
     titlebar_should_move: bool,
     /// Auto-updater state shown in the About section.
     update: crate::updater::UpdateState,
-    /// Whether the cache was cleared since the window was opened.
+    /// How many bytes the cache takes. `None` until that is known.
+    cache_size: Option<u64>,
+    /// Whether the cache was just cleared.
     cache_cleared: bool,
 }
 
@@ -422,7 +428,7 @@ impl SettingsWindow {
             this.apply_scrollback(cx);
         })
         .detach();
-        Self {
+        let mut this = Self {
             focus,
             section: Section::Appearance,
             search,
@@ -435,8 +441,12 @@ impl SettingsWindow {
             refused_keys: None,
             titlebar_should_move: false,
             update: crate::updater::UpdateState::Idle,
+            cache_size: None,
             cache_cleared: false,
-        }
+        };
+        // The search shows it from any page.
+        this.measure_cache(cx);
+        this
     }
 
     /// Makes the stateful widgets show settings that were not changed through
@@ -520,6 +530,7 @@ impl SettingsWindow {
             Section::Emotes => self.render_emotes(cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::Presets => self.render_presets(),
+            Section::Storage => self.render_storage(cx),
             Section::About => self.render_about(cx),
         }
     }
@@ -590,6 +601,9 @@ impl SettingsWindow {
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.section = section;
+                    if section == Section::Storage {
+                        this.measure_cache(cx);
+                    }
                     // The field that was recording a shortcut is gone.
                     this.capturing = None;
                     this.search

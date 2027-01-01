@@ -3,7 +3,7 @@
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::*;
 
-use super::layout::{Card, Row, dropdown_button, pill_button, segmented, switch_row};
+use super::layout::{Card, Row, dropdown_button, segmented, switch_row};
 use super::{SettingsWindow, reset_button};
 use crate::config;
 
@@ -91,39 +91,7 @@ impl SettingsWindow {
                 cx,
             )));
 
-        vec![emotes, emoji, self.render_proxy(cx), self.render_cache(cx)]
-    }
-
-    fn render_cache(&self, cx: &mut Context<Self>) -> Card {
-        let label = if self.cache_cleared {
-            "Cleared"
-        } else {
-            "Clear cache"
-        };
-        let button = pill_button("clear-cache")
-            .label(label)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.cache_cleared = true;
-                cx.notify();
-                cx.spawn(async move |_, cx| {
-                    smol::unblock(|| {
-                        // First, while the files are there to be forgotten.
-                        crate::images::preview_files::clear_previews();
-                        crate::images::cache::clear_cache();
-                    })
-                    .await;
-                    // Loads what the open tabs show again.
-                    cx.update(|cx| cx.dispatch_action(&crate::actions::ResyncEmotes));
-                })
-                .detach();
-            }));
-        Card::titled("Cache").row(
-            Row::new("Emotes and files", button)
-                .description(
-                    "Saved emotes, badges, avatars and previews, downloaded again when needed",
-                )
-                .keywords("delete storage disk space"),
-        )
+        vec![emotes, emoji, self.render_proxy(cx)]
     }
 
     fn render_proxy(&self, cx: &mut Context<Self>) -> Card {

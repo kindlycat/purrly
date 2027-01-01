@@ -7,7 +7,7 @@
 - Right-click a message to reply, mention, copy, moderate, block its sender or report it.
 - The emote panel has a tab with the emotes you sent last in the channel, opens with <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>E</kbd>, and its search covers all tabs.
 - Moderators can pin a message and lift a timeout or ban from the moderation popup.
-- Clear saved emotes, badges, avatars and previews with a button in the settings.
+- A Storage page in the settings shows how much space saved emotes, badges, avatars and previews take, and clears them.
 
 ### Improved
 

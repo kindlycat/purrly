@@ -221,8 +221,11 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     /** Waits for the newest video while the picture stands still (see [hold]). */
     private var holding: Job? = null
 
-    /** Since when it does because of a jump, and not because the stream stopped. */
-    private var jumpsSince = NEVER
+    /** When it last began to play, or to go to the newest video. */
+    private var jumpedAt = NEVER
+
+    /** Whether that is why the stream waits, and not a slow connection. */
+    private val jumps get() = SystemClock.elapsedRealtime() - jumpedAt < JUMP
 
     init {
         val sources = DataSource.Factory { StreamSource(playlists) { found -> scope.launch { told(found) } } }
@@ -345,7 +348,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     private fun hold(hasStopped: Boolean = false) {
         endHold()
         start.isHeld = true
-        jumpsSince = if (hasStopped) NEVER else SystemClock.elapsedRealtime()
+        if (!hasStopped) jumpedAt = SystemClock.elapsedRealtime()
         holding = scope.launch {
             // How much was loaded at each look.
             val loaded = ArrayList<Long>()
@@ -512,8 +515,6 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
             // A quality that the user chose may load slowly, and would begin anew.
             stopped = if (waits && (isAuto || ahead <= loaded)) stopped + 1 else 0
             loaded = ahead
-            // A jump takes a moment on any connection.
-            val jumps = SystemClock.elapsedRealtime() - jumpsSince < JUMP
             // No quality helps when the connection is gone.
             val loadsAgain = loading?.isActive == true
             if (waits) {
@@ -572,7 +573,8 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         hasSkipped = true
         stopped = 0
         forgetGains()
-        hold(hasStopped = true)
+        // Also after a pause, which is no stop.
+        hold(hasStopped = !jumps)
         player.seekToDefaultPosition()
     }
 
@@ -643,6 +645,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
             return
         }
         playback.isPaused = false
+        jumpedAt = SystemClock.elapsedRealtime()
         if (pausedAt == 0L) return
         val pause = SystemClock.elapsedRealtime() - pausedAt
         pausedAt = 0

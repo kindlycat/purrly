@@ -20,6 +20,7 @@
 ### Changed
 
 - The pin button is no longer among the buttons of a message. Pin from the moderation popup instead.
+- The proxy always has the same address, which can no longer be changed.
 
 ## 0.6.0 and earlier
 

@@ -231,8 +231,7 @@ pub fn apply_typed(cx: &mut App) {
     }
 }
 
-/// How long after the last key a typed proxy address or scrollback limit is
-/// applied.
+/// How long after the last key a typed scrollback limit is applied.
 const TYPING_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Controls {

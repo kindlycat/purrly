@@ -172,6 +172,7 @@ impl Client {
         self.account.tell_options();
         if net::proxy::base() != proxy {
             // What could not be loaded so far is tried again.
+            files::retry_failed();
             net::online::announce();
         }
     }

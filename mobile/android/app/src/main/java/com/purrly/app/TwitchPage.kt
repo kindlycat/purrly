@@ -93,6 +93,12 @@ class TwitchPageActivity : ComponentActivity() {
             isAppearanceLightNavigationBars = !colors.isDark
         }
         val address = intent.getStringExtra(ADDRESS) ?: return finish()
+        if (intent.getBooleanExtra(SIGNS_IN, false) && !SignInModel.waitsFor(address)) {
+            // Nobody would hear of its answer, such as when the system ended the app
+            // meanwhile and opens the page again.
+            if (savedInstanceState != null) SignInModel.failed = true
+            return finish()
+        }
         pages.add(page().apply { loadUrl(address) })
         setContent {
             Themed {

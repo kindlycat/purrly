@@ -140,6 +140,9 @@ object SignInModel {
     /** The address of the page that is open for it. Each sign-in has another one. */
     private var page: String? = null
 
+    /** Whether the page at `address` belongs to the sign-in that is going on. */
+    fun waitsFor(address: String) = running && address == page
+
     /** The user closed the page at `address`, maybe to start over since. */
     fun pageClosed(address: String) {
         if (address == page) signIn?.cancel()

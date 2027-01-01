@@ -64,7 +64,7 @@ fun Player(channel: String, fullScreen: Boolean, setFullScreen: (Boolean) -> Uni
     val kind = Screen.player
     // Whenever one of these changes, the player is replaced.
     val styled = kind == PlayerKind.TWITCH && Screen.stylesPlayer
-    val version = listOf(kind, AccountModel.login, styled, styled && Screen.showsDelay)
+    val version = listOf(kind, AccountModel.login, TwitchPage.signOuts, styled, styled && Screen.showsDelay)
     val playback = remember { Playback() }
     LaunchedEffect(kind) { playback.isPaused = false }
     var problem by remember(channel, version) { mutableStateOf<StreamProblem?>(null) }

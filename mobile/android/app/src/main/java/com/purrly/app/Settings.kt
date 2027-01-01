@@ -30,6 +30,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -492,11 +493,11 @@ private fun ColorDialog(color: Int, close: () -> Unit, choose: (Int) -> Unit) {
                 )
                 for ((index, name) in listOf("Hue", "Saturation", "Brightness").withIndex()) {
                     Text(name, Modifier.padding(top = 12.dp), color = colors.muted, fontSize = 13.sp)
-                    Slider(
-                        value = parts[index],
-                        onValueChange = { new -> parts = parts.copyOf().also { it[index] = new } },
-                        valueRange = if (index == 0) 0f..360f else 0f..1f,
-                    )
+                    val slider = remember {
+                        SliderState(parts[index], trackRange = if (index == 0) 0f..360f else 0f..1f)
+                    }
+                    slider.value = parts[index]
+                    Slider(slider, onValueChange = { new -> parts = parts.copyOf().also { it[index] = new } })
                 }
             }
         },

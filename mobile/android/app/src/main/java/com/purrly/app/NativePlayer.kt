@@ -866,7 +866,7 @@ private object Commands : MediaSession.Callback {
             Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD,
             Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_MEDIA_ITEM,
         ).build()
-        return MediaSession.ConnectionResult.AcceptedResultBuilder(session).setAvailablePlayerCommands(offered).build()
+        return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller).setAvailablePlayerCommands(offered).build()
     }
 }
 

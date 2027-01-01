@@ -1,5 +1,5 @@
 .PHONY: all ios android macos devapp run-android-emulator install-android-emulator install-android-phone \
-	release-ios release-android
+	release-ios release-android release-android-apk
 
 all: ios android macos
 
@@ -38,6 +38,9 @@ install-android-emulator install-android-phone: android
 	[ -n "$$serial" ] || serial=$$("$$ANDROID_HOME/platform-tools/adb" $(adb_device) get-serialno) || exit 1; \
 	cd mobile/android && ANDROID_SERIAL="$$serial" ./gradlew installDev
 
+# The stores want a higher number with each upload: the number of commits.
+build_number = $(shell git rev-list --count HEAD)
+
 # Archive the iOS app for the App Store: `make release-ios team=<id>`, with the id
 # of the paid team. The archive is then in Xcode's Organizer, to be uploaded.
 release-ios:
@@ -45,14 +48,19 @@ release-ios:
 	crates/purrly-ffi/build-ios.sh
 	xcodebuild archive -project mobile/ios/Purrly.xcodeproj -scheme Purrly \
 		-configuration Release -destination 'generic/platform=iOS' -allowProvisioningUpdates \
-		PRODUCT_BUNDLE_IDENTIFIER=io.github.kindlycat.purrly DEVELOPMENT_TEAM="$(team)"
+		PRODUCT_BUNDLE_IDENTIFIER=io.github.kindlycat.purrly DEVELOPMENT_TEAM="$(team)" \
+		CURRENT_PROJECT_VERSION="$(build_number)"
 
-# Bundle the Android app for Google Play, signed with the key that
-# `mobile/android/signing.properties` names: storeFile, storePassword, keyAlias
-# and keyPassword.
-release-android:
+# Bundle the Android app for Google Play, or make an APK to install without it. Both
+# are signed with the key that `mobile/android/signing.properties` names: storeFile,
+# storePassword, keyAlias and keyPassword.
+release-android: gradle_task = bundleRelease
+release-android: output = bundle/release/app-release.aab
+release-android-apk: gradle_task = assembleRelease
+release-android-apk: output = apk/release/app-release.apk
+release-android release-android-apk:
 	@[ -f mobile/android/signing.properties ] || \
 		{ echo "No key to sign with: create mobile/android/signing.properties." >&2; exit 1; }
 	crates/purrly-ffi/build-android.sh
-	cd mobile/android && ./gradlew bundleRelease
-	@echo "Bundled into mobile/android/app/build/outputs/bundle/release/app-release.aab"
+	cd mobile/android && ./gradlew $(gradle_task) -PbuildNumber=$(build_number)
+	@echo "Built mobile/android/app/build/outputs/$(output)"

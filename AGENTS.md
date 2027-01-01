@@ -13,7 +13,7 @@ A Twitch chat desktop app.
 - Build the core for the Android app: `crates/purrly-ffi/build-android.sh`, into `target/android/`. Needed like the one for iOS, and takes `--fast` too.
 - Build the Android app: `./gradlew assembleDev lintDebug` in `mobile/android/`, with JDK 21 in `JAVA_HOME` and the SDK in `ANDROID_HOME`; `installDev` puts it on a phone or emulator.
 - IDs of the mobile apps: `io.github.kindlycat.purrly`, with `.dev` at the end for builds that are not for the stores.
-- Build for the stores: `make release-ios team=<id>` archives the iOS app into Xcode's Organizer. `make release-android` makes a bundle, signed with the key from `mobile/android/signing.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`).
+- Build for the stores: `make release-ios team=<id>` archives the iOS app into Xcode's Organizer. `make release-android` makes a bundle, and `make release-android-apk` an APK to install without the store. Both are signed with the key from `mobile/android/signing.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). The build number of the mobile apps is the number of commits, so each upload to a store needs a new commit.
 
 ## Structure
 

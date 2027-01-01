@@ -34,10 +34,11 @@ Gradle needs JDK 21 in `JAVA_HOME` and the SDK in `ANDROID_HOME`, also when make
 
 ## For the stores
 
-Only when the user asks for it. Both build the core without `fast` first, and use the ID without `.dev`:
+Only when the user asks for it. They build the core without `fast` first, and use the ID without `.dev`:
 
 - `make release-ios team=<id>` archives the iOS app into Xcode's Organizer.
 - `make release-android` makes `mobile/android/app/build/outputs/bundle/release/app-release.aab`. It needs the key from `mobile/android/signing.properties`.
+- `make release-android-apk` makes `mobile/android/app/build/outputs/apk/release/app-release.apk`, to install without the store, with the same key.
 
 ## Installing and running
 

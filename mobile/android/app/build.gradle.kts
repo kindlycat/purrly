@@ -23,7 +23,8 @@ android {
         applicationId = "io.github.kindlycat.purrly"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
+        // The Makefile gives the number for releases.
+        versionCode = providers.gradleProperty("buildNumber").orNull?.toIntOrNull() ?: 1
         versionName = "0.1.0"
         ndk { abiFilters += "arm64-v8a" }
     }

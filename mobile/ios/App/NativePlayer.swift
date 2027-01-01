@@ -177,6 +177,8 @@ final class StreamPlayer: NSObject, ObservableObject {
     /// Whether it is held because the stream stopped.
     private var hasStopped = false
     private var placedAt = Date.distantPast
+    /// Since when it is held because of a jump, and not because the stream stopped.
+    private var jumpsSince = Date.distantPast
     /// Up to where the video was loaded at each look, while the picture is held.
     private var ends: [Double] = []
     /// For how many of these looks enough was loaded to go on.
@@ -468,13 +470,17 @@ final class StreamPlayer: NSObject, ObservableObject {
             // A quality that the user chose may load slowly, and would begin anew.
             stopped = waits && (isAuto || end <= loaded) ? stopped + 1 : 0
             (last, loaded) = (now, end)
-            if waits { lowerIfSlow() } else if player.timeControlStatus == .playing { raiseIfSteady() }
+            // A jump takes a moment on any connection.
+            let jumps = place != .kept && -jumpsSince.timeIntervalSinceNow < Self.longestJump
+            if waits { if !jumps { lowerIfSlow() } } else if player.timeControlStatus == .playing { raiseIfSteady() }
             if waits || isPaused { steadySince = Date() }
         }
         loadAgain()
     }
 
     private static let looksPerSecond = 10
+    /// How long a jump may take, which is no sign of a slow connection.
+    private static let longestJump: TimeInterval = 2.5
     /// In seconds.
     private static let longestCatchUp = 6
 
@@ -523,6 +529,7 @@ final class StreamPlayer: NSObject, ObservableObject {
         guard UIApplication.shared.applicationState != .background else { return player.play() }
         (place, hasStopped, ends, readyLooks, waitedLooks, state) = (.held, stopped, [], 0, 0, .loading)
         (aheads, lags) = ([], false)
+        jumpsSince = stopped ? .distantPast : Date()
         player.currentItem?.automaticallyPreservesTimeOffsetFromLive = true
         player.pause()
     }

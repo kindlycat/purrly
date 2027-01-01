@@ -221,6 +221,9 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     /** Waits for the newest video while the picture stands still (see [hold]). */
     private var holding: Job? = null
 
+    /** Since when it does because of a jump, and not because the stream stopped. */
+    private var jumpsSince = NEVER
+
     init {
         val sources = DataSource.Factory { StreamSource(playlists) { found -> scope.launch { told(found) } } }
         val sound = AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build()
@@ -342,6 +345,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     private fun hold(hasStopped: Boolean = false) {
         endHold()
         start.isHeld = true
+        jumpsSince = if (hasStopped) NEVER else SystemClock.elapsedRealtime()
         holding = scope.launch {
             // How much was loaded at each look.
             val loaded = ArrayList<Long>()
@@ -508,10 +512,12 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
             // A quality that the user chose may load slowly, and would begin anew.
             stopped = if (waits && (isAuto || ahead <= loaded)) stopped + 1 else 0
             loaded = ahead
+            // A jump takes a moment on any connection.
+            val jumps = SystemClock.elapsedRealtime() - jumpsSince < JUMP
             // No quality helps when the connection is gone.
             val loadsAgain = loading?.isActive == true
             if (waits) {
-                if (!loadsAgain) lowerIfSlow()
+                if (!jumps && !loadsAgain) lowerIfSlow()
             } else if (player.isPlaying) {
                 noteGain()
                 raiseIfSteady()
@@ -695,6 +701,9 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         const val MOST_MISSING = 2500L
         const val LONGEST_CATCH_UP = 3000L
         const val LOOK = 100L
+
+        /** How long a jump may take, which is no sign of a slow connection. */
+        const val JUMP = 2500L
 
         /** How long to wait before the stream is loaded again, longer each time. */
         const val FIRST_RETRY = 1000L

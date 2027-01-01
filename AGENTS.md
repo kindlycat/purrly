@@ -14,6 +14,8 @@ A Twitch chat desktop app.
 - Build the Android app: `./gradlew assembleDev lintDebug` in `mobile/android/`, with JDK 21 in `JAVA_HOME` and the SDK in `ANDROID_HOME`; `installDev` puts it on a phone or emulator.
 - IDs of the mobile apps: `io.github.kindlycat.purrly`, with `.dev` at the end for builds that are not for the stores.
 - Build for the stores: `make release-ios team=<id>` archives the iOS app into Xcode's Organizer. `make release-android` makes a bundle, and `make release-android-apk` an APK to install without the store. Both are signed with the key from `mobile/android/signing.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). The build number of the mobile apps is the number of commits, so each upload to a store needs a new commit.
+- Changelogs: `CHANGELOG.md` for the desktop app, `mobile/CHANGELOG.md` for the mobile apps. Add a line under `## Unreleased` with each change that users notice, in their words. A change in `crates/purrly-core` goes into the changelog of every app where it is noticed, one in `crates/purrly-ffi` only into the mobile one. Leave out internal changes.
+- Release: check the changelog against `make changes-desktop` or `make changes-mobile`, rename `## Unreleased` to `## <version>`, set the version (`Cargo.toml` and `Cargo.lock` for desktop, both apps for mobile), and push the tag. A stable version takes over the sections of its betas; other released sections stay as they are.
 
 ## Structure
 

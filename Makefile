@@ -1,5 +1,5 @@
 .PHONY: all ios android macos devapp run-android-emulator install-android-emulator install-android-phone \
-	release-ios release-android release-android-apk
+	release-ios release-android release-android-apk changes-desktop changes-mobile
 
 all: ios android macos
 
@@ -64,3 +64,14 @@ release-android release-android-apk:
 	crates/purrly-ffi/build-android.sh
 	cd mobile/android && ./gradlew $(gradle_task) -PbuildNumber=$(build_number)
 	@echo "Built mobile/android/app/build/outputs/$(output)"
+
+# List the commits since the last release of an app that touch what it is made of, to
+# check its changelog against. `since=<tag>` starts from another release.
+changes-desktop: tags = v[0-9]*
+changes-desktop: paths = src crates/purrly-core assets themes build.rs Cargo.toml Packager.toml ':!assets/screenshots'
+changes-mobile: tags = mobile-v[0-9]*
+changes-mobile: paths = mobile crates/purrly-ffi crates/purrly-core assets/sounds themes ':!mobile/CHANGELOG.md'
+changes-desktop changes-mobile:
+	@since="$(since)"; \
+	[ -n "$$since" ] || since=$$(git describe --tags --abbrev=0 --match '$(tags)' 2>/dev/null); \
+	git log --no-merges --format='%h %s' "$${since:+$$since..}HEAD" -- $(paths)

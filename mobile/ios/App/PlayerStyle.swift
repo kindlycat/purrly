@@ -100,19 +100,25 @@ let playerStyle = """
 let playerStyleKey = "stylesPlayer"
 
 /// Tells `playerStyle` how far the stream is behind what happens. Twitch's player
-/// knows, but does not show it. While paused, it only knows what it was before.
+/// knows, but does not show it. While paused, it only knows what it was before, and
+/// it goes on counting when the picture stands still, such as after the stream ended.
 let playerDelay = """
-    setInterval(() => {
-        const part = document.querySelector(".video-player"), video = document.querySelector("video")
-        const key = part && Object.keys(part).find(key => key.startsWith("__reactFiber$"))
-        let node = key && part[key], player
-        for (; node && !player; node = node.return) player = node.memoizedProps?.mediaPlayerInstance
-        const hidden = !video || video.paused || document.querySelector('[data-a-target^="video-ad"]')
-        const delay = hidden ? 0 : player?.getLiveLatency?.()
-        const style = document.documentElement.style
-        if (delay > 0) style.setProperty("--delay", '"' + delay.toFixed(delay < 10 ? 1 : 0) + 's"')
-        else style.removeProperty("--delay")
-    }, 1000)
+    {
+        let shown
+        setInterval(() => {
+            const part = document.querySelector(".video-player"), video = document.querySelector("video")
+            const key = part && Object.keys(part).find(key => key.startsWith("__reactFiber$"))
+            let node = key && part[key], player
+            for (; node && !player; node = node.return) player = node.memoizedProps?.mediaPlayerInstance
+            const stands = video?.currentTime === shown
+            shown = video?.currentTime
+            const hidden = !video || video.paused || stands || document.querySelector('[data-a-target^="video-ad"]')
+            const delay = hidden ? 0 : player?.getLiveLatency?.()
+            const style = document.documentElement.style
+            if (delay > 0) style.setProperty("--delay", '"' + delay.toFixed(delay < 10 ? 1 : 0) + 's"')
+            else style.removeProperty("--delay")
+        }, 1000)
+    }
     """
 
 /// Where it is kept whether the delay is shown, there and in the native player.

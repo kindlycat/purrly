@@ -43,25 +43,39 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.delay
+import uniffi.purrly_ffi.StreamException
 
 private const val HOST = "player.twitch.tv"
 
 /**
- * Twitch's player. `showsDelay` is only for the styled one. `restart` asks for a new
- * one after its process ended.
+ * Twitch's player. `showsDelay` is only for the styled one. `plays` is told when the
+ * video starts, `restart` asks for a new player after its process ended.
  */
 @Composable
 fun WebPlayer(
     channel: String, styled: Boolean, showsDelay: Boolean, fullScreen: Boolean, setFullScreen: (Boolean) -> Unit,
-    report: (StreamProblem) -> Unit, restart: () -> Unit,
+    report: (StreamProblem) -> Unit, plays: () -> Unit, restart: () -> Unit,
 ) {
     val context = LocalContext.current
     val player = remember { PlayerPage(context, styled, showsDelay) }
     val setFull by rememberUpdatedState(setFullScreen)
     player.setFullScreen = { setFull(it) }
     player.failed = { report(StreamProblem.FAILED) }
+    player.plays = plays
     player.ended = restart
     LaunchedEffect(channel) { player.show(channel) }
+    LaunchedEffect(channel, player.stands) {
+        if (player.stands == 0) return@LaunchedEffect
+        // The stream stopped by itself, maybe for good. The page does not tell.
+        val isOver = try {
+            client.streamInfo(channel) == null
+        } catch (_: StreamException) {
+            false
+        }
+        if (!isOver || player.stands == 0) return@LaunchedEffect
+        player.isOver()
+        report(StreamProblem.OFFLINE)
+    }
     LaunchedEffect(fullScreen) { if (!fullScreen) player.leaveFullScreen() }
     LifecycleStartEffect(player) {
         player.cameBack()
@@ -100,6 +114,7 @@ private class PlayerPage(private val context: Context, styled: Boolean, showsDel
     var setFullScreen: (Boolean) -> Unit = {}
     var failed: () -> Unit = {}
     var ended: () -> Unit = {}
+    var plays: () -> Unit = {}
 
     /** What Twitch shows in full screen. */
     var whole by mutableStateOf<View?>(null)
@@ -108,6 +123,10 @@ private class PlayerPage(private val context: Context, styled: Boolean, showsDel
 
     /** Counts the taps, and the times that the video started. */
     var taps by mutableIntStateOf(0)
+        private set
+
+    /** Counts how often the picture was found to stand still since the video started. */
+    var stands by mutableIntStateOf(0)
         private set
     private var channel: String? = null
     private var playing = false
@@ -160,6 +179,7 @@ private class PlayerPage(private val context: Context, styled: Boolean, showsDel
         if (channel == this.channel) return
         this.channel = channel
         playing = false
+        stands = 0
         val address = Uri.Builder().scheme("https").authority(HOST).path("/")
             .appendQueryParameter("channel", channel)
             .appendQueryParameter("muted", "false")
@@ -172,9 +192,21 @@ private class PlayerPage(private val context: Context, styled: Boolean, showsDel
             taps++
             return
         }
+        if (event == "stands") {
+            stands++
+            return
+        }
         val started = event == "playing"
         if (started && !playing) taps++
         playing = started
+        if (!started) return
+        stands = 0
+        plays()
+    }
+
+    /** The channel is no longer live. */
+    fun isOver() {
+        playing = false
     }
 
     /** The app is no longer on the screen, where the page cannot go on. */
@@ -289,6 +321,17 @@ private class PlayerPage(private val context: Context, styled: Boolean, showsDel
             for (const event of ["playing", "pause", "ended", "emptied"])
                 document.addEventListener(event, () => purrly.postMessage(event), true)
             document.addEventListener("touchend", () => purrly.postMessage("tap"), true)
+            {
+                // Where the stream ends, the page may just let the picture stand still.
+                let shown, still = 0
+                setInterval(() => {
+                    const video = document.querySelector("video"), ad = document.querySelector('[data-a-target^="video-ad"]')
+                    const stands = video?.currentTime > 0 && video.currentTime === shown && (!video.paused || video.ended) && !ad
+                    shown = video?.currentTime
+                    still = stands ? still + 1 : 0
+                    if (still % 5 === 3) purrly.postMessage("stands")
+                }, 1000)
+            }
         """
     }
 }

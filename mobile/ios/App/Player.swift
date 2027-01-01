@@ -147,6 +147,9 @@ private struct WebPlayer: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         context.coordinator.failed = { problem = .failed }
+        context.coordinator.offline = { problem = .offline }
+        // A stream that drops for a moment comes back.
+        context.coordinator.plays = { if problem == .offline { problem = nil } }
         context.coordinator.show = { page = $0 }
         return context.coordinator.web
     }
@@ -163,11 +166,15 @@ private struct WebPlayer: UIViewRepresentable {
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         let web: WKWebView
         var failed: () -> Void = {}
+        var offline: () -> Void = {}
+        var plays: () -> Void = {}
         var show: (TwitchPage) -> Void = { _ in }
         private var channel: String
         /// A window that the player opened without an address.
         private var blank: BlankWindow?
         private var playing = false
+        /// Asks whether the channel is still live.
+        private var asking: Task<Void, Never>?
         /// Whether to go on playing when the app is back.
         private var resumes = false
         /// When the app went to the background.
@@ -194,6 +201,17 @@ private struct WebPlayer: UIViewRepresentable {
                 for (const event of ["playing", "pause", "ended", "emptied"])
                     document.addEventListener(event, () => webkit.messageHandlers.player.postMessage(event), true)
                 document.addEventListener("touchend", () => webkit.messageHandlers.player.postMessage("tap"), true)
+                {
+                    // Where the stream ends, the page may just let the picture stand still.
+                    let shown, still = 0
+                    setInterval(() => {
+                        const video = document.querySelector("video"), ad = document.querySelector('[data-a-target^="video-ad"]')
+                        const stands = video?.currentTime > 0 && video.currentTime === shown && (!video.paused || video.ended) && !ad
+                        shown = video?.currentTime
+                        still = stands ? still + 1 : 0
+                        if (still % 5 === 3) webkit.messageHandlers.player.postMessage("stands")
+                    }, 1000)
+                }
                 """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             configuration.userContentController.addUserScript(
                 WKUserScript(source: keepPlaying, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -269,6 +287,7 @@ private struct WebPlayer: UIViewRepresentable {
 
         func close() {
             hiding?.cancel()
+            asking?.cancel()
             restarting?.cancel()
             letSleep()
             blank = nil
@@ -285,6 +304,8 @@ private struct WebPlayer: UIViewRepresentable {
         /// page, the system would keep the user's Twitch login from it.
         private func load() {
             playing = false
+            asking?.cancel()
+            asking = nil
             var address = URLComponents()
             (address.scheme, address.host, address.path) = ("https", Self.host, "/")
             address.queryItems = [
@@ -380,14 +401,33 @@ private struct WebPlayer: UIViewRepresentable {
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
             let event = message.body as? String
             if event == "tap" { return showPictureButton() }
+            if event == "stands" { return askIfLive() }
             if event == "playing", !playing { showPictureButton() }
             playing = event == "playing"
             if playing {
+                asking?.cancel()
+                asking = nil
+                plays()
                 restarting?.cancel()
                 // Started on the lock screen.
                 if UIApplication.shared.applicationState != .active { resumes = true }
             }
             if event == "pause", UIApplication.shared.applicationState != .active { pausedWhileAway() }
+        }
+
+        /// The stream stopped by itself, maybe for good. The page does not tell.
+        private func askIfLive() {
+            guard asking == nil else { return }
+            let channel = channel
+            asking = Task { [weak self] in
+                var isOver = false
+                do { isOver = try await client.streamInfo(login: channel) == nil } catch {}
+                guard !Task.isCancelled, let self else { return }
+                asking = nil
+                guard isOver, channel == self.channel else { return }
+                playing = false
+                offline()
+            }
         }
 
         func webView(_ web: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { ended(error) }

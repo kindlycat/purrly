@@ -93,7 +93,11 @@ fun Player(channel: String, fullScreen: Boolean, setFullScreen: (Boolean) -> Uni
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         when (kind) {
             PlayerKind.TWITCH -> key(attempt, version) {
-                WebPlayer(channel, styled, Screen.showsDelay, fullScreen, setFullScreen, { problem = it }, { attempt++ })
+                WebPlayer(
+                    channel, styled, Screen.showsDelay, fullScreen, setFullScreen, { problem = it },
+                    // A stream that drops for a moment comes back.
+                    { if (problem == StreamProblem.OFFLINE) problem = null }, { attempt++ },
+                )
             }
             PlayerKind.NATIVE -> key(attempt, version) {
                 NativePlayer(channel, playback, fullScreen, setFullScreen, { problem = it }, makesClip, ::makeClip)

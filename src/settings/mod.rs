@@ -501,6 +501,9 @@ impl SettingsWindow {
             cx_app.defer(reload_controls);
         }
         after.apply_proxy();
+        if before.proxy_enabled != after.proxy_enabled {
+            crate::images::cache::retry_failed();
+        }
         // Re-render this window (controls are controlled: they show the
         // values read back from the settings) and the chat windows.
         cx.notify();

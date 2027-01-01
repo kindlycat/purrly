@@ -66,6 +66,14 @@ pub fn renew_images() {
     }
 }
 
+/// Lets images that failed for good be asked for again: they may be there now
+/// that they are reached another way, such as through the proxy.
+pub fn retry_failed() {
+    if let Ok(mut claimed) = claimed_downloads().lock() {
+        claimed.retain(|_, claim| *claim != Claim::Failed);
+    }
+}
+
 /// Whether the image file at `path` is due for a new download.
 fn image_is_stale(path: &std::path::Path) -> bool {
     let renew_before = RENEW_BEFORE.load(std::sync::atomic::Ordering::Relaxed);
@@ -926,6 +934,26 @@ mod tests {
         super::release_download(url);
         assert!(super::claim_download(url));
         super::release_download(url);
+    }
+
+    #[test]
+    fn a_failed_download_can_be_tried_again() {
+        use super::{Claim, claimed_downloads, is_unavailable, retry_failed};
+        let url = |id: &str| format!("https://cdn.7tv.app/emote/retry-test-{id}/2x.webp");
+        let (failed, active) = (url("failed"), url("active"));
+        let claim = |url: &str, claim| {
+            let mut claimed = claimed_downloads().lock().unwrap();
+            claimed.insert(url.to_string(), claim);
+        };
+        claim(&failed, Claim::Failed);
+        claim(&active, Claim::Active);
+        assert!(is_unavailable(&failed));
+        retry_failed();
+        assert!(!is_unavailable(&failed));
+        assert!(super::claim_download(&failed));
+        assert!(!super::claim_download(&active));
+        super::release_download(&failed);
+        super::release_download(&active);
     }
 
     #[test]

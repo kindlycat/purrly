@@ -22,6 +22,10 @@
 - The pin button is no longer among the buttons of a message. Pin from the moderation popup instead.
 - The proxy always has the same address, which can no longer be changed.
 
+### Fixed
+
+- Emotes that could not be loaded are tried again when you turn the proxy on or off.
+
 ## 0.6.0 and earlier
 
 See the [releases on GitHub](https://github.com/kindlycat/purrly/releases).

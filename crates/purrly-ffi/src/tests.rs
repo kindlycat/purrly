@@ -18,7 +18,7 @@ use purrly_core::twitch::polls::{self, Choice, Poll};
 use purrly_core::twitch::predictions::{self, Outcome, Prediction};
 
 use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn, SignInError};
-use crate::automod::Reviews;
+use crate::automod::{self, Reviews};
 use crate::blocking::blocked_users;
 use crate::cards::{Cards, Round};
 use crate::channel::{ChannelListener, Connection, History, SendError, Update};
@@ -1343,6 +1343,34 @@ fn shows_what_automod_holds_and_what_became_of_it() {
         .unwrap();
     chat.app
         .wait("allowed", |app| status(app) == Some(HoldStatus::Allowed));
+}
+
+#[test]
+fn the_subscriptions_of_a_channel_are_listed_once_to_delete_them() {
+    let of = |id: &str, topic: &str, channel: &str, session: &str| {
+        format!(
+            r#"{{"id":"{id}","type":"{topic}","condition":{{"broadcaster_user_id":"{channel}"}},"transport":{{"session_id":"{session}"}}}}"#
+        )
+    };
+    let all = [
+        of("hold", "automod.message.hold", "5", "now"),
+        of("update", "automod.message.update", "5", "now"),
+        of("channel", "automod.message.hold", "6", "now"),
+        of("session", "automod.message.hold", "5", "other"),
+        of("topic", "user.whisper.message", "5", "now"),
+    ];
+    let fake = Arc::new(FakeHttp::default());
+    fake.answer("subscriptions?id=", &[(204, "")]);
+    let list = format!(r#"{{"data":[{}]}}"#, all.join(","));
+    fake.answer("eventsub/subscriptions", &[(200, &list)]);
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let account = Keeper::default().account(never);
+    account.set(Some(saved("good")));
+    let helix = account.helix(&http).unwrap();
+    smol::block_on(automod::delete(&helix, "5", "now"));
+    assert_eq!(fake.times_asked("eventsub/subscriptions"), 3);
+    assert_eq!(fake.times_asked("subscriptions?id=hold"), 1);
+    assert_eq!(fake.times_asked("subscriptions?id=update"), 1);
 }
 
 #[test]

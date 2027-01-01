@@ -6,10 +6,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, Shared};
 use http_client::HttpClient;
 use purrly_core::chat::emote_sets::AccountEmotes;
 use purrly_core::chat::line::AutoModStatus;
 use purrly_core::net::retry::retry;
+use purrly_core::twitch::Helix;
 use purrly_core::twitch::eventsub::{self, Event, MODERATOR_TOPICS, Topic};
 
 use crate::account::{Account, Member, Saved};
@@ -81,9 +84,9 @@ struct Listening {
     subscriptions: HashMap<(String, Topic), smol::Task<()>>,
     /// The id of each channel and where its messages go, by its name.
     channels: HashMap<String, (String, Sender<Input>)>,
-    /// The subscriptions being deleted, which have to be gone before new ones
-    /// are made.
-    leaving: HashMap<(String, Topic), smol::Task<()>>,
+    /// By channel id: its subscriptions are being deleted, and have to be gone
+    /// before new ones are made.
+    leaving: HashMap<String, Shared<BoxFuture<'static, ()>>>,
 }
 
 async fn run(http: Arc<dyn HttpClient>, account: Arc<Account>, asks: Receiver<Ask>) {
@@ -202,8 +205,9 @@ fn subscribe(
     let Some(session) = &listening.session else {
         return;
     };
+    let leaving = listening.leaving.remove(&id);
     for &topic in MODERATOR_TOPICS {
-        let leaving = listening.leaving.remove(&(id.clone(), topic));
+        let leaving = leaving.clone();
         let subscription = listening.subscriptions.entry((id.clone(), topic));
         subscription.or_insert_with(|| {
             let (http, account, session) = (http.clone(), account.clone(), session.clone());
@@ -236,29 +240,38 @@ fn unsubscribe(
     id: String,
 ) {
     for &topic in MODERATOR_TOPICS {
-        let key = (id.clone(), topic);
         // Cancelled, if Twitch has not answered yet.
-        listening.subscriptions.remove(&key);
-        let (Some(session), Some(helix)) = (listening.session.clone(), account.helix(http)) else {
-            continue;
-        };
-        let id = id.clone();
-        let task = smol::spawn(async move {
-            let Ok(subscriptions) = helix.eventsub_subscriptions().await else {
-                return;
-            };
-            for subscription in subscriptions {
-                if subscription["type"] == topic.0
-                    && subscription["condition"]["broadcaster_user_id"] == id.as_str()
-                    && subscription["transport"]["session_id"] == session.as_str()
-                    && let Some(id) = subscription["id"].as_str()
-                {
-                    let _ = helix.delete_eventsub_subscription(id).await;
-                }
-            }
-        });
-        listening.leaving.insert(key, task);
+        listening.subscriptions.remove(&(id.clone(), topic));
     }
+    let (Some(session), Some(helix)) = (listening.session.clone(), account.helix(http)) else {
+        return;
+    };
+    let channel = id.clone();
+    let task = smol::spawn(async move { delete(&helix, &channel, &session).await });
+    listening.leaving.insert(id, task.boxed().shared());
+}
+
+/// Deletes the subscriptions of the connection `session` for the channel with the
+/// id `channel`.
+pub(crate) async fn delete(helix: &Helix, channel: &str, session: &str) {
+    let Ok(subscriptions) = helix.eventsub_subscriptions().await else {
+        return;
+    };
+    for subscription in subscriptions {
+        if is_ours(&subscription)
+            && subscription["condition"]["broadcaster_user_id"] == channel
+            && subscription["transport"]["session_id"] == session
+            && let Some(id) = subscription["id"].as_str()
+        {
+            let _ = helix.delete_eventsub_subscription(id).await;
+        }
+    }
+}
+
+/// Whether a subscription is to what is made here.
+fn is_ours(subscription: &serde_json::Value) -> bool {
+    let mut topics = MODERATOR_TOPICS.iter();
+    topics.any(|(topic, _)| subscription["type"] == *topic)
 }
 
 /// Subscriptions of earlier connections count against the limit.
@@ -271,11 +284,8 @@ fn delete_stale(http: &Arc<dyn HttpClient>, account: &Arc<Account>) {
             return;
         };
         for subscription in subscriptions {
-            let ours = MODERATOR_TOPICS
-                .iter()
-                .any(|(topic, _)| subscription["type"] == *topic);
             // The enabled ones are of another running copy of Purrly.
-            if ours
+            if is_ours(&subscription)
                 && subscription["status"] != "enabled"
                 && let Some(id) = subscription["id"].as_str()
             {

@@ -41,11 +41,16 @@ android {
 
     buildTypes {
         debug { applicationIdSuffix = ".dev" }
-        release { signingConfig = signingConfigs.findByName("release") }
+        release {
+            signingConfig = signingConfigs.findByName("release")
+            // What it must not remove or rename is in `src/main/keepRules/`.
+            optimization { enable = true }
+        }
         // As quick as a release build, for those who build it themselves. It can be
         // installed next to the one from Google Play.
         create("dev") {
             initWith(getByName("release"))
+            optimization { enable = true }
             applicationIdSuffix = ".dev"
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += "release"

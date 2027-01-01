@@ -1,0 +1,5 @@
+# JNA finds the classes, fields and methods of the core's bindings by their names.
+-keep class com.sun.jna.** { *; }
+-keep class uniffi.purrly_ffi.** { *; }
+# For desktop Java only.
+-dontwarn java.awt.**

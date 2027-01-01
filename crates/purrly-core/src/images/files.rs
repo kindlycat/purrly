@@ -612,16 +612,27 @@ pub fn is_still_cached(url: &str) -> bool {
     let Some(path) = cached_image_path(url).filter(|path| !path.exists()) else {
         return true;
     };
-    if let Ok(mut names) = cached_image_names().lock()
-        && let Some(names) = names.as_mut()
+    forget_missing(&path);
+    false
+}
+
+/// Forgets the image file at `path` if it is gone, so that the image is downloaded
+/// again when it is next asked for.
+pub fn forget_missing(path: &std::path::Path) {
+    // Locked as long as it takes: a download may just put the file back.
+    let (Ok(mut names), Ok(mut map)) = (cached_image_names().lock(), resolved_images().lock())
+    else {
+        return;
+    };
+    if path.exists() {
+        return;
+    }
+    if let Some(names) = names.as_mut()
         && let Some(name) = path.file_name().and_then(|n| n.to_str())
     {
         names.remove(name);
     }
-    if let Ok(mut map) = resolved_images().lock() {
-        map.remove(url);
-    }
-    false
+    map.retain(|_, file| file != path);
 }
 
 /// Why an image is not to be downloaded.
@@ -1007,6 +1018,15 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert!(!is_still_cached(url));
+        assert!(matches!(locate(url), Located::Missing));
+
+        // The same for a file that turned out to be gone when it was read.
+        super::write_whole(&path, b"image").unwrap();
+        assert!(matches!(locate(url), Located::File { .. }));
+        super::forget_missing(&path);
+        assert!(matches!(locate(url), Located::File { .. }));
+        std::fs::remove_file(&path).unwrap();
+        super::forget_missing(&path);
         assert!(matches!(locate(url), Located::Missing));
     }
 

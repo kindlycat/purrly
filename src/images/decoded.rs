@@ -843,16 +843,39 @@ pub(super) fn load_padded(
         gpui_kit::Resource::Path(path) => Some(path.clone()),
         _ => None,
     };
+    let (gone, is_gone) = futures::channel::oneshot::channel::<PathBuf>();
+    cx.spawn(async move |cx| {
+        // Otherwise the sender was dropped.
+        if let Ok(path) = is_gone.await {
+            cx.update(|cx| load_missing_again(path, cx));
+        }
+    })
+    .detach();
     // Does nothing until it is awaited.
     let decoded = <gpui_kit::ImgResourceLoader as gpui_kit::Asset>::load(source, cx);
     async move {
-        let animation = file.and_then(|path| decode_animation(&path, length));
+        let animation = file
+            .as_ref()
+            .and_then(|path| decode_animation(path, length));
         if let Some((image, complete)) = animation {
             return Ok((std::sync::Arc::new(image), complete));
         }
-        let data = decoded.await?;
-        Ok((pad_frames(&data), true))
+        let data = decoded.await;
+        if data.is_err()
+            && let Some(path) = file.filter(|path| !path.exists())
+        {
+            let _ = gone.send(path.to_path_buf());
+        }
+        Ok((pad_frames(&data?), true))
     }
+}
+
+/// Forgets an image whose file is gone, such as when the system emptied the cache
+/// folder, so that it is downloaded again when it is drawn.
+fn load_missing_again(path: PathBuf, cx: &mut gpui_kit::App) {
+    super::cache::forget_missing(&path);
+    drop_changed(gpui_kit::Resource::Path(path.into()), cx);
+    refresh_after_download(cx);
 }
 
 /// The largest image file that is decoded, as in GPUI's own loader.

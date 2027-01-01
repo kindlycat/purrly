@@ -26,6 +26,7 @@
 ### Fixed
 
 - Emotes that could not be loaded are tried again when you turn the proxy on or off.
+- Emotes and badges no longer stay blank when the system empties the cache folder while Purrly runs.
 
 ## 0.6.0 and earlier
 

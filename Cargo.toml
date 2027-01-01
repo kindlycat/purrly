@@ -34,7 +34,7 @@ raw-window-handle = "0.6"
 getrandom = "0.4"
 
 [dev-dependencies]
-purrly-core = { path = "crates/purrly-core", features = ["test-support"] }
+purrly-core = { path = "crates/purrly-core", features = ["test-support", "test-dirs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -60,7 +60,7 @@ codegen-units = 1
 strip = "symbols"
 
 # Optimized like release, but quick to rebuild: for everyday use.
-# `cargo run --profile fast`
+# `cargo run --profile fast`, and `--fast` of the scripts in `crates/purrly-ffi/`.
 [profile.fast]
 inherits = "release"
 lto = "off"

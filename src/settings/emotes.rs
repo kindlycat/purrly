@@ -1,7 +1,5 @@
 //! The Emotes page, with the emote proxy settings.
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::*;
 
@@ -97,29 +95,14 @@ impl SettingsWindow {
     }
 
     fn render_proxy(&self, cx: &mut Context<Self>) -> Card {
-        let valid = crate::net::proxy::is_valid_base(&config::settings().proxy_url);
-        let address = div()
-            .w(px(280.0))
-            .child(Input::new(&self.controls.proxy_input).small());
-        Card::titled("Proxy")
-            .row(
-                switch_row(
-                    "proxy-enabled",
-                    "Enable proxy",
-                    |s| &mut s.proxy_enabled,
-                    cx,
-                )
-                .description("Route 7TV, BetterTTV and FrankerFaceZ requests through it"),
+        Card::titled("Proxy").row(
+            switch_row(
+                "proxy-enabled",
+                "Enable proxy",
+                |s| &mut s.proxy_enabled,
+                cx,
             )
-            .row(
-                Row::new("Address", address)
-                    .keywords("url server")
-                    .error(
-                        (!valid).then_some(
-                            "Must be an http:// or https:// URL with a host and no path.",
-                        ),
-                    )
-                    .reset(reset_button("proxy-url", |s| &mut s.proxy_url, cx)),
-            )
+            .description("Route 7TV, BetterTTV and FrankerFaceZ requests through it"),
+        )
     }
 }

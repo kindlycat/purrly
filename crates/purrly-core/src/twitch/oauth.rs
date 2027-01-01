@@ -24,10 +24,22 @@ pub const SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows u
 /// that these keep coming to who has yet to allow the others.
 pub const EVENT_SCOPES: &str = "user:read:follows channel:moderate moderator:manage:automod";
 
-/// Those of [`SCOPES`] that reading and writing in chat takes: all that the
-/// mobile apps ask for.
-pub const CHAT_SCOPES: &str =
-    "chat:read chat:edit user:read:chat user:read:follows user:read:emotes";
+/// What the mobile apps ask for: those of [`SCOPES`] that reading and writing
+/// in chat takes, [`MODERATION_SCOPES`], [`AUTOMOD_SCOPES`],
+/// [`CLIP_SCOPES`] and [`BLOCK_SCOPES`].
+pub const MOBILE_SCOPES: &str = "chat:read chat:edit user:read:chat user:read:follows user:read:emotes moderator:manage:banned_users moderator:manage:chat_messages moderator:manage:automod clips:edit user:manage:blocked_users";
+
+/// Those of [`SCOPES`] that the block list takes.
+pub const BLOCK_SCOPES: &str = "user:manage:blocked_users";
+
+/// Those of [`SCOPES`] that pinning and deleting messages, timeouts and bans take.
+pub const MODERATION_SCOPES: &str = "moderator:manage:banned_users moderator:manage:chat_messages";
+
+/// What seeing and reviewing the messages that AutoMod holds takes.
+pub const AUTOMOD_SCOPES: &str = "moderator:manage:automod";
+
+/// What making a clip takes. The desktop app does not make any.
+pub const CLIP_SCOPES: &str = "clips:edit";
 
 /// Tokens obtained from Twitch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

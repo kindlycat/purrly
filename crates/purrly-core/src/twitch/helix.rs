@@ -174,6 +174,20 @@ pub struct LiveStream {
     pub title: String,
 }
 
+/// A channel that a search found.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FoundChannel {
+    pub broadcaster_login: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub game_name: String,
+    #[serde(default)]
+    pub is_live: bool,
+    /// The picture of the channel, not of the stream.
+    #[serde(default)]
+    pub thumbnail_url: String,
+}
+
 /// A followed channel, live or offline (Helix `/streams/followed`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct FollowedStream {
@@ -183,6 +197,22 @@ pub struct FollowedStream {
     pub title: String,
     pub viewer_count: u64,
     pub thumbnail_url: String,
+}
+
+/// A channel that the user follows, live or not (Helix `/channels/followed`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct FollowedChannel {
+    pub broadcaster_id: String,
+    pub broadcaster_login: String,
+    pub broadcaster_name: String,
+}
+
+/// A part of a long list.
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// For the next part, if there is one.
+    pub cursor: Option<String>,
 }
 
 /// One page of followed channels plus the cursor for the next page.
@@ -635,6 +665,52 @@ impl Helix {
         })
     }
 
+    /// All channels the signed-in user follows (`user:read:follows`), the
+    /// latest follow first.
+    pub async fn followed_channels(
+        &self,
+        user_id: &str,
+        after: Option<&str>,
+    ) -> Result<Page<FollowedChannel>> {
+        let url = format!(
+            "{API}/channels/followed?user_id={}&first=100",
+            crate::twitch::oauth::urlencode(user_id)
+        );
+        self.page(url, after).await
+    }
+
+    /// The channels whose name or description fits `query`, live or not.
+    pub async fn search_channels(
+        &self,
+        query: &str,
+        after: Option<&str>,
+    ) -> Result<Page<FoundChannel>> {
+        let url = format!(
+            "{API}/search/channels?first=30&query={}",
+            crate::twitch::oauth::urlencode(query)
+        );
+        self.page(url, after).await
+    }
+
+    /// The part of the list at `url` that follows the cursor `after`.
+    async fn page<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        mut url: String,
+        after: Option<&str>,
+    ) -> Result<Page<T>> {
+        if let Some(cursor) = after {
+            url.push_str("&after=");
+            url.push_str(&crate::twitch::oauth::urlencode(cursor));
+        }
+        let data: PagedData<Vec<T>> = self.get_json(&url).await?;
+        let cursor = data.pagination.cursor.filter(|c| !c.is_empty());
+        Ok(Page {
+            // An empty part is the last, whatever Twitch says.
+            cursor: cursor.filter(|_| !data.data.is_empty()),
+            items: data.data,
+        })
+    }
+
     pub async fn user_by_login(&self, login: &str) -> Result<Option<User>> {
         let url = format!(
             "{API}/users?login={}",
@@ -674,6 +750,25 @@ impl Helix {
         let url = format!("{API}/clips?id={}", crate::twitch::oauth::urlencode(slug));
         let data: Data<Vec<Clip>> = self.get_json(&url).await?;
         Ok(data.data.into_iter().next())
+    }
+
+    /// Makes a clip of what a live channel has just shown, and returns its slug
+    /// (clips:edit). Twitch may take a few seconds to have it ready.
+    pub async fn create_clip(&self, broadcaster_id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        let url = format!(
+            "{API}/clips?broadcaster_id={}",
+            crate::twitch::oauth::urlencode(broadcaster_id)
+        );
+        let bytes = self
+            .send_authorized_for_body(http::Method::POST, &url, None)
+            .await?;
+        let data: Data<Vec<Created>> = serde_json::from_slice(&bytes)?;
+        let clip = data.data.into_iter().next().context("no clip was made")?;
+        Ok(clip.id)
     }
 
     /// The name of a game (category) by its id.

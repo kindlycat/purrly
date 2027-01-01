@@ -16,8 +16,8 @@ const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// The largest avatar to download.
 const MAX_BYTES: usize = 5 * 1024 * 1024;
 
-fn dir() -> PathBuf {
-    crate::paths::app_dir().join("avatars")
+pub(super) fn dir() -> PathBuf {
+    crate::paths::cache_dir().join("avatars")
 }
 
 /// The file with the avatar of `login`, downloaded unless it is there already.

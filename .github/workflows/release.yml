@@ -28,6 +28,12 @@ jobs:
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
     steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the changelog describes the version
+        if: github.ref_type == 'tag'
+        run: scripts/release-notes.sh CHANGELOG.md "${GITHUB_REF_NAME#v}"
+
       - id: pick
         env:
           SELECTED: ${{ inputs.os || 'all' }}
@@ -184,15 +190,23 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           pattern: purrly-*
           merge-multiple: true
 
+      - name: Take the release notes from the changelog
+        run: scripts/release-notes.sh CHANGELOG.md "${GITHUB_REF_NAME#v}" > notes.md
+
+      # A draft, to be looked over and published by hand. Publishing it updates
+      # releases.json, see pages.yml.
       - uses: softprops/action-gh-release@v2
         with:
+          draft: true
+          body_path: notes.md
           files: |
             dist/Purrly-*.{dmg,exe,AppImage,deb,tar.gz,sha256}
-          generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}

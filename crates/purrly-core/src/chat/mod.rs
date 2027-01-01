@@ -1,5 +1,6 @@
 //! The messages of a channel: their text, emotes and names.
 
+pub mod blocked;
 pub mod completion;
 pub mod emote_sets;
 pub mod fragments;

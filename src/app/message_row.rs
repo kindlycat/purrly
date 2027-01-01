@@ -482,6 +482,8 @@ pub(super) struct LineCtx<'a> {
     pub(super) styles: ChatRowStyles,
     /// Whether animated emotes are painted by the layer above the chat.
     pub(super) external_emotes: bool,
+    /// Whether the list is a reply thread.
+    pub(super) in_thread: bool,
     /// How the list scrolls, which decides how much of its emotes is loaded.
     pub(super) scrolling: Scrolling,
 }
@@ -566,8 +568,8 @@ fn row_style(
     }
 }
 
-/// Header for a reply: clicking the sender name opens the thread; the message
-/// text is not a link.
+/// Header for a reply, as in the mobile apps: who and what it replies to, on one
+/// line. Clicking it opens the thread.
 fn reply_header(
     ix: usize,
     reply: &chat::ReplyRef,
@@ -577,39 +579,36 @@ fn reply_header(
 ) -> AnyElement {
     let thread_id = reply.thread_id.clone();
     let on_thread = on_thread.clone();
-    div()
+    let size = px((config::settings().font_size * 0.85).round());
+    let name = chat::NameStyle::current().short(&reply.display_name, &reply.login);
+    let line = format!("{name}: {}", reply.body).replace('\n', " ");
+    // Only as wide as its text, so that a click beside it opens nothing.
+    h_flex()
         .w_full()
         .min_w_0()
-        .truncate()
         .pb(px(2.0))
-        .text_xs()
-        .text_color(muted_color)
-        .flex()
-        .gap_1()
-        .items_center()
         .child(
-            div()
-                .flex_none()
-                .child(gpui_kit::component::Icon::new(
-                    gpui_kit::assets::IconName::MessageCircleReply,
-                ))
-                .text_color(muted_color),
-        )
-        .child(
-            div()
-                .id(("reply-header-name", ix))
-                .flex_none()
+            h_flex()
+                .id(("reply-header", ix))
+                .min_w_0()
+                .gap_1()
+                .items_center()
+                .text_size(size)
+                .text_color(muted_color)
                 .cursor_pointer()
                 .hover(|s| s.text_color(link_color))
-                .child(format!(
-                    "Replying to {}:",
-                    chat::NameStyle::current().short(&reply.display_name, &reply.login)
-                ))
+                .child(
+                    svg()
+                        .path("reply-arrow.svg")
+                        .flex_none()
+                        .size(size)
+                        .text_color(muted_color),
+                )
+                .child(div().min_w_0().truncate().child(line))
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_thread(thread_id.clone(), window, cx)
                 }),
         )
-        .child(div().min_w_0().truncate().child(reply.body.clone()))
         .into_any_element()
 }
 
@@ -986,12 +985,7 @@ fn hover_buttons(
         .on_copy_send
         .as_ref()
         .filter(|_| settings.copy_send_button);
-    let on_pin = ctx
-        .handlers
-        .on_pin
-        .as_ref()
-        .filter(|_| !row.deleted && !row.id.is_empty());
-    if !show_reply && !settings.copy_button && on_copy_send.is_none() && on_pin.is_none() {
+    if !show_reply && !settings.copy_button && on_copy_send.is_none() {
         return None;
     }
     let target = ReplyTarget {
@@ -1067,14 +1061,6 @@ fn hover_buttons(
                     .inset_0(),
                 )
             })
-            .when_some(on_pin.cloned(), |el, on_pin| {
-                let id = row.id.clone();
-                el.child(
-                    button(("pin-btn", ix), gpui_kit::assets::IconName::Pin)
-                        .tooltip("Pin for everyone")
-                        .on_click(move |_: &ClickEvent, window, cx| on_pin(id.clone(), window, cx)),
-                )
-            })
             .when(show_reply, |el| {
                 el.child(
                     button(("reply-btn", ix), gpui_kit::assets::IconName::CornerUpLeft)
@@ -1128,17 +1114,14 @@ pub(super) fn render_line(
     let on_row_hover = handlers.on_row_hover.clone();
 
     let buttons = hover_buttons(row, hovered, ctx, cx);
-    let mod_target = ModTarget {
-        login: row.login.clone(),
-        display_name: chat::NameStyle::current().full(&row.display_name, &row.login),
-        id: row.id.clone(),
-        user_id: row.user_id.clone(),
-        own: row.own,
-    };
+    let on_menu = handlers.on_menu.clone();
+    let menu_row = row.clone();
+    let in_thread = ctx.in_thread;
+    let mod_target = ModTarget::new(row);
     // Ctrl+Option (Control+Alt) + click anywhere on a message opens the
     // moderation popup for its sender. On macOS GPUI reports a Ctrl+click as
-    // a right-button click with `control` cleared, so there the gesture is a
-    // right click with Option held.
+    // a right-button click with `control` cleared, so there the system is
+    // asked whether Control was held.
     let mod_click = {
         let on_mod_click = handlers.on_mod_click.clone();
         move |position: Point<Pixels>, window: &mut Window, cx: &mut gpui_kit::App| {
@@ -1239,7 +1222,10 @@ pub(super) fn render_line(
         .on_mouse_up(
             MouseButton::Right,
             move |event: &MouseUpEvent, window, cx| {
-                if cfg!(target_os = "macos") && event.modifiers.alt {
+                if cfg!(target_os = "macos")
+                    && event.modifiers.alt
+                    && crate::platform::click::was_control_click()
+                {
                     // Don't open the popup when a right click ends a text
                     // selection drag.
                     if gpui_kit::base::TextSelection::has_selection(window, cx) {
@@ -1247,6 +1233,9 @@ pub(super) fn render_line(
                     }
                     cx.stop_propagation();
                     mod_click(event.position, window, cx);
+                } else {
+                    cx.stop_propagation();
+                    on_menu(menu_row.clone(), in_thread, event.position, window, cx);
                 }
             },
         )

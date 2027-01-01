@@ -612,8 +612,18 @@ fn render_tone_row(colors: &ThemeColor, on_tone: &OnToneFn) -> AnyElement {
         .into_any_element()
 }
 
-/// One grid cell (an emote image, or the name until it is loaded, or an emoji
-/// glyph).
+/// The first frame of an emote, until all of it is downloaded.
+fn still_image(still: std::sync::Arc<gpui_kit::RenderImage>) -> AnyElement {
+    EmoteImage::new(
+        ImageSource::Render(still),
+        size(px(IMAGE), px(IMAGE)),
+        Animate::Layer(EmoteLayer::Panel),
+    )
+    .into_any_element()
+}
+
+/// One grid cell (an emote image, which is blank until something of it is loaded,
+/// or its name if there is none, or an emoji glyph).
 fn render_cell(
     ix: usize,
     item: &PanelItem,
@@ -626,26 +636,14 @@ fn render_cell(
     let text = item.text.clone();
     let tooltip = item.tooltip.clone();
     let content: AnyElement = match &item.image {
-        Some(url)
-            if matches!(scrolling, Scrolling::Fast(_)) && !crate::images::cache::is_cached(url) =>
-        {
-            div().into_any_element()
-        }
         Some(url) => {
-            let placeholder = |name: String| {
-                div()
-                    .w_full()
-                    .px_0p5()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .truncate()
-                    .child(name)
-                    .into_any_element()
-            };
-            let source =
-                crate::images::decoded::in_panel(|| crate::images::cache::image_source(url, cx));
+            // What only flies past is not downloaded.
+            let flies = matches!(scrolling, Scrolling::Fast(_));
+            let source = (!flies || crate::images::cache::is_cached(url)).then(|| {
+                crate::images::decoded::in_panel(|| crate::images::cache::image_source(url, cx))
+            });
             match source {
-                ImageSource::Resource(Resource::Path(_) | Resource::Embedded(_)) => {
+                Some(source @ ImageSource::Resource(Resource::Path(_) | Resource::Embedded(_))) => {
                     EmoteImage::new(
                         source,
                         size(px(IMAGE), px(IMAGE)),
@@ -654,7 +652,18 @@ fn render_cell(
                     .scrolling(scrolling)
                     .into_any_element()
                 }
-                _ => placeholder(item.name.clone()),
+                _ => match crate::images::decoded::still(url) {
+                    Some(still) => still_image(still),
+                    None if crate::images::cache::is_unavailable(url) => div()
+                        .w_full()
+                        .px_0p5()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .truncate()
+                        .child(item.name.clone())
+                        .into_any_element(),
+                    None => div().into_any_element(),
+                },
             }
         }
         None => div().text_xl().child(item.text.clone()).into_any_element(),
@@ -710,6 +719,14 @@ fn render_rows(
     on_pick: &OnPickFn,
     cx: &mut App,
 ) -> Vec<AnyElement> {
+    let cells = layout.rows[visible.rows.clone()]
+        .iter()
+        .flat_map(|row| match row {
+            GridRow::Heading(_) => 0..0,
+            GridRow::Cells(cells) => cells.clone(),
+        });
+    let urls = cells.filter_map(|ix| items[layout.matching[ix]].image.as_deref());
+    crate::images::decoded::panel_shows(urls, cx);
     let mut grid_children: Vec<AnyElement> = Vec::new();
     for row in &layout.rows[visible.rows.clone()] {
         match row {

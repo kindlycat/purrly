@@ -13,6 +13,10 @@ use crate::twitch::oauth::urlencode;
 #[derive(Debug, Clone, Deserialize)]
 pub struct BlockedUser {
     pub user_id: String,
+    #[serde(default)]
+    pub user_login: String,
+    #[serde(default)]
+    pub display_name: String,
 }
 
 /// A game or another category of streams.

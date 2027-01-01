@@ -1,0 +1,6 @@
+PRODUCT_BUNDLE_IDENTIFIER = io.github.kindlycat.purrly
+PRODUCT_BUNDLE_IDENTIFIER[config=Debug] = io.github.kindlycat.purrly.dev
+
+// Not in the repository. To run the app on a phone it needs the id of your
+// team: DEVELOPMENT_TEAM = ...
+#include? "Local.xcconfig"

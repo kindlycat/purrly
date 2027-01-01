@@ -346,6 +346,7 @@ impl ChatTab {
                 ChatEvent::Connected { after_drop } => self.connected(after_drop, cx),
                 ChatEvent::Disconnected => self.reconnected_task = None,
                 ChatEvent::RoleKnown => cx.emit(ChatTabEvent::RoleKnown),
+                ChatEvent::Unhidden => self.catch_up_recent(true, cx.http_client(), cx),
                 ChatEvent::AuthFailed(token) => cx.emit(ChatTabEvent::AuthFailed(token)),
                 // For the rest it is loaded with the channel, or remembered.
                 ChatEvent::ChannelId(id) => {
@@ -572,12 +573,13 @@ impl ChatTab {
         cx.notify();
     }
 
-    /// The pinned message, unless the user hid it or blocked its sender.
+    /// The pinned message, unless the user hid it, or blocked its sender and does
+    /// not moderate the channel.
     pub fn shown_pin(&self, cx: &gpui_kit::App) -> Option<&Pin> {
         let hidden = cx.try_global::<HiddenPins>();
         self.pin.as_ref().filter(|pin| {
             !hidden.is_some_and(|hidden| hidden.0.contains(&pin.line.id))
-                && !is_blocked(&pin.line.user_id, cx)
+                && !(self.state.hides_blocked() && is_blocked(&pin.line.user_id, cx))
         })
     }
 

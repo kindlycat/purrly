@@ -1,4 +1,4 @@
-//! Persistent app config stored in ~/Library/Application Support/Purrly.
+//! Persistent app config, stored in the folder of [`purrly_core::paths::app_dir`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -158,8 +158,6 @@ pub struct Settings {
     pub other_themes: std::collections::BTreeMap<String, ThemeOverrides>,
     /// Route 7TV/BTTV/FFZ API, CDN and WebSocket traffic through the proxy.
     pub proxy_enabled: bool,
-    /// Proxy base URL (e.g. `https://ext.rte.net.ru:8443`).
-    pub proxy_url: String,
     /// Include prerelease builds when checking for updates.
     pub beta_updates: bool,
     /// Show notifications through the system instead of in the chat window.
@@ -393,7 +391,6 @@ impl Default for Settings {
             theme: ThemeOverrides::default(),
             other_themes: Default::default(),
             proxy_enabled: false,
-            proxy_url: crate::net::proxy::DEFAULT_URL.to_string(),
             beta_updates: true,
             system_notifications: false,
             notification_position: "top_right".to_string(),
@@ -479,7 +476,7 @@ impl Settings {
 
     /// Sends the traffic of the emote services through the proxy, or not.
     pub fn apply_proxy(&self) {
-        crate::net::proxy::apply(self.proxy_enabled, &self.proxy_url);
+        crate::net::proxy::apply(self.proxy_enabled);
     }
 
     pub fn row_layout(&self) -> RowLayout {
@@ -596,7 +593,6 @@ impl Settings {
         self.shortcut_tab = current.shortcut_tab.clone();
         self.pause_scroll_modifier = current.pause_scroll_modifier.clone();
         self.proxy_enabled = current.proxy_enabled;
-        self.proxy_url = current.proxy_url.clone();
         self.beta_updates = current.beta_updates;
         self.system_notifications = current.system_notifications;
         self.notification_position = current.notification_position.clone();
@@ -918,7 +914,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 }
 
 pub fn config_path() -> PathBuf {
-    data_dir().join("Purrly").join("config.json")
+    purrly_core::paths::app_dir().join("config.json")
 }
 
 /// The account in the config file.

@@ -494,7 +494,9 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let urls = items.iter().filter_map(|item| item.image.as_deref());
-        crate::images::decoded::load_first_frames(urls, cx);
+        // A search looks in everything there is.
+        let all = items_for.1.is_some();
+        crate::images::decoded::load_first_frames(urls, all, cx);
         self.emote_picker.items = items;
         self.emote_picker.items_for = Some(items_for);
         self.emote_picker.layout = None;

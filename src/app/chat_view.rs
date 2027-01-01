@@ -34,6 +34,10 @@ pub(super) type OnThreadFn = Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>
 
 pub(super) type OnOpenThreadFn = Rc<dyn Fn(String, ReplyTarget, &mut Window, &mut gpui_kit::App)>;
 
+/// Gets the message, and whether it is shown in a thread.
+pub(super) type OnMenuFn =
+    Rc<dyn Fn(LineRow, bool, Point<Pixels>, &mut Window, &mut gpui_kit::App)>;
+
 pub(super) type OnRowHoverFn = Rc<dyn Fn(usize, bool, &mut Window, &mut gpui_kit::App)>;
 
 /// Called when the sender's name is clicked: inserts a mention of that login
@@ -244,10 +248,9 @@ pub(super) struct ChatHandlers {
     pub(super) on_thread: OnThreadFn,
     /// `None` when signed out: there is nobody to send as.
     pub(super) on_copy_send: Option<OnThreadFn>,
-    /// Gets the id of the message to pin. `None` for those who may not.
-    pub(super) on_pin: Option<OnThreadFn>,
     pub(super) on_row_hover: OnRowHoverFn,
     pub(super) on_mod_click: ModClickFn,
+    pub(super) on_menu: OnMenuFn,
     pub(super) on_automod: AutoModActionFn,
     pub(super) on_name_click: NameClickFn,
 }
@@ -285,12 +288,6 @@ impl ChatHandlers {
                     update(&app, cx, |this, cx| this.copy_and_send(text, cx));
                 })
             }),
-            on_pin: (signed_in && tab.read(cx).can_moderate()).then(|| -> OnThreadFn {
-                let app = app.clone();
-                Rc::new(move |id, _window, cx| {
-                    update(&app, cx, |this, cx| this.pin_message(&tab, id, cx));
-                })
-            }),
             on_row_hover: Rc::new({
                 let app = app.clone();
                 move |ix, hovered, _window, cx| {
@@ -308,6 +305,14 @@ impl ChatHandlers {
                             // Focus the popup so Esc closes it.
                             window.focus(&this.popups.moderation_focus, cx);
                         }
+                    });
+                }
+            }),
+            on_menu: Rc::new({
+                let app = app.clone();
+                move |row, in_thread, position, window, cx| {
+                    update(&app, cx, |this, cx| {
+                        this.open_message_menu(row, in_thread, position, window, cx);
                     });
                 }
             }),
@@ -568,6 +573,7 @@ fn render_message_list(
                     user_colors: &tab.user_colors.clone(),
                     styles,
                     external_emotes: true,
+                    in_thread: false,
                     scrolling,
                 };
                 let hovered = hovered_row == Some(row.stream_ix);

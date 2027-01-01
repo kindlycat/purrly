@@ -159,17 +159,36 @@ impl std::fmt::Display for BodyTooLarge {
 
 impl std::error::Error for BodyTooLarge {}
 
-/// Reads the body, giving up once it is known to exceed `max` bytes.
-async fn read_body(mut resp: reqwest::Response, max: Option<usize>) -> Result<Vec<u8>> {
+/// Request extension: how long nothing may arrive. For what may take long as a
+/// whole; see also `RequestTimeout`.
+#[derive(Clone, Copy)]
+pub struct StallTimeout(pub Duration);
+
+/// Runs `future`, giving up after `stall`, if there is one.
+async fn unless_stalled<T>(stall: Option<Duration>, future: impl Future<Output = T>) -> Result<T> {
+    match stall {
+        Some(stall) => tokio::time::timeout(stall, future)
+            .await
+            .map_err(|_| anyhow!("nothing arrived for {stall:?}")),
+        None => Ok(future.await),
+    }
+}
+
+/// Reads the body, giving up once it is known to exceed `max` bytes, or when
+/// nothing arrives for as long as `stall`.
+async fn read_body(
+    mut resp: reqwest::Response,
+    max: Option<usize>,
+    stall: Option<Duration>,
+) -> Result<Vec<u8>> {
     let max = max.unwrap_or(usize::MAX);
     let content_length = resp.content_length();
     if content_length.is_some_and(|len| len > max as u64) {
         return Err(BodyTooLarge { content_length }.into());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
+    while let Some(chunk) = unless_stalled(stall, resp.chunk())
+        .await?
         .map_err(|e| anyhow!("reading body failed: {e}"))?
     {
         if chunk.len() > max - bytes.len() {
@@ -295,6 +314,7 @@ impl HttpClient for ReqwestClient {
                 .cloned()
                 .unwrap_or(RedirectPolicy::NoFollow);
             let max_body = req.extensions().get::<MaxBodyBytes>().map(|m| m.0);
+            let stall = req.extensions().get::<StallTimeout>().map(|s| s.0);
             let headers_only = req.extensions().get::<HeadersOnly>().is_some();
             let headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> = req
                 .headers()
@@ -326,9 +346,9 @@ impl HttpClient for ReqwestClient {
             }
 
             let resp = runtime()
-                .spawn(async move { builder.send().await })
+                .spawn(async move { unless_stalled(stall, builder.send()).await })
                 .await
-                .map_err(|e| anyhow!("http task failed: {e}"))?
+                .map_err(|e| anyhow!("http task failed: {e}"))??
                 .map_err(request_error)?;
 
             let status = http::StatusCode::from_u16(resp.status().as_u16())?;
@@ -345,7 +365,7 @@ impl HttpClient for ReqwestClient {
                 Vec::new()
             } else {
                 runtime()
-                    .spawn(read_body(resp, max_body))
+                    .spawn(read_body(resp, max_body, stall))
                     .await
                     .map_err(|e| anyhow!("http body task failed: {e}"))??
             };
@@ -419,6 +439,16 @@ mod tests {
         assert_eq!(ok, b"0123456789");
         let error = get(serve(b"0123456789x"), MaxBodyBytes(10)).unwrap_err();
         assert!(error.is::<BodyTooLarge>(), "{error}");
+    }
+
+    #[test]
+    fn gives_up_when_nothing_arrives() {
+        // Accepts the connection by itself, and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        assert!(get(url, StallTimeout(Duration::from_millis(50))).is_err());
+        let ok = get(serve(b"0123456789"), StallTimeout(Duration::from_secs(5))).unwrap();
+        assert_eq!(ok, b"0123456789");
     }
 
     #[test]

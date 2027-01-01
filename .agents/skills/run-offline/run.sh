@@ -29,7 +29,7 @@ mkdir -p "$data"
 }
 JSON
 
-unset XDG_DATA_HOME
+unset XDG_DATA_HOME XDG_CACHE_HOME
 export HOME="$home"
 export PURRLY_BACKGROUND="${PURRLY_BACKGROUND:-1}"
 case $(uname) in

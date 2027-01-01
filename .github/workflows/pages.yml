@@ -1,0 +1,88 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "assets/icon.svg"
+      - "assets/screenshots/**"
+      - ".github/workflows/pages.yml"
+  # For releases.json. Drafts are not in it, and do not start this either.
+  release:
+    types: [published, edited, unpublished, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  # A release runs this for its tag, but only the main branch may deploy.
+  deploy-main:
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run pages.yml -R "$GITHUB_REPOSITORY" --ref "$BRANCH"
+
+  deploy:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The icon and screenshots stay in assets/, where the README uses them.
+      - name: Put the site together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          mkdir _site
+          cp -R site/. _site/
+          # releases.json, for the page and the updater of the app: the newest
+          # stable release, v1.2.3, and the newest with betas, v1.2.3-beta.1,
+          # counted. Only the tag tells them apart. Other tags, such as mobile-v*,
+          # are left out. Versions are ordered as in src/updater.rs.
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq '
+            def number_or_word: tonumber? // .;
+            def version_key:
+              .tag_name | ltrimstr("v") | index("-") as $dash
+              | (if $dash then .[:$dash] else . end | split(".") | map(tonumber? // 0)) as $numbers
+              | [$numbers, (if $dash then 0 else 1 end),
+                 (if $dash then .[$dash + 1:] | split(".") | map(number_or_word) else [] end)];
+            def newest:
+              max_by(version_key)
+              | if . then {tag_name, html_url, assets: [.assets[] | {name, browser_download_url}]} else null end;
+
+            def is_stable: .tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$");
+            def is_beta: .tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+-beta([.][0-9]+)?$");
+
+            map(select((.draft | not) and (.assets | length > 0)))
+            | {stable: map(select(is_stable)) | newest, beta: map(select(is_stable or is_beta)) | newest}
+          ' > _site/releases.json
+          # GitHub's latest release may be one of the mobile apps.
+          page="$(jq -r '.stable.html_url // empty' _site/releases.json)"
+          if [ -n "$page" ]; then
+            sed -i "s|https://github.com/kindlycat/purrly/releases/latest|$page|" _site/index.html
+          fi
+          cp assets/icon.svg _site/
+          cp -R assets/screenshots _site/
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4

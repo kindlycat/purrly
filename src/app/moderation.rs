@@ -3,14 +3,17 @@
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
 
 use super::commands::Outcome;
 use super::{App, OnCloseFn};
+use crate::chat;
+use crate::command::TIMEOUTS;
 use crate::ui::style::{self, PILL};
 
 /// The Twitch user called `login`.
@@ -34,15 +37,37 @@ type OnModActionFn = Rc<dyn Fn(ModAction, &mut Window, &mut gpui_kit::App)>;
 
 type OnModTargetFn = Rc<dyn Fn(ModTarget, Point<Pixels>, &mut Window, &mut gpui_kit::App)>;
 
-/// A message moderation target (clicking the sender's nickname).
+/// A message to moderate, and what can be done with it.
 #[derive(Clone)]
 pub(super) struct ModTarget {
     pub(super) login: String,
     pub(super) display_name: String,
     pub(super) id: String,
     pub(super) user_id: String,
+    text: String,
     /// The message was sent by the signed-in user.
-    pub(super) own: bool,
+    own: bool,
+    can_pin: bool,
+    can_delete: bool,
+    can_ban: bool,
+}
+
+impl ModTarget {
+    pub(super) fn new(line: &chat::Line) -> Self {
+        // A held message is not in the chat: it can only be decided about.
+        let there = line.automod.is_none();
+        Self {
+            login: line.login.clone(),
+            display_name: chat::NameStyle::current().full(&line.display_name, &line.login),
+            id: line.id.clone(),
+            user_id: line.user_id.clone(),
+            text: line.text.clone(),
+            own: line.own,
+            can_pin: there && line.can_pin(),
+            can_delete: there && line.can_delete(),
+            can_ban: there && line.can_ban(),
+        }
+    }
 }
 
 /// The moderation popup opened by clicking the sender's nickname.
@@ -54,13 +79,14 @@ pub(super) struct ModPopup {
     msg_id: String,
     /// Sender's Twitch user id (for the bans API).
     user_id: String,
+    /// The message, to show what is being moderated.
+    text: String,
     /// Position within the chat area.
     position: Point<Pixels>,
-    /// Whether the signed-in user may moderate this channel: decides which
-    /// actions the popup offers (own messages can always be deleted).
-    can_moderate: bool,
-    /// The message was sent by the signed-in user: only deletion is offered.
-    own: bool,
+    can_pin: bool,
+    can_delete: bool,
+    /// Whether the sender can be timed out, banned and unbanned.
+    can_ban: bool,
     /// The typed timeout is no duration.
     bad_timeout: bool,
 }
@@ -68,10 +94,13 @@ pub(super) struct ModPopup {
 /// A moderation action picked in the popup.
 #[derive(Clone, Copy)]
 enum ModAction {
+    Pin,
     DeleteMessage,
     /// Timeout in seconds.
     Timeout(u64),
     Ban,
+    /// Ends a ban or a timeout.
+    Unban,
 }
 
 pub(super) type ModClickFn = OnModTargetFn;
@@ -80,8 +109,7 @@ type ModActionFn = OnModActionFn;
 
 impl App {
     /// Opens the moderation popup at `position` (window coordinates) for the
-    /// clicked message. Only moderators and the broadcaster can moderate, so
-    /// for anyone else nothing opens.
+    /// clicked message, if there is anything the signed-in user can do with it.
     pub(super) fn open_mod_popup(
         &mut self,
         target: ModTarget,
@@ -89,13 +117,16 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let can_moderate = self
+        let moderates = self
             .tabs
             .get(self.active)
             .is_some_and(|tab| tab.read(cx).can_moderate());
         // Any signed-in user can delete their own message; everything else
         // needs moderation rights.
-        if !can_moderate && !target.own {
+        let can_pin = moderates && target.can_pin;
+        let can_delete = (moderates || target.own) && target.can_delete;
+        let can_ban = moderates && target.can_ban;
+        if !can_pin && !can_delete && !can_ban {
             return;
         }
         self.popups.moderation = Some(ModPopup {
@@ -103,9 +134,11 @@ impl App {
             display_name: target.display_name,
             msg_id: target.id,
             user_id: target.user_id,
+            text: target.text,
             position,
-            can_moderate,
-            own: target.own,
+            can_pin,
+            can_delete,
+            can_ban,
             bad_timeout: false,
         });
         // The custom-timeout field: Enter applies the typed duration.
@@ -134,7 +167,7 @@ impl App {
         if raw.trim().is_empty() {
             return;
         }
-        let secs = crate::command::parse_duration(raw.trim()).filter(|secs| *secs > 0);
+        let secs = crate::command::parse_timeout(&raw);
         let Some(secs) = secs else {
             self.set_bad_timeout(true, cx);
             return;
@@ -170,15 +203,8 @@ impl App {
         let Some(tab) = self.tabs.get(self.active).cloned() else {
             return;
         };
-        let secs = match action {
-            ModAction::DeleteMessage => None,
-            ModAction::Timeout(secs) => Some(secs),
-            ModAction::Ban => None,
-        };
-        // The bans API needs the target's user id, which is looked up when the
-        // message came without one.
-        if !matches!(action, ModAction::DeleteMessage) && popup.user_id.is_empty() {
-            self.run_ban_command(&tab, popup.login, secs, None, None, cx);
+        if matches!(action, ModAction::Pin) {
+            self.pin_message(&tab, popup.msg_id, cx);
             self.changed(cx);
             return;
         }
@@ -188,7 +214,7 @@ impl App {
         };
         let failure = match action {
             ModAction::DeleteMessage => "Failed to delete message".to_string(),
-            ModAction::Timeout(_) | ModAction::Ban => {
+            _ => {
                 format!("Failed to moderate {}", popup.display_name)
             }
         };
@@ -203,10 +229,28 @@ impl App {
                     helix
                         .delete_chat_message(channel, me, &popup.msg_id)
                         .await?;
-                } else {
-                    helix
-                        .ban_chat_user(channel, me, &popup.user_id, secs, None)
-                        .await?;
+                    return Ok(Outcome::Done);
+                }
+                // The bans API needs the target's user id, which is looked up
+                // when the message came without one.
+                let user_id = match popup.user_id {
+                    id if id.is_empty() => user_id_of(helix, &popup.login).await?,
+                    id => id,
+                };
+                match action {
+                    ModAction::Unban => {
+                        helix.unban_chat_user(channel, me, &user_id).await?;
+                    }
+                    ModAction::Timeout(secs) => {
+                        helix
+                            .ban_chat_user(channel, me, &user_id, Some(secs), None)
+                            .await?;
+                    }
+                    _ => {
+                        helix
+                            .ban_chat_user(channel, me, &user_id, None, None)
+                            .await?;
+                    }
                 }
                 Ok(Outcome::Done)
             },
@@ -214,8 +258,8 @@ impl App {
     }
 }
 
-/// The moderation popup opened by Cmd+clicking a message: buttons to delete
-/// the message, time the sender out, or ban them.
+/// The moderation popup: buttons to pin or delete the message, time the sender
+/// out, ban them, or lift that.
 fn render_mod_popup(
     popup: ModPopup,
     on_action: &ModActionFn,
@@ -223,64 +267,106 @@ fn render_mod_popup(
     focus: &FocusHandle,
     timeout_input: Option<&Entity<InputState>>,
     colors: &gpui_kit::component::theme::ThemeColor,
+    cx: &gpui_kit::App,
 ) -> AnyElement {
-    let button = |id: &'static str, label: &'static str, action: ModAction| -> AnyElement {
+    // A row of a card: an icon and what it does.
+    let row = |id: &'static str,
+               icon: IconName,
+               label: &'static str,
+               color: Hsla,
+               action: ModAction|
+     -> AnyElement {
         let on_action = on_action.clone();
-        Button::new(id)
-            .ghost()
-            .xsmall()
-            .rounded(PILL)
-            .label(label)
+        let hover = style::popup_row_hover(colors);
+        h_flex()
+            .id(id)
+            .w_full()
+            .h(px(30.0))
+            .px(px(8.0))
+            .gap(px(9.0))
+            .items_center()
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .text_sm()
+            .text_color(color)
+            .hover(move |s| s.bg(hover))
+            .child(Icon::new(icon).small())
+            .child(label)
             .on_click(move |_: &ClickEvent, window, cx| on_action(action, window, cx))
             .into_any_element()
     };
-    let timeouts = h_flex().gap_1().children(
-        [
-            ("1s", 1u64),
-            ("10s", 10),
-            ("1m", 60),
-            ("10m", 600),
-            ("30m", 1800),
-            ("1h", 3600),
-            ("2h", 7200),
-        ]
-        .into_iter()
-        .map(|(label, secs)| {
+    let card = |rows: Vec<AnyElement>| {
+        style::popup_card(colors)
+            .p(px(3.0))
+            .gap(px(2.0))
+            .children(style::separated(rows, colors))
+    };
+
+    let mut message = Vec::new();
+    if popup.can_pin {
+        message.push(row(
+            "mod-pin",
+            IconName::Pin,
+            "Pin message",
+            colors.foreground,
+            ModAction::Pin,
+        ));
+    }
+    if popup.can_delete {
+        message.push(row(
+            "mod-delete",
+            IconName::Trash,
+            "Delete message",
+            colors.foreground,
+            ModAction::DeleteMessage,
+        ));
+    }
+
+    let timeout = popup.can_ban.then(|| {
+        let chip = |(label, secs): (&'static str, u64)| {
             let on_action = on_action.clone();
             Button::new(ElementId::Name(format!("mod-timeout-{label}").into()))
-                .ghost()
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(colors.foreground)
+                        .hover(colors.secondary_hover)
+                        .hover_foreground(colors.foreground)
+                        .active(colors.secondary_active),
+                )
+                // The variant's own colour would be drawn almost transparent.
+                .bg(colors.background)
                 .xsmall()
+                .h(px(24.0))
                 .rounded(PILL)
                 .label(label)
+                // All as wide, whatever their text.
+                .flex_1()
+                .min_w_0()
                 .on_click(move |_: &ClickEvent, window, cx| {
                     on_action(ModAction::Timeout(secs), window, cx)
                 })
-                .into_any_element()
-        }),
-    );
-    let on_close_esc = on_close.clone();
-    let mut card = style::popup_card(colors)
-        .p(px(8.0))
-        .gap_1()
-        .child(h_flex().child(button(
-            "mod-delete",
-            "Delete message",
-            ModAction::DeleteMessage,
-        )));
-    if popup.can_moderate && !popup.own {
-        card = card
+        };
+        // In two rows of the same length.
+        let (first, second) = TIMEOUTS.split_at(TIMEOUTS.len() / 2);
+        let chips = [first, second].map(|times| {
+            h_flex()
+                .w_full()
+                .gap(px(5.0))
+                .children(times.iter().copied().map(&chip))
+        });
+        style::popup_card(colors)
+            .p(px(8.0))
+            .gap(px(5.0))
             .child(
                 h_flex()
                     .w_full()
-                    .gap_2()
-                    .pl(px(4.0))
+                    .gap(px(9.0))
+                    .pl(px(3.0))
+                    .pb(px(2.0))
                     .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child("Timeout"),
-                    )
+                    .text_sm()
+                    .child(Icon::new(IconName::Clock).small())
+                    .child("Timeout")
                     // The custom timeout field: Enter applies the typed duration.
                     .when_some(timeout_input, |el, input| {
                         el.child(div().flex_1().min_w_0().child(Input::new(input).xsmall()))
@@ -289,26 +375,34 @@ fn render_mod_popup(
             .when(popup.bad_timeout, |el| {
                 el.child(
                     div()
-                        .px(px(4.0))
+                        .px(px(3.0))
                         .text_xs()
                         .text_color(colors.danger)
-                        .child("Not a duration. Type seconds, or like 10m or 1h30m."),
+                        .child("Type seconds, or like 10m or 1h30m. Two weeks at most."),
                 )
             })
-            .child(timeouts)
-            .child(div().mt_1().child({
-                let on_action = on_action.clone();
-                Button::new("mod-ban")
-                    .danger()
-                    .xsmall()
-                    .px(px(11.0))
-                    .rounded(PILL)
-                    .label("Permanently ban")
-                    .on_click(move |_: &ClickEvent, window, cx| {
-                        on_action(ModAction::Ban, window, cx)
-                    })
-            }));
-    }
+            .children(chips)
+    });
+    let ban = popup.can_ban.then(|| {
+        card(vec![
+            row(
+                "mod-ban",
+                IconName::Ban,
+                "Permanently ban",
+                colors.danger,
+                ModAction::Ban,
+            ),
+            // Always there: Twitch does not tell moderators who is banned.
+            row(
+                "mod-unban",
+                IconName::Undo2,
+                "Remove timeout or ban",
+                colors.foreground,
+                ModAction::Unban,
+            ),
+        ])
+    });
+    let on_close_esc = on_close.clone();
     style::popup(colors)
         .id("mod-popup")
         .track_focus(focus)
@@ -318,12 +412,22 @@ fn render_mod_popup(
                 cx.stop_propagation();
             }
         })
-        .w(px(252.0))
-        .child(style::popup_heading(
-            format!("Moderate {}", popup.display_name),
-            None,
-        ))
-        .child(card)
+        .w(px(280.0))
+        // Who wrote what, as in the mobile apps.
+        .child(style::popup_heading(popup.display_name, None))
+        .children((!popup.text.is_empty()).then(|| {
+            div()
+                .px(px(14.0))
+                .pb(px(10.0))
+                .text_sm()
+                .text_color(colors.muted_foreground)
+                .line_clamp(5)
+                .text_ellipsis()
+                .child(popup.text)
+        }))
+        .children((!message.is_empty()).then(|| card(message)))
+        .children(timeout)
+        .children(ban)
         .into_any_element()
 }
 
@@ -363,6 +467,7 @@ pub(super) fn render_mod_overlay(
         mod_popup_focus,
         mod_timeout_input,
         &colors,
+        cx,
     );
     let on_close_bg = on_close.clone();
     Some(

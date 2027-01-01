@@ -340,6 +340,28 @@ fn name_color(color: &str) -> Option<String> {
         .map(|name| name.to_string())
 }
 
+/// The timeouts that are offered to moderators, as they are written and in
+/// seconds.
+pub const TIMEOUTS: [(&str, u64); 8] = [
+    ("1s", 1),
+    ("10s", 10),
+    ("1m", 60),
+    ("10m", 600),
+    ("30m", 1800),
+    ("1h", 3600),
+    ("2h", 7200),
+    ("3h", 10800),
+];
+
+/// The longest timeout that Twitch takes: two weeks.
+const MAX_TIMEOUT_SECS: u64 = 14 * 24 * 60 * 60;
+
+/// The seconds of a typed timeout, as for [`parse_duration`]. `None` if it is no
+/// duration that Twitch takes.
+pub fn parse_timeout(typed: &str) -> Option<u64> {
+    parse_duration(typed).filter(|secs| (1..=MAX_TIMEOUT_SECS).contains(secs))
+}
+
 /// Parses a timeout duration: a bare number of seconds, or numbers with a unit
 /// (`s`, `m`, `h`, `d`, `w`) that add up (`1h30m`), like Twitch's durations.
 pub fn parse_duration(s: &str) -> Option<u64> {

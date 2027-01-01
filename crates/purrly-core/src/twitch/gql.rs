@@ -42,6 +42,5 @@ pub(super) fn text_of(value: &Value) -> String {
 }
 
 pub(super) fn unix_ms(value: &Value) -> Option<u64> {
-    let time = value.as_str()?.parse::<jiff::Timestamp>().ok()?;
-    u64::try_from(time.as_millisecond()).ok()
+    crate::time::parse_ms(value.as_str()?)
 }

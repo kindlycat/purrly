@@ -13,8 +13,8 @@
 
 use std::sync::{OnceLock, RwLock};
 
-/// Default proxy base (the same mirror the `/pasta` command uses).
-pub const DEFAULT_URL: &str = "https://ext.rte.net.ru:8443";
+/// The proxy (the same mirror the `/pasta` command uses).
+pub const URL: &str = "https://ext.rte.net.ru:8443";
 
 /// Hosts whose traffic is proxied (and their subdomains), matching the
 /// add-on's service map.
@@ -38,40 +38,17 @@ fn base_cell() -> &'static RwLock<Option<String>> {
     BASE.get_or_init(|| RwLock::new(None))
 }
 
-/// The active proxy base (no trailing slash), when the proxy is enabled and
-/// the configured address is valid.
+/// The proxy base (no trailing slash), when the proxy is enabled.
 pub fn base() -> Option<String> {
     base_cell().read().ok().and_then(|b| b.clone())
 }
 
-/// Applies the proxy settings: enabled + a valid address turns proxying on.
-pub fn apply(enabled: bool, address: &str) {
-    let base = if enabled && is_valid_base(address) {
-        Some(normalize_base(address))
-    } else {
-        None
-    };
+/// Turns proxying on or off.
+pub fn apply(enabled: bool) {
+    let base = enabled.then(|| URL.to_string());
     if let Ok(mut cell) = base_cell().write() {
         *cell = base;
     }
-}
-
-/// Whether `address` is a usable proxy base: an `http://` or `https://` URL
-/// with a non-empty host and no path or query.
-pub fn is_valid_base(address: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(address.trim()) else {
-        return false;
-    };
-    matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some_and(|h| !h.is_empty())
-        && (url.path() == "/" || url.path().is_empty())
-        && url.query().is_none()
-        && url.fragment().is_none()
-}
-
-/// Strips whitespace and any trailing slash from a valid base.
-fn normalize_base(address: &str) -> String {
-    address.trim().trim_end_matches('/').to_string()
 }
 
 /// The host part of an absolute URL (lowercased), without port.
@@ -157,18 +134,6 @@ mod tests {
     }
 
     #[test]
-    fn validates_base_addresses() {
-        assert!(is_valid_base("https://ext.rte.net.ru:8443"));
-        assert!(is_valid_base("https://ext.rte.net.ru:8443/"));
-        assert!(is_valid_base("http://proxy.example"));
-        assert!(!is_valid_base(""));
-        assert!(!is_valid_base("ext.rte.net.ru:8443"));
-        assert!(!is_valid_base("ftp://ext.rte.net.ru"));
-        assert!(!is_valid_base("https://ext.rte.net.ru:8443/path"));
-        assert!(!is_valid_base("https://ext.rte.net.ru:8443?x=1"));
-    }
-
-    #[test]
     fn rewrites_service_urls_only_when_enabled() {
         let base = "https://ext.rte.net.ru:8443";
         for url in [
@@ -232,13 +197,11 @@ mod tests {
     }
 
     #[test]
-    fn apply_respects_enabled_and_validity() {
+    fn apply_turns_it_on_and_off() {
         let _guard = base_lock().lock().unwrap_or_else(|e| e.into_inner());
-        apply(true, "https://ext.rte.net.ru:8443/");
-        assert_eq!(base().as_deref(), Some("https://ext.rte.net.ru:8443"));
-        apply(false, "https://ext.rte.net.ru:8443/");
-        assert_eq!(base(), None);
-        apply(true, "not a url");
+        apply(true);
+        assert_eq!(base().as_deref(), Some(URL));
+        apply(false);
         assert_eq!(base(), None);
     }
 }

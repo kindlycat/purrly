@@ -11,6 +11,7 @@ mod notifications;
 mod presets;
 mod search;
 mod shortcuts;
+mod storage;
 mod theme;
 
 pub use shortcuts::{APP_KEY_CONTEXT, VIEWER_KEY_CONTEXT, init_shortcuts};
@@ -44,6 +45,7 @@ enum Section {
     Emotes,
     Shortcuts,
     Presets,
+    Storage,
     About,
 }
 
@@ -58,7 +60,7 @@ impl Section {
             Section::Shortcuts,
         ],
         &[Section::Presets],
-        &[Section::About],
+        &[Section::Storage, Section::About],
     ];
 
     fn label(self) -> &'static str {
@@ -70,6 +72,7 @@ impl Section {
             Section::Emotes => "Emotes",
             Section::Shortcuts => "Shortcuts",
             Section::Presets => "Presets",
+            Section::Storage => "Storage",
             Section::About => "About",
         }
     }
@@ -85,6 +88,7 @@ impl Section {
             // Peach and Teal in the theme file.
             Section::Shortcuts => (IconName::Keyboard, colors.yellow_light),
             Section::Presets => (IconName::Copy, colors.green_light),
+            Section::Storage => (IconName::HardDrive, colors.cyan),
             Section::About => (IconName::Info, colors.muted_foreground),
         }
     }
@@ -114,6 +118,10 @@ pub struct SettingsWindow {
     titlebar_should_move: bool,
     /// Auto-updater state shown in the About section.
     update: crate::updater::UpdateState,
+    /// How many bytes the cache takes. `None` until that is known.
+    cache_size: Option<u64>,
+    /// Whether the cache was just cleared.
+    cache_cleared: bool,
 }
 
 /// The stateful widgets. They hold their own values, so they are rebuilt when
@@ -127,9 +135,6 @@ struct Controls {
     /// Applies the limit typed into `scrollback_input` after a pause.
     scrollback_task: Option<Task<()>>,
     preview_max_input: Entity<InputState>,
-    proxy_input: Entity<InputState>,
-    /// Applies the address typed into `proxy_input` after a pause.
-    proxy_task: Option<Task<()>>,
     /// One colour picker per theme slot: (slot key, label, picker).
     theme_pickers: Vec<(&'static str, &'static str, Entity<ColorPickerState>)>,
     /// One name field per preset.
@@ -232,8 +237,7 @@ pub fn apply_typed(cx: &mut App) {
     }
 }
 
-/// How long after the last key a typed proxy address or scrollback limit is
-/// applied.
+/// How long after the last key a typed scrollback limit is applied.
 const TYPING_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Controls {
@@ -329,31 +333,6 @@ impl Controls {
         )
         .detach();
 
-        let proxy_url = config::settings().proxy_url.clone();
-        let proxy_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(crate::net::proxy::DEFAULT_URL));
-        proxy_input.update(cx, |state, cx| {
-            state.set_value(proxy_url, window, cx);
-        });
-        cx.subscribe_in(
-            &proxy_input,
-            window,
-            |this, _, event: &InputEvent, _window, cx| {
-                if let InputEvent::Change = event {
-                    // Not with every letter: requests would go to the hosts
-                    // that a half-typed address names.
-                    this.controls.proxy_task = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(TYPING_DELAY).await;
-                        let _ = this.update(cx, |this, cx| {
-                            this.apply_proxy_address(cx);
-                            cx.notify();
-                        });
-                    }));
-                }
-            },
-        )
-        .detach();
-
         // Theme colour pickers: each starts at the override when set, else
         // the theme's current colour.
         let mut overrides = config::settings().theme.clone();
@@ -409,8 +388,6 @@ impl Controls {
             scrollback_input,
             scrollback_task: None,
             preview_max_input,
-            proxy_input,
-            proxy_task: None,
             theme_pickers,
             preset_inputs,
             active_preset,
@@ -448,11 +425,10 @@ impl SettingsWindow {
         .detach();
         // The window may be closed before what was typed is applied.
         cx.on_release(|this, cx| {
-            this.apply_proxy_address(cx);
             this.apply_scrollback(cx);
         })
         .detach();
-        Self {
+        let mut this = Self {
             focus,
             section: Section::Appearance,
             search,
@@ -465,7 +441,12 @@ impl SettingsWindow {
             refused_keys: None,
             titlebar_should_move: false,
             update: crate::updater::UpdateState::Idle,
-        }
+            cache_size: None,
+            cache_cleared: false,
+        };
+        // The search shows it from any page.
+        this.measure_cache(cx);
+        this
     }
 
     /// Makes the stateful widgets show settings that were not changed through
@@ -481,20 +462,8 @@ impl SettingsWindow {
 
     /// Applies what was typed in the last moment without waiting any longer.
     fn apply_typed(&mut self, cx: &App) {
-        if self.controls.proxy_task.take().is_some() {
-            self.apply_proxy_address(cx);
-        }
         if self.controls.scrollback_task.take().is_some() {
             self.apply_scrollback(cx);
-        }
-    }
-
-    /// Uses the proxy address in the text field from now on.
-    fn apply_proxy_address(&self, cx: &App) {
-        let address = self.controls.proxy_input.read(cx).value().to_string();
-        if address != config::settings().proxy_url {
-            config::update_settings(|s| s.proxy_url = address);
-            config::settings().apply_proxy();
         }
     }
 
@@ -542,6 +511,9 @@ impl SettingsWindow {
             cx_app.defer(reload_controls);
         }
         after.apply_proxy();
+        if before.proxy_enabled != after.proxy_enabled {
+            crate::images::cache::retry_failed();
+        }
         // Re-render this window (controls are controlled: they show the
         // values read back from the settings) and the chat windows.
         cx.notify();
@@ -558,6 +530,7 @@ impl SettingsWindow {
             Section::Emotes => self.render_emotes(cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::Presets => self.render_presets(),
+            Section::Storage => self.render_storage(cx),
             Section::About => self.render_about(cx),
         }
     }
@@ -628,6 +601,9 @@ impl SettingsWindow {
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.section = section;
+                    if section == Section::Storage {
+                        this.measure_cache(cx);
+                    }
                     // The field that was recording a shortcut is gone.
                     this.capturing = None;
                     this.search

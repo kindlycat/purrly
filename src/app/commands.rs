@@ -172,6 +172,25 @@ impl App {
         true
     }
 
+    /// Blocks the user `login`, or no longer, and tells so in the tab, like
+    /// `/block` and `/unblock`.
+    pub(super) fn change_blocked(
+        &mut self,
+        login: String,
+        blocked: bool,
+        tab: &Entity<ChatTab>,
+        cx: &mut Context<Self>,
+    ) {
+        let verb = if blocked { "block" } else { "unblock" };
+        let Some(helix) = self.helix_or_notice(verb, tab, cx) else {
+            return;
+        };
+        let failure = format!("Failed to {verb} {login}");
+        self.request(helix, tab, failure, None, cx, async move |helix, _, _| {
+            block(helix, &login, blocked).await
+        });
+    }
+
     /// Makes a request in the tab's channel. `request` gets the ids of the
     /// channel and of the signed-in user; an error is shown in the tab after
     /// `failure`, and the command `typed` for it is not lost: it goes back to

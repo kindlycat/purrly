@@ -194,7 +194,7 @@ impl Client {
     /// same order.
     pub fn saved_images(&self, urls: Vec<String>) -> Vec<Option<String>> {
         let file = |url: &String| {
-            let path = files::cached_image_path(url).filter(|_| files::is_cached(url))?;
+            let path = files::cached_image_path(url).filter(|_| files::is_still_cached(url))?;
             Some(path.to_string_lossy().into_owned())
         };
         urls.iter().map(file).collect()

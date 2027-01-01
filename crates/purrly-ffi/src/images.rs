@@ -8,8 +8,8 @@ use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
 use http_client::HttpClient;
 use purrly_core::images::files::{
-    Download, Downloaded, Located, end_download, hurry_download, is_cached, keep_download, locate,
-    start_download, start_panel_download, still_url, take_panel_download,
+    Download, Downloaded, Located, end_download, hurry_download, is_still_cached, keep_download,
+    locate, start_download, start_panel_download, still_url, take_panel_download,
 };
 
 /// What the emote panel gets for an emote.
@@ -80,7 +80,7 @@ impl Images {
     /// An image with the first frame of the emote at `url`, unless the whole of
     /// it is there.
     pub async fn still(&self, url: &str) -> Option<PathBuf> {
-        if is_cached(url) {
+        if is_still_cached(url) {
             return None;
         }
         if let Some(still) = still_url(url)
@@ -107,6 +107,8 @@ impl Images {
     }
 
     async fn fetch(&self, url: &str, usage: Use) -> Fetched {
+        // Forgets a file that is gone.
+        is_still_cached(url);
         match locate(url) {
             Located::File { path, stale } => {
                 if stale && let Some(download) = start(url, usage) {

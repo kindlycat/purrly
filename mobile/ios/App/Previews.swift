@@ -36,6 +36,16 @@ final class Previews: @unchecked Sendable {
         lock.withLock { states.removeAll() }
     }
 
+    /// Its file is gone: the system may empty the cache. So it is looked up again.
+    func forget(_ url: String) {
+        lock.withLock {
+            states = states.filter { key, state in
+                if case .known = state { !key.hasSuffix(" \(url)") } else { true }
+            }
+        }
+        NotificationCenter.default.post(name: Self.changed, object: url)
+    }
+
     /// Unless that was done already.
     func load(_ url: String, maxSize: Int) {
         let key = Self.key(url, maxSize)
@@ -74,9 +84,12 @@ struct PreviewBlock {
     }
 
     let kind: Kind
-    /// Where a tap leads.
-    let url: URL?
+    /// The address of the link that it is shown for.
+    let link: String?
     let frame: CGRect
+
+    /// Where a tap leads.
+    var url: URL? { link.flatMap(URL.init(string:)) }
 
     static let clipHeight: CGFloat = 64
     private static let space: CGFloat = 5
@@ -94,10 +107,9 @@ struct PreviewBlock {
         }
         guard !links.isEmpty else { return ([], []) }
         var blocks: [PreviewBlock] = [], y = top
-        func add(_ kind: Kind, _ url: String?, _ size: CGSize) {
+        func add(_ kind: Kind, _ link: String?, _ size: CGSize) {
             y += space
-            blocks.append(PreviewBlock(
-                kind: kind, url: url.flatMap(URL.init(string:)), frame: CGRect(origin: CGPoint(x: left, y: y), size: size)))
+            blocks.append(PreviewBlock(kind: kind, link: link, frame: CGRect(origin: CGPoint(x: left, y: y), size: size)))
             y += size.height
         }
         let previews = Previews.shared, urls = links.map(\.url)
@@ -207,10 +219,10 @@ final class PreviewView: UIView {
             content.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: content.length))
             label.attributedText = content
         }
-        load(file)
+        load(file, for: block.link)
     }
 
-    private func load(_ file: String?) {
+    private func load(_ file: String?, for link: String?) {
         guard file != self.file || picture.image == nil else { return }
         self.file = file
         picture.image = nil
@@ -223,7 +235,10 @@ final class PreviewView: UIView {
         }
         Task { [weak self] in
             let image = await Task.detached(priority: .userInitiated) { Self.decode(file, side) }.value
-            guard let image else { return }
+            guard let image else {
+                if let link, !FileManager.default.fileExists(atPath: file) { Previews.shared.forget(link) }
+                return
+            }
             Self.images.setObject(image, forKey: key, cost: (image.cgImage?.bytesPerRow ?? 0) * (image.cgImage?.height ?? 0))
             if self?.file == file { self?.picture.image = image }
         }

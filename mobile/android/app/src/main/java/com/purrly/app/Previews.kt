@@ -63,8 +63,19 @@ object Previews {
         for (url in urls) tell(url)
     }
 
-    /** What was looked up is looked up again. */
-    fun clear() = synchronized(states) { states.clear() }
+    /** What was looked up is looked up again. Only for the main thread. */
+    fun clear() {
+        synchronized(states) { states.clear() }
+        PreviewPictures.tryAgain()
+    }
+
+    /** Its file is gone: the system may empty the cache. So it is looked up again. */
+    fun forget(url: String) {
+        synchronized(states) {
+            states.entries.removeAll { (key, state) -> state is State.Known && key.substringAfter(' ') == url }
+        }
+        tell(url)
+    }
 
     /** Unless that was done already. */
     fun load(url: String, maxSize: Int) {
@@ -146,7 +157,7 @@ class PreviewBlock private constructor(
 
     /** Fills `room` with the middle of the picture. */
     private fun draw(canvas: Canvas, paint: Paint, file: String, room: RectF, corner: Float) {
-        val picture = PreviewPictures.picture(file, ceil(max(room.width(), room.height())).toInt()) ?: return
+        val picture = PreviewPictures.picture(file, url, ceil(max(room.width(), room.height())).toInt()) ?: return
         val scale = max(room.width() / picture.width, room.height() / picture.height)
         val width = min(picture.width, (room.width() / scale).toInt())
         val height = min(picture.height, (room.height() / scale).toInt())
@@ -276,23 +287,35 @@ private object PreviewPictures {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
     private val loading = mutableSetOf<String>()
+
+    /** Not tried again: these files are there, but cannot be read. */
+    private val unreadable = mutableSetOf<String>()
     private val scope = MainScope()
 
-    /** The picture in `file` if it is there. Otherwise it is loaded. */
-    fun picture(file: String, side: Int): Bitmap? {
+    /** The picture in `file` if it is there. Otherwise it is loaded. `url` is the link it is shown for. */
+    fun picture(file: String, url: String?, side: Int): Bitmap? {
         val key = "$side $file"
         cache.get(key)?.let { return it }
-        // What cannot be read stays among those, and is not tried again.
-        if (loading.add(key)) {
+        if (key !in unreadable && loading.add(key)) {
             scope.launch {
-                val picture = withContext(Dispatchers.Default) { decode(file, side) } ?: return@launch
+                val (picture, isThere) = withContext(Dispatchers.Default) {
+                    decode(file, side).let { it to (it != null || File(file).exists()) }
+                }
                 loading.remove(key)
-                cache.put(key, picture)
-                Pictures.tell()
+                if (picture != null) {
+                    cache.put(key, picture)
+                    Pictures.tell()
+                } else if (isThere) {
+                    unreadable.add(key)
+                } else if (url != null) {
+                    Previews.forget(url)
+                }
             }
         }
         return null
     }
+
+    fun tryAgain() = unreadable.clear()
 
     /** Of animations only the first picture. */
     private fun decode(file: String, side: Int): Bitmap? = runCatching {

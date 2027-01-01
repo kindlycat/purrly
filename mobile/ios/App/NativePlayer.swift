@@ -507,10 +507,11 @@ final class StreamPlayer: NSObject, ObservableObject {
         return (end - item.currentTime()).seconds
     }
 
-    /// How many seconds should be loaded. More after stops.
+    /// How many seconds should be loaded. More for a while after stops.
     private var needed: Double {
-        min(2 + 0.5 * Double(stops.count { -$0.timeIntervalSinceNow <= 120 }), 3.5)
+        min(2 + 0.5 * Double(stops.count { -$0.timeIntervalSinceNow <= Self.easesAfter }), 3.5)
     }
+    private static let easesAfter: TimeInterval = 10 * 60
 
     /// How many more are.
     private func spare(in item: AVPlayerItem) -> Double { loadedAhead(of: item) - needed }

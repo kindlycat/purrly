@@ -357,7 +357,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         val ahead = loaded.last()
         // Twitch offers no more than two parts, mostly of two seconds, after the
         // place where the player begins.
-        if (!hasStopped && (ahead >= 3500 || loaded.size >= 2000 / LOOK && ahead >= 1000)) return true
+        if (!hasStopped && (ahead >= 3500 || loaded.size >= 2000 / LOOK && ahead >= 2000)) return true
         if (hasStopped) {
             // A slow connection may never load all that was missed.
             if (loaded.count { it >= speed.reserve } > LONGEST_CATCH_UP / LOOK) return true
@@ -717,14 +717,15 @@ private class CatchUpSpeed : LivePlaybackSpeedControl {
 
     private companion object {
         const val FASTER = 1.05f
-        const val LEAST = 1_000_000L
+        /** Less would not last through the hiccups of a usual Wi-Fi. */
+        const val LEAST = 2_000_000L
         const val MOST = 3_000_000L
         const val STEP = 500_000L
         const val TOLERATED = 300_000L
 
         /** Longer than most parts of a stream take to load. In milliseconds, as the next. */
         const val WITHIN = 5000L
-        const val EASES_AFTER = 120_000L
+        const val EASES_AFTER = 10 * 60_000L
     }
 }
 

@@ -25,7 +25,9 @@ for target in "${targets[@]}"; do
   cargo rustc -p purrly-ffi --lib --locked --profile "$profile" --target "$target" --crate-type staticlib
 done
 
-out=target/ios
+# Put in place only when it is complete. Xcode remembers that the framework was
+# missing, and then fails until its build folder is cleaned.
+out=target/ios.new
 rm -rf "$out"
 mkdir -p "$out/headers/purrly_ffiFFI"
 cargo run -p purrly-ffi --example uniffi-bindgen --features bindgen --locked -- \
@@ -43,3 +45,8 @@ for target in "${targets[@]}"; do
 done
 xcodebuild -create-xcframework "${arguments[@]}" -output "$out/PurrlyCore.xcframework"
 rm -r "$out/headers"
+
+rm -rf target/ios.old
+if [ -e target/ios ]; then mv target/ios target/ios.old; fi
+mv "$out" target/ios
+rm -rf target/ios.old

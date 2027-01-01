@@ -26,6 +26,7 @@ struct PlayerView: View {
     @Binding var fullScreen: Bool
     @AppStorage(PlayerKind.key) private var kind = PlayerKind.twitch
     @AppStorage(playerStyleKey) private var styled = false
+    @AppStorage(showsDelayKey) private var showsDelay = true
     @AppStorage(NativePlayer.qualityKey) private var quality = NativePlayer.auto
     @AppStorage(NativePlayer.limitKey) private var limit = NativePlayer.defaultLimit
     @ObservedObject private var account = PlayerAccount.shared
@@ -45,8 +46,10 @@ struct PlayerView: View {
         Group {
             switch kind {
             case .twitch:
-                WebPlayer(channel: channel, fills: fills, styled: styled, problem: $problem, page: $page)
-                    .id([attempt, account.changes, styled ? 1 : 0])
+                WebPlayer(
+                    channel: channel, fills: fills, styled: styled, showsDelay: showsDelay, problem: $problem, page: $page
+                )
+                .id([attempt, account.changes, styled ? 1 : 0, styled && showsDelay ? 1 : 0])
             case .native:
                 NativePlayer(
                     channel: channel, fills: fills, quality: $quality, limit: limit, muted: $muted, paused: $paused,
@@ -108,6 +111,7 @@ struct PlayerView: View {
         .onChange(of: account.changes) { problem = nil }
         // The other player stays as it is.
         .onChange(of: styled) { if kind == .twitch { problem = nil } }
+        .onChange(of: showsDelay) { if kind == .twitch, styled { problem = nil } }
     }
 
     private func isSet<T>(_ value: Binding<T?>) -> Binding<Bool> {
@@ -134,10 +138,12 @@ private struct WebPlayer: UIViewRepresentable {
     let channel: String
     let fills: Bool
     let styled: Bool
+    /// Only when it is styled.
+    let showsDelay: Bool
     @Binding var problem: StreamProblem?
     @Binding var page: TwitchPage?
 
-    func makeCoordinator() -> Coordinator { Coordinator(channel, styled: styled) }
+    func makeCoordinator() -> Coordinator { Coordinator(channel, styled: styled, showsDelay: showsDelay) }
 
     func makeUIView(context: Context) -> WKWebView {
         context.coordinator.failed = { problem = .failed }
@@ -175,7 +181,7 @@ private struct WebPlayer: UIViewRepresentable {
         private let pictureButton = UIButton(configuration: .gray())
         private var hiding: Task<Void, Never>?
 
-        init(_ channel: String, styled: Bool) {
+        init(_ channel: String, styled: Bool, showsDelay: Bool) {
             self.channel = channel
             let configuration = WKWebViewConfiguration()
             configuration.allowsInlineMediaPlayback = true
@@ -197,6 +203,10 @@ private struct WebPlayer: UIViewRepresentable {
                 configuration.userContentController.addUserScript(
                     WKUserScript(source: playerStyle, injectionTime: .atDocumentStart, forMainFrameOnly: true))
                 pictureButton.configuration?.cornerStyle = .capsule
+            }
+            if styled, showsDelay {
+                configuration.userContentController.addUserScript(
+                    WKUserScript(source: playerDelay, injectionTime: .atDocumentStart, forMainFrameOnly: true))
             }
             web.navigationDelegate = self
             web.uiDelegate = self

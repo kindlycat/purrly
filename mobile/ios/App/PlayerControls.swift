@@ -20,6 +20,7 @@ struct PlayerControls: View {
     @State private var copied = false
     /// A choice may get lost when they fade behind the menu.
     @State private var choosesQuality = false
+    @AppStorage(showsDelayKey) private var showsDelay = true
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     private struct Fading: Equatable {
@@ -144,15 +145,31 @@ struct PlayerControls: View {
         .accessibilityValue(Text(count, format: .number))
     }
 
-    /// Jumps to the newest video. The dot is red while that is shown.
+    /// Jumps to the newest video. The dot is red while that is shown. Below is how
+    /// many seconds the stream is behind what happens.
     private var live: some View {
+        TimelineView(.animation(minimumInterval: 1, paused: !shown || !showsDelay)) { _ in
+            live(delay: showsDelay ? stream.secondsBehind : nil)
+        }
+    }
+
+    private func live(delay: Double?) -> some View {
         Button {
             uses += 1
             stream.goLive()
         } label: {
             HStack(spacing: 6) {
                 Circle().fill(stream.isLive ? .red : .gray).frame(width: 8, height: 8)
-                Text("Live").font(.subheadline.weight(.semibold))
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Live").font(.subheadline.weight(.semibold))
+                    if let delay {
+                        Text(verbatim: "\(delay.formatted(.number.precision(.fractionLength(delay < 10 ? 1 : 0)))) s")
+                            .font(.caption2.weight(.medium))
+                            .monospacedDigit()
+                            .opacity(0.85)
+                    }
+                }
+                .fixedSize()
             }
             .padding(.horizontal, 8)
             .frame(minHeight: 44)
@@ -160,6 +177,7 @@ struct PlayerControls: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(stream.isLive ? "Live" : "Go to live")
+        .accessibilityValue(delay.map { Text("\(Int($0.rounded())) seconds delay") } ?? Text(verbatim: ""))
     }
 
     private func button(

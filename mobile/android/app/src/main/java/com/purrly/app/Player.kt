@@ -63,7 +63,8 @@ class Playback {
 fun Player(channel: String, fullScreen: Boolean, setFullScreen: (Boolean) -> Unit) {
     val kind = Screen.player
     // Whenever one of these changes, the player is replaced.
-    val version = listOf(kind, AccountModel.login, kind == PlayerKind.TWITCH && Screen.stylesPlayer)
+    val styled = kind == PlayerKind.TWITCH && Screen.stylesPlayer
+    val version = listOf(kind, AccountModel.login, styled, styled && Screen.showsDelay)
     val playback = remember { Playback() }
     LaunchedEffect(kind) { playback.isPaused = false }
     var problem by remember(channel, version) { mutableStateOf<StreamProblem?>(null) }
@@ -92,7 +93,7 @@ fun Player(channel: String, fullScreen: Boolean, setFullScreen: (Boolean) -> Uni
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         when (kind) {
             PlayerKind.TWITCH -> key(attempt, version) {
-                WebPlayer(channel, Screen.stylesPlayer, fullScreen, setFullScreen, { problem = it }, { attempt++ })
+                WebPlayer(channel, styled, Screen.showsDelay, fullScreen, setFullScreen, { problem = it }, { attempt++ })
             }
             PlayerKind.NATIVE -> key(attempt, version) {
                 NativePlayer(channel, playback, fullScreen, setFullScreen, { problem = it }, makesClip, ::makeClip)

@@ -3,7 +3,8 @@
 //! Twitch documents only its own player. This asks for the playlists the way
 //! that one does, so it may stop working at any time.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -11,6 +12,7 @@ use anyhow::{Result, anyhow, bail};
 use http_client::{AsyncBody, HttpClient, Method, Request};
 use purrly_core::chat::names::NameStyle;
 use purrly_core::net::retry::StatusError;
+use purrly_core::time::{now_ms, parse_ms};
 use purrly_core::twitch::oauth::{CLIP_SCOPES, urlencode};
 use serde::Deserialize;
 use serde_json::json;
@@ -266,6 +268,7 @@ struct Told {
     /// the first one.
     shown: Option<String>,
     parts: Parts,
+    times: Times,
 }
 
 impl StreamPlaylists {
@@ -302,6 +305,13 @@ impl StreamPlaylists {
     /// knows some seconds of the other already, and shows them before.
     pub fn set_height(&self, height: u32) {
         self.height.store(height, Ordering::Relaxed);
+    }
+
+    /// How many seconds the video is behind what happens, while the player shows
+    /// what the playlist says was recorded at `shown`, in unix milliseconds.
+    /// Nothing until a part of the stream is known.
+    pub fn delay(&self, shown: u64) -> Option<f64> {
+        self.told().times.delay(shown, now_ms())
     }
 }
 
@@ -355,6 +365,7 @@ impl Told {
             self.qualities = addresses(playlist);
             (with_one_quality(playlist, height), 0.)
         } else {
+            self.times.note(playlist, now_ms());
             self.parts.for_player(playlist, tells_start)
         };
         StreamPlaylist {
@@ -373,6 +384,73 @@ async fn send(http: &Arc<dyn HttpClient>, request: Request<AsyncBody>) -> Result
         bail!("an empty response: status {}", response.status());
     }
     Ok((response.status().as_u16(), text))
+}
+
+/// Tells how far the video is behind. In unix milliseconds and milliseconds.
+#[derive(Default)]
+struct Times {
+    /// How far the clock of Twitch is ahead of that of the phone.
+    ahead: Option<i64>,
+    /// How long after its end the newest whole part was in each of the last
+    /// playlists, and when those were loaded.
+    lags: VecDeque<(u64, i64)>,
+}
+
+impl Times {
+    /// Whole parts are there about this long after their end.
+    const USUAL_LAG: i64 = 1000;
+    /// With less or more, the times in the stream are wrong. Some are minutes off.
+    /// After an ad, the stream goes on up to 7 seconds late.
+    const RIGHT_LAGS: RangeInclusive<i64> = -2000..=8000;
+    /// A new part comes every few seconds, so the least lag of this time counts.
+    const WITHIN: u64 = 30_000;
+
+    /// Takes the times from the playlist of a quality, which was loaded at `now`.
+    fn note(&mut self, playlist: &str, now: u64) {
+        // When the first one was asked for. Later ones repeat it.
+        self.ahead = self.ahead.or_else(|| {
+            let told = playlist.split_once("X-SERVER-TIME=\"")?.1;
+            let seconds: f64 = told.split('"').next()?.parse().ok()?;
+            Some((seconds * 1000.) as i64 - now as i64)
+        });
+        let Some(end) = end_of_stream(playlist) else {
+            return;
+        };
+        self.lags
+            .retain(|(at, _)| now.abs_diff(*at) <= Self::WITHIN);
+        self.lags.push_back((now, self.twitch_time(now) - end));
+    }
+
+    fn twitch_time(&self, now: u64) -> i64 {
+        now as i64 + self.ahead.unwrap_or(0)
+    }
+
+    fn delay(&self, shown: u64, now: u64) -> Option<f64> {
+        let lag = self.lags.iter().map(|(_, lag)| *lag).min()?;
+        let wrong = if Self::RIGHT_LAGS.contains(&lag) {
+            0
+        } else {
+            lag - Self::USUAL_LAG
+        };
+        let delay = self.twitch_time(now) - shown as i64 - wrong;
+        Some(delay.max(0) as f64 / 1000.)
+    }
+}
+
+/// When the newest whole part of a playlist ends. Nothing if that is an ad.
+fn end_of_stream(playlist: &str) -> Option<i64> {
+    let mut date = None;
+    let mut end = None;
+    for line in playlist.lines() {
+        if let Some(told) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
+            date = Some(parse_ms(told)? as i64);
+        } else if let Some(seconds) = length_of(line) {
+            let next = date? + (seconds * 1000.) as i64;
+            let is_ad = playlist.contains(AD) && !line.ends_with(",live");
+            (date, end) = (Some(next), (!is_ad).then_some(next));
+        }
+    }
+    end
 }
 
 /// The parts of the video by their numbers, as the player was first told of them.
@@ -761,6 +839,66 @@ mod tests {
         let (text, _) = parts.for_player(&dated("b", 7), false);
         assert!(text.contains("#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n"));
         assert_eq!(text.matches(BREAK).count(), 1);
+    }
+
+    /// A playlist loaded 500 ms after the last of its whole parts, by the clock of
+    /// Twitch. `wrong` is how far the times of the stream are off.
+    fn timed(seconds: u64, wrong: i64) -> String {
+        let end = seconds as i64 * 1000 - 500 - wrong;
+        format!(
+            "{HEAD}1\n#EXT-X-DATERANGE:ID=\"a\",X-SERVER-TIME=\"{seconds}.0\"\n\
+             #EXT-X-PROGRAM-DATE-TIME:{}\n{PART}2.000,live\nhttps://a.net/1\n\
+             {PART}2.000,live\nhttps://a.net/2\n{NEXT_PART}https://a.net/3\n",
+            date(end - 4000)
+        )
+    }
+
+    /// A time of the first minute of 1970.
+    fn date(ms: i64) -> String {
+        format!("1970-01-01T00:00:{:02}.{:03}Z", ms / 1000, ms % 1000)
+    }
+
+    #[test]
+    fn the_delay_is_by_the_clock_of_twitch() {
+        let mut times = Times::default();
+        assert_eq!(times.delay(0, 0), None);
+        // The phone is 20 seconds ahead.
+        times.note(&timed(40, 0), 60_000);
+        assert_eq!(times.delay(37_000, 60_000), Some(3.));
+        assert_eq!(times.delay(37_000, 61_500), Some(4.5));
+        // Later playlists repeat the first time.
+        times.note(&timed(40, 0), 61_000);
+        assert_eq!(times.delay(37_000, 61_500), Some(4.5));
+        // What the player shows may be newer than it can be.
+        assert_eq!(times.delay(50_000, 60_000), Some(0.));
+    }
+
+    #[test]
+    fn wrong_times_of_a_stream_do_not_change_the_delay() {
+        for wrong in [30_000, -10_000] {
+            let mut times = Times::default();
+            times.note(&timed(40, wrong), 40_000);
+            // The part ended 500 ms ago, which usually is a second.
+            let shown = (37_000 - wrong) as u64;
+            assert_eq!(times.delay(shown, 40_000), Some(3.5));
+        }
+    }
+
+    #[test]
+    fn a_stream_that_is_late_after_an_ad_has_more_delay() {
+        let mut times = Times::default();
+        times.note(&timed(40, 6500), 40_000);
+        assert_eq!(times.delay(30_500, 40_000), Some(9.5));
+    }
+
+    #[test]
+    fn an_ad_has_no_delay() {
+        let mut times = Times::default();
+        let ad = timed(40, 0).replace(",live", ",Amazon|1") + AD_RANGE;
+        times.note(&ad, 40_000);
+        assert_eq!(times.delay(37_000, 40_000), None);
+        times.note(&timed(40, 0), 40_000);
+        assert_eq!(times.delay(37_000, 40_000), Some(3.));
     }
 
     #[test]

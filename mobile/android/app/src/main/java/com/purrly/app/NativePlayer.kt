@@ -272,6 +272,15 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         player.volume = if (isMuted) 0f else 1f
     }
 
+    /** How many seconds the stream is behind what happens. `null` in an ad. */
+    fun secondsBehind(): Double? {
+        val timeline = player.currentTimeline
+        if (state == State.LOADING || timeline.isEmpty || isAd()) return null
+        val start = timeline.getWindow(player.currentMediaItemIndex, Timeline.Window()).windowStartTimeMs
+        if (start == C.TIME_UNSET) return null
+        return playlists?.delay((start + player.currentPosition).toULong())
+    }
+
     /** Goes to the newest video. */
     fun goLive() {
         delayed = 0

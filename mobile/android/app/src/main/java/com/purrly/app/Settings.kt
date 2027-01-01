@@ -113,7 +113,11 @@ fun SettingsScreen(close: () -> Unit) {
                 }
                 if (Screen.player == PlayerKind.TWITCH) {
                     ToggleLine("Restyle Twitch's overlay", Screen.stylesPlayer) { Screen.stylesPlayer = it }
-                } else {
+                }
+                if (Screen.player == PlayerKind.NATIVE || Screen.stylesPlayer) {
+                    ToggleLine("Show delay", Screen.showsDelay) { Screen.showsDelay = it }
+                }
+                if (Screen.player == PlayerKind.NATIVE) {
                     val limits = listOf(BEST_QUALITY to "Best") + listOf(1080, 720, 480, 360).map { it to "${it}p" }
                     Choice("Max auto quality", Screen.qualityLimit, limits) { Screen.qualityLimit = it }
                 }

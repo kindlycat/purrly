@@ -309,6 +309,9 @@ object Screen {
 
     /** Whether Twitch's player gets another look. */
     var stylesPlayer by Kept("stylesPlayer", false)
+
+    /** Whether that look and our own player tell how far the stream is behind. */
+    var showsDelay by Kept("showsDelay", true)
     private var playerName by Kept("player", PlayerKind.TWITCH.name)
     var player: PlayerKind
         get() = PlayerKind.entries.firstOrNull { it.name == playerName } ?: PlayerKind.TWITCH

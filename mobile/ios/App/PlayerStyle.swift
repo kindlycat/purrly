@@ -43,6 +43,8 @@ let playerStyle = """
     .tw-channel-status-text-indicator {
         padding: 2px 7px !important; border-radius: 99px !important; background: #eb0400 !important;
     }
+    /* How far the stream is behind, if that is shown. */
+    .tw-channel-status-text-indicator::after { content: var(--delay, none); margin-left: 4px; font-variant-numeric: tabular-nums; white-space: pre; }
 
     .player-controls {
         padding: 24px 4px 2px !important;
@@ -91,3 +93,22 @@ let playerStyle = """
 
 /// Where it is kept whether that is used.
 let playerStyleKey = "stylesPlayer"
+
+/// Tells `playerStyle` how far the stream is behind what happens. Twitch's player
+/// knows, but does not show it. While paused, it only knows what it was before.
+let playerDelay = """
+    setInterval(() => {
+        const part = document.querySelector(".video-player"), video = document.querySelector("video")
+        const key = part && Object.keys(part).find(key => key.startsWith("__reactFiber$"))
+        let node = key && part[key], player
+        for (; node && !player; node = node.return) player = node.memoizedProps?.mediaPlayerInstance
+        const hidden = !video || video.paused || document.querySelector('[data-a-target^="video-ad"]')
+        const delay = hidden ? 0 : player?.getLiveLatency?.()
+        const style = document.documentElement.style
+        if (delay > 0) style.setProperty("--delay", '"' + delay.toFixed(delay < 10 ? 1 : 0) + ' s"')
+        else style.removeProperty("--delay")
+    }, 1000)
+    """
+
+/// Where it is kept whether the delay is shown, there and in the native player.
+let showsDelayKey = "showsDelay"

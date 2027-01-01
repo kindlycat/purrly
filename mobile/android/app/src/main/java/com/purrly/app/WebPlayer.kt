@@ -46,14 +46,17 @@ import kotlinx.coroutines.delay
 
 private const val HOST = "player.twitch.tv"
 
-/** Twitch's player. `restart` asks for a new one after its process ended. */
+/**
+ * Twitch's player. `showsDelay` is only for the styled one. `restart` asks for a new
+ * one after its process ended.
+ */
 @Composable
 fun WebPlayer(
-    channel: String, styled: Boolean, fullScreen: Boolean, setFullScreen: (Boolean) -> Unit,
+    channel: String, styled: Boolean, showsDelay: Boolean, fullScreen: Boolean, setFullScreen: (Boolean) -> Unit,
     report: (StreamProblem) -> Unit, restart: () -> Unit,
 ) {
     val context = LocalContext.current
-    val player = remember { PlayerPage(context, styled) }
+    val player = remember { PlayerPage(context, styled, showsDelay) }
     val setFull by rememberUpdatedState(setFullScreen)
     player.setFullScreen = { setFull(it) }
     player.failed = { report(StreamProblem.FAILED) }
@@ -92,7 +95,7 @@ fun WebPlayer(
 }
 
 @SuppressLint("SetJavaScriptEnabled")
-private class PlayerPage(private val context: Context, styled: Boolean) {
+private class PlayerPage(private val context: Context, styled: Boolean, showsDelay: Boolean) {
     val web = WebView(context)
     var setFullScreen: (Boolean) -> Unit = {}
     var failed: () -> Unit = {}
@@ -144,6 +147,7 @@ private class PlayerPage(private val context: Context, styled: Boolean) {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(web, EVENTS, origins)
             if (styled) WebViewCompat.addDocumentStartJavaScript(web, "{$playerStyle}", origins)
+            if (styled && showsDelay) WebViewCompat.addDocumentStartJavaScript(web, playerDelay, origins)
         }
     }
 

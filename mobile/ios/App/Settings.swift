@@ -5,6 +5,7 @@ struct SettingsView: View {
     let signIn: () -> Void
     @AppStorage(PlayerKind.key) private var player = PlayerKind.twitch
     @AppStorage(playerStyleKey) private var stylesPlayer = false
+    @AppStorage(showsDelayKey) private var showsDelay = true
     @AppStorage(Watching.showKey) private var showsPlayer = true
     @AppStorage(Watching.autoKey) private var opensStreams = true
     @AppStorage(NativePlayer.limitKey) private var qualityLimit = NativePlayer.defaultLimit
@@ -211,8 +212,10 @@ struct SettingsView: View {
             if player == .twitch {
                 Section("Overlay") {
                     Toggle("Restyle Twitch's overlay", isOn: $stylesPlayer)
+                    if stylesPlayer { Toggle("Show delay", isOn: $showsDelay) }
                 }
             } else {
+                Section("Overlay") { Toggle("Show delay", isOn: $showsDelay) }
                 Section {
                     Picker("Max auto quality", selection: $qualityLimit) {
                         Text("Best").tag(NativePlayer.best)

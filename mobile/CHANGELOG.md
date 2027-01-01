@@ -9,6 +9,7 @@ The first version of Purrly for iOS and Android.
 - Read Twitch chats in tabs, without an account or signed in to send messages.
 - 7TV, BetterTTV and FrankerFaceZ emotes with their effects, an emote panel, and suggestions while you type.
 - Watch the stream above the chat, in Twitch's player or a native one, also as picture in picture.
+- See how many seconds the stream is behind, in the native player and in Twitch's with the restyled overlay. Can be turned off in the settings.
 - Make a clip of the stream from the native player.
 - Replies and threads, and one list of the mentions from all open channels.
 - Previews of images and Twitch clips, and an image viewer.

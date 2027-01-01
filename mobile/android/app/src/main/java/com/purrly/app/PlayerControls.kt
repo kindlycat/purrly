@@ -45,6 +45,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.view.accessibility.AccessibilityManager
+import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import uniffi.purrly_ffi.StreamInfo
 
@@ -72,6 +74,15 @@ fun PlayerControls(
         if (!shown || spoken || wholeTitle || choosesQuality || stream.state != StreamPlayer.State.PLAYING) return@LaunchedEffect
         delay(3000)
         shown = false
+    }
+    // How many seconds the stream is behind, while that is shown.
+    var behind by remember { mutableStateOf<Double?>(null) }
+    LaunchedEffect(stream, shown, stream.state, Screen.showsDelay) {
+        if (!Screen.showsDelay) behind = null
+        while (shown && Screen.showsDelay) {
+            behind = stream.secondsBehind()
+            delay(1000)
+        }
     }
     val opacity by animateFloatAsState(if (shown) 1f else 0f, label = "controls")
 
@@ -151,17 +162,30 @@ fun PlayerControls(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     // Jumps to the newest video. The dot is red while that would not gain much.
+                    // Below is how many seconds the stream is behind what happens.
                     Row(
                         Modifier.height(44.dp).clip(CircleShape).clickable {
                             uses++
                             stream.goLive()
-                        }.semantics { contentDescription = if (stream.isLive) "Live" else "Go to live" }
+                        }.semantics {
+                            val delay = behind?.let { ", ${it.roundToInt()} seconds delay" }.orEmpty()
+                            contentDescription = (if (stream.isLive) "Live" else "Go to live") + delay
+                        }
                             .padding(horizontal = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(Modifier.size(8.dp).clip(CircleShape).background(if (stream.isLive) Color.Red else Color.Gray))
-                        Label("Live")
+                        Column {
+                            Label("Live")
+                            behind?.let {
+                                Text(
+                                    String.format(Locale.getDefault(), if (it < 10) "%.1f s" else "%.0f s", it),
+                                    color = Color.White.copy(alpha = 0.85f), fontSize = 11.sp, lineHeight = 13.sp,
+                                    fontWeight = FontWeight.Medium, maxLines = 1,
+                                )
+                            }
+                        }
                     }
                     if (info != null) {
                         val viewers = info.viewers.toLong()

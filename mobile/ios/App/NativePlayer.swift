@@ -296,6 +296,14 @@ final class StreamPlayer: NSObject, ObservableObject {
         }
     }
 
+    /// How many seconds the stream is behind what happens. Nothing in an ad.
+    var secondsBehind: Double? {
+        guard state != .loading, let playlists, let item = player.currentItem, let shown = item.currentDate(),
+              item.currentTime().seconds >= playlists.liveFrom
+        else { return nil }
+        return playlists.delay(shown)
+    }
+
     /// Goes to the newest video.
     func goLive() {
         guard let item = player.currentItem, item.status == .readyToPlay else { return }
@@ -634,6 +642,10 @@ private final class Playlists: NSObject, AVAssetResourceLoaderDelegate, @uncheck
     private let playlists: StreamPlaylists
 
     init(quality: Int) { playlists = client.streamPlaylists(height: UInt32(quality), tellsStart: false) }
+
+    /// How many seconds the stream is behind, while that is shown which was recorded
+    /// at `shown`.
+    func delay(_ shown: Date) -> Double? { playlists.delay(shown: UInt64(max(0, shown.timeIntervalSince1970 * 1000))) }
 
     func setQuality(_ quality: Int) { playlists.setHeight(height: UInt32(quality)) }
 

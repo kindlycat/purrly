@@ -195,6 +195,13 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     /** Whether some of the stream was shown since it was loaded. */
     private var hasPlayed = false
 
+    /**
+     * Whether some of the stream of this channel was shown. Then it is loaded until it
+     * comes back.
+     */
+    @Volatile
+    private var hasShown = false
+
     /** Whether it went to the newest video since it stopped (see [skipWhileStopped]). */
     private var hasSkipped = false
 
@@ -218,7 +225,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         val sources = DataSource.Factory { StreamSource(playlists) { found -> scope.launch { told(found) } } }
         val sound = AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build()
         player = ExoPlayer.Builder(context, Renderers(context))
-            .setMediaSourceFactory(HlsMediaSource.Factory(sources).setLoadErrorHandlingPolicy(Retries()))
+            .setMediaSourceFactory(HlsMediaSource.Factory(sources).setLoadErrorHandlingPolicy(Retries { hasShown }))
             .setLivePlaybackSpeedControl(speed)
             .setLoadControl(start)
             // Pauses for calls and other apps, and when headphones are pulled out.
@@ -255,6 +262,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         lowered = null
         waited.clear()
         triesAfter = LEAST_STEADY
+        hasShown = false
         load()
     }
 
@@ -381,9 +389,48 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         player.release()
     }
 
-    private fun load() {
+    /**
+     * Loads the stream, after [wait] milliseconds. What was shown already is tried
+     * until it comes back. The player keeps waiting for the old one meanwhile, as the
+     * system may stop the app in the background when it does not.
+     */
+    private fun load(wait: Long = 0) {
         val channel = channel ?: return
         loading?.cancel()
+        if (!hasShown) clear()
+        loading = scope.launch {
+            delay(wait)
+            val address = try {
+                findAddress(channel)
+            } catch (error: StreamException) {
+                clear()
+                fail(if (error is StreamException.Offline) StreamProblem.OFFLINE else StreamProblem.FAILED)
+                return@launch
+            }
+            // The old one went on by itself.
+            if (player.isPlaying) return@launch
+            clear()
+            player.setMediaItem(MediaItem.Builder().setUri(address).setMediaMetadata(description).build())
+            if (player.playWhenReady) hold()
+            player.prepare()
+        }
+    }
+
+    private suspend fun findAddress(channel: String): String {
+        var wait = FIRST_RETRY
+        while (true) {
+            try {
+                // Without a login on the website, which the app does not have.
+                return client.streamAddress(channel, TwitchPage.token())
+            } catch (error: StreamException) {
+                if (error is StreamException.Offline || !hasShown) throw error
+            }
+            delay(wait)
+            wait = minOf(2 * wait, LAST_RETRY)
+        }
+    }
+
+    private fun clear() {
         endHold()
         player.stop()
         player.clearMediaItems()
@@ -394,17 +441,6 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         playlists = client.streamPlaylists((lowered ?: quality).toUInt(), true)
         liveFrom = 0.0
         update()
-        loading = scope.launch {
-            try {
-                // Without a login on the website, which the app does not have.
-                val address = client.streamAddress(channel, TwitchPage.token())
-                player.setMediaItem(MediaItem.Builder().setUri(address).setMediaMetadata(description).build())
-                if (player.playWhenReady) hold()
-                player.prepare()
-            } catch (error: StreamException) {
-                fail(if (error is StreamException.Offline) StreamProblem.OFFLINE else StreamProblem.FAILED)
-            }
-        }
     }
 
     private fun told(playlist: StreamPlaylist) {
@@ -413,6 +449,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
     }
 
     private fun fail(problem: StreamProblem) {
+        loading?.cancel()
         StreamWindow.plays = false
         report(problem)
     }
@@ -471,14 +508,16 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
             // A quality that the user chose may load slowly, and would begin anew.
             stopped = if (waits && (isAuto || ahead <= loaded)) stopped + 1 else 0
             loaded = ahead
+            // No quality helps when the connection is gone.
+            val loadsAgain = loading?.isActive == true
             if (waits) {
-                lowerIfSlow()
+                if (!loadsAgain) lowerIfSlow()
             } else if (player.isPlaying) {
                 noteGain()
                 raiseIfSteady()
             }
             if (!player.isPlaying) steadySince = SystemClock.elapsedRealtime()
-            if (stopped < 8) continue
+            if (stopped < 8 || loadsAgain) continue
             stopped = 0
             // Tells also whether the channel is still live.
             load()
@@ -574,6 +613,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         }
         if (player.isPlaying) {
             hasPlayed = true
+            hasShown = true
             hasSkipped = false
         }
         StreamWindow.plays = player.playWhenReady && player.mediaItemCount > 0
@@ -621,6 +661,7 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
             }
             generateSequence<Throwable>(error) { it.cause }.any { it is OfflineException } -> fail(StreamProblem.OFFLINE)
             hasPlayed -> load()
+            hasShown -> load(LAST_RETRY)
             else -> fail(StreamProblem.FAILED)
         }
     }
@@ -654,6 +695,10 @@ class StreamPlayer(private val context: Context, private val playback: Playback)
         const val MOST_MISSING = 2500L
         const val LONGEST_CATCH_UP = 3000L
         const val LOOK = 100L
+
+        /** How long to wait before the stream is loaded again, longer each time. */
+        const val FIRST_RETRY = 1000L
+        const val LAST_RETRY = 10_000L
 
         /** How many there were. */
         var count = 0
@@ -762,7 +807,11 @@ private class Renderers(context: Context) : DefaultRenderersFactory(context) {
 private class OfflineException : IOException("offline")
 
 /** There is no use in trying again when the channel is offline. */
-private class Retries : DefaultLoadErrorHandlingPolicy() {
+private class Retries(private val goesOn: () -> Boolean) : DefaultLoadErrorHandlingPolicy() {
+    /** Once the stream was shown, the player waits until the connection is back. */
+    override fun getMinimumLoadableRetryCount(dataType: Int) =
+        if (goesOn()) Int.MAX_VALUE else super.getMinimumLoadableRetryCount(dataType)
+
     override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
         if (info.exception is OfflineException) C.TIME_UNSET else super.getRetryDelayMsFor(info)
 }

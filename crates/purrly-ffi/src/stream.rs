@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use http_client::{AsyncBody, HttpClient, Method, Request};
+use http_client::{AsyncBody, HttpClient, Method, Request, RequestTimeout};
 use purrly_core::chat::names::NameStyle;
 use purrly_core::net::retry::StatusError;
 use purrly_core::time::{now_ms, parse_ms};
@@ -376,7 +377,15 @@ impl Told {
     }
 }
 
-async fn send(http: &Arc<dyn HttpClient>, request: Request<AsyncBody>) -> Result<(u16, String)> {
+/// How long a request may take. Less than usual: one that hangs after the connection
+/// was lost holds up the stream, which is asked for again only then.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn send(
+    http: &Arc<dyn HttpClient>,
+    mut request: Request<AsyncBody>,
+) -> Result<(u16, String)> {
+    request.extensions_mut().insert(RequestTimeout(TIMEOUT));
     let mut response = http.send(request).await?;
     let mut text = String::new();
     response.body_mut().read_to_string(&mut text).await?;

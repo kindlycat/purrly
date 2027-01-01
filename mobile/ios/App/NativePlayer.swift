@@ -156,6 +156,12 @@ final class StreamPlayer: NSObject, ObservableObject {
     var report: (StreamProblem?) -> Void = { _ in }
     private var channel: String?
     private var loading: Task<Void, Never>?
+    /// Whether some of the stream of this channel was shown. Then it is loaded until
+    /// it comes back.
+    private var hasShown = false
+    /// Lets the app go on for a while in the background, where nothing plays until
+    /// the stream is back.
+    private var awake = UIBackgroundTaskIdentifier.invalid
     private var watching: Task<Void, Never>?
     private var playlists: Playlists?
     private var observed: [NSKeyValueObservation] = []
@@ -226,7 +232,7 @@ final class StreamPlayer: NSObject, ObservableObject {
         // Not for the first one: the player before may have been paused.
         if self.channel != nil { staysPaused = false }
         self.channel = channel
-        (qualities, playlists) = ([], nil)
+        (qualities, playlists, hasShown) = ([], nil, false)
         (lowered, waited, triesAfter) = (nil, [], Self.leastSteady)
         load(channel)
     }
@@ -264,7 +270,10 @@ final class StreamPlayer: NSObject, ObservableObject {
         }
         let center = MPRemoteCommandCenter.shared()
         take(center.playCommand) { if $0.isPaused { $0.togglePlaying() } }
-        take(center.pauseCommand) { if !$0.isPaused { $0.togglePlaying() } }
+        take(center.pauseCommand) {
+            // While the stream is loaded again, nothing plays that could be paused.
+            if $0.isPaused { $0.staysPaused = true } else { $0.togglePlaying() }
+        }
         take(center.togglePlayPauseCommand) { $0.togglePlaying() }
     }
 
@@ -339,6 +348,7 @@ final class StreamPlayer: NSObject, ObservableObject {
     }
 
     func close() {
+        letSleep()
         loading?.cancel()
         watching?.cancel()
         NotificationCenter.default.removeObserver(self)
@@ -354,7 +364,10 @@ final class StreamPlayer: NSObject, ObservableObject {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    private func load(_ channel: String) {
+    /// Loads the stream, after `wait` seconds. What was shown already is tried until
+    /// it comes back.
+    private func load(_ channel: String, after wait: Double = 0) {
+        if hasShown { stayAwake() }
         loading?.cancel()
         watching?.cancel()
         player.replaceCurrentItem(with: nil)
@@ -362,15 +375,44 @@ final class StreamPlayer: NSObject, ObservableObject {
         (place, waitedLooks, wasAd) = (.kept, 0, false)
         (aheads, lags, leastMissing) = ([], false, .infinity)
         loading = Task {
-            do {
-                let address = try await client.streamAddress(
-                    login: channel, webToken: PlayerAccount.shared.token())
-                guard !Task.isCancelled, let url = URL(string: address) else { return }
-                play(url)
-            } catch {
-                if !Task.isCancelled { report(error as? StreamError == .Offline ? .offline : .failed) }
+            var wait = wait
+            while true {
+                if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+                if Task.isCancelled { return }
+                do {
+                    let address = try await client.streamAddress(
+                        login: channel, webToken: PlayerAccount.shared.token())
+                    guard !Task.isCancelled, let url = URL(string: address) else { return }
+                    return play(url)
+                } catch {
+                    if Task.isCancelled { return }
+                    if error as? StreamError == .Offline { return fail(.offline) }
+                    guard hasShown else { return fail(.failed) }
+                }
+                wait = min(max(1, 2 * wait), Self.lastRetry)
             }
         }
+    }
+
+    /// The longest wait before the stream is loaded again, in seconds.
+    private static let lastRetry = 10.0
+
+    private func fail(_ problem: StreamProblem) {
+        letSleep()
+        report(problem)
+    }
+
+    private func stayAwake() {
+        guard awake == .invalid else { return }
+        awake = UIApplication.shared.beginBackgroundTask { [weak self] in
+            MainActor.assumeIsolated { self?.letSleep() }
+        }
+    }
+
+    private func letSleep() {
+        guard awake != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(awake)
+        awake = .invalid
     }
 
     private func play(_ url: URL) {
@@ -396,8 +438,12 @@ final class StreamPlayer: NSObject, ObservableObject {
                 }
                 if item.currentTime().seconds > 0 {
                     self.loadAgain()
+                } else if playlists?.offline == true {
+                    self.fail(.offline)
+                } else if self.hasShown, let channel = self.channel {
+                    self.load(channel, after: Self.lastRetry)
                 } else {
-                    self.report(playlists?.offline == true ? .offline : .failed)
+                    self.fail(.failed)
                 }
             }
         })
@@ -599,6 +645,10 @@ final class StreamPlayer: NSObject, ObservableObject {
         // While it is held.
         guard player.timeControlStatus != .paused else { return }
         state = player.timeControlStatus == .playing ? .playing : .loading
+        if state == .playing {
+            hasShown = true
+            letSleep()
+        }
         // Not by our button, such as in the small window.
         if pausedAt != nil { resume() }
     }

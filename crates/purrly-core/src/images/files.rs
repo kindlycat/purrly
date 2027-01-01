@@ -294,6 +294,24 @@ pub fn clear_cache() {
     crate::emotes::renew_all();
 }
 
+/// How many bytes the files in the cache folder have. Slow.
+pub fn cache_size() -> u64 {
+    size_of_files(&crate::paths::cache_dir())
+}
+
+/// The size of all files in `dir` and the folders in it.
+fn size_of_files(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let size = |entry: std::fs::DirEntry| match entry.metadata() {
+        Ok(data) if data.is_dir() => size_of_files(&entry.path()),
+        Ok(data) => data.len(),
+        Err(_) => 0,
+    };
+    entries.flatten().map(size).sum()
+}
+
 /// Where the image of a URL is.
 pub enum Located {
     /// In this file. It is `stale` when it should be downloaded again, which is
@@ -1149,6 +1167,18 @@ mod tests {
         left.sort();
         assert_eq!(left, ["b.part12", "c.json", "d.party"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_in_inner_folders_count_for_the_size() {
+        let dir = std::env::temp_dir().join(format!("purrly-size-{}", std::process::id()));
+        assert_eq!(super::size_of_files(&dir), 0);
+        std::fs::create_dir_all(dir.join("emotes/img")).unwrap();
+        for (name, size) in [("a", 5), ("emotes/b", 20), ("emotes/img/c", 300)] {
+            std::fs::write(dir.join(name), vec![0; size]).unwrap();
+        }
+        assert_eq!(super::size_of_files(&dir), 325);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

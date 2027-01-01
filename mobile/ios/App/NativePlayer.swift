@@ -28,10 +28,9 @@ struct NativePlayer: View {
     /// The quality follows the connection.
     static let auto = 0
     static let limitKey = "qualityLimit"
-    /// Enough for the width of an upright phone.
-    static let defaultLimit = 720
     /// More than any stream has.
     static let best = 10_000
+    static let defaultLimit = best
 
     init(
         channel: String, fills: Bool, quality: Binding<Int>, limit: Int, muted: Binding<Bool>, paused: Binding<Bool>,

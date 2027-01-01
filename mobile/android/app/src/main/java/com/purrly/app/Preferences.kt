@@ -304,8 +304,8 @@ object Screen {
     /** The height of the video that the user chose, or [AUTO_QUALITY]. */
     var quality by Kept("quality", AUTO_QUALITY)
 
-    /** How high it is with [AUTO_QUALITY], at most. 720 is enough for the width of an upright phone. */
-    var qualityLimit by Kept("qualityLimit", 720)
+    /** How high it is with [AUTO_QUALITY], at most. */
+    var qualityLimit by Kept("qualityLimit", BEST_QUALITY)
 
     /** Whether Twitch's player gets another look. */
     var stylesPlayer by Kept("stylesPlayer", false)

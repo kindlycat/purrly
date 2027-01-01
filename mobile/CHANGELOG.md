@@ -19,4 +19,5 @@ The first version of Purrly for iOS and Android.
 - Moderation: delete and pin messages, time out, ban, and review what AutoMod holds.
 - Block and report users.
 - The themes of the desktop app, light or dark with the system.
-- The privacy policy, Twitch's terms of service and the version of the app at the end of the settings.
+- A Storage page in the settings, which shows how much space saved emotes, badges, avatars and previews take, and clears them.
+- An About page in the settings, with the version, the source code, the privacy policy and Twitch's terms of service.

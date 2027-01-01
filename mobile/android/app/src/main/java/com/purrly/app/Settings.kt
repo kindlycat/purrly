@@ -1,7 +1,9 @@
 package com.purrly.app
 
 import android.content.Context
+import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -36,18 +39,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.launch
@@ -61,14 +67,25 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 
+private enum class SettingsPage(val title: String, val icon: Int) {
+    APPEARANCE("Appearance", R.drawable.palette),
+    CHAT("Chat", R.drawable.chat),
+    PREVIEWS("Previews", R.drawable.image),
+    EMOTES("Emotes", R.drawable.emotes),
+    PLAYER("Player", R.drawable.watch),
+    BLOCKED_USERS("Blocked users", R.drawable.block_user),
+    STORAGE("Storage", R.drawable.storage),
+    ABOUT("About", R.drawable.info),
+}
+
 @Composable
 fun SettingsScreen(close: () -> Unit) {
-    var showsBlocked by remember { mutableStateOf(false) }
-    // Where the settings are stays while the other page is shown.
+    // `null` for the list of the pages.
+    var page by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+    // Where the list is stays while a page is shown.
     val scroll = rememberScrollState()
-    if (showsBlocked) return BlockedUsers { showsBlocked = false }
+    page?.let { shown -> return Page(shown) { page = null } }
     BackHandler(onBack = close)
-    val values = PreferencesModel.values
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Settings", Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
@@ -77,60 +94,78 @@ fun SettingsScreen(close: () -> Unit) {
         Column(
             Modifier.weight(1f).verticalScroll(scroll).padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
         ) {
-            Look(values)
-            Section(
-                "Tabs",
-                "Needs an account. A tab moves to the end of the online ones when its channel goes online or offline.",
-            ) {
-                Toggle("Keep online channels first", values.liveFirst) { copy(liveFirst = it) }
-            }
-            Messages(values)
-            Previews(values)
-            Section(
-                "Chat",
-                "The sound is for channels that are open but not on the screen. " +
-                    "Duplicates get past Twitch's check for repeated messages.",
-            ) {
-                Toggle("Keep the screen on", values.keepsScreenOn) { copy(keepsScreenOn = it) }
-                Toggle("Play a sound when mentioned", values.mentionSound) { copy(mentionSound = it) }
-                Toggle("Allow duplicate messages", values.allowsDuplicates) { copy(allowsDuplicates = it) }
-            }
-            Emotes(values)
-            Section(
-                "Player",
-                "Opens the player when the channel of the current tab goes live. Needs an account.".takeIf { Screen.showsPlayer },
-            ) {
-                ToggleLine("Show player", Screen.showsPlayer) { on ->
-                    Screen.showsPlayer = on
-                    if (on) openLive() else Watching.close()
-                }
-                if (!Screen.showsPlayer) return@Section
-                ToggleLine("Auto-open stream", Screen.opensStreams) { on ->
-                    Screen.opensStreams = on
-                    if (on) openLive()
-                }
-                Choice("Player", Screen.player, listOf(PlayerKind.TWITCH to "Twitch", PlayerKind.NATIVE to "Native")) {
-                    Screen.player = it
-                }
-                if (Screen.player == PlayerKind.TWITCH) {
-                    ToggleLine("Restyle Twitch's overlay", Screen.stylesPlayer) { Screen.stylesPlayer = it }
-                }
-                if (Screen.player == PlayerKind.NATIVE || Screen.stylesPlayer) {
-                    ToggleLine("Show delay", Screen.showsDelay) { Screen.showsDelay = it }
-                }
-                if (Screen.player == PlayerKind.NATIVE) {
-                    val limits = listOf(BEST_QUALITY to "Best") + listOf(1080, 720, 480, 360).map { it to "${it}p" }
-                    Choice("Max auto quality", Screen.qualityLimit, limits) { Screen.qualityLimit = it }
+            val last = listOf(SettingsPage.STORAGE, SettingsPage.ABOUT)
+            val groups = listOf(
+                SettingsPage.entries - SettingsPage.BLOCKED_USERS - last,
+                listOf(SettingsPage.BLOCKED_USERS).filter { AccountModel.signedIn },
+                last,
+            )
+            for (group in groups.filter { it.isNotEmpty() }) {
+                Section {
+                    for (entry in group) {
+                        Line(entry.title, Modifier.clickable(role = Role.Button) { page = entry }, entry.icon) {}
+                    }
                 }
             }
-            if (AccountModel.signedIn) {
-                Section("Privacy") {
-                    Line("Blocked users", Modifier.clickable(role = Role.Button) { showsBlocked = true }) {}
-                }
-            }
-            Cache()
-            About()
         }
+    }
+}
+
+@Composable
+private fun Page(page: SettingsPage, back: () -> Unit) {
+    BackHandler(onBack = back)
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = back) { Icon(painterResource(R.drawable.back), "Back") }
+            Text(page.title, fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+        ) {
+            val values = PreferencesModel.values
+            when (page) {
+                SettingsPage.APPEARANCE -> Look(values)
+                SettingsPage.CHAT -> ChatSettings(values)
+                SettingsPage.PREVIEWS -> Previews(values)
+                SettingsPage.EMOTES -> Emotes(values)
+                SettingsPage.PLAYER -> PlayerSettings()
+                SettingsPage.BLOCKED_USERS -> BlockedUsers()
+                SettingsPage.STORAGE -> Storage()
+                SettingsPage.ABOUT -> About()
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerSettings() {
+    val opens = "Opens the player when the channel of the current tab goes live. Needs an account."
+    Section(footer = opens.takeIf { Screen.showsPlayer }) {
+        ToggleLine("Show player", Screen.showsPlayer) { on ->
+            Screen.showsPlayer = on
+            if (on) openLive() else Watching.close()
+        }
+        if (Screen.showsPlayer) {
+            ToggleLine("Auto-open stream", Screen.opensStreams) { on ->
+                Screen.opensStreams = on
+                if (on) openLive()
+            }
+        }
+    }
+    if (!Screen.showsPlayer) return
+    val native = Screen.player == PlayerKind.NATIVE
+    Section {
+        Choice("Player", Screen.player, listOf(PlayerKind.TWITCH to "Twitch", PlayerKind.NATIVE to "Native")) {
+            Screen.player = it
+        }
+        if (native) {
+            val limits = listOf(BEST_QUALITY to "Best") + listOf(1080, 720, 480, 360).map { it to "${it}p" }
+            Choice("Max auto quality", Screen.qualityLimit, limits) { Screen.qualityLimit = it }
+        }
+    }
+    Section("Overlay") {
+        if (!native) ToggleLine("Restyle Twitch's overlay", Screen.stylesPlayer) { Screen.stylesPlayer = it }
+        if (native || Screen.stylesPlayer) ToggleLine("Show delay", Screen.showsDelay) { Screen.showsDelay = it }
     }
 }
 
@@ -164,6 +199,26 @@ private fun Look(values: Preferences) {
         Toggle("Highlight my messages", values.highlightsOwn) { copy(highlightsOwn = it) }
         if (values.highlightsOwn) ColorLine(values.ownColor, colors.greenColor) { copy(ownColor = it) }
     }
+    Section(
+        "Tabs",
+        "Needs an account. A tab moves to the end of the online ones when its channel goes online or offline.",
+    ) {
+        Toggle("Keep online channels first", values.liveFirst) { copy(liveFirst = it) }
+    }
+}
+
+@Composable
+private fun ChatSettings(values: Preferences) {
+    Messages(values)
+    Section("Mentions", "For channels that are open but not on the screen.") {
+        Toggle("Play a sound when mentioned", values.mentionSound) { copy(mentionSound = it) }
+    }
+    Section("Sending", "Duplicates get past Twitch's check for repeated messages.") {
+        Toggle("Allow duplicate messages", values.allowsDuplicates) { copy(allowsDuplicates = it) }
+    }
+    Section("Screen") {
+        Toggle("Keep the screen on", values.keepsScreenOn) { copy(keepsScreenOn = it) }
+    }
 }
 
 @Composable
@@ -193,8 +248,7 @@ private fun Messages(values: Preferences) = Section("Messages") {
 
 @Composable
 private fun Previews(values: Preferences) = Section(
-    "Previews",
-    "With image previews, every link shown in the chat is checked for an image, so its site sees your IP address. " +
+    footer = "With image previews, every link shown in the chat is checked for an image, so its site sees your IP address. " +
         "Turn on “Tap to show previews” to prevent that. Clips need an account.",
 ) {
     Toggle("Preview images", values.previewsImages) { copy(previewsImages = it) }
@@ -209,9 +263,13 @@ private fun Previews(values: Preferences) = Section(
 }
 
 @Composable
-private fun Emotes(values: Preferences) = Section("Emotes", "The proxy is for 7TV, BetterTTV and FrankerFaceZ.") {
-    Toggle("Animate emotes", values.animatesEmotes) { copy(animatesEmotes = it) }
-    Toggle("Enable proxy", values.usesProxy) { copy(usesProxy = it) }
+private fun Emotes(values: Preferences) {
+    Section {
+        Toggle("Animate emotes", values.animatesEmotes) { copy(animatesEmotes = it) }
+    }
+    Section("Proxy", "The proxy is for 7TV, BetterTTV and FrankerFaceZ.") {
+        Toggle("Enable proxy", values.usesProxy) { copy(usesProxy = it) }
+    }
 }
 
 /**
@@ -219,8 +277,7 @@ private fun Emotes(values: Preferences) = Section("Emotes", "The proxy is for 7T
  * are not there to do it from.
  */
 @Composable
-private fun BlockedUsers(back: () -> Unit) {
-    BackHandler(onBack = back)
+private fun BlockedUsers() {
     // `null` until they are loaded.
     var users by remember { mutableStateOf<List<Blocked>?>(null) }
     var error by remember { mutableStateOf<ModerationException?>(null) }
@@ -232,39 +289,29 @@ private fun BlockedUsers(back: () -> Unit) {
             error = failed
         }
     }
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = back) { Icon(painterResource(R.drawable.back), "Back") }
-            Text("Blocked users", fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
-        }
-        Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
-        ) {
-            error?.let { failed ->
-                Text(failed.explanation, Modifier.padding(16.dp), color = colors.red)
-                if (failed.needsSignIn) TextButton(onClick = SignInModel::start) { Text("Sign in") }
-            }
-            val shown = users
-            if (shown == null) {
-                if (error == null) Text("Loading…", Modifier.padding(16.dp), color = colors.muted)
-            } else if (shown.isEmpty()) {
-                Text("You have blocked nobody.", Modifier.padding(16.dp), color = colors.muted)
-            } else {
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.field)) {
-                    for (user in shown) {
-                        Line(user.name.ifEmpty { user.login }) {
-                            TextButton(onClick = {
-                                scope.launch {
-                                    try {
-                                        client.setBlocked(user.userId, user.login, false)
-                                        users = users?.filter { it.userId != user.userId }
-                                    } catch (failed: ModerationException) {
-                                        error = failed
-                                    }
-                                }
-                            }) { Text("Unblock") }
+    error?.let { failed ->
+        Text(failed.explanation, Modifier.padding(16.dp), color = colors.red)
+        if (failed.needsSignIn) TextButton(onClick = SignInModel::start) { Text("Sign in") }
+    }
+    val shown = users
+    if (shown == null) {
+        if (error == null) Text("Loading…", Modifier.padding(16.dp), color = colors.muted)
+    } else if (shown.isEmpty()) {
+        Text("You have blocked nobody.", Modifier.padding(16.dp), color = colors.muted)
+    } else {
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.field)) {
+            for (user in shown) {
+                Line(user.name.ifEmpty { user.login }) {
+                    TextButton(onClick = {
+                        scope.launch {
+                            try {
+                                client.setBlocked(user.userId, user.login, false)
+                                users = users?.filter { it.userId != user.userId }
+                            } catch (failed: ModerationException) {
+                                error = failed
+                            }
                         }
-                    }
+                    }) { Text("Unblock") }
                 }
             }
         }
@@ -272,14 +319,23 @@ private fun BlockedUsers(back: () -> Unit) {
 }
 
 @Composable
-private fun Cache() {
+private fun Storage() {
     val context = LocalContext.current
+    // In bytes. `null` until it is known.
+    var size by remember { mutableStateOf<ULong?>(null) }
     var cleared by remember { mutableStateOf(false) }
-    Section("Cache", "Saved emotes, badges, avatars and previews, downloaded again when needed.") {
+    LaunchedEffect(Unit) { size = client.cacheSize() }
+    Section(footer = "Saved emotes, badges, avatars and previews, downloaded again when needed.") {
+        Line("Cache") {
+            size?.let { Text(Formatter.formatShortFileSize(context, it.toLong()), color = colors.muted) }
+        }
         val clear = Modifier.clickable(enabled = !cleared, role = Role.Button) {
             cleared = true
             // Goes on when the settings are closed.
-            MainScope().launch { clearCache(context.applicationContext) }
+            MainScope().launch {
+                clearCache(context.applicationContext)
+                size = client.cacheSize()
+            }
         }
         Line(if (cleared) "Cache cleared" else "Clear cache", clear) {}
     }
@@ -288,8 +344,19 @@ private fun Cache() {
 @Composable
 private fun About() {
     val context = LocalContext.current
-    Section("About") {
+    val size = with(LocalDensity.current) { 80.dp.roundToPx() }
+    val icon = remember(size) {
+        context.packageManager.getApplicationIcon(context.packageName).toBitmap(size, size).asImageBitmap()
+    }
+    val info = remember { context.packageManager.getPackageInfo(context.packageName, 0) }
+    Column(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Image(icon, null, Modifier.size(80.dp))
+        Text("Purrly", Modifier.padding(top = 12.dp), fontWeight = FontWeight.SemiBold, fontSize = 22.sp)
+        Text("Version ${info.versionName} (${info.longVersionCode})", color = colors.muted, fontSize = 14.sp)
+    }
+    Section {
         val pages = listOf(
+            "Source code on GitHub" to "https://github.com/kindlycat/purrly",
             "Privacy policy" to "https://kindlycat.github.io/purrly/privacy.html",
             "Twitch's terms of service" to "https://www.twitch.tv/p/legal/terms-of-service/",
         )
@@ -297,12 +364,6 @@ private fun About() {
             Line(title, Modifier.clickable(role = Role.Button) { openLink(context, address) }) {}
         }
     }
-    val info = remember { context.packageManager.getPackageInfo(context.packageName, 0) }
-    Text(
-        "Version ${info.versionName} (${info.longVersionCode})",
-        Modifier.fillMaxWidth().padding(top = 12.dp),
-        color = colors.muted, fontSize = 12.sp, textAlign = TextAlign.Center,
-    )
 }
 
 /** The sign-ins and the cache of the web pages stay. */
@@ -316,9 +377,13 @@ private suspend fun clearCache(context: Context) {
 
 @Composable
 private fun Section(
-    title: String, footer: String? = null, isError: Boolean = false, content: @Composable ColumnScope.() -> Unit,
+    title: String? = null, footer: String? = null, isError: Boolean = false, content: @Composable ColumnScope.() -> Unit,
 ) {
-    Text(title, Modifier.padding(start = 16.dp, top = 20.dp, bottom = 6.dp), color = colors.muted, fontSize = 13.sp)
+    if (title == null) {
+        Spacer(Modifier.height(20.dp))
+    } else {
+        Text(title, Modifier.padding(start = 16.dp, top = 20.dp, bottom = 6.dp), color = colors.muted, fontSize = 13.sp)
+    }
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.field), content = content)
     if (footer != null) {
         Text(
@@ -329,12 +394,13 @@ private fun Section(
 }
 
 @Composable
-private fun Line(title: String, modifier: Modifier = Modifier, control: @Composable () -> Unit) {
+private fun Line(title: String, modifier: Modifier = Modifier, icon: Int? = null, control: @Composable () -> Unit) {
     Row(
         modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (icon != null) Icon(painterResource(icon), null, Modifier.padding(end = 8.dp), tint = colors.muted)
         Text(title, Modifier.weight(1f))
         control()
     }

@@ -165,6 +165,11 @@ impl Client {
         self.account.tell_reload();
     }
 
+    /// How many bytes [`Self::clear_cache`] would delete.
+    pub async fn cache_size(&self) -> u64 {
+        smol::unblock(files::cache_size).await
+    }
+
     /// Uses these options from now on, also for the rows that are there.
     pub fn set_options(&self, options: Options) {
         let proxy = net::proxy::base();

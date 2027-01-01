@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct SettingsView: View {
+    /// Called before they close, to sign in then.
+    let signIn: () -> Void
     @AppStorage(PlayerKind.key) private var player = PlayerKind.twitch
     @AppStorage(playerStyleKey) private var stylesPlayer = false
     @AppStorage(Watching.showKey) private var showsPlayer = true
@@ -154,7 +156,12 @@ struct SettingsView: View {
     @ViewBuilder private var blocked: some View {
         if case .signedIn = AccountModel.shared.state {
             Section {
-                NavigationLink("Blocked users") { BlockedUsersView() }
+                NavigationLink("Blocked users") {
+                    BlockedUsersView {
+                        signIn()
+                        dismiss()
+                    }
+                }
             }
         }
     }
@@ -230,6 +237,7 @@ private extension TimeStyle {
 /// The users the account blocked, to unblock them. Their messages are not there
 /// to do it from.
 private struct BlockedUsersView: View {
+    let signIn: () -> Void
     /// `nil` until they are loaded.
     @State private var users: [Blocked]?
     @State private var problem: ModerationError?
@@ -253,7 +261,7 @@ private struct BlockedUsersView: View {
                 VStack(spacing: 12) {
                     Text(problem.explanation).multilineTextAlignment(.center)
                     if problem == .SignedOut || problem == .NotAllowed {
-                        Button("Sign in") { SignInModel.shared.start() }
+                        Button("Sign in", action: signIn)
                     }
                 }
                 .padding()

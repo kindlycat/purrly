@@ -155,7 +155,10 @@ extension Chat {
         let alert = UIAlertController(title: error.explanation, message: nil, preferredStyle: .alert)
         if error == .SignedOut || error == .NotAllowed {
             alert.addAction(UIAlertAction(title: String(localized: "Sign in"), style: .default) { _ in
-                SignInModel.shared.start()
+                guard self.thread != nil else { return SignInModel.shared.start() }
+                // Its page would not be shown over the thread.
+                self.afterThread = { SignInModel.shared.start() }
+                self.thread = nil
             })
         }
         alert.addAction(UIAlertAction(title: String(localized: "OK"), style: .cancel))

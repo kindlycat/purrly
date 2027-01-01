@@ -111,6 +111,8 @@ struct MainMenu: View {
     @ObservedObject private var player = PlayerAccount.shared
     @State private var expired = false
     @State private var settings = false
+    /// Once the settings are closed: its page would not be shown over them.
+    @State private var signsIn = false
     @State private var signsOut = false
 
     var body: some View {
@@ -175,7 +177,12 @@ struct MainMenu: View {
                 SignInPage(title: "Sign in to Twitch", address: address)
             }
         }
-        .fullScreenCover(isPresented: $settings) { SettingsView() }
+        .fullScreenCover(isPresented: $settings) {
+            if signsIn { signIn.start() }
+            signsIn = false
+        } content: {
+            SettingsView { signsIn = true }
+        }
         .alert("Sign out?", isPresented: $signsOut) {
             Button("Cancel", role: .cancel) {}
             Button("Sign out", role: .destructive) {

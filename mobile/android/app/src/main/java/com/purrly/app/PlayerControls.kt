@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -46,7 +47,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.view.accessibility.AccessibilityManager
-import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import uniffi.purrly_ffi.StreamInfo
@@ -201,7 +201,7 @@ fun PlayerControls(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(painterResource(R.drawable.gauge), null, Modifier.size(16.dp), tint = Color.White)
-                            Label(String.format(Locale.getDefault(), "%.${digits}fs", it))
+                            Label(String.format(LocalLocale.current.platformLocale, "%.${digits}fs", it))
                         }
                     }
                     Control(if (stream.isMuted) R.drawable.muted else R.drawable.sound, if (stream.isMuted) "Unmute" else "Mute") {

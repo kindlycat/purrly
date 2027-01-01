@@ -19,3 +19,4 @@ The first version of Purrly for iOS and Android.
 - Moderation: delete and pin messages, time out, ban, and review what AutoMod holds.
 - Block and report users.
 - The themes of the desktop app, light or dark with the system.
+- The privacy policy, Twitch's terms of service and the version of the app at the end of the settings.

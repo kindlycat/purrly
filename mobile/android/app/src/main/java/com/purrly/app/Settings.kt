@@ -45,6 +45,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -128,6 +129,7 @@ fun SettingsScreen(close: () -> Unit) {
                 }
             }
             Cache()
+            About()
         }
     }
 }
@@ -281,6 +283,26 @@ private fun Cache() {
         }
         Line(if (cleared) "Cache cleared" else "Clear cache", clear) {}
     }
+}
+
+@Composable
+private fun About() {
+    val context = LocalContext.current
+    Section("About") {
+        val pages = listOf(
+            "Privacy policy" to "https://kindlycat.github.io/purrly/privacy.html",
+            "Twitch's terms of service" to "https://www.twitch.tv/p/legal/terms-of-service/",
+        )
+        for ((title, address) in pages) {
+            Line(title, Modifier.clickable(role = Role.Button) { openLink(context, address) }) {}
+        }
+    }
+    val info = remember { context.packageManager.getPackageInfo(context.packageName, 0) }
+    Text(
+        "Version ${info.versionName} (${info.longVersionCode})",
+        Modifier.fillMaxWidth().padding(top = 12.dp),
+        color = colors.muted, fontSize = 12.sp, textAlign = TextAlign.Center,
+    )
 }
 
 /** The sign-ins and the cache of the web pages stay. */

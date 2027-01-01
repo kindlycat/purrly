@@ -26,6 +26,7 @@ struct SettingsView: View {
                     playerSection
                     blocked
                     cache
+                    about
                 }
                 .listRowBackground(Color(model.values.color(\.field)))
             }
@@ -176,6 +177,18 @@ struct SettingsView: View {
             .disabled(cacheCleared)
         } footer: {
             Text("Saved emotes, badges, avatars and previews, downloaded again when needed.")
+        }
+    }
+
+    private var about: some View {
+        Section {
+            Link("Privacy policy", destination: URL(string: "https://kindlycat.github.io/purrly/privacy.html")!)
+            Link("Twitch's terms of service", destination: URL(string: "https://www.twitch.tv/p/legal/terms-of-service/")!)
+        } footer: {
+            let info = Bundle.main.infoDictionary ?? [:]
+            let version = info["CFBundleShortVersionString"] as? String ?? ""
+            let build = info["CFBundleVersion"] as? String ?? ""
+            Text("Version \(version) (\(build))").frame(maxWidth: .infinity)
         }
     }
 

@@ -14,6 +14,7 @@
 - The emote panel loads the emotes you are looking at first.
 - Chats reconnect at once after the computer wakes up.
 - Click anywhere on the line above a reply to open its thread.
+- Users who never chose a color get one of Twitch's, always the same, instead of gray.
 - Moderators see the messages of users they blocked in the channels they moderate.
 - Images are kept for 30 days in the system's cache folder, and are not downloaded again meanwhile.
 

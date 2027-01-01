@@ -8,7 +8,7 @@ use super::emote_sets::{AccountEmotes, CachedSets, TwitchEmoteSets, replace_thir
 use super::line::{
     AutoModInfo, AutoModStatus, Line, ReplyTarget, dim_all, dim_message, dim_user, hidden_gift,
     is_deleted, live_notice, mark_lines_for, moderation_notice, notice_shown, or_now,
-    own_or_mention, to_line,
+    own_or_mention, sender_color, to_line,
 };
 use super::recent::RecentMessages;
 use crate::bounded::BoundedMap;
@@ -517,11 +517,12 @@ impl ChatState {
 
     /// Remembers a sender: their colour for mentions of them, and their name
     /// for autocomplete, which offers who wrote last first.
-    fn record_sender(&mut self, login: &str, display_name: &str, color: Option<&str>) {
-        if let Some(color) = color.filter(|c| !c.is_empty()) {
+    fn record_sender(&mut self, msg: &ChatMessage) {
+        let (login, display_name) = (&msg.login, &msg.display_name);
+        if let Some(color) = sender_color(msg) {
             for name in [login, display_name] {
                 if !name.is_empty() {
-                    self.set_user_color(name.to_lowercase(), color);
+                    self.set_user_color(name.to_lowercase(), &color);
                 }
             }
         }
@@ -743,7 +744,7 @@ impl ChatState {
                     if !msg.id.is_empty() {
                         merged_ids.insert(msg.id.clone());
                     }
-                    self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
+                    self.record_sender(&msg);
                     let mut line = prepared
                         .filter(|_| current)
                         .unwrap_or_else(|| to_line(&msg, &self.registry));
@@ -834,7 +835,7 @@ impl ChatState {
 
     /// Appends a chat line.
     fn push_message(&mut self, msg: &ChatMessage, changes: &mut Changes) {
-        self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
+        self.record_sender(msg);
         let line = self.build_line(msg);
         self.notify_mention(&line, changes);
         if line.own && !self.role_known {
@@ -877,7 +878,7 @@ impl ChatState {
         if !msg.id.is_empty() && self.lines.iter().any(|l| l.id == msg.id) {
             return None;
         }
-        self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
+        self.record_sender(msg);
         let mut line = self.build_line(msg);
         line.event = Some(notice.system_msg.clone());
         line.raid = notice.msg_id == "raid";
@@ -891,7 +892,7 @@ impl ChatState {
         if !msg.id.is_empty() && self.lines.iter().any(|l| l.id == msg.id) {
             return None;
         }
-        self.record_sender(&msg.login, &msg.display_name, msg.color.as_deref());
+        self.record_sender(msg);
         let mut line = self.build_line(msg);
         line.announcement = Some(announcement.color.clone());
         Some(line)
@@ -968,7 +969,6 @@ impl ChatState {
             action: false,
         };
         let mut line = to_line(&msg, &self.registry);
-        line.color = msg.color.clone();
         line.automod = Some(AutoModInfo {
             msg_id: hold.message_id.clone(),
             reason: hold.reason.clone(),
@@ -1098,6 +1098,21 @@ mod tests {
         assert_eq!(excess_lines(200, 100, true), 0);
         assert_eq!(excess_lines(201, 100, true), 26);
         assert_eq!(excess_lines(3, 1, true), 2);
+    }
+
+    #[test]
+    fn mentions_of_users_without_a_colour_are_coloured_too() {
+        let mut state = ChatState::new("chan".into());
+        let message = ChatMessage {
+            id: "1".into(),
+            login: "amy".into(),
+            display_name: "Amy".into(),
+            user_id: "31".into(),
+            ..Default::default()
+        };
+        state.push_message(&message, &mut Changes::default());
+        assert_eq!(state.lines[0].color.as_deref(), Some("#0000FF"));
+        assert_eq!(state.user_colors.get("amy"), state.lines[0].color.as_ref());
     }
 
     #[test]

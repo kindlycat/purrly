@@ -154,6 +154,22 @@ pub fn parse_color(c: &str) -> Option<u32> {
     Some((r as u32) << 16 | (g as u32) << 8 | b as u32)
 }
 
+/// The colours Twitch's website picks from for users who never chose one.
+const DEFAULT_COLORS: [&str; 15] = [
+    "#FF0000", "#0000FF", "#008000", "#B22222", "#FF7F50", "#9ACD32", "#FF4500", "#2E8B57",
+    "#DAA520", "#D2691E", "#5F9EA0", "#1E90FF", "#FF69B4", "#8A2BE2", "#00FF7F",
+];
+
+/// The colour of the sender's name. Without one of their own, it is always the
+/// same of Twitch's. The website picks another each time it is loaded.
+pub fn sender_color(msg: &ChatMessage) -> Option<String> {
+    let own = msg.color.clone().filter(|color| !color.is_empty());
+    own.or_else(|| {
+        let id: usize = msg.user_id.parse().ok()?;
+        Some(DEFAULT_COLORS[id % DEFAULT_COLORS.len()].to_string())
+    })
+}
+
 pub fn to_line(msg: &ChatMessage, registry: &EmoteRegistry) -> Line {
     let badges = msg
         .badges
@@ -166,7 +182,7 @@ pub fn to_line(msg: &ChatMessage, registry: &EmoteRegistry) -> Line {
         display_name: msg.display_name.clone(),
         login: msg.login.clone(),
         user_id: msg.user_id.clone(),
-        color: msg.color.clone(),
+        color: sender_color(msg),
         badges,
         fragments: build_fragments(msg, registry),
         mentions_me: false,
@@ -418,6 +434,23 @@ mod tests {
         for malformed in ["", "#fff", "#éaaaa", "#aéaaa", "€€", "#gggggg"] {
             assert!(super::parse_color(malformed).is_none(), "{malformed}");
         }
+    }
+
+    #[test]
+    fn users_without_a_colour_always_get_the_same() {
+        let color = |id: &str, own: Option<&str>| {
+            super::sender_color(&crate::twitch::irc::ChatMessage {
+                user_id: id.into(),
+                color: own.map(String::from),
+                ..Default::default()
+            })
+        };
+        assert_eq!(color("31", None).as_deref(), Some("#0000FF"));
+        assert_eq!(color("31", None), color("46", None));
+        assert_ne!(color("31", None), color("32", None));
+        assert_eq!(color("31", Some("#123456")).as_deref(), Some("#123456"));
+        assert_eq!(color("31", Some("")), color("31", None));
+        assert_eq!(color("", None), None);
     }
 
     #[test]

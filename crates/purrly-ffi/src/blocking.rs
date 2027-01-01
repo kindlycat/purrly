@@ -37,17 +37,28 @@ impl Client {
         self.account.blocked().contains(&user_id)
     }
 
-    /// The users that the account blocked, as Twitch lists them.
+    /// The users that the account blocked, as Twitch lists them. The chats use that
+    /// list from now on, too: it may have changed elsewhere, such as on twitch.tv.
     pub async fn blocked_users(&self) -> Result<Vec<Blocked>, ModerationError> {
-        let (current, helix) = allowed(&self.account, &self.http)?;
-        let users = helix.blocked_users(&current.id).await.map_err(error)?;
-        let users = users.into_iter().map(|user| Blocked {
-            user_id: user.user_id,
-            login: user.user_login,
-            name: user.display_name,
-        });
-        Ok(users.collect())
+        blocked_users(&self.account, &self.http).await
     }
+}
+
+pub(crate) async fn blocked_users(
+    account: &Arc<Account>,
+    http: &Arc<dyn HttpClient>,
+) -> Result<Vec<Blocked>, ModerationError> {
+    let (current, helix) = allowed(account, http)?;
+    let before = account.blocked();
+    let users = helix.blocked_users(&current.id).await.map_err(error)?;
+    let ids = users.iter().map(|user| user.user_id.clone()).collect();
+    account.note_all_blocked(&current.id, &before, ids);
+    let users = users.into_iter().map(|user| Blocked {
+        user_id: user.user_id,
+        login: user.user_login,
+        name: user.display_name,
+    });
+    Ok(users.collect())
 }
 
 fn allowed(

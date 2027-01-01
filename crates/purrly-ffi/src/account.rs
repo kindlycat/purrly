@@ -295,6 +295,25 @@ impl Account {
         self.tell_blocked();
     }
 
+    /// The account `of` blocked these users, as Twitch lists them. `before` is what
+    /// [`Self::blocked`] was when the list was asked for: if that changed since, the
+    /// list may not know about it, and is not used.
+    pub fn note_all_blocked(&self, of: &str, before: &HashSet<String>, users: HashSet<String>) {
+        let current = self.current();
+        if current.is_none_or(|account| account.id != of) || *self.blocked() != *before {
+            return;
+        }
+        {
+            let mut all = lock(&self.blocked);
+            if all.as_ref().is_none_or(|b| b.of != of) {
+                *all = Some(Blocked::new(of.to_string()));
+            }
+            let Some(all) = all.as_mut() else { return };
+            all.users = Arc::new(users);
+        }
+        self.tell_blocked();
+    }
+
     /// The account `of` blocked the user with this id, or no longer does.
     pub fn note_blocked(&self, of: &str, user_id: String, blocked: bool) {
         {

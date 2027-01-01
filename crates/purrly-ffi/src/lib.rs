@@ -182,9 +182,6 @@ impl Client {
     /// suspended for long. Channels then load what they missed.
     pub fn came_to_foreground(&self) {
         net::online::came_back();
-        // It may have changed elsewhere, such as on twitch.tv.
-        let account = self.account.clone();
-        smol::spawn(account.load_blocked(self.http.clone())).detach();
     }
 }
 

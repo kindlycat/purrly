@@ -19,6 +19,7 @@ use purrly_core::twitch::predictions::{self, Outcome, Prediction};
 
 use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn, SignInError};
 use crate::automod::Reviews;
+use crate::blocking::blocked_users;
 use crate::cards::{Cards, Round};
 use crate::channel::{ChannelListener, Connection, History, SendError, Update};
 use crate::follows::live_order;
@@ -1342,4 +1343,30 @@ fn shows_what_automod_holds_and_what_became_of_it() {
         .unwrap();
     chat.app
         .wait("allowed", |app| status(app) == Some(HoldStatus::Allowed));
+}
+
+#[test]
+fn the_chats_use_the_block_list_that_the_settings_show() {
+    let fake = Arc::new(FakeHttp::default());
+    let of = |id: &str| {
+        format!(r#"{{"data":[{{"user_id":"{id}","user_login":"bob","display_name":"Bob"}}]}}"#)
+    };
+    fake.answer("users/blocks", &[(200, &of("8")), (200, &of("9"))]);
+    let http: Arc<dyn HttpClient> = fake.clone();
+    let account = Keeper::default().account(never);
+    let mut user = saved("good");
+    user.tokens.scopes = vec!["user:manage:blocked_users".into()];
+    account.set(Some(user));
+    smol::block_on(account.clone().load_blocked(http.clone()));
+    assert!(account.blocked().contains("8"));
+
+    let shown = smol::block_on(blocked_users(&account, &http)).unwrap();
+    assert_eq!(shown[0].user_id, "9");
+    assert_eq!(*account.blocked(), HashSet::from(["9".to_string()]));
+
+    // A user was blocked while the list was on its way.
+    let before = account.blocked();
+    account.note_blocked("7", "5".into(), true);
+    account.note_all_blocked("7", &before, HashSet::new());
+    assert!(account.blocked().contains("5"));
 }

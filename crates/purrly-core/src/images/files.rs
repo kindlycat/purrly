@@ -584,6 +584,28 @@ pub fn is_cached(url: &str) -> bool {
     }
 }
 
+/// [`is_cached`], but looks whether the file is still there: the system may empty
+/// the cache folder while the app runs. One that is gone is forgotten, so that it
+/// is downloaded again. Not for every frame.
+pub fn is_still_cached(url: &str) -> bool {
+    if !is_cached(url) {
+        return false;
+    }
+    let Some(path) = cached_image_path(url).filter(|path| !path.exists()) else {
+        return true;
+    };
+    if let Ok(mut names) = cached_image_names().lock()
+        && let Some(names) = names.as_mut()
+        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+    {
+        names.remove(name);
+    }
+    if let Ok(mut map) = resolved_images().lock() {
+        map.remove(url);
+    }
+    false
+}
+
 /// Why an image is not to be downloaded.
 #[derive(Clone, Copy, PartialEq)]
 enum Claim {
@@ -954,6 +976,20 @@ mod tests {
         assert!(!super::claim_download(&active));
         super::release_download(&failed);
         super::release_download(&active);
+    }
+
+    #[test]
+    fn an_image_deleted_by_the_system_is_missing_again() {
+        use super::{Located, is_still_cached, locate};
+        let url = "https://cdn.7tv.app/emote/deleted-test/2x.webp";
+        let path = cached_image_path(url).unwrap();
+        super::write_whole(&path, b"image").unwrap();
+        assert!(matches!(locate(url), Located::File { .. }));
+        assert!(is_still_cached(url));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_still_cached(url));
+        assert!(matches!(locate(url), Located::Missing));
     }
 
     #[test]

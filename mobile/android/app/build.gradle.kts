@@ -27,6 +27,7 @@ android {
         versionCode = providers.gradleProperty("buildNumber").orNull?.toIntOrNull() ?: 1
         versionName = "0.1.0"
         ndk { abiFilters += "arm64-v8a" }
+        manifestPlaceholders["appName"] = "Purrly"
     }
 
     signingConfigs {
@@ -41,7 +42,10 @@ android {
     }
 
     buildTypes {
-        debug { applicationIdSuffix = ".dev" }
+        debug {
+            applicationIdSuffix = ".dev"
+            manifestPlaceholders["appName"] = "Purrly-dev"
+        }
         release {
             signingConfig = signingConfigs.findByName("release")
             // What it must not remove or rename is in `src/main/keepRules/`.
@@ -53,6 +57,7 @@ android {
             initWith(getByName("release"))
             optimization { enable = true }
             applicationIdSuffix = ".dev"
+            manifestPlaceholders["appName"] = "Purrly-dev"
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += "release"
         }

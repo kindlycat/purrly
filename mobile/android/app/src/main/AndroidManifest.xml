@@ -14,7 +14,7 @@
         android:name=".PurrlyApp"
         android:allowBackup="false"
         android:icon="@mipmap/icon"
-        android:label="Purrly"
+        android:label="${appName}"
         android:networkSecurityConfig="@xml/network_security"
         android:supportsRtl="true"
         android:theme="@style/Theme.Purrly">

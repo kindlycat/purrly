@@ -12,7 +12,7 @@ use purrly_core::net::{online, retry::retry};
 use purrly_core::time::now_secs;
 use purrly_core::twitch::Helix;
 use purrly_core::twitch::oauth::{
-    self, BLOCK_SCOPES, CLIENT_ID, MOBILE_SCOPES, PendingAuth, TokenError, Tokens,
+    self, BLOCK_SCOPES, CLIENT_ID, DeviceCode, MOBILE_SCOPES, PendingAuth, TokenError, Tokens,
 };
 use serde::{Deserialize, Serialize};
 
@@ -492,21 +492,32 @@ impl SignIn {
         let exchange = || oauth::exchange_code(&self.http, &self.pending, code);
         let tokens = retry(exchange, in_time).await;
         let tokens = tokens.ok_or(SignInError::NotCompleted)?;
-        let helix = Helix::new(CLIENT_ID, tokens.access_token.clone(), self.http.clone());
-        let user = retry(|| helix.current_user(), in_time).await.flatten();
-        let user = user.ok_or(SignInError::NotCompleted)?;
-        let saved = Saved {
-            tokens,
-            name: user.shown_name(),
-            id: user.id,
-            login: user.login,
-        };
-        let account = self.account.clone();
-        smol::unblock(move || account.set(Some(saved))).await;
-        smol::spawn(self.account.clone().load_emotes(self.http.clone())).detach();
-        smol::spawn(self.account.clone().load_blocked(self.http.clone())).detach();
-        Ok(())
+        use_tokens(&self.http, &self.account, tokens, in_time).await
     }
+}
+
+/// Uses the account that `tokens` belong to. Without a network, tries again while
+/// `in_time`.
+async fn use_tokens(
+    http: &Arc<dyn HttpClient>,
+    account: &Arc<Account>,
+    tokens: Tokens,
+    in_time: impl Fn() -> bool,
+) -> Result<(), SignInError> {
+    let helix = Helix::new(CLIENT_ID, tokens.access_token.clone(), http.clone());
+    let user = retry(|| helix.current_user(), in_time).await.flatten();
+    let user = user.ok_or(SignInError::NotCompleted)?;
+    let saved = Saved {
+        tokens,
+        name: user.shown_name(),
+        id: user.id,
+        login: user.login,
+    };
+    let current = account.clone();
+    smol::unblock(move || current.set(Some(saved))).await;
+    smol::spawn(account.clone().load_emotes(http.clone())).detach();
+    smol::spawn(account.clone().load_blocked(http.clone())).detach();
+    Ok(())
 }
 
 #[uniffi::export]
@@ -540,6 +551,77 @@ impl SignIn {
     }
 
     /// Makes `approved` stop waiting.
+    pub fn cancel(&self) {
+        self.cancel.close();
+    }
+}
+
+/// A sign-in with a code that the user enters at twitch.tv/activate, on any
+/// device. For where Twitch's page does not let users sign in, such as emulators.
+#[derive(uniffi::Object)]
+pub struct CodeSignIn {
+    http: Arc<dyn HttpClient>,
+    account: Arc<Account>,
+    code: Mutex<Option<DeviceCode>>,
+    /// Closed when the sign-in is cancelled.
+    cancel: async_channel::Sender<()>,
+    cancelled: async_channel::Receiver<()>,
+}
+
+impl CodeSignIn {
+    pub(crate) fn new(http: Arc<dyn HttpClient>, account: Arc<Account>) -> Arc<Self> {
+        let (cancel, cancelled) = async_channel::bounded(1);
+        Arc::new(Self {
+            http,
+            account,
+            code: Mutex::default(),
+            cancel,
+            cancelled,
+        })
+    }
+
+    async fn unless_cancelled<T>(
+        &self,
+        what: impl Future<Output = Result<T, SignInError>>,
+    ) -> Result<T, SignInError> {
+        let cancelled = async {
+            let _ = self.cancelled.recv().await;
+            Err(SignInError::Cancelled)
+        };
+        smol::future::or(cancelled, what).await
+    }
+}
+
+#[uniffi::export]
+impl CodeSignIn {
+    /// Gets the code that the user has to enter.
+    pub async fn code(&self) -> Result<String, SignInError> {
+        let ends = now_secs() + FINISH_SECS;
+        let code = self.unless_cancelled(async {
+            let ask = || oauth::device_code(&self.http, CLIENT_ID, MOBILE_SCOPES);
+            let code = retry(ask, || now_secs() < ends).await;
+            code.ok_or(SignInError::NotCompleted)
+        });
+        let code = code.await?;
+        let shown = code.user_code.clone();
+        *lock(&self.code) = Some(code);
+        Ok(shown)
+    }
+
+    /// Waits until the user has entered the code, and uses the account.
+    pub async fn finish(&self) -> Result<(), SignInError> {
+        let code = lock(&self.code).take();
+        let code = code.ok_or(SignInError::NotCompleted)?;
+        let tokens = self.unless_cancelled(async {
+            let tokens = oauth::wait_for_device(&self.http, CLIENT_ID, MOBILE_SCOPES, &code);
+            tokens.await.map_err(|_| SignInError::NotCompleted)
+        });
+        let tokens = tokens.await?;
+        let ends = now_secs() + FINISH_SECS;
+        use_tokens(&self.http, &self.account, tokens, || now_secs() < ends).await
+    }
+
+    /// Makes the others stop waiting.
     pub fn cancel(&self) {
         self.cancel.close();
     }

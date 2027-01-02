@@ -34,11 +34,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -70,6 +72,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.coerceAtLeast
@@ -170,6 +173,29 @@ fun App() = Themed {
     if (SignInModel.failed) {
         Question("The sign-in was not completed", confirm = "Try again", dismiss = { SignInModel.failed = false }) {
             SignInModel.start()
+        }
+    }
+    if (CodeSignInModel.running) {
+        val code = CodeSignInModel.code
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Sign in with a code", fontSize = 18.sp) },
+            text = {
+                if (code == null) {
+                    Text("Waiting for the code…")
+                } else {
+                    Column {
+                        Text("Enter this code at twitch.tv/activate, on your computer or another phone:")
+                        Text(code, Modifier.padding(top = 12.dp), fontSize = 28.sp, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = CodeSignInModel::cancel) { Text("Cancel") } },
+        )
+    }
+    if (CodeSignInModel.failed) {
+        Question("The sign-in was not completed", confirm = "Try again", dismiss = { CodeSignInModel.failed = false }) {
+            CodeSignInModel.start()
         }
     }
     if (AccountModel.expired) {

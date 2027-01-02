@@ -23,6 +23,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.purrly_ffi.AccountKeeper
 import uniffi.purrly_ffi.AccountState
+import uniffi.purrly_ffi.CodeSignIn
 import uniffi.purrly_ffi.SignIn
 import uniffi.purrly_ffi.SignInException
 
@@ -182,5 +183,52 @@ object SignInModel {
                 failed = true
             }
         }
+    }
+}
+
+/**
+ * A sign-in with a code that the user enters at twitch.tv/activate, on another
+ * device. Only in dev builds, for emulators: Twitch's page often refuses them.
+ */
+object CodeSignInModel {
+    val offered = appContext.packageName.endsWith(".dev")
+
+    var running by mutableStateOf(false)
+        private set
+
+    /** `null` until Twitch gave one. */
+    var code by mutableStateOf<String?>(null)
+        private set
+    var failed by mutableStateOf(false)
+
+    private var signIn: CodeSignIn? = null
+    private val scope = MainScope()
+
+    fun start() {
+        cancel()
+        val new = client.signInWithCode()
+        signIn = new
+        running = true
+        scope.launch {
+            try {
+                val given = new.code()
+                if (signIn === new) code = given
+                new.finish()
+            } catch (error: SignInException) {
+                if (signIn === new && error !is SignInException.Cancelled) failed = true
+            }
+            if (signIn === new) end()
+        }
+    }
+
+    fun cancel() {
+        signIn?.cancel()
+        end()
+    }
+
+    private fun end() {
+        signIn = null
+        running = false
+        code = null
     }
 }

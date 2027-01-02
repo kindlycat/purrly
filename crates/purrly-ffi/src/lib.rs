@@ -30,7 +30,7 @@ use std::time::Duration;
 use http_client::HttpClient;
 use purrly_core::{emotes, images::files, net, paths, twitch};
 
-pub use account::{AccountKeeper, AccountState, SignIn, SignInError};
+pub use account::{AccountKeeper, AccountState, CodeSignIn, SignIn, SignInError};
 pub use cards::{Cards, Pin, Round, RoundOption};
 pub use channel::{Changed, Channel, ChannelListener, Connection, History, SendError, Update};
 pub use decode::{Decoded, DecodedFrame, decode_image};
@@ -149,6 +149,11 @@ impl Client {
     /// Starts to sign in.
     pub fn sign_in(&self) -> Arc<SignIn> {
         SignIn::new(self.http.clone(), self.account.clone())
+    }
+
+    /// Starts to sign in with a code.
+    pub fn sign_in_with_code(&self) -> Arc<CodeSignIn> {
+        CodeSignIn::new(self.http.clone(), self.account.clone())
     }
 
     /// Forgets the account. The channels stay open for reading.

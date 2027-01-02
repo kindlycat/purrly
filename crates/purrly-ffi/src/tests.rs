@@ -17,7 +17,9 @@ use purrly_core::twitch::pins::PinnedMessage;
 use purrly_core::twitch::polls::{self, Choice, Poll};
 use purrly_core::twitch::predictions::{self, Outcome, Prediction};
 
-use crate::account::{Account, AccountKeeper, AccountState, Member, Saved, SignIn, SignInError};
+use crate::account::{
+    Account, AccountKeeper, AccountState, CodeSignIn, Member, Saved, SignIn, SignInError,
+};
 use crate::automod::{self, Reviews};
 use crate::blocking::blocked_users;
 use crate::cards::{Cards, Round};
@@ -680,6 +682,42 @@ fn a_sign_in_can_fail_or_be_cancelled() {
         assert_eq!(sign_in.approved().await, Err(SignInError::Cancelled));
     });
     assert_eq!(account.state(), AccountState::SignedOut);
+}
+
+#[test]
+fn a_code_entered_elsewhere_signs_in() {
+    const CODE: (u16, &str) = (
+        200,
+        r#"{"device_code":"d","expires_in":1800,"interval":0,"user_code":"ABCD","verification_uri":"u"}"#,
+    );
+    const PENDING: (u16, &str) = (400, r#"{"status":400,"message":"authorization_pending"}"#);
+    let sign_in = |answers: &[(u16, &str)]| {
+        let account = Keeper::default().account(never);
+        let http = twitch(answers);
+        http.answer("oauth2/device", &[CODE]);
+        (CodeSignIn::new(http, account.clone()), account)
+    };
+    smol::block_on(async {
+        // Not entered yet, and a hiccup.
+        let (entered, account) = sign_in(&[PENDING, (503, ""), TOKENS]);
+        assert_eq!(entered.code().await.unwrap(), "ABCD");
+        assert_eq!(account.state(), AccountState::SignedOut);
+        entered.finish().await.unwrap();
+        assert_eq!(account.state(), ann());
+
+        let refused = (400, r#"{"status":400,"message":"invalid device code"}"#);
+        let (refused, account) = sign_in(&[refused]);
+        assert_eq!(refused.finish().await, Err(SignInError::NotCompleted));
+        refused.code().await.unwrap();
+        assert_eq!(refused.finish().await, Err(SignInError::NotCompleted));
+        assert_eq!(account.state(), AccountState::SignedOut);
+
+        let (cancelled, account) = sign_in(&[PENDING]);
+        cancelled.code().await.unwrap();
+        cancelled.cancel();
+        assert_eq!(cancelled.finish().await, Err(SignInError::Cancelled));
+        assert_eq!(account.state(), AccountState::SignedOut);
+    });
 }
 
 #[test]

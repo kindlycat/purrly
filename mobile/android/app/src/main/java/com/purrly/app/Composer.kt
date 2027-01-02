@@ -335,6 +335,9 @@ private fun MainMenu(channel: String?, screens: Screens) {
                 Item("Sign out (${account.name})", R.drawable.sign_out, colors.red) { signsOut = true }
             } else {
                 Item("Sign in to Twitch", R.drawable.account, run = SignInModel::start)
+                if (CodeSignInModel.offered) {
+                    Item("Sign in with a code", R.drawable.account, run = CodeSignInModel::start)
+                }
                 // From one of its pages, or left from an earlier sign-in.
                 if (remember { TwitchPage.token() != null }) {
                     Item("Sign out of Twitch's website", R.drawable.sign_out, colors.red) { signsOut = true }

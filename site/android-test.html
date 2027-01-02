@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test Purrly on Android</title>
+<meta name="description" content="How to join the closed test of Purrly, an app for Twitch chat, on Google Play.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f7f3fc; --panel: #ffffff; --fg: #4c4f69; --muted: #5c5f77;
+    --border: #bcc0cc; --accent: #1e66f5; --on-accent: #eff1f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: #0e0c15; --panel: #171422; --fg: #cdd6f4; --muted: #a6adc8;
+      --border: #45475a; --accent: #89b4fa; --on-accent: #1e1e2e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  a { color: var(--accent); }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 0 20px; }
+  header { padding: 40px 0 8px; }
+  header img { width: 56px; height: 56px; display: block; }
+  h1 { font-size: 2.2rem; line-height: 1.2; margin: 12px 0 4px; }
+  h2 { font-size: 1.35rem; margin: 40px 0 8px; }
+  li { margin: 6px 0; }
+  .small { font-size: .9rem; color: var(--muted); }
+  .steps { list-style: none; margin: 24px 0 0; padding: 0; counter-reset: step; }
+  .steps > li {
+    counter-increment: step; margin: 0 0 16px; padding: 18px 20px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  }
+  .steps h2 { font-size: 1.15rem; margin: 0 0 6px; }
+  .steps h2::before { content: counter(step) ". "; }
+  .steps p { margin: 0 0 14px; }
+  .button {
+    display: inline-block; padding: 10px 22px; border-radius: 10px;
+    background: var(--accent); color: var(--on-accent); text-decoration: none; font-weight: 600;
+  }
+  footer { text-align: center; padding: 48px 0 40px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a href="./" aria-label="Purrly"><img src="icon.svg" alt=""></a>
+    <h1>Test Purrly on Android</h1>
+    <p>Purrly for Android is in a closed test on Google Play. To get it, join the testers' group first, then the test. You need Android 10 or newer.</p>
+    <p><strong>Use the same Google account for every step:</strong> the one you use in Google Play on your phone.</p>
+  </header>
+
+  <main>
+    <ol class="steps">
+      <li>
+        <h2>Join the group</h2>
+        <p>Sign in to Google Groups and choose <em>Join group</em>. Google Play only lets members of this group into the test.</p>
+        <a class="button" href="https://groups.google.com/g/purrly-test">Open the group</a>
+      </li>
+      <li>
+        <h2>Become a tester</h2>
+        <p>Open the page of the test and choose <em>Become a tester</em>.</p>
+        <a class="button" href="https://play.google.com/apps/testing/io.github.kindlycat.purrly">Join the test</a>
+      </li>
+      <li>
+        <h2>Install the app</h2>
+        <p>Open Purrly in Google Play on your phone and install it. Updates come through Google Play too.</p>
+        <a class="button" href="https://play.google.com/store/apps/details?id=io.github.kindlycat.purrly">Open Google Play</a>
+      </li>
+    </ol>
+
+    <h2>If a page says the app is not available</h2>
+    <ul>
+      <li>Check which Google account you are using. In a browser and in Google Play, tap your picture at the top to switch.</li>
+      <li>Check that you have done the first two steps with that account.</li>
+      <li>If you have just joined, wait a little and try again. It can take a while until Google Play knows about it.</li>
+    </ul>
+
+    <h2>Report what you find</h2>
+    <p>Report problems and ideas in the <a href="https://github.com/kindlycat/purrly/issues">issues on GitHub</a>. Say which phone and version of Android you have, and what you did before the problem appeared. Issues are public, so leave out anything private.</p>
+
+    <h2>Leaving the test</h2>
+    <p>Open <a href="https://play.google.com/apps/testing/io.github.kindlycat.purrly">the page of the test</a> again and choose to leave it. Then uninstall the app, and leave the group if you like.</p>
+  </main>
+
+  <footer class="small">
+    <a href="./">Purrly</a> ·
+    <a href="privacy.html">Privacy policy</a> ·
+    <a href="https://github.com/kindlycat/purrly">Source on GitHub</a>
+    <p>Not affiliated with Twitch.</p>
+  </footer>
+</div>
+</body>
+</html>

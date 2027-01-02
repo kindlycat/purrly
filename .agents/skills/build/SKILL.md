@@ -12,7 +12,9 @@ Always build through the `Makefile`, from the root of the worktree. Do not call 
 | Desktop app, into `target/fast/purrly` | `make macos` |
 | Core for iOS, into `target/ios/` | `make ios` |
 | Core for Android, into `target/android/` | `make android` |
-| All three | `make` |
+| All three | `make all` |
+
+`make` alone lists the targets.
 
 Tests, formatting and lints are not builds: run them with the commands in `AGENTS.md`.
 

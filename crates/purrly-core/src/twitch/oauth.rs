@@ -395,7 +395,7 @@ fn post_form(url: &str, body: String) -> Result<TokenResponse, TokenError> {
     parse_answer(status, &text)
 }
 
-fn parse_answer(status: u16, text: &str) -> Result<TokenResponse, TokenError> {
+fn parse_answer<T: serde::de::DeserializeOwned>(status: u16, text: &str) -> Result<T, TokenError> {
     match status {
         200..=299 => serde_json::from_str(text)
             .map_err(|e| TokenError::Failed(format!("token response: {e}"))),
@@ -418,14 +418,78 @@ pub async fn exchange_code(
         urlencode(REDIRECT_URI),
     );
     let (status, text) = send_form(http, "/oauth2/token", body).await?;
-    let r = parse_answer(status, &text)?;
-    Ok(Tokens {
+    Ok(signed_in(parse_answer(status, &text)?))
+}
+
+/// The tokens of a sign-in that was completed just now.
+fn signed_in(r: TokenResponse) -> Tokens {
+    Tokens {
         access_token: r.access_token,
         refresh_token: r.refresh_token,
         expires_at: crate::time::now_secs() + r.expires_in,
         scopes: scopes_of(r.scope),
         sign_in: crate::time::now_ms(),
-    })
+    }
+}
+
+/// A code that the user enters at twitch.tv/activate, on any device, to sign in
+/// here.
+#[derive(Deserialize)]
+pub struct DeviceCode {
+    /// What the user enters.
+    pub user_code: String,
+    /// What the app gets the tokens for. Secret.
+    device_code: String,
+    /// For how many seconds the code is good.
+    expires_in: u64,
+    /// How many seconds to wait before asking again whether it was entered.
+    interval: u64,
+}
+
+/// Starts to sign in with a code.
+pub async fn device_code(
+    http: &Arc<dyn HttpClient>,
+    client_id: &str,
+    scopes: &str,
+) -> Result<DeviceCode, TokenError> {
+    let body = format!(
+        "client_id={}&scopes={}",
+        urlencode(client_id),
+        urlencode(scopes)
+    );
+    let (status, text) = send_form(http, "/oauth2/device", body).await?;
+    parse_answer(status, &text)
+}
+
+/// Waits until the user has entered `code`, and gets the tokens for it. Goes on
+/// after network errors, until the code expires.
+pub async fn wait_for_device(
+    http: &Arc<dyn HttpClient>,
+    client_id: &str,
+    scopes: &str,
+    code: &DeviceCode,
+) -> Result<Tokens, TokenError> {
+    let ends = crate::time::now_secs() + code.expires_in;
+    let body = format!(
+        "client_id={}&scopes={}&device_code={}&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code",
+        urlencode(client_id),
+        urlencode(scopes),
+        urlencode(&code.device_code),
+    );
+    while crate::time::now_secs() < ends {
+        smol::Timer::after(Duration::from_secs(code.interval)).await;
+        let Ok((status, text)) = send_form(http, "/oauth2/token", body.clone()).await else {
+            continue;
+        };
+        match parse_answer(status, &text) {
+            Ok(tokens) => return Ok(signed_in(tokens)),
+            Err(TokenError::Rejected(answer)) if !answer.contains("authorization_pending") => {
+                return Err(TokenError::Rejected(answer));
+            }
+            Err(_) => {}
+        }
+    }
+    Err(TokenError::Rejected("the code expired".into()))
 }
 
 async fn send_form(
@@ -702,13 +766,13 @@ mod tests {
         let refused = r#"{"status":400,"message":"Invalid refresh token"}"#;
         for status in [400, 401] {
             assert!(matches!(
-                parse_answer(status, refused),
+                parse_answer::<TokenResponse>(status, refused),
                 Err(TokenError::Rejected(_))
             ));
         }
         for status in [200, 429, 500, 503] {
             assert!(matches!(
-                parse_answer(status, "<html>not json</html>"),
+                parse_answer::<TokenResponse>(status, "<html>not json</html>"),
                 Err(TokenError::Failed(_))
             ));
         }
